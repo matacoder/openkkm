@@ -3,8 +3,11 @@
 [![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](#лицензия)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-brightgreen.svg)](#установка-и-запуск)
+[![Сайт](https://img.shields.io/badge/Сайт-openkkm.mtkv.ru-1d4ed8.svg)](https://openkkm.mtkv.ru)
 
 **OpenKKM** — кроссплатформенный (Windows + Linux) кассовый и эквайринговый мост нового поколения, написанный на **Rust** для максимальной стабильности на торговых точках. Поддерживает онлайн-кассы **АТОЛ (Платформа 5.0 / ФФД 1.2)**, маркировку **Честный ЗНАК (Разрешительный режим + ТС ПИоТ)** и банковские терминалы **INPAS SmartSale (PAX S300, PAX Q25, Verifone)** в режиме полного **Plug & Play**.
+
+🌐 **Сайт, скачивание последней версии и Swagger API:** [openkkm.mtkv.ru](https://openkkm.mtkv.ru)
 
 📖 **Полная иллюстрированная HTML-инструкция со скриншотами и разбором ошибок:** [`docs/guide.html`](docs/guide.html)
 
