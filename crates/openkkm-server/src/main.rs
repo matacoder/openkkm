@@ -74,6 +74,20 @@ async fn main() {
 
     let cli = Cli::parse();
 
+    // Resolve default relative `openkkm.toml` next to the executable so Windows autostart
+    // or shortcuts launched from `C:\Windows\System32` always load the same config & TLS certs.
+    let config_path = if cli.config.is_absolute() {
+        cli.config
+    } else if cli.config.exists() {
+        std::fs::canonicalize(&cli.config).unwrap_or(cli.config)
+    } else if let Ok(exe) = std::env::current_exe() {
+        exe.parent()
+            .map(|p| p.join(&cli.config))
+            .unwrap_or(cli.config)
+    } else {
+        cli.config
+    };
+
     match cli.command.unwrap_or(Commands::Run {
         bind: None,
         port: None,
@@ -82,9 +96,9 @@ async fn main() {
     }) {
         Commands::InitConfig => {
             let cfg = AppConfig::default();
-            match cfg.save(&cli.config) {
+            match cfg.save(&config_path) {
                 Ok(()) => {
-                    tracing::info!("Saved default config to {}", cli.config.display());
+                    tracing::info!("Saved default config to {}", config_path.display());
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "Failed to write config");
@@ -94,11 +108,11 @@ async fn main() {
         }
         Commands::Autostart { action } => match action.to_ascii_lowercase().as_str() {
             "on" | "enable" | "install" => {
-                match openkkm_server::autostart::enable_autostart(Some(&cli.config)) {
+                match openkkm_server::autostart::enable_autostart(Some(&config_path)) {
                     Ok(st) => {
-                        if let Ok(mut cfg) = AppConfig::load_or_default(&cli.config) {
+                        if let Ok(mut cfg) = AppConfig::load_or_default(&config_path) {
                             cfg.server.auto_start = true;
-                            let _ = cfg.save(&cli.config);
+                            let _ = cfg.save(&config_path);
                         }
                         println!("Автозапуск включён ({}): {}", st.method, st.target);
                     }
@@ -110,9 +124,9 @@ async fn main() {
             }
             "off" | "disable" | "remove" => match openkkm_server::autostart::disable_autostart() {
                 Ok(st) => {
-                    if let Ok(mut cfg) = AppConfig::load_or_default(&cli.config) {
+                    if let Ok(mut cfg) = AppConfig::load_or_default(&config_path) {
                         cfg.server.auto_start = false;
-                        let _ = cfg.save(&cli.config);
+                        let _ = cfg.save(&config_path);
                     }
                     println!("Автозапуск отключён ({})", st.method);
                 }
@@ -134,7 +148,7 @@ async fn main() {
         Commands::Service => {
             #[cfg(windows)]
             {
-                if let Err(e) = openkkm_server::service::win_service::dispatch(cli.config) {
+                if let Err(e) = openkkm_server::service::win_service::dispatch(config_path) {
                     tracing::error!(error = %e, "Windows service error");
                     std::process::exit(1);
                 }
@@ -154,13 +168,19 @@ async fn main() {
             // If double-clicked in Windows Explorer, hide the attached console window cleanly
             openkkm_server::tray::hide_console_if_standalone();
 
-            let mut config = match AppConfig::load_or_default(&cli.config) {
+            let mut config = match AppConfig::load_or_default(&config_path) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::error!(error = %e, "Failed to load configuration");
                     std::process::exit(1);
                 }
             };
+            // Keep relative `data_dir` anchored to the config/exe folder so autostart never loses WAL/logs/TLS
+            if !config.server.data_dir.is_empty() && !std::path::Path::new(&config.server.data_dir).is_absolute() {
+                if let Some(base) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    config.server.data_dir = base.join(&config.server.data_dir).display().to_string();
+                }
+            }
             if let Some(b) = bind {
                 config.server.bind_addr = b;
             }
@@ -181,7 +201,7 @@ async fn main() {
 
             if let Err(e) = run_server_with_desktop(
                 config,
-                Some(cli.config),
+                Some(config_path),
                 silent,
                 Some(shutdown_tx),
                 shutdown_rx,

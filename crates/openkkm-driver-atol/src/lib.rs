@@ -338,19 +338,88 @@ impl Atol5Driver {
         }
     }
 
+    fn build_measurement_unit(code: Option<u8>, text: Option<&str>) -> &'static str {
+        if let Some(c) = code {
+            return match c {
+                0 => "piece",
+                10 => "gram",
+                11 => "kilogram",
+                12 => "ton",
+                20 => "centimeter",
+                21 => "decimeter",
+                22 => "meter",
+                30 => "squareCentimeter",
+                31 => "squareDecimeter",
+                32 => "squareMeter",
+                40 => "milliliter",
+                41 => "liter",
+                42 => "cubicMeter",
+                50 => "kilowattHour",
+                51 => "gkal",
+                70 => "day",
+                71 => "hour",
+                72 => "minute",
+                73 => "second",
+                80 => "kilobyte",
+                81 => "megabyte",
+                82 => "gigabyte",
+                83 => "terabyte",
+                255 => "other",
+                _ => "piece",
+            };
+        }
+        if let Some(raw) = text {
+            let s = raw.trim().to_ascii_lowercase();
+            return match s.as_str() {
+                "г" | "гр" | "gram" => "gram",
+                "кг" | "kg" | "kilogram" => "kilogram",
+                "т" | "ton" => "ton",
+                "см" | "cm" | "centimeter" => "centimeter",
+                "дм" | "dm" | "decimeter" => "decimeter",
+                "м" | "m" | "meter" => "meter",
+                "мл" | "ml" | "milliliter" => "milliliter",
+                "л" | "l" | "liter" => "liter",
+                "час" | "ч" | "hour" => "hour",
+                "мин" | "minute" => "minute",
+                "дн" | "сут" | "day" => "day",
+                _ => "piece",
+            };
+        }
+        "piece"
+    }
+
+    fn build_operator(name: Option<&str>, vatin: Option<&str>) -> Value {
+        let mut op = serde_json::Map::new();
+        let clean_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Кассир");
+        op.insert("name".to_string(), json!(clean_name));
+        if let Some(v) = vatin.map(str::trim).filter(|s| !s.is_empty()) {
+            op.insert("vatin".to_string(), json!(v));
+        }
+        Value::Object(op)
+    }
+
     fn build_atol_position(reg: &RegisterItem, type_check: i32) -> (Value, bool) {
         let mut has_marking = false;
+        let quantity = if reg.quantity > 0.0 { reg.quantity } else { 1.0 };
+        let amount = if reg.amount > 0.0 {
+            reg.amount
+        } else {
+            ((reg.price * quantity) * 100.0).round() / 100.0
+        };
         let mut pos = json!({
             "type": "position",
             "name": reg.name,
             "price": reg.price,
-            "quantity": reg.quantity,
-            "amount": reg.amount,
+            "quantity": quantity,
+            "amount": amount,
             "department": reg.department.unwrap_or(1).max(1),
             "tax": { "type": Self::build_tax_type(reg.tax) },
             "paymentMethod": Self::build_payment_method(reg.sign_method_calculation),
             "paymentObject": Self::build_payment_object(reg.sign_calculation_object),
-            "measurementUnit": reg.measure_of_quantity.unwrap_or(0),
+            "measurementUnit": Self::build_measurement_unit(reg.measure_of_quantity, reg.measurement_unit.as_deref()),
         });
 
         if let Some(ref gc) = reg.good_code_data {
@@ -528,8 +597,13 @@ impl Atol5Driver {
         if let Some(v) = req.cash.filter(|v| *v > 0.0) {
             payments.push(json!({ "type": "cash", "sum": v }));
         }
-        if let Some(v) = req.electronic_payment.filter(|v| *v > 0.0) {
-            payments.push(json!({ "type": "electronically", "sum": v }));
+        let elec_sum = req.electronic_payment.filter(|v| *v > 0.0).unwrap_or(0.0)
+            + req.cash_less_type1.filter(|v| *v > 0.0).unwrap_or(0.0)
+            + req.cash_less_type2.filter(|v| *v > 0.0).unwrap_or(0.0)
+            + req.cash_less_type3.filter(|v| *v > 0.0).unwrap_or(0.0);
+        if elec_sum > 0.0 {
+            let rounded = (elec_sum * 100.0).round() / 100.0;
+            payments.push(json!({ "type": "electronically", "sum": rounded }));
         }
         if let Some(v) = req.advance_payment.filter(|v| *v > 0.0) {
             payments.push(json!({ "type": "prepaid", "sum": v }));
@@ -544,10 +618,7 @@ impl Atol5Driver {
         let mut task = json!({
             "type": Self::build_receipt_type(type_check),
             "electronically": req.not_print.unwrap_or(false),
-            "operator": {
-                "name": req.cashier_name.as_deref().unwrap_or("Кассир"),
-                "vatin": req.cashier_vatin.as_deref().unwrap_or(""),
-            },
+            "operator": Self::build_operator(req.cashier_name.as_deref(), req.cashier_vatin.as_deref()),
             "items": items,
             "payments": payments,
         });
@@ -703,8 +774,11 @@ impl DeviceDriver for Atol5Driver {
             };
         }
 
-        // In DTO10 mode, also fetch getDeviceInfo + getFnInfo + getShiftStatus if serial/FN was absent
-        if matches!(self.backend, AtolBackend::Dto10(_)) && self.cached_info.kkt_number.is_empty() {
+        // In DTO10 mode, also fetch getDeviceInfo + getRegistrationInfo + getFnInfo + getShiftStatus
+        // so List/GetDataKKT always contain INN, RegNumber, Organization Name, FN and OFD status.
+        if matches!(self.backend, AtolBackend::Dto10(_))
+            && (self.cached_info.kkt_number.is_empty() || self.cached_info.inn_organization.is_empty())
+        {
             if let Ok(info) = self
                 .run_json_task(&json!({ "type": "getDeviceInfo" }), Duration::from_secs(5))
                 .await
@@ -715,6 +789,39 @@ impl DeviceDriver for Atol5Driver {
                 }
                 if let Some(fw) = d.get("configurationVersion").and_then(Value::as_str) {
                     self.cached_info.firmware_version = fw.to_string();
+                }
+            }
+            if let Ok(reg) = self
+                .run_json_task(&json!({ "type": "getRegistrationInfo" }), Duration::from_secs(5))
+                .await
+            {
+                let root = reg.get("payload").unwrap_or(&reg);
+                if let Some(org) = root.get("organization") {
+                    if let Some(v) = org.get("vatin").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        self.cached_info.inn_organization = v.trim().to_string();
+                    }
+                    if let Some(n) = org.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        self.cached_info.name_organization = n.trim().to_string();
+                    }
+                    if let Some(a) = org.get("address").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        self.cached_info.address_settle = a.trim().to_string();
+                    }
+                }
+                if let Some(dev) = root.get("device") {
+                    if let Some(rn) = dev.get("registrationNumber").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        self.cached_info.reg_number = rn.trim().to_string();
+                    }
+                    if let Some(ffd) = dev.get("ffdVersion").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        self.cached_info.ffd_version = ffd.trim().to_string();
+                        self.cached_info.ffd_version_kkt = ffd.trim().to_string();
+                    }
+                } else if let Some(rn) = root.get("registrationNumber").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.cached_info.reg_number = rn.trim().to_string();
+                }
+                if let Some(ofd) = root.get("ofd") {
+                    if let Some(v) = ofd.get("vatin").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        self.cached_info.inn_ofd = v.trim().to_string();
+                    }
                 }
             }
             if let Ok(fn_info) = self
@@ -791,10 +898,7 @@ impl DeviceDriver for Atol5Driver {
                 let task = json!({
                     "type": "openShift",
                     "electronically": request.not_print.unwrap_or(false),
-                    "operator": {
-                        "name": request.cashier_name.as_deref().unwrap_or("Кассир"),
-                        "vatin": request.cashier_vatin.as_deref().unwrap_or(""),
-                    }
+                    "operator": Self::build_operator(request.cashier_name.as_deref(), request.cashier_vatin.as_deref()),
                 });
                 let out = self.run_json_task(&task, timeout).await?;
                 self.cached_info.session_state = 2;
@@ -806,10 +910,7 @@ impl DeviceDriver for Atol5Driver {
                 let task = json!({
                     "type": "closeShift",
                     "electronically": request.not_print.unwrap_or(false),
-                    "operator": {
-                        "name": request.cashier_name.as_deref().unwrap_or("Кассир"),
-                        "vatin": request.cashier_vatin.as_deref().unwrap_or(""),
-                    }
+                    "operator": Self::build_operator(request.cashier_name.as_deref(), request.cashier_vatin.as_deref()),
                 });
                 let out = self.run_json_task(&task, timeout).await?;
                 self.cached_info.session_state = 1;
@@ -857,10 +958,7 @@ impl DeviceDriver for Atol5Driver {
                     "type": "cashIn",
                     "cashSum": request.amount.unwrap_or(0.0),
                     "electronically": request.not_print.unwrap_or(false),
-                    "operator": {
-                        "name": request.cashier_name.as_deref().unwrap_or("Кассир"),
-                        "vatin": request.cashier_vatin.as_deref().unwrap_or(""),
-                    }
+                    "operator": Self::build_operator(request.cashier_name.as_deref(), request.cashier_vatin.as_deref()),
                 });
                 let out = self.run_json_task(&task, timeout).await?;
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
@@ -872,10 +970,7 @@ impl DeviceDriver for Atol5Driver {
                     "type": "cashOut",
                     "cashSum": request.amount.unwrap_or(0.0),
                     "electronically": request.not_print.unwrap_or(false),
-                    "operator": {
-                        "name": request.cashier_name.as_deref().unwrap_or("Кассир"),
-                        "vatin": request.cashier_vatin.as_deref().unwrap_or(""),
-                    }
+                    "operator": Self::build_operator(request.cashier_name.as_deref(), request.cashier_vatin.as_deref()),
                 });
                 let out = self.run_json_task(&task, timeout).await?;
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
@@ -907,10 +1002,7 @@ impl DeviceDriver for Atol5Driver {
                         );
                         let open_task = json!({
                             "type": "openShift",
-                            "operator": {
-                                "name": request.cashier_name.as_deref().unwrap_or("Кассир"),
-                                "vatin": request.cashier_vatin.as_deref().unwrap_or(""),
-                            }
+                            "operator": Self::build_operator(request.cashier_name.as_deref(), request.cashier_vatin.as_deref()),
                         });
                         let _ = self.run_json_task(&open_task, timeout).await?;
                         self.cached_info.session_state = 2;
@@ -1215,9 +1307,40 @@ mod tests {
 
         let pos = &task["items"][0];
         assert_eq!(pos["tax"]["type"], "vat22");
+        assert_eq!(pos["measurementUnit"], "piece");
         assert_eq!(pos["imcParams"]["itemEstimatedStatus"], "itemPieceReturn");
         assert_eq!(pos["agentInfo"]["agents"][0], "commissionAgent");
         assert_eq!(pos["supplierInfo"]["vatin"], "7709876543");
         assert_eq!(pos["industryInfo"][0]["industryAttribute"], "UUID=123&Time=1700000000");
+        assert!(task["operator"].get("vatin").is_none());
+    }
+
+    #[test]
+    fn maps_cashless_types_and_auto_computes_line_amount() {
+        let drv = test_driver();
+        let req = CommandRequest {
+            command: "RegisterCheck".to_string(),
+            num_device: 1,
+            is_fiscal_check: Some(true),
+            cash_less_type1: Some(300.0),
+            cash_less_type2: Some(150.0),
+            check_strings: Some(vec![CheckString {
+                register: Some(RegisterItem {
+                    name: "Аренда корта".to_string(),
+                    quantity: 1.5,
+                    price: 300.0,
+                    amount: 0.0, // omitted by client
+                    measure_of_quantity: Some(71), // hour
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let task = drv.build_register_check_task(&req);
+        assert_eq!(task["items"][0]["amount"], 450.0);
+        assert_eq!(task["items"][0]["measurementUnit"], "hour");
+        assert_eq!(task["payments"][0]["type"], "electronically");
+        assert_eq!(task["payments"][0]["sum"], 450.0);
     }
 }

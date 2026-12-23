@@ -924,16 +924,21 @@ impl DeviceManager {
 
         // 2. Resolve target device
         let Some(target_num) = self.resolve_device(&req) else {
-            return CommandResponse::error(
-                cmd_name,
+            let err_msg = format!(
+                "Подходящее устройство не найдено (NumDevice={}, InnKkm={:?}, KktNumber={:?})",
+                req.num_device, req.inn_kkm, req.kkt_number
+            );
+            let resp = CommandResponse::error(
+                cmd_name.clone(),
                 id_cmd,
                 req.num_device,
                 ExecuteStatus::NotFound,
-                format!(
-                    "Подходящее устройство не найдено (NumDevice={}, InnKkm={:?}, KktNumber={:?})",
-                    req.num_device, req.inn_kkm, req.kkt_number
-                ),
+                err_msg.clone(),
             );
+            self.audit.log_command("Не найдено", &req, &resp, 0);
+            self.telemetry
+                .report_error(None, &cmd_name, "device_not_found", &err_msg, 0);
+            return resp;
         };
 
         // 3. Idempotency check via crash-safe CommandStore
@@ -1054,15 +1059,23 @@ impl DeviceManager {
                                     && !gc.accept_on_bad.unwrap_or(false);
                                 pr_results.push((reg.name.clone(), raw, pr.clone()));
                                 if blocked {
+                                    let err_msg = format!(
+                                        "Разрешительный режим ЧЗ заблокировал продажу '{}': {}",
+                                        reg.name, pr.decryption_result
+                                    );
+                                    self.telemetry.report_error(
+                                        None,
+                                        &req.command,
+                                        "permit_regim_blocked",
+                                        &err_msg,
+                                        0,
+                                    );
                                     return CommandResponse::error(
                                         &req.command,
                                         id_cmd,
                                         target_num,
                                         ExecuteStatus::Error,
-                                        format!(
-                                            "Разрешительный режим ЧЗ заблокировал продажу '{}': {}",
-                                            reg.name, pr.decryption_result
-                                        ),
+                                        err_msg,
                                     );
                                 }
                             }
@@ -1084,12 +1097,15 @@ impl DeviceManager {
                 .filter(|&n| n > 0)
                 .or_else(|| self.find_first_acquiring());
             let Some(acq_num) = acq_num else {
+                let err_msg = "Не найден эквайринговый терминал для PayByProcessing";
+                self.telemetry
+                    .report_error(None, &req.command, "acquiring_not_found", err_msg, 0);
                 return CommandResponse::error(
                     &req.command,
                     id_cmd,
                     target_num,
                     ExecuteStatus::NotFound,
-                    "Не найден эквайринговый терминал для PayByProcessing",
+                    err_msg,
                 );
             };
             let acq_cmd = match req.type_check.unwrap_or(0) {
@@ -1108,12 +1124,15 @@ impl DeviceManager {
             };
             let acq_resp = self.send_to_actor(acq_num, acq_req).await;
             if acq_resp.status != ExecuteStatus::Ok {
+                let err_msg = format!("Отказ эквайринга перед печатью чека: {}", acq_resp.error);
+                self.telemetry
+                    .report_error(Some("Acquiring".to_string()), &req.command, "acquiring_declined", &err_msg, 0);
                 let mut err = CommandResponse::error(
                     &req.command,
                     id_cmd,
                     target_num,
                     ExecuteStatus::Error,
-                    format!("Отказ эквайринга перед печатью чека: {}", acq_resp.error),
+                    err_msg,
                 );
                 err.rezult_processing = Some(Box::new(ProcessingResult {
                     universal_id: acq_resp.universal_id.unwrap_or_default(),
@@ -1165,12 +1184,20 @@ impl DeviceManager {
         let req_copies = req.number_copies;
         req.num_device = target_num;
         let mut resp = self.send_to_actor(target_num, req).await;
-        if resp.status == ExecuteStatus::Error && !resp.error.is_empty() {
+        if !matches!(
+            resp.status,
+            ExecuteStatus::Ok | ExecuteStatus::AlreadyDone | ExecuteStatus::Run
+        ) {
+            let msg = if resp.error.is_empty() {
+                format!("Команда завершилась со статусом {:?}", resp.status)
+            } else {
+                resp.error.clone()
+            };
             self.telemetry.report_error(
                 dev_kind,
                 &cmd_for_tel,
                 "device_command",
-                &resp.error,
+                &msg,
                 started.elapsed().as_millis() as u64,
             );
         }

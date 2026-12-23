@@ -15,7 +15,16 @@ pub struct TlsInstallResult {
 
 /// Generate a persistent PEM + DER certificate for `localhost` / `127.0.0.1` inside `<data_dir>/tls/`.
 pub fn generate_localhost_cert_files(data_dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
-    let tls_dir = data_dir.join("tls");
+    let base_dir = if data_dir.is_absolute() {
+        data_dir.to_path_buf()
+    } else if let Ok(exe) = std::env::current_exe() {
+        exe.parent()
+            .map(|p| p.join(data_dir))
+            .unwrap_or_else(|| data_dir.to_path_buf())
+    } else {
+        data_dir.to_path_buf()
+    };
+    let tls_dir = base_dir.join("tls");
     std::fs::create_dir_all(&tls_dir).map_err(|e| {
         OpenKkmError::Storage(format!(
             "Не удалось создать каталог TLS {}: {e}",
@@ -35,6 +44,12 @@ pub fn generate_localhost_cert_files(data_dir: &Path) -> Result<(PathBuf, PathBu
         .distinguished_name
         .push(rcgen::DnType::OrganizationName, "OpenKKM");
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::DigitalSignature,
+        rcgen::KeyUsagePurpose::KeyEncipherment,
+        rcgen::KeyUsagePurpose::KeyCertSign,
+    ];
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
 
     let key_pair = rcgen::KeyPair::generate()
         .map_err(|e| OpenKkmError::Internal(format!("Ошибка генерации ключа TLS: {e}")))?;

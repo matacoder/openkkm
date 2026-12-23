@@ -17,7 +17,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
@@ -84,14 +84,11 @@ impl AppState {
 
 pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::mirror_request())
+        .allow_credentials(true)
         .allow_private_network(true)
         .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-        .allow_headers([
-            header::CONTENT_TYPE,
-            header::AUTHORIZATION,
-            header::ACCEPT,
-        ]);
+        .allow_headers(AllowHeaders::mirror_request());
 
     Router::new()
         .route("/", get(ui_index))
@@ -300,12 +297,185 @@ async fn wizard_complete(State(state): State<AppState>, headers: HeaderMap) -> R
     }
 }
 
+/// Strip `null` values and coerce forgiving JSON types (e.g. `"NumDevice": "1"`, `"Tax": "20"`,
+/// `"Quantity": "1.5"`, `"IsFiscalCheck": "true"`, `"Timeout": -1`) so third-party CRM/1C/browser
+/// integrations never fail with strict deserialization errors.
+fn normalize_execute_json(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                normalize_execute_json(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            map.retain(|_, v| !v.is_null());
+            for (k, v) in map.iter_mut() {
+                normalize_execute_json(v);
+                coerce_field_value(k, v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn coerce_field_value(key: &str, v: &mut serde_json::Value) {
+    const INT_FIELDS: &[&str] = &[
+        "NumDevice",
+        "TypeCheck",
+        "Tax",
+        "Department",
+        "SignMethodCalculation",
+        "SignCalculationObject",
+        "MeasureOfQuantity",
+        "PackageQuantity",
+        "NumberCopies",
+        "NumDeviceByProcessing",
+        "AgentSign",
+        "CorrectionType",
+        "Font",
+        "Intensity",
+        "Teg",
+        "FiscalNumber",
+        "SetFfdVersion",
+    ];
+    const UNSIGNED_CLAMP_FIELDS: &[&str] = &["Timeout", "WaitTimeout"];
+    const FLOAT_FIELDS: &[&str] = &[
+        "Quantity",
+        "Price",
+        "Amount",
+        "Cash",
+        "ElectronicPayment",
+        "AdvancePayment",
+        "Credit",
+        "CashProvision",
+        "CashLessType1",
+        "CashLessType2",
+        "CashLessType3",
+        "SumTaxNone",
+        "SumTax22",
+        "SumTax20",
+        "SumTax18",
+        "SumTax10",
+        "SumTax5",
+        "SumTax7",
+        "SumTax0",
+        "SumTax122",
+        "SumTax120",
+        "SumTax118",
+        "SumTax110",
+        "SumTax105",
+        "SumTax107",
+        "ExciseAmount",
+        "Skidka",
+        "TareWeight",
+    ];
+    const BOOL_FIELDS: &[&str] = &[
+        "IsFiscalCheck",
+        "NotPrint",
+        "CancelOpenedCheck",
+        "RunAsAddIn",
+        "InternetMode",
+        "Detailed",
+        "PayByProcessing",
+        "PrintSlipAfterCheck",
+        "PrintSlipForCashier",
+        "OnSBP",
+        "Active",
+        "OnOff",
+        "EndPage",
+        "AcceptOnBad",
+        "ContainsSerialNumber",
+        "WaitForResult",
+        "Print",
+        "PrintInHeader",
+        "Sound",
+    ];
+
+    if UNSIGNED_CLAMP_FIELDS.contains(&key) {
+        if let Some(s) = v.as_str() {
+            if let Ok(n) = s.trim().replace(',', ".").parse::<f64>() {
+                *v = json!(if n <= 0.0 { 0u64 } else { n.round() as u64 });
+            }
+        } else if let Some(n) = v.as_i64() {
+            if n < 0 {
+                *v = json!(0u64);
+            }
+        } else if let Some(n) = v.as_f64() {
+            *v = json!(if n <= 0.0 { 0u64 } else { n.round() as u64 });
+        }
+        return;
+    }
+
+    if INT_FIELDS.contains(&key) {
+        if let Some(s) = v.as_str() {
+            let trimmed = s.trim().replace(',', ".");
+            if let Ok(i) = trimmed.parse::<i64>() {
+                *v = json!(i);
+            } else if let Ok(f) = trimmed.parse::<f64>() {
+                *v = json!(f.round() as i64);
+            }
+        } else if let Some(f) = v.as_f64() {
+            if v.as_i64().is_none() && v.as_u64().is_none() {
+                *v = json!(f.round() as i64);
+            }
+        }
+        return;
+    }
+
+    if FLOAT_FIELDS.contains(&key) {
+        if let Some(s) = v.as_str() {
+            if let Ok(f) = s.trim().replace(',', ".").parse::<f64>() {
+                *v = json!(f);
+            }
+        }
+        return;
+    }
+
+    if BOOL_FIELDS.contains(&key) {
+        if let Some(s) = v.as_str() {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => *v = json!(true),
+                "false" | "0" | "no" => *v = json!(false),
+                _ => {}
+            }
+        } else if let Some(n) = v.as_i64() {
+            *v = json!(n != 0);
+        }
+    }
+}
+
+fn parse_execute_request(raw_body: &str) -> std::result::Result<CommandRequest, (String, String)> {
+    let cleaned = raw_body.trim_start_matches('\u{feff}').trim();
+    let mut val: serde_json::Value = serde_json::from_str(cleaned)
+        .map_err(|e| ("Execute".to_string(), format!("Некорректный JSON команды: {e}")))?;
+    let cmd_hint = val
+        .get("Command")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Execute")
+        .to_string();
+    normalize_execute_json(&mut val);
+    serde_json::from_value::<CommandRequest>(val)
+        .map_err(|e| (cmd_hint, format!("Некорректный формат команды: {e}")))
+}
+
 async fn execute_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: String,
 ) -> Response {
     if !state.check_basic_auth(&headers).await {
+        state
+            .manager
+            .audit()
+            .log_system("WARN", "POST /Execute отклонён: 401 Basic Auth / CORS origin");
+        state.manager.telemetry().report_error(
+            None,
+            "Execute",
+            "http_auth",
+            "HTTP 401 Basic Auth or AllowedOrigin rejected on POST /Execute",
+            0,
+        );
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Basic realm=\"OpenKKM\"")],
@@ -320,17 +490,25 @@ async fn execute_handler(
             .into_response();
     }
 
-    let req: CommandRequest = match serde_json::from_str(&body) {
+    let req: CommandRequest = match parse_execute_request(&body) {
         Ok(r) => r,
-        Err(e) => {
+        Err((cmd_hint, err_msg)) => {
+            state
+                .manager
+                .audit()
+                .log_system("ERROR", &format!("POST /Execute ({cmd_hint}): {err_msg}"));
+            state
+                .manager
+                .telemetry()
+                .report_error(None, &cmd_hint, "json_parse", &err_msg, 0);
             return (
                 StatusCode::OK,
                 Json(CommandResponse::error(
-                    "",
+                    cmd_hint,
                     "",
                     0,
                     ExecuteStatus::Error,
-                    format!("Некорректный JSON команды: {e}"),
+                    err_msg,
                 )),
             )
                 .into_response();
@@ -799,5 +977,59 @@ async fn install_tls_cert(
             Json(json!({ "ok": false, "error": e.to_string() })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_execute_request;
+
+    #[test]
+    fn parses_forgiving_third_party_execute_json() {
+        let raw = "\u{feff}{\
+            \"Command\": \"RegisterCheck\",\
+            \"NumDevice\": null,\
+            \"IsFiscalCheck\": \"true\",\
+            \"TypeCheck\": \"0\",\
+            \"Timeout\": -1,\
+            \"ElectronicPayment\": \"450,50\",\
+            \"CheckStrings\": [\
+                {\
+                    \"Register\": {\
+                        \"Name\": \"Аренда корта\",\
+                        \"Quantity\": \"1,5\",\
+                        \"Price\": \"300.00\",\
+                        \"Amount\": null,\
+                        \"Tax\": \"20\",\
+                        \"SignMethodCalculation\": 4.0,\
+                        \"SignCalculationObject\": \"4\"\
+                    }\
+                }\
+            ]\
+        }";
+        let req = parse_execute_request(raw);
+        assert!(req.is_ok(), "unexpected error: {:?}", req.err());
+        if let Ok(r) = req {
+            assert_eq!(r.command, "RegisterCheck");
+            assert_eq!(r.num_device, 0);
+            assert_eq!(r.is_fiscal_check, Some(true));
+            assert_eq!(r.type_check, Some(0));
+            assert_eq!(r.timeout, Some(0));
+            assert_eq!(r.electronic_payment, Some(450.5));
+            let reg = r
+                .check_strings
+                .as_ref()
+                .and_then(|v| v.first())
+                .and_then(|c| c.register.as_ref());
+            assert!(reg.is_some());
+            if let Some(item) = reg {
+                assert_eq!(item.quantity, 1.5);
+                assert_eq!(item.price, 300.0);
+                assert_eq!(item.amount, 0.0);
+                assert_eq!(item.tax, Some(20));
+                assert_eq!(item.sign_method_calculation, Some(4));
+                assert_eq!(item.sign_calculation_object, Some(4));
+            }
+        }
     }
 }

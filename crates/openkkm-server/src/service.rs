@@ -6,7 +6,7 @@ use crate::tray;
 use crate::updater::AutoUpdater;
 use openkkm_core::{AppConfig, OpenKkmError, Result};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use tokio::sync::watch;
 
 /// Run the OpenKKM HTTP (+ optional HTTPS) server in headless/service mode until `shutdown_rx` signals `true`.
@@ -93,29 +93,58 @@ pub async fn run_server_with_desktop(
             .map_err(|e| {
                 OpenKkmError::InvalidRequest(format!("Некорректный HTTPS адрес: {e}"))
             })?;
-        let tls_config = load_or_generate_tls_config(
+        match load_or_generate_tls_config(
             config.server.tls_cert_path.as_deref(),
             config.server.tls_key_path.as_deref(),
+            &config.server.data_dir,
         )
-        .await?;
-        let https_router = router.clone();
-        let handle = axum_server::Handle::new();
-        let handle_for_stop = handle.clone();
-        let mut sd = shutdown_rx.clone();
-        tokio::spawn(async move {
-            let _ = sd.wait_for(|v| *v).await;
-            handle_for_stop.graceful_shutdown(Some(std::time::Duration::from_secs(5)));
-        });
-        tracing::info!("OpenKKM HTTPS server listening on https://{https_addr}");
-        https_handle = Some(tokio::spawn(async move {
-            if let Err(e) = axum_server::bind_rustls(https_addr, tls_config)
-                .handle(handle)
-                .serve(https_router.into_make_service())
-                .await
-            {
-                tracing::error!(error = %e, "HTTPS server exited with error");
+        .await
+        {
+            Ok(tls_config) => {
+                // Brief wait if previous instance is still releasing the HTTPS port
+                for _ in 0..10 {
+                    if tokio::net::TcpListener::bind(https_addr).await.is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                let https_router = router.clone();
+                let handle = axum_server::Handle::new();
+                let handle_for_stop = handle.clone();
+                let mut sd = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    let _ = sd.wait_for(|v| *v).await;
+                    handle_for_stop.graceful_shutdown(Some(std::time::Duration::from_secs(5)));
+                });
+                let mgr_https = manager.clone();
+                tracing::info!("OpenKKM HTTPS server listening on https://{https_addr}");
+                manager
+                    .audit()
+                    .log_system("INFO", &format!("HTTPS сервер запущен на https://{https_addr}"));
+                https_handle = Some(tokio::spawn(async move {
+                    if let Err(e) = axum_server::bind_rustls(https_addr, tls_config)
+                        .handle(handle)
+                        .serve(https_router.into_make_service())
+                        .await
+                    {
+                        let msg = format!("HTTPS сервер ({https_addr}) остановлен с ошибкой: {e}");
+                        tracing::error!(error = %e, "HTTPS server exited with error");
+                        mgr_https.audit().log_system("ERROR", &msg);
+                        mgr_https
+                            .telemetry()
+                            .report_error(None, "HttpsServer", "tls_bind", &msg, 0);
+                    }
+                }));
             }
-        }));
+            Err(e) => {
+                let msg = format!("Не удалось инициализировать TLS для порта {https_port}: {e}");
+                tracing::error!(error = %e, "Failed to initialize HTTPS TLS; continuing with HTTP only");
+                manager.audit().log_system("ERROR", &msg);
+                manager
+                    .telemetry()
+                    .report_error(None, "HttpsServer", "tls_init", &msg, 0);
+            }
+        }
     }
 
     let http_res = axum::serve(listener, router)
@@ -228,18 +257,50 @@ fn terminate_other_openkkm_instances_windows() {
     }
 }
 
+fn resolve_existing_tls_pair(
+    cert_path: Option<&str>,
+    key_path: Option<&str>,
+    data_dir: &str,
+) -> Option<(PathBuf, PathBuf)> {
+    if let (Some(c), Some(k)) = (cert_path, key_path) {
+        let cp = PathBuf::from(c);
+        let kp = PathBuf::from(k);
+        if cp.exists() && kp.exists() {
+            return Some((cp, kp));
+        }
+        // Fallback: resolve legacy relative paths next to the executable
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let cp2 = dir.join(c);
+                let kp2 = dir.join(k);
+                if cp2.exists() && kp2.exists() {
+                    return Some((cp2, kp2));
+                }
+            }
+        }
+    }
+    if !data_dir.is_empty() {
+        let tls_dir = PathBuf::from(data_dir).join("tls");
+        let cp = tls_dir.join("openkkm-localhost.crt");
+        let kp = tls_dir.join("openkkm-localhost.key");
+        if cp.exists() && kp.exists() {
+            return Some((cp, kp));
+        }
+    }
+    None
+}
+
 async fn load_or_generate_tls_config(
     cert_path: Option<&str>,
     key_path: Option<&str>,
+    data_dir: &str,
 ) -> Result<axum_server::tls_rustls::RustlsConfig> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    if let (Some(c), Some(k)) = (cert_path, key_path) {
-        if Path::new(c).exists() && Path::new(k).exists() {
-            return axum_server::tls_rustls::RustlsConfig::from_pem_file(c, k)
-                .await
-                .map_err(|e| OpenKkmError::Internal(format!("TLS cert load failed: {e}")));
-        }
+    if let Some((c, k)) = resolve_existing_tls_pair(cert_path, key_path, data_dir) {
+        return axum_server::tls_rustls::RustlsConfig::from_pem_file(&c, &k)
+            .await
+            .map_err(|e| OpenKkmError::Internal(format!("TLS cert load failed: {e}")));
     }
 
     let cert = rcgen::generate_simple_self_signed(vec![
