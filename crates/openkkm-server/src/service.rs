@@ -35,6 +35,18 @@ pub async fn run_server_with_desktop(
         }
     }
 
+    let http_addr: SocketAddr = format!("{}:{}", config.server.bind_addr, config.server.port)
+        .parse()
+        .map_err(|e| OpenKkmError::InvalidRequest(format!("Некорректный адрес привязки: {e}")))?;
+
+    // Take over HTTP port and stop any previous OpenKKM instance BEFORE initializing hardware actors,
+    // so the new instance never races with the outgoing process over ATOL USB or INPAS COM handles!
+    let (listener, replaced_prev) = bind_or_replace_previous_instance(http_addr).await?;
+    if replaced_prev {
+        // Brief grace window so Windows finishes releasing USB/COM handles from the terminated instance
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    }
+
     let manager = DeviceManager::new(config.clone(), config_path)?;
     manager.spawn_plug_and_play_watcher(shutdown_rx.clone());
     manager.telemetry().spawn_heartbeat(shutdown_rx.clone());
@@ -54,11 +66,6 @@ pub async fn run_server_with_desktop(
     };
     let router = build_router(state);
 
-    let http_addr: SocketAddr = format!("{}:{}", config.server.bind_addr, config.server.port)
-        .parse()
-        .map_err(|e| OpenKkmError::InvalidRequest(format!("Некорректный адрес привязки: {e}")))?;
-
-    let listener = bind_or_replace_previous_instance(http_addr).await?;
     tracing::info!("OpenKKM HTTP server listening on http://{http_addr}");
     manager.audit().log_system(
         "INFO",
@@ -170,9 +177,9 @@ pub async fn run_server_with_desktop(
 /// replaces the previous version.
 async fn bind_or_replace_previous_instance(
     http_addr: SocketAddr,
-) -> Result<tokio::net::TcpListener> {
+) -> Result<(tokio::net::TcpListener, bool)> {
     match tokio::net::TcpListener::bind(http_addr).await {
-        Ok(l) => return Ok(l),
+        Ok(l) => return Ok((l, false)),
         Err(e) if e.kind() != std::io::ErrorKind::AddrInUse => {
             return Err(OpenKkmError::Internal(format!(
                 "Не удалось открыть HTTP порт {http_addr}: {e}"
@@ -197,10 +204,10 @@ async fn bind_or_replace_previous_instance(
         .send()
         .await;
 
-    for _ in 0..6 {
+    for _ in 0..8 {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         if let Ok(l) = tokio::net::TcpListener::bind(http_addr).await {
-            return Ok(l);
+            return Ok((l, true));
         }
     }
 
@@ -212,16 +219,19 @@ async fn bind_or_replace_previous_instance(
         for _ in 0..10 {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             if let Ok(l) = tokio::net::TcpListener::bind(http_addr).await {
-                return Ok(l);
+                return Ok((l, true));
             }
         }
     }
 
-    tokio::net::TcpListener::bind(http_addr).await.map_err(|e| {
-        OpenKkmError::Internal(format!(
-            "Порт {http_addr} занят другой программой: {e}"
-        ))
-    })
+    tokio::net::TcpListener::bind(http_addr)
+        .await
+        .map(|l| (l, true))
+        .map_err(|e| {
+            OpenKkmError::Internal(format!(
+                "Порт {http_addr} занят другой программой: {e}"
+            ))
+        })
 }
 
 #[cfg(windows)]

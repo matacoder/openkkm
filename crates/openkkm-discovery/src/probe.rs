@@ -11,8 +11,10 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::time::Duration;
 
-const PROBE_IO_TIMEOUT: Duration = Duration::from_millis(600);
-const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_millis(1200);
+const PROBE_IO_TIMEOUT: Duration = Duration::from_millis(700);
+const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_millis(1400);
+const INPAS_PROBE_IO_TIMEOUT: Duration = Duration::from_millis(1000);
+const INPAS_PROBE_TOTAL_TIMEOUT: Duration = Duration::from_millis(2200);
 const TCP_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(350);
 
 /// Probe a single transport for ATOL Platform 5.0 (`getDeviceStatus`).
@@ -91,17 +93,30 @@ pub async fn probe_inpas_transport(
     ping.set_str(inpas_tags::COMMAND_MODE, "1");
     ping.set_str(inpas_tags::MODEL_NO, "EFT:SW:OpenKKM;0.1;;SA:;2;");
 
-    let res = inpas_proto::run_command(
+    transport.purge_rx().await;
+    let outcome = match inpas_proto::send_frame(transport, &ping, INPAS_PROBE_IO_TIMEOUT).await {
+        Ok(o) => o,
+        Err(_) => {
+            transport.disconnect().await;
+            return None;
+        }
+    };
+    let reply = inpas_proto::receive_frame_ex(
         transport,
-        &ping,
-        PROBE_IO_TIMEOUT,
-        PROBE_TOTAL_TIMEOUT,
+        INPAS_PROBE_IO_TIMEOUT,
+        INPAS_PROBE_TOTAL_TIMEOUT,
+        outcome == inpas_proto::SendOutcome::IncomingStx,
     )
-    .await;
+    .await
+    .ok();
     transport.disconnect().await;
 
-    let reply = res.ok()?;
-    let tid = reply.get_str(inpas_tags::TERMINAL_ID).unwrap_or_default();
+    // Even if Op=63 timed out waiting for the full TLV frame (e.g. PAX S300 busy after Settlement),
+    // receiving a valid SA link-level ACK/ENQ/STX to our CRC-16 frame already identifies an INPAS terminal.
+    let tid = reply
+        .as_ref()
+        .and_then(|r| r.get_str(inpas_tags::TERMINAL_ID))
+        .unwrap_or_default();
     let hw_id = if !tid.is_empty() {
         format!("inpas:{tid}")
     } else if let Some(ref mac) = mac_address {
@@ -168,7 +183,7 @@ pub async fn probe_serial_candidate(
         }
 
         if try_inpas {
-            let mut tr = SerialTransport::new(cand.port_name.clone(), baud, PROBE_IO_TIMEOUT);
+            let mut tr = SerialTransport::new(cand.port_name.clone(), baud, INPAS_PROBE_IO_TIMEOUT);
             if let Some(dev) = probe_inpas_transport(&mut tr, tr_cfg.clone(), vid_pid.clone(), None).await {
                 tracing::info!(
                     port = %cand.port_name,
@@ -179,6 +194,42 @@ pub async fn probe_serial_candidate(
                 return Some(dev);
             }
         }
+    }
+
+    // USB VID/PID fallback: if Windows explicitly identifies this COM port as a PAX / Verifone /
+    // Ingenico POS terminal, still surface it on 115200 even if the terminal was momentarily busy
+    // or did not answer the fast Op=63 probe in time.
+    if cand.hint == UsbVendorHint::InpasTerminal {
+        let baud = bauds.first().copied().unwrap_or(115_200);
+        let hw_id = match cand.usb_serial.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(sn) => format!("inpas:usb:{sn}"),
+            None => format!("inpas:serial://{}@{baud}", cand.port_name),
+        };
+        let label = match cand.product.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(p) => format!("INPAS: {p} ({})", cand.port_name),
+            None => format!("INPAS: Платежный терминал ({})", cand.port_name),
+        };
+        tracing::info!(
+            port = %cand.port_name,
+            baud,
+            hw_id = %hw_id,
+            "Auto-discovered INPAS terminal via USB VID/PID fallback"
+        );
+        return Some(DiscoveredDevice {
+            kind: DeviceKind::InpasSmartSale,
+            display_name: label,
+            hardware_id: hw_id,
+            transport: TransportConfig::Serial {
+                port: cand.port_name.clone(),
+                baud_rate: baud,
+                timeout_ms: 5_000,
+            },
+            serial_number: None,
+            terminal_id: None,
+            mac_address: None,
+            usb_vid_pid: vid_pid,
+            firmware_version: Some("INPAS-SA".to_string()),
+        });
     }
 
     None

@@ -671,6 +671,71 @@ async fn plug_and_play_auto_provisions_and_rebinds_com_and_ip_drift() {
         TransportConfig::Tcp { host, .. } if host == "192.168.1.89"
     ));
 
+    // Simulate hardware_id changing on the same transport (e.g. COM6 learned TID 95039854):
+    // must upgrade slot 2 in-place instead of creating a duplicate slot 3!
+    let tid_learned = vec![openkkm_discovery::DiscoveredDevice {
+        hardware_id: "inpas:95039854-relearned".to_string(),
+        ..drifted_scan[1].clone()
+    }];
+    let upgraded_slots = mgr.apply_discovered_devices(&tid_learned).await;
+    assert_eq!(upgraded_slots, vec![2]);
+    assert_eq!(mgr.config_snapshot().await.devices.len(), 2);
+
+    mgr.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn single_device_slot_fallback_routes_missing_slot_2_to_sole_acquiring_on_slot_3() {
+    let mut cfg = AppConfig::default();
+    cfg.server.data_dir = String::new();
+    // Move acquiring emulator from slot 2 to slot 3 (simulating deleted slot 2 + renumbered slot 3)
+    if let Some(acq) = cfg.devices.iter_mut().find(|d| d.num_device == 2) {
+        acq.num_device = 3;
+    }
+    let mgr = DeviceManager::new(cfg, None).unwrap_or_else(|_| unreachable!());
+
+    // Direct PayByPaymentCard requesting missing NumDevice=2 -> routes to sole acquiring on slot 3!
+    let pay = mgr
+        .execute_command(
+            serde_json::from_value(json!({
+                "Command": "PayByPaymentCard",
+                "NumDevice": 2,
+                "IdCommand": "fallback-pay-1",
+                "Amount": 350.0
+            }))
+            .unwrap_or_else(|_| unreachable!()),
+        )
+        .await;
+    assert_eq!(pay.status, ExecuteStatus::Ok, "err: {}", pay.error);
+    assert_eq!(pay.num_device, 3);
+
+    // RegisterCheck with PayByProcessing=true & NumDeviceByProcessing=2 -> also routes to slot 3!
+    let chk = mgr
+        .execute_command(
+            serde_json::from_value(json!({
+                "Command": "RegisterCheck",
+                "NumDevice": 1,
+                "IdCommand": "fallback-chk-1",
+                "IsFiscalCheck": true,
+                "ElectronicPayment": 350.0,
+                "PayByProcessing": true,
+                "NumDeviceByProcessing": 2,
+                "CheckStrings": [{ "Register": { "Name": "Аренда", "Quantity": 1, "Price": 350, "Amount": 350 } }]
+            }))
+            .unwrap_or_else(|_| unreachable!()),
+        )
+        .await;
+    assert_eq!(chk.status, ExecuteStatus::Ok, "err: {}", chk.error);
+
+    // Explicitly invalid slot NumDevice=99 still returns NotFound!
+    let nf = mgr
+        .execute_command(
+            serde_json::from_value(json!({ "Command": "PayByPaymentCard", "NumDevice": 99 }))
+                .unwrap_or_else(|_| unreachable!()),
+        )
+        .await;
+    assert_eq!(nf.status, ExecuteStatus::NotFound);
+
     mgr.shutdown_all().await;
 }
 

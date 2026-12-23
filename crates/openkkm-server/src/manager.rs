@@ -852,9 +852,56 @@ impl DeviceManager {
                 }
             }
 
+            // Case 1c: Match existing device of the SAME kind on the SAME transport (e.g. COM6 upgraded
+            // from unknown TID "inpas:serial:COM6" to real "inpas:95039854"), OR an Offline auto-managed
+            // device of the same kind on the preferred slot (1 for fiscal, 2 for acquiring).
+            // Prevents spawning duplicate slot #3 when hardware_id changes after first successful handshake!
+            let dev_tr_json = serde_json::to_string(&dev.transport).ok();
+            let preferred_slot = if dev.kind.is_fiscal() { 1 } else { 2 };
+            if let Some(existing_same) = current_devices.iter().find(|d| {
+                d.kind == dev.kind
+                    && (serde_json::to_string(&d.transport).ok() == dev_tr_json
+                        || (d.num_device == preferred_slot
+                            && d.auto_managed
+                            && self
+                                .actors
+                                .get(&d.num_device)
+                                .map(|h| h.status_rx.borrow().health != DeviceHealth::Online)
+                                .unwrap_or(true)))
+            }) {
+                let mut rebound = dev.to_device_config(
+                    existing_same.num_device,
+                    Some(existing_same.id_device.clone()),
+                );
+                if !existing_same.name.trim().is_empty() {
+                    rebound.name = existing_same.name.clone();
+                }
+                if existing_same.atol.is_some() {
+                    rebound.atol = existing_same.atol.clone();
+                }
+                if existing_same.inpas.is_some() {
+                    let mut inp = existing_same.inpas.clone().unwrap_or_default();
+                    if let Some(ref tid) = dev.terminal_id {
+                        if !tid.is_empty() {
+                            inp.terminal_id = tid.clone();
+                        }
+                    }
+                    rebound.inpas = Some(inp);
+                }
+                tracing::info!(
+                    num_device = rebound.num_device,
+                    old_hw_id = ?existing_same.hardware_id,
+                    new_hw_id = %dev.hardware_id,
+                    "Plug-and-Play upgraded existing slot in-place without creating duplicate"
+                );
+                if self.upsert_device(rebound.clone()).await.is_ok() {
+                    updated_slots.push(rebound.num_device);
+                }
+                continue;
+            }
+
             // Case 2: Brand-new physical device — pick preferred default slot
             // Slot 1 = first KKT, Slot 2 = first Acquiring terminal
-            let preferred_slot = if dev.kind.is_fiscal() { 1 } else { 2 };
             let target_slot = match current_devices.iter().find(|d| d.num_device == preferred_slot) {
                 None => preferred_slot,
                 Some(occ)
@@ -1245,10 +1292,7 @@ impl DeviceManager {
             && acq_cmd_for_type.is_some()
         {
             let acq_cmd = acq_cmd_for_type.unwrap_or("PayByPaymentCard");
-            let acq_num = req
-                .num_device_by_processing
-                .filter(|&n| n > 0)
-                .or_else(|| self.find_first_acquiring());
+            let acq_num = self.resolve_acquiring_slot(req.num_device_by_processing);
             let Some(acq_num) = acq_num else {
                 let err_msg = "Не найден эквайринговый терминал для PayByProcessing";
                 self.telemetry
@@ -1533,28 +1577,6 @@ impl DeviceManager {
     }
 
     fn resolve_device(&self, req: &CommandRequest) -> Option<u32> {
-        if req.num_device > 0 {
-            return self.actors.contains_key(&req.num_device).then_some(req.num_device);
-        }
-        // Search by IdDevice, InnKkm, or KktNumber
-        let snaps = self.snapshots();
-        if let Some(id_dev) = req.id_device.as_ref().filter(|s| !s.is_empty()) {
-            if let Some(s) = snaps.iter().find(|s| s.id_device == *id_dev) {
-                return Some(s.num_device);
-            }
-        }
-        if let Some(inn) = req.inn_kkm.as_ref().filter(|s| !s.is_empty()) {
-            if let Some(s) = snaps.iter().find(|s| s.unit_info.inn == *inn) {
-                return Some(s.num_device);
-            }
-        }
-        if let Some(sn) = req.kkt_number.as_ref().filter(|s| !s.is_empty()) {
-            if let Some(s) = snaps.iter().find(|s| s.unit_info.kkt_number == *sn) {
-                return Some(s.num_device);
-            }
-        }
-
-        // Default: first enabled device matching command category (scale / barcode / acquiring / fiscal)
         let wants_scale = matches!(req.command.as_str(), "GetWeight" | "GetDataWeight");
         let wants_scanner = matches!(req.command.as_str(), "ReadBarcode" | "GetBarcode");
         let wants_acquiring = matches!(
@@ -1590,10 +1612,50 @@ impl DeviceManager {
             .map(|e| e.config.num_device)
             .collect();
         matching.sort_unstable();
+
+        if req.num_device > 0 {
+            if self.actors.contains_key(&req.num_device) {
+                return Some(req.num_device);
+            }
+            // Smart single-device slot fallback for standard POS slots (1..=4):
+            // If CRM asks for NumDevice=2 (or 1), that slot was deleted/renumbered, and there is
+            // EXACTLY ONE enabled device of the requested category (e.g. sole INPAS terminal on №3),
+            // route transparently to that device so slot drift never breaks live checkout!
+            if req.num_device <= 4 && matching.len() == 1 {
+                let sole = matching[0];
+                tracing::warn!(
+                    requested_num = req.num_device,
+                    routed_num = sole,
+                    command = %req.command,
+                    "Requested slot not found; auto-routing to sole active device of matching category"
+                );
+                return Some(sole);
+            }
+            return None;
+        }
+        // Search by IdDevice, InnKkm, or KktNumber
+        let snaps = self.snapshots();
+        if let Some(id_dev) = req.id_device.as_ref().filter(|s| !s.is_empty()) {
+            if let Some(s) = snaps.iter().find(|s| s.id_device == *id_dev) {
+                return Some(s.num_device);
+            }
+        }
+        if let Some(inn) = req.inn_kkm.as_ref().filter(|s| !s.is_empty()) {
+            if let Some(s) = snaps.iter().find(|s| s.unit_info.inn == *inn) {
+                return Some(s.num_device);
+            }
+        }
+        if let Some(sn) = req.kkt_number.as_ref().filter(|s| !s.is_empty()) {
+            if let Some(s) = snaps.iter().find(|s| s.unit_info.kkt_number == *sn) {
+                return Some(s.num_device);
+            }
+        }
+
+        // Default: first enabled device matching command category
         matching.first().copied()
     }
 
-    fn find_first_acquiring(&self) -> Option<u32> {
+    fn resolve_acquiring_slot(&self, requested: Option<u32>) -> Option<u32> {
         let mut list: Vec<u32> = self
             .actors
             .iter()
@@ -1601,6 +1663,21 @@ impl DeviceManager {
             .map(|e| e.config.num_device)
             .collect();
         list.sort_unstable();
+
+        if let Some(n) = requested.filter(|&n| n > 0) {
+            if self.actors.contains_key(&n) {
+                return Some(n);
+            }
+            if n <= 4 && list.len() == 1 {
+                tracing::warn!(
+                    requested_num = n,
+                    routed_num = list[0],
+                    "Requested acquiring slot not found; auto-routing to sole active acquiring terminal"
+                );
+                return Some(list[0]);
+            }
+            return None;
+        }
         list.first().copied()
     }
 
@@ -1826,10 +1903,7 @@ impl DeviceManager {
         self.audit
             .log_command(&kkt_name, &close_req, &kkt_resp, t0.elapsed().as_millis() as u64);
 
-        let acq_num = req
-            .num_device_by_processing
-            .filter(|&n| n > 0)
-            .or_else(|| self.find_first_acquiring());
+        let acq_num = self.resolve_acquiring_slot(req.num_device_by_processing);
 
         kkt_resp.command = "CloseShiftWithSettlement".to_string();
         kkt_resp.id_command = id_cmd.clone();
