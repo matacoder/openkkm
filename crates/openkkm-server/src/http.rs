@@ -1,4 +1,5 @@
-use crate::manager::DeviceManager;
+use crate::manager::{DeviceManager, WizardDeviceCandidate};
+use crate::swagger::{openapi_spec, SWAGGER_HTML};
 use crate::ui::INDEX_HTML;
 use crate::updater::AutoUpdater;
 use axum::extract::{Path, State};
@@ -57,12 +58,25 @@ pub fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/", get(ui_index))
+        .route("/setup", get(ui_index))
+        .route("/swagger", get(swagger_ui))
+        .route("/openapi.json", get(swagger_json))
         .route("/Execute", post(execute_handler))
         .route("/execute", post(execute_handler))
         .route("/health", get(health_handler))
         .route("/api/devices", get(list_devices).post(upsert_device))
         .route("/api/devices/{num}", delete(delete_device))
         .route("/api/discover", post(discover_now))
+        .route("/api/drivers", get(get_drivers))
+        .route("/api/browsers", get(get_browsers))
+        .route("/api/browsers/install", post(install_browsers))
+        .route("/api/browsers/open-folder", post(open_browser_folder))
+        .route("/api/browsers/open-page/{id}", post(open_browser_page))
+        .route("/api/wizard/status", get(wizard_status))
+        .route("/api/wizard/scan", post(wizard_scan))
+        .route("/api/wizard/apply-devices", post(wizard_apply_devices))
+        .route("/api/wizard/apply-system", post(wizard_apply_system))
+        .route("/api/wizard/complete", post(wizard_complete))
         .route("/api/ports", get(list_ports))
         .route("/api/history", get(list_history))
         .route("/api/telemetry", get(get_telemetry).post(set_telemetry))
@@ -81,6 +95,162 @@ pub fn build_router(state: AppState) -> Router {
 
 async fn ui_index() -> Html<&'static str> {
     Html(INDEX_HTML)
+}
+
+async fn swagger_ui() -> Html<&'static str> {
+    Html(SWAGGER_HTML)
+}
+
+async fn swagger_json(State(state): State<AppState>) -> impl IntoResponse {
+    let port = state.manager.config_snapshot().await.server.port;
+    Json(openapi_spec(port))
+}
+
+async fn get_drivers() -> impl IntoResponse {
+    let report = tokio::task::spawn_blocking(crate::drivers::diagnose_drivers)
+        .await
+        .unwrap_or_else(|_| crate::drivers::diagnose_drivers());
+    Json(report)
+}
+
+async fn get_browsers() -> impl IntoResponse {
+    let status = tokio::task::spawn_blocking(crate::browsers::inspect_browsers)
+        .await
+        .unwrap_or_else(|_| crate::browsers::inspect_browsers());
+    Json(status)
+}
+
+async fn install_browsers(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !state.check_basic_auth(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let port = state.manager.config_snapshot().await.server.port;
+    match crate::browsers::install_browser_integration(port) {
+        Ok(st) => Json(json!({ "ok": true, "status": st })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn open_browser_folder(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !state.check_basic_auth(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match crate::browsers::open_extension_folder() {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn open_browser_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !state.check_basic_auth(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match crate::browsers::open_browser_extensions_page(&id) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn wizard_status(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.manager.config_snapshot().await;
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "port": cfg.server.port,
+        "onboarding_completed": cfg.server.onboarding_completed,
+        "auto_start": cfg.server.auto_start,
+        "updater_enabled": cfg.updater.enabled,
+        "telemetry_enabled": state.manager.telemetry().is_enabled(),
+    }))
+}
+
+async fn wizard_scan(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !state.check_basic_auth(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let candidates = state.manager.scan_wizard_candidates().await;
+    Json(json!({ "ok": true, "candidates": candidates })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct WizardApplyDevicesBody {
+    devices: Vec<WizardDeviceCandidate>,
+}
+
+async fn wizard_apply_devices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<WizardApplyDevicesBody>,
+) -> Response {
+    if !state.check_basic_auth(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match state.manager.apply_wizard_devices(body.devices).await {
+        Ok(count) => Json(json!({ "ok": true, "count": count })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct WizardApplySystemBody {
+    auto_start: bool,
+    updater_enabled: bool,
+    telemetry_enabled: bool,
+}
+
+async fn wizard_apply_system(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<WizardApplySystemBody>,
+) -> Response {
+    if !state.check_basic_auth(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match state
+        .manager
+        .apply_wizard_system(body.auto_start, body.updater_enabled, body.telemetry_enabled)
+        .await
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn wizard_complete(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !state.check_basic_auth(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match state.manager.mark_onboarding_completed().await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn execute_handler(

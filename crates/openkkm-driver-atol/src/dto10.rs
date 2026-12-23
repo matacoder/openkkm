@@ -107,6 +107,138 @@ impl Drop for DynLib {
     }
 }
 
+/// Diagnostic information about installed ATOL Driver v10 (`fptr10.dll` / `libfptr10.so`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AtolDriverInfo {
+    pub installed: bool,
+    pub version: Option<String>,
+    pub path: Option<String>,
+    pub arch: String,
+    pub wrong_arch_detected: bool,
+    pub note: String,
+}
+
+/// Probe the host OS for an installed ATOL Driver v10 library and read its exact version string.
+pub fn probe_driver_info(custom_path: Option<&str>) -> AtolDriverInfo {
+    let arch = std::env::consts::ARCH.to_string();
+    let candidates = candidate_library_paths(custom_path);
+    let mut existing_but_unloadable: Option<PathBuf> = None;
+
+    for path in candidates {
+        if let Some((ver, resolved)) = probe_single_library(&path) {
+            return AtolDriverInfo {
+                installed: true,
+                version: ver,
+                path: Some(resolved),
+                arch,
+                wrong_arch_detected: false,
+                note: "Драйвер ККТ АТОЛ (ДТО 10) обнаружен и готов к работе по USB Auto и COM."
+                    .to_string(),
+            };
+        }
+        if path.exists() && existing_but_unloadable.is_none() {
+            existing_but_unloadable = Some(path);
+        }
+    }
+
+    if let Some(p) = existing_but_unloadable {
+        return AtolDriverInfo {
+            installed: false,
+            version: None,
+            path: Some(p.display().to_string()),
+            arch,
+            wrong_arch_detected: true,
+            note: "Файл fptr10.dll найден, но его разрядность не совпадает с OpenKKM (скорее всего установлена 32-битная версия ДТО 10). Установите 64-битный ДТО 10 (x64) с fs.atol.ru.".to_string(),
+        };
+    }
+
+    AtolDriverInfo {
+        installed: false,
+        version: None,
+        path: None,
+        arch,
+        wrong_arch_detected: false,
+        note: "Библиотека fptr10.dll / libfptr10.so не найдена. OpenKKM может работать через встроенный Rust-драйвер по COM/TCP, но для надёжного USB Auto подключения АТОЛ 55Ф/22Ф/30Ф рекомендуется установить ДТО 10 (x64).".to_string(),
+    }
+}
+
+#[cfg(windows)]
+fn probe_single_library(path: &std::path::Path) -> Option<(Option<String>, String)> {
+    use std::ffi::{c_char, CStr};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetProcAddress, LoadLibraryW,
+    };
+
+    type FnGetVersionString = unsafe extern "C" fn() -> *const c_char;
+
+    let wide = to_wide_nul(&path.to_string_lossy());
+    let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+    if module == 0 {
+        return None;
+    }
+
+    let mut path_buf = vec![0u16; 512];
+    let len = unsafe { GetModuleFileNameW(module, path_buf.as_mut_ptr(), path_buf.len() as u32) };
+    let resolved = if len > 0 {
+        String::from_utf16_lossy(&path_buf[..len as usize])
+    } else {
+        path.display().to_string()
+    };
+
+    let version = unsafe {
+        GetProcAddress(module, c"libfptr_get_version_string".as_ptr().cast()).and_then(|f| {
+            let func = std::mem::transmute::<unsafe extern "system" fn() -> isize, FnGetVersionString>(f);
+            let ptr = func();
+            if ptr.is_null() {
+                None
+            } else {
+                Some(CStr::from_ptr(ptr).to_string_lossy().trim().to_string())
+            }
+        })
+    };
+
+    unsafe {
+        windows_sys::Win32::Foundation::FreeLibrary(module);
+    }
+    Some((version.filter(|v| !v.is_empty()), resolved))
+}
+
+#[cfg(unix)]
+fn probe_single_library(path: &std::path::Path) -> Option<(Option<String>, String)> {
+    use std::ffi::{c_char, CStr, CString};
+
+    type FnGetVersionString = unsafe extern "C" fn() -> *const c_char;
+
+    let c_path = CString::new(path.to_string_lossy().as_bytes()).ok()?;
+    let module = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_LAZY) };
+    if module.is_null() {
+        return None;
+    }
+
+    let version = unsafe {
+        let sym = libc::dlsym(module, c"libfptr_get_version_string".as_ptr());
+        if sym.is_null() {
+            None
+        } else {
+            let func = std::mem::transmute::<*mut c_void, FnGetVersionString>(sym);
+            let ptr = func();
+            if ptr.is_null() {
+                None
+            } else {
+                Some(CStr::from_ptr(ptr).to_string_lossy().trim().to_string())
+            }
+        }
+    };
+
+    unsafe {
+        libc::dlclose(module);
+    }
+    Some((
+        version.filter(|v| !v.is_empty()),
+        path.display().to_string(),
+    ))
+}
+
 /// Candidate paths searched automatically when locating ATOL Driver v10 on the host OS.
 pub fn candidate_library_paths(custom_path: Option<&str>) -> Vec<PathBuf> {
     let mut paths = Vec::new();

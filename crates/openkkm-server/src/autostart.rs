@@ -23,7 +23,7 @@ pub fn build_windows_vbs(exe_dir: &Path, exe_path: &Path, config_path: &Path) ->
     format!(
         "Set ws = CreateObject(\"WScript.Shell\")\r\n\
          ws.CurrentDirectory = \"{dir}\"\r\n\
-         ws.Run \"\"\"{exe}\"\" --config \"\"{cfg}\"\" run\", 0, False\r\n"
+         ws.Run \"\"\"{exe}\"\" --config \"\"{cfg}\"\" run --silent\", 0, False\r\n"
     )
 }
 
@@ -34,7 +34,7 @@ pub fn build_linux_desktop(exe_path: &Path, config_path: &Path) -> String {
          Type=Application\n\
          Name=OpenKKM\n\
          Comment=OpenKKM Fiscal & Acquiring Bridge\n\
-         Exec=\"{}\" --config \"{}\" run\n\
+         Exec=\"{}\" --config \"{}\" run --silent\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n",
         exe_path.display(),
@@ -241,7 +241,7 @@ mod tests {
         assert!(vbs.contains("WScript.Shell"));
         assert!(vbs.contains("openkkm-server.exe"));
         assert!(vbs.contains("--config"));
-        assert!(vbs.contains("run\", 0, False"));
+        assert!(vbs.contains("run --silent\", 0, False"));
     }
 
     #[test]

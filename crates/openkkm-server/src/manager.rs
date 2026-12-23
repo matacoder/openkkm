@@ -322,6 +322,139 @@ impl DeviceManager {
         Ok(status)
     }
 
+    /// Scan USB/COM and LAN hardware for the onboarding wizard without immediately mutating config,
+    /// returning candidates with pre-checked selection and editable labels.
+    pub async fn scan_wizard_candidates(&self) -> Vec<WizardDeviceCandidate> {
+        let app_cfg = self.config.read().await.clone();
+        let busy = self.busy_online_endpoints();
+        let found = openkkm_discovery::scan_all(&app_cfg.discovery, &busy).await;
+
+        let mut candidates = Vec::new();
+        let mut seen_hw: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut next_slot = 1u32;
+
+        // First include already configured real devices (preserving user labels & slots)
+        for dev in &app_cfg.devices {
+            if matches!(dev.kind, DeviceKind::KktEmulator | DeviceKind::GateEmulator) {
+                continue;
+            }
+            if let Some(ref hw) = dev.hardware_id {
+                seen_hw.insert(hw.clone());
+            }
+            next_slot = next_slot.max(dev.num_device + 1);
+            candidates.push(WizardDeviceCandidate::from_device_config(dev, true));
+        }
+
+        // Next add newly discovered physical devices from USB/COM/LAN
+        for dev in found {
+            if seen_hw.contains(&dev.hardware_id) {
+                continue;
+            }
+            seen_hw.insert(dev.hardware_id.clone());
+            let preferred = if dev.kind.is_fiscal() { 1 } else { 2 };
+            let slot = if candidates.iter().any(|c| c.num_device == preferred) {
+                let s = next_slot;
+                next_slot += 1;
+                s
+            } else {
+                next_slot = next_slot.max(preferred + 1);
+                preferred
+            };
+            let cfg = dev.to_device_config(slot, None);
+            candidates.push(WizardDeviceCandidate::from_device_config(&cfg, true));
+        }
+
+        // If no real hardware was discovered yet, show configured emulators so user can test X-report immediately
+        if candidates.is_empty() {
+            for dev in &app_cfg.devices {
+                candidates.push(WizardDeviceCandidate::from_device_config(dev, true));
+            }
+        }
+
+        candidates.sort_by_key(|c| c.num_device);
+        candidates
+    }
+
+    /// Apply the exact set of wizard-selected devices (with user labels) and persist `openkkm.toml`.
+    pub async fn apply_wizard_devices(
+        &self,
+        selected: Vec<WizardDeviceCandidate>,
+    ) -> Result<usize> {
+        let mut new_configs = Vec::new();
+        for (idx, item) in selected.into_iter().enumerate() {
+            let num = if item.num_device > 0 {
+                item.num_device
+            } else {
+                (idx as u32) + 1
+            };
+            let mut cfg = item.config;
+            cfg.num_device = num;
+            cfg.enabled = true;
+            if !item.label.trim().is_empty() {
+                cfg.name = item.label.trim().to_string();
+            }
+            if cfg.id_device.trim().is_empty() {
+                cfg.id_device = uuid::Uuid::new_v4().to_string();
+            }
+            new_configs.push(cfg);
+        }
+
+        // Shutdown all existing actors cleanly before spawning the chosen set
+        let old_nums: Vec<u32> = self.actors.iter().map(|e| *e.key()).collect();
+        for num in old_nums {
+            if let Some((_, old)) = self.actors.remove(&num) {
+                let _ = old.tx.send(ActorMsg::Shutdown).await;
+            }
+        }
+
+        for cfg in &new_configs {
+            self.spawn_device_actor(cfg.clone())?;
+        }
+
+        let count = new_configs.len();
+        let mut app_cfg = self.config.write().await;
+        app_cfg.devices = new_configs;
+        if let Some(ref path) = self.config_path {
+            app_cfg.save(path)?;
+        }
+        Ok(count)
+    }
+
+    /// Apply system preferences from wizard Step 3 (autostart, updater, telemetry).
+    pub async fn apply_wizard_system(
+        &self,
+        auto_start: bool,
+        updater_enabled: bool,
+        telemetry_enabled: bool,
+    ) -> Result<()> {
+        if auto_start {
+            let _ = crate::autostart::enable_autostart(self.config_path.as_deref());
+        } else {
+            let _ = crate::autostart::disable_autostart();
+        }
+        self.telemetry.set_enabled(telemetry_enabled);
+
+        let mut app_cfg = self.config.write().await;
+        app_cfg.server.auto_start = auto_start;
+        app_cfg.updater.enabled = updater_enabled;
+        app_cfg.telemetry.enabled = telemetry_enabled;
+        app_cfg.telemetry.instance_id = Some(self.telemetry.instance_id().to_string());
+        if let Some(ref path) = self.config_path {
+            app_cfg.save(path)?;
+        }
+        Ok(())
+    }
+
+    /// Mark first-run onboarding wizard as completed and persist `openkkm.toml`.
+    pub async fn mark_onboarding_completed(&self) -> Result<()> {
+        let mut app_cfg = self.config.write().await;
+        app_cfg.server.onboarding_completed = true;
+        if let Some(ref path) = self.config_path {
+            app_cfg.save(path)?;
+        }
+        Ok(())
+    }
+
     pub async fn config_snapshot(&self) -> AppConfig {
         self.config.read().await.clone()
     }
@@ -427,7 +560,10 @@ impl DeviceManager {
                     existing.num_device,
                     Some(existing.id_device.clone()),
                 );
-                // Preserve user custom device settings while updating transport
+                // Preserve user custom label and device settings while updating transport
+                if !existing.name.trim().is_empty() {
+                    rebound.name = existing.name.clone();
+                }
                 if existing.atol.is_some() {
                     rebound.atol = existing.atol.clone();
                 }
@@ -1077,6 +1213,66 @@ impl DeviceManager {
 trait StatusExt {
     #[allow(non_snake_case)]
     fn InvalidRequest_or_NotFound() -> Self;
+}
+
+/// Device candidate shown in Step 2 of the interactive onboarding wizard.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WizardDeviceCandidate {
+    pub num_device: u32,
+    pub selected: bool,
+    pub label: String,
+    pub kind_label: String,
+    pub is_network: bool,
+    pub is_emulator: bool,
+    pub transport_summary: String,
+    pub details: String,
+    pub config: DeviceConfig,
+}
+
+impl WizardDeviceCandidate {
+    pub fn from_device_config(cfg: &DeviceConfig, selected: bool) -> Self {
+        let (kind_label, is_emulator) = match cfg.kind {
+            DeviceKind::Atol5 => ("ККТ АТОЛ (Платформа 5.0 / ФФД 1.2)", false),
+            DeviceKind::InpasSmartSale => ("Терминал INPAS SmartSale (PAX / Verifone)", false),
+            DeviceKind::KktEmulator => ("Эмулятор ККТ (для теста без кассы)", true),
+            DeviceKind::GateEmulator => ("Эмулятор Эквайринга (для теста)", true),
+        };
+        let (is_network, transport_summary) = match &cfg.transport {
+            TransportConfig::UsbAuto => (false, "USB Auto (ДТО 10)".to_string()),
+            TransportConfig::Serial { port, baud_rate, .. } => {
+                (false, format!("{port} @ {baud_rate}"))
+            }
+            TransportConfig::Tcp { host, port, .. } => (true, format!("TCP {host}:{port}")),
+            TransportConfig::Virtual => (false, "Виртуальный драйвер".to_string()),
+        };
+        let mut details_parts = Vec::new();
+        if let Some(ref hw) = cfg.hardware_id {
+            details_parts.push(format!("ID: {hw}"));
+        }
+        if let Some(ref inp) = cfg.inpas {
+            if !inp.terminal_id.is_empty() {
+                details_parts.push(format!("TerminalID: {}", inp.terminal_id));
+            }
+        }
+        if details_parts.is_empty() {
+            details_parts.push(if is_emulator {
+                "Готов к мгновенной проверке X-отчёта и чеков ФФД 1.2".to_string()
+            } else {
+                "Готов к подключению".to_string()
+            });
+        }
+        Self {
+            num_device: cfg.num_device,
+            selected,
+            label: cfg.name.clone(),
+            kind_label: kind_label.to_string(),
+            is_network,
+            is_emulator,
+            transport_summary,
+            details: details_parts.join(" • "),
+            config: cfg.clone(),
+        }
+    }
 }
 
 impl StatusExt for ExecuteStatus {

@@ -150,6 +150,10 @@ pub struct ServerConfig {
     pub max_command_history: usize,
     /// Automatically register OpenKKM in current-user autostart (no admin rights required).
     pub auto_start: bool,
+    /// Whether the interactive first-run setup wizard has been completed.
+    pub onboarding_completed: bool,
+    /// Automatically open the Settings / Setup UI window on interactive launch.
+    pub open_ui_on_start: bool,
 }
 
 impl Default for ServerConfig {
@@ -166,6 +170,8 @@ impl Default for ServerConfig {
             default_timeout_secs: 60,
             max_command_history: 10_000,
             auto_start: true,
+            onboarding_completed: false,
+            open_ui_on_start: true,
         }
     }
 }

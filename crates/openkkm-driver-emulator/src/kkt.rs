@@ -170,7 +170,7 @@ impl DeviceDriver for KktEmulatorDriver {
                 resp.qr_code = Some(self.build_qr(fd, &fpd, 0.0, 0));
                 Ok(resp)
             }
-            "XReport" | "OfdReport" | "OpenCashDrawer" | "PrintOpenCashDrawer" => {
+            "XReport" | "ReportX" | "OfdReport" | "OpenCashDrawer" | "PrintOpenCashDrawer" => {
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
                 resp.session_number = Some(self.session_number);
                 resp.check_number = Some(self.fiscal_doc_number);

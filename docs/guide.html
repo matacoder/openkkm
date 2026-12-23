@@ -107,6 +107,8 @@
       <span class="badge">Windows + Linux</span>
       <span class="badge">Plug &amp; Play USB + LAN</span>
       <span class="badge">ФФД 1.2 &amp; Честный ЗНАК</span>
+      <span class="badge">Трей + Мастер настройки</span>
+      <span class="badge">Встроенный Swagger API</span>
       <span class="badge">Автообновление (SHA-256)</span>
     </div>
   </div>
@@ -206,13 +208,17 @@ cargo build --release</code></pre>
         <h2>4. Панель управления и тестовая консоль</h2>
         <p>Откройте <code>http://127.0.0.1:5893/</code> в браузере. В верхней таблице отображаются все найденные и настроенные устройства, их статус (<code>Online</code> / <code>Degraded</code> / <code>Offline</code>) и счётчик выполненных команд и ошибок.</p>
         <figure>
-          <img src="screenshots/dashboard.png" alt="Главная панель управления OpenKKM" />
-          <figcaption>Рис. 1. Главная панель OpenKKM: список устройств, кнопка Plug &amp; Play поиска, блок «Наблюдаемость и Автообновление».</figcaption>
+          <img src="screenshots/wizard_drivers.png" alt="5-шаговый Мастер настройки OpenKKM" />
+          <figcaption>Рис. 1. Нежный 5-шаговый Мастер первичной настройки: проверка драйверов АТОЛ/INPAS со ссылками, выбор касс с лейблами, автозагрузка, расширение браузеров и печать X-отчёта.</figcaption>
         </figure>
-        <p>В нижней части страницы расположена интерактивная консоль <code>POST /Execute</code> для мгновенной проверки чеков ФФД 1.2 с маркировкой, банковских оплат, X-отчётов и парсинга кодов Честный ЗНАК.</p>
         <figure>
-          <img src="screenshots/console_check.png" alt="Консоль выполнения чека ФФД 1.2 в OpenKKM" />
-          <figcaption>Рис. 2. Успешное выполнение комплексного чека (RegisterCheck + PayByProcessing + проверка КМ ФФД 1.2) в консоли.</figcaption>
+          <img src="screenshots/dashboard.png" alt="Главная панель управления OpenKKM" />
+          <figcaption>Рис. 2. Окно настроек OpenKKM с адаптивной светлой/тёмной темой ОС, лейблами устройств и быстрыми действиями.</figcaption>
+        </figure>
+        <p>По кнопке <b>Swagger API</b> в шапке или из меню иконки в трее открывается полностью автономный справочник <code>/swagger</code> с описанием «что умеет и зачем нужно», рекомендациями и песочницей.</p>
+        <figure>
+          <img src="screenshots/swagger.png" alt="Интерактивный Swagger API OpenKKM" />
+          <figcaption>Рис. 3. Встроенный интерактивный Swagger API (<code>/swagger</code>) — работает без интернета и позволяет тестировать любую команду в 1 клик.</figcaption>
         </figure>
       </section>
 
@@ -376,7 +382,10 @@ sc.exe start OpenKKM</code></pre>
   </div>
 
   <footer>
-    OpenKKM • Открытый кассовый сервер на Rust • Лицензия MIT / Apache-2.0
+    OpenKKM • Разработчик: <b>Денис Матаков</b> •
+    <a href="https://mtkv.ru" style="color:var(--accent);text-decoration:none;">mtkv.ru</a> •
+    <a href="https://dmtkv.ru" style="color:var(--accent);text-decoration:none;">dmtkv.ru</a> •
+    Лицензия MIT / Apache-2.0
   </footer>
 </body>
 </html>

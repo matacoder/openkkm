@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use openkkm_core::AppConfig;
-use openkkm_server::service::run_server;
+use openkkm_server::service::run_server_with_desktop;
 use std::path::PathBuf;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -22,7 +22,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run server in foreground (default)
+    /// Run server with native tray icon & settings window (default)
     Run {
         #[arg(long)]
         bind: Option<String>,
@@ -30,6 +30,9 @@ enum Commands {
         port: Option<u16>,
         #[arg(long)]
         https_port: Option<u16>,
+        /// Start silently in the system tray without opening the settings window
+        #[arg(long, default_value_t = false)]
+        silent: bool,
     },
     /// Generate default configuration file
     InitConfig,
@@ -57,6 +60,7 @@ async fn main() {
         bind: None,
         port: None,
         https_port: None,
+        silent: false,
     }) {
         Commands::InitConfig => {
             let cfg = AppConfig::default();
@@ -127,7 +131,11 @@ async fn main() {
             bind,
             port,
             https_port,
+            silent,
         } => {
+            // If double-clicked in Windows Explorer, hide the attached console window cleanly
+            openkkm_server::tray::hide_console_if_standalone();
+
             let mut config = match AppConfig::load_or_default(&cli.config) {
                 Ok(c) => c,
                 Err(e) => {
@@ -146,13 +154,22 @@ async fn main() {
             }
 
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let ctrlc_tx = shutdown_tx.clone();
             tokio::spawn(async move {
                 let _ = tokio::signal::ctrl_c().await;
                 tracing::info!("Received Ctrl+C, initiating graceful shutdown...");
-                let _ = shutdown_tx.send(true);
+                let _ = ctrlc_tx.send(true);
             });
 
-            if let Err(e) = run_server(config, Some(cli.config), shutdown_rx).await {
+            if let Err(e) = run_server_with_desktop(
+                config,
+                Some(cli.config),
+                silent,
+                Some(shutdown_tx),
+                shutdown_rx,
+            )
+            .await
+            {
                 tracing::error!(error = %e, "OpenKKM server exited with error");
                 std::process::exit(1);
             }

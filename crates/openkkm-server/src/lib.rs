@@ -1,7 +1,11 @@
 pub mod autostart;
+pub mod browsers;
+pub mod drivers;
 pub mod http;
 pub mod manager;
 pub mod service;
+pub mod swagger;
 pub mod telemetry;
+pub mod tray;
 pub mod ui;
 pub mod updater;

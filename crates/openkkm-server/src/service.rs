@@ -1,16 +1,29 @@
 use crate::autostart;
+use crate::browsers;
 use crate::http::{build_router, AppState};
 use crate::manager::DeviceManager;
+use crate::tray;
 use crate::updater::AutoUpdater;
 use openkkm_core::{AppConfig, OpenKkmError, Result};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use tokio::sync::watch;
 
-/// Run the OpenKKM HTTP (+ optional HTTPS) server until `shutdown_rx` signals `true`.
+/// Run the OpenKKM HTTP (+ optional HTTPS) server in headless/service mode until `shutdown_rx` signals `true`.
 pub async fn run_server(
     config: AppConfig,
     config_path: Option<PathBuf>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    run_server_with_desktop(config, config_path, true, None, shutdown_rx).await
+}
+
+/// Run the OpenKKM server with optional native OS system tray and automatic Settings/Wizard window launch.
+pub async fn run_server_with_desktop(
+    config: AppConfig,
+    config_path: Option<PathBuf>,
+    silent: bool,
+    tray_shutdown_tx: Option<watch::Sender<bool>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     // Automatically register in current-user autostart (works without admin rights!)
@@ -41,6 +54,23 @@ pub async fn run_server(
         OpenKkmError::Internal(format!("Не удалось открыть HTTP порт {http_addr}: {e}"))
     })?;
     tracing::info!("OpenKKM HTTP server listening on http://{http_addr}");
+
+    // Spawn native OS tray icon (Windows taskbar) and optionally open the Settings/Wizard window
+    if let Some(stx) = tray_shutdown_tx {
+        tray::spawn_tray(config.server.port, manager.clone(), stx, shutdown_rx.clone());
+        if !silent && config.server.open_ui_on_start {
+            let port = config.server.port;
+            let url = if config.server.onboarding_completed {
+                format!("http://127.0.0.1:{port}/")
+            } else {
+                format!("http://127.0.0.1:{port}/setup")
+            };
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                browsers::open_settings_window(&url);
+            });
+        }
+    }
 
     // Optional HTTPS server with rustls (uses configured cert/key or auto-generated self-signed localhost cert)
     let mut https_handle = None;

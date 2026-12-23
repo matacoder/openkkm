@@ -29,10 +29,19 @@ ring.workspace = true
 reqwest.workspace = true
 clap.workspace = true
 dashmap.workspace = true
+serialport.workspace = true
 sysinfo.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Console",
+] }
 
 [lints]
 workspace = true

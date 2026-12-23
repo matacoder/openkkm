@@ -583,7 +583,7 @@ impl DeviceDriver for Atol5Driver {
                 Self::apply_fiscal_params(&mut resp, &out);
                 Ok(resp)
             }
-            "XReport" => {
+            "XReport" | "ReportX" => {
                 let out = self
                     .run_json_task(&json!({ "type": "reportX" }), timeout)
                     .await?;
