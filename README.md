@@ -37,15 +37,18 @@
 
 ## Установка и запуск
 
-### Готовый релиз (Windows)
-1. Скачайте `openkkm-server.exe` и `openkkm-addin.exe` из раздела [Releases](https://github.com/matacoder/openkkm/releases/latest).
-2. Запустите сервер (автопоиск АТОЛ и INPAS заработает сразу):
+### Готовый релиз (Windows — работает БЕЗ прав администратора!)
+1. Скачайте `openkkm-server-windows-x86_64.exe` (и при необходимости `openkkm-addin-windows-x86_64.exe`) из раздела [Releases](https://github.com/matacoder/openkkm/releases/latest) и положите в любую папку пользователя (например, `C:\Users\Кассир\OpenKKM\`).
+2. Просто запустите `openkkm-server-windows-x86_64.exe` (двойным кликом или из консоли):
    ```powershell
-   .\openkkm-server.exe run
+   .\openkkm-server-windows-x86_64.exe
    ```
+   - **Автозапуск включится сам при первом запуске** (через `HKCU\...\Run` + скрытый лаунчер `openkkm-autostart.vbs` без чёрного окна — права администратора не требуются; на Linux создаётся `~/.config/autostart/openkkm.desktop`).
+   - Отключить или проверить автозапуск можно галочкой в веб-панели или командой `openkkm-server-windows-x86_64.exe autostart on|off|status`.
+   - **Plug & Play** сразу найдёт подключённые кассы АТОЛ и терминалы INPAS.
 3. Откройте панель управления: **http://127.0.0.1:5893/**
 
-### Установка как службы Windows
+### Установка как службы Windows (опционально, если есть права администратора)
 ```powershell
 sc.exe create OpenKKM binPath= "C:\OpenKKM\openkkm-server.exe --config C:\OpenKKM\openkkm.toml service" start= auto
 sc.exe failure OpenKKM reset= 60 actions= restart/5000/restart/5000/restart/10000

@@ -33,6 +33,11 @@ enum Commands {
     },
     /// Generate default configuration file
     InitConfig,
+    /// Manage user-level autostart (works without administrator rights): on | off | status
+    Autostart {
+        #[arg(default_value = "status")]
+        action: String,
+    },
     /// Run as a Windows Service (invoked by Windows SCM)
     Service,
 }
@@ -65,6 +70,45 @@ async fn main() {
                 }
             }
         }
+        Commands::Autostart { action } => match action.to_ascii_lowercase().as_str() {
+            "on" | "enable" | "install" => {
+                match openkkm_server::autostart::enable_autostart(Some(&cli.config)) {
+                    Ok(st) => {
+                        if let Ok(mut cfg) = AppConfig::load_or_default(&cli.config) {
+                            cfg.server.auto_start = true;
+                            let _ = cfg.save(&cli.config);
+                        }
+                        println!("Автозапуск включён ({}): {}", st.method, st.target);
+                    }
+                    Err(e) => {
+                        eprintln!("Ошибка включения автозапуска: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "off" | "disable" | "remove" => match openkkm_server::autostart::disable_autostart() {
+                Ok(st) => {
+                    if let Ok(mut cfg) = AppConfig::load_or_default(&cli.config) {
+                        cfg.server.auto_start = false;
+                        let _ = cfg.save(&cli.config);
+                    }
+                    println!("Автозапуск отключён ({})", st.method);
+                }
+                Err(e) => {
+                    eprintln!("Ошибка отключения автозапуска: {e}");
+                    std::process::exit(1);
+                }
+            },
+            _ => {
+                let st = openkkm_server::autostart::check_autostart();
+                println!(
+                    "Автозапуск: {} ({}) {}",
+                    if st.enabled { "ВКЛЮЧЁН" } else { "ОТКЛЮЧЁН" },
+                    st.method,
+                    st.target
+                );
+            }
+        },
         Commands::Service => {
             #[cfg(windows)]
             {

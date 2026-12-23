@@ -148,6 +148,8 @@ pub struct ServerConfig {
     pub data_dir: String,
     pub default_timeout_secs: u64,
     pub max_command_history: usize,
+    /// Automatically register OpenKKM in current-user autostart (no admin rights required).
+    pub auto_start: bool,
 }
 
 impl Default for ServerConfig {
@@ -163,6 +165,7 @@ impl Default for ServerConfig {
             data_dir: "data".to_string(),
             default_timeout_secs: 60,
             max_command_history: 10_000,
+            auto_start: true,
         }
     }
 }

@@ -117,6 +117,10 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         <input type="checkbox" id="chkTelemetry" onchange="toggleTelemetry()" />
         <span>Отправлять анонимные отчёты об ошибках (без ИНН, ФИО, карт и чеков)</span>
       </label>
+      <label class="toggle" style="margin-top:8px">
+        <input type="checkbox" id="chkAutostart" onchange="toggleAutostart()" />
+        <span>Автозапуск при входе в систему (работает без прав администратора)</span>
+      </label>
       <p class="note" id="telNote">
         Сервер наблюдаемости: ... — все персональные данные, ИНН, номера карт и ФН автоматически вырезаются до отправки. Вы можете отключить отправку в любой момент.
       </p>
@@ -163,11 +167,12 @@ async function quickCmd(cmd, num) {
   refreshAll();
 }
 async function refreshAll() {
-  const [h, p, tel, upd] = await Promise.all([
+  const [h, p, tel, upd, auto] = await Promise.all([
     fetch('/health').then(r=>r.json()),
     fetch('/api/ports').then(r=>r.json()),
     fetch('/api/telemetry').then(r=>r.json()),
-    fetch('/api/update/status').then(r=>r.json())
+    fetch('/api/update/status').then(r=>r.json()),
+    fetch('/api/autostart').then(r=>r.json())
   ]);
   document.getElementById('srvInfo').textContent = `${h.server} v${h.version} • Порт 5893 • Устройств: ${h.devices.length}`;
   document.getElementById('portsLabel').textContent = 'Доступные COM-порты: ' + (p.ports.length ? p.ports.join(', ') : 'нет');
@@ -175,6 +180,7 @@ async function refreshAll() {
   document.getElementById('updLatest').textContent = upd.latest_version || 'актуальна';
   document.getElementById('btnApplyUpd').style.display = upd.update_available ? '' : 'none';
   document.getElementById('chkTelemetry').checked = !!tel.enabled;
+  document.getElementById('chkAutostart').checked = !!auto.enabled;
   document.getElementById('telBadge').textContent = tel.enabled ? 'Включена' : 'Отключена';
   document.getElementById('telNote').textContent = `Эндпоинт: ${tel.endpoint} • Анонимный ID: ${tel.instance_id.slice(0,8)}… — ИНН, ФИО, номера карт и чеки никогда не отправляются.`;
 
@@ -200,6 +206,12 @@ async function refreshAll() {
 async function toggleTelemetry() {
   const enabled = document.getElementById('chkTelemetry').checked;
   const res = await fetch('/api/telemetry', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ enabled }) }).then(r=>r.json());
+  document.getElementById('jsonOut').textContent = JSON.stringify(res, null, 2);
+  refreshAll();
+}
+async function toggleAutostart() {
+  const enabled = document.getElementById('chkAutostart').checked;
+  const res = await fetch('/api/autostart', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ enabled }) }).then(r=>r.json());
   document.getElementById('jsonOut').textContent = JSON.stringify(res, null, 2);
   refreshAll();
 }

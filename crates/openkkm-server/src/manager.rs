@@ -305,6 +305,23 @@ impl DeviceManager {
         Ok(())
     }
 
+    pub async fn set_autostart_enabled(
+        &self,
+        enabled: bool,
+    ) -> Result<crate::autostart::AutostartStatus> {
+        let status = if enabled {
+            crate::autostart::enable_autostart(self.config_path.as_deref())?
+        } else {
+            crate::autostart::disable_autostart()?
+        };
+        let mut cfg = self.config.write().await;
+        cfg.server.auto_start = enabled;
+        if let Some(ref path) = self.config_path {
+            cfg.save(path)?;
+        }
+        Ok(status)
+    }
+
     pub async fn config_snapshot(&self) -> AppConfig {
         self.config.read().await.clone()
     }

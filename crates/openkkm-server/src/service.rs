@@ -1,3 +1,4 @@
+use crate::autostart;
 use crate::http::{build_router, AppState};
 use crate::manager::DeviceManager;
 use crate::updater::AutoUpdater;
@@ -12,6 +13,13 @@ pub async fn run_server(
     config_path: Option<PathBuf>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
+    // Automatically register in current-user autostart (works without admin rights!)
+    if config.server.auto_start {
+        if let Err(e) = autostart::enable_autostart(config_path.as_deref()) {
+            tracing::warn!(error = %e, "Could not register automatic user autostart");
+        }
+    }
+
     let manager = DeviceManager::new(config.clone(), config_path)?;
     manager.spawn_plug_and_play_watcher(shutdown_rx.clone());
     manager.telemetry().spawn_heartbeat(shutdown_rx.clone());
@@ -176,7 +184,9 @@ pub mod win_service {
             .get()
             .cloned()
             .unwrap_or_else(|| PathBuf::from("openkkm.toml"));
-        let config = AppConfig::load_or_default(&cfg_path)?;
+        let mut config = AppConfig::load_or_default(&cfg_path)?;
+        // Already managed by Windows Service Control Manager, skip per-user HKCU Run.
+        config.server.auto_start = false;
 
         let rt = tokio::runtime::Runtime::new()
             .map_err(|e| openkkm_core::OpenKkmError::Internal(format!("Tokio runtime error: {e}")))?;

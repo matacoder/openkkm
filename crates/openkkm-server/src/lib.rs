@@ -1,3 +1,4 @@
+pub mod autostart;
 pub mod http;
 pub mod manager;
 pub mod service;

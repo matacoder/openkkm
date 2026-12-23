@@ -151,16 +151,17 @@
 
       <section id="install">
         <h2>2. Установка и быстрый старт</h2>
-        <h3>Вариант А: Готовый релиз (рекомендуется для кассы)</h3>
+        <h3>Вариант А: Готовый релиз (рекомендуется — работает БЕЗ прав администратора)</h3>
         <ol>
-          <li>Скачайте <code>openkkm-server.exe</code> (и при необходимости <code>openkkm-addin.exe</code>) со страницы <b>GitHub Releases</b>.</li>
-          <li>Поместите файл в папку, например <code>C:\OpenKKM\</code>.</li>
-          <li>Запустите сервер (при первом запуске конфигурация создастся автоматически, а Plug &amp; Play сразу найдёт подключённые кассы и терминалы):</li>
+          <li>Скачайте <code>openkkm-server-windows-x86_64.exe</code> (и при необходимости <code>openkkm-addin-windows-x86_64.exe</code>) со страницы <b>GitHub Releases</b>.</li>
+          <li>Поместите файл в любую папку с правами на запись, например <code>C:\Users\Кассир\OpenKKM\</code> (или <code>C:\OpenKKM\</code>).</li>
+          <li>Просто запустите файл двойным кликом (или из консоли). При первом запуске OpenKKM <b>сам пропишется в автозагрузку текущего пользователя</b> (<code>HKCU\...\Run</code> со скрытым запуском без чёрного окна — пароль администратора не нужен!), а Plug &amp; Play сразу найдёт подключённые кассы и терминалы:</li>
         </ol>
-        <pre><code>C:\OpenKKM\openkkm-server.exe run</code></pre>
+        <pre><code>.\openkkm-server-windows-x86_64.exe</code></pre>
         <div class="callout ok">
-          <b>Готово!</b> Сервер запустится менее чем за 50 мс и откроет веб-панель по адресу
+          <b>Готово!</b> Сервер запустится менее чем за 50 мс, автоматически добавится в автозапуск Windows/Linux и откроет веб-панель по адресу
           <code>http://127.0.0.1:5893/</code> (API доступен на <code>POST http://127.0.0.1:5893/Execute</code>).
+          Управлять автозапуском можно галочкой в веб-панели или командой <code>openkkm-server.exe autostart on|off|status</code>.
         </div>
 
         <h3>Вариант Б: Сборка из исходного кода</h3>
@@ -349,8 +350,15 @@ cargo build --release</code></pre>
       </section>
 
       <section id="service">
-        <h2>10. Запуск как служба Windows и нативный хост браузера</h2>
-        <h3>Установка службы Windows (автозапуск при старте ПК)</h3>
+        <h2>10. Автозапуск, служба Windows и нативный хост браузера</h2>
+        <h3>Автозапуск без прав администратора (включается автоматически)</h3>
+        <p>При каждом обычном запуске (<code>auto_start = true</code> по умолчанию) OpenKKM сам регистрируется в автозапуске текущего пользователя Windows (<code>HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OpenKKM</code> → скрытый <code>openkkm-autostart.vbs</code> без окна консоли) или Linux (<code>~/.config/autostart/openkkm.desktop</code>).</p>
+        <pre><code># Проверить статус / отключить / включить вручную:
+.\openkkm-server-windows-x86_64.exe autostart status
+.\openkkm-server-windows-x86_64.exe autostart off
+.\openkkm-server-windows-x86_64.exe autostart on</code></pre>
+
+        <h3>Установка системной службы Windows (опционально, с правами администратора)</h3>
         <pre><code>sc.exe create OpenKKM binPath= "C:\OpenKKM\openkkm-server.exe --config C:\OpenKKM\openkkm.toml service" start= auto
 sc.exe failure OpenKKM reset= 60 actions= restart/5000/restart/5000/restart/10000
 sc.exe start OpenKKM</code></pre>

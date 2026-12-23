@@ -10,6 +10,8 @@ port = 5893
 auth_user = ""
 auth_password = ""
 data_dir = "data"
+# Автоматическая регистрация в автозапуске текущего пользователя (без прав администратора)
+auto_start = true
 default_timeout_secs = 60
 max_command_history = 10000
 

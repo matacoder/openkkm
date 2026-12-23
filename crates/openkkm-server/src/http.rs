@@ -66,6 +66,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/ports", get(list_ports))
         .route("/api/history", get(list_history))
         .route("/api/telemetry", get(get_telemetry).post(set_telemetry))
+        .route("/api/autostart", get(get_autostart).post(set_autostart))
         .route("/api/update/status", get(update_status))
         .route("/api/update/check", post(update_check))
         .route("/api/update/apply", post(update_apply))
@@ -223,6 +224,28 @@ async fn set_telemetry(
     }
     match state.manager.set_telemetry_enabled(body.enabled).await {
         Ok(()) => Json(json!({ "ok": true, "enabled": body.enabled })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_autostart() -> impl IntoResponse {
+    Json(crate::autostart::check_autostart())
+}
+
+async fn set_autostart(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<TelemetryToggleBody>,
+) -> Response {
+    if !state.check_basic_auth(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match state.manager.set_autostart_enabled(body.enabled).await {
+        Ok(st) => Json(json!({ "ok": true, "status": st })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e.to_string() })),
