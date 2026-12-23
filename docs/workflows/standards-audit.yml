@@ -1,0 +1,95 @@
+name: Monthly Standards & Sources Audit
+
+on:
+  schedule:
+    # 1-го числа каждого месяца в 06:00 UTC (09:00 МСК)
+    - cron: "0 6 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  audit-standards:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check availability of official standard & vendor URLs
+        id: check_urls
+        shell: bash
+        run: |
+          URLS=(
+            "https://www.nalog.gov.ru/rn77/taxation/reference_work/newkkt/"
+            "https://kkt-online.nalog.gov.ru/"
+            "https://xn--80ajghhoc2aj1c8b.xn--p1ai/"
+            "https://markirovka.ru/"
+            "https://integration.atol.ru/"
+            "https://fs.atol.ru/"
+            "https://github.com/shtrih-m/fr_drv_ng"
+            "https://www.inpas.ru/"
+            "https://sbp.nspk.ru/"
+            "https://www.gs1.org/standards/barcodes/datamatrix"
+          )
+
+          REPORT_FILE="url_report.md"
+          echo "| Ресурс | HTTP-статус |" > "$REPORT_FILE"
+          echo "|---|---|" >> "$REPORT_FILE"
+
+          for u in "${URLS[@]}"; do
+            code=$(curl -sS -L -o /dev/null -w "%{http_code}" --max-time 15 -A "OpenKKM-Standards-Audit/1.0" "$u" || echo "ERR")
+            if [[ "$code" =~ ^(200|301|302|403)$ ]]; then
+              echo "| $u | \`$code\` (доступен) |" >> "$REPORT_FILE"
+            else
+              echo "| $u | \`$code\` (проверить вручную) |" >> "$REPORT_FILE"
+            fi
+          done
+          cat "$REPORT_FILE"
+
+      - name: Create monthly standards audit issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const now = new Date();
+            const ym = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+            const title = `Ежемесячный аудит стандартов РФ и источников (${ym})`;
+            const urlReport = fs.readFileSync('url_report.md', 'utf8');
+
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              per_page: 50
+            });
+
+            if (existing.data.some(i => i.title === title)) {
+              core.info(`Issue "${title}" already exists, skipping duplicate creation.`);
+              return;
+            }
+
+            const body = [
+              `Автоматический ежемесячный аудит официальных стандартов и поиск новых источников для **OpenKKM** за **${ym}**.`,
+              ``,
+              `Регламент: [\`docs/STANDARDS.md\`](https://github.com/${context.repo.owner}/${context.repo.repo}/blob/main/docs/STANDARDS.md) · План разработки: [\`docs/ROADMAP.md\`](https://github.com/${context.repo.owner}/${context.repo.repo}/blob/main/docs/ROADMAP.md)`,
+              ``,
+              `### Проверка доступности официальных ресурсов`,
+              urlReport,
+              ``,
+              `### Чек-лист аудита (обязательно выполнить все 6 пунктов)`,
+              `- [ ] **ФНС / 54-ФЗ / ФФД 1.2**: проверить новые приказы, письма, теги ФФД, ставки НДС и реестр ККТ/ФН на \`nalog.gov.ru\`.`,
+              `- [ ] **ЦРПТ «Честный ЗНАК»**: проверить новые товарные группы Разрешительного режима, обновления ЛМ ЧЗ (\`localhost:5995\`) и требования к **ТС ПИоТ** на \`честныйзнак.рф\` и \`markirovka.ru\`.`,
+              `- [ ] **Вендоры ККТ и эквайринга**: проверить свежие версии АТОЛ ДТО \`10.x\`, Штрих-М \`fr_drv_ng\`, INPAS SmartSale, Сбербанк UPOS/\`pilot_nt\`, НСПК СБП и Цифрового рубля.`,
+              `- [ ] **Поиск новых источников**: проверить появление новых приказов Минпромторга/ЦБ/ФНС, новых массовых ККТ/терминалов и отраслевых требований; при необходимости пополнить таблицу в \`docs/STANDARDS.md\`.`,
+              `- [ ] **Телеметрия \`openkkm.mtkv.ru\`**: разобрать топ ошибок за месяц и сопоставить с версиями драйверов/прошивок.`,
+              `- [ ] **Обновить артефакты**: актуализировать \`docs/STANDARDS.md\` (таблицы + журнал аудитов), \`docs/ROADMAP.md\` и страницу \`/roadmap\` на сайте; задачи P0 поставить в релиз минимум за 30 дней до вступления нормы в силу.`
+            ].join('\n');
+
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body
+            });

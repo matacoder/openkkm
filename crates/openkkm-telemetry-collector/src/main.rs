@@ -5,7 +5,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{Datelike, DateTime, Duration as ChronoDuration, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -21,6 +21,7 @@ const MAX_RECENT_EVENTS: usize = 500;
 const RELEASE_CACHE_TTL: Duration = Duration::from_secs(300);
 const LANDING_HTML: &str = include_str!("../assets/landing.html");
 const SWAGGER_HTML: &str = include_str!("../assets/swagger.html");
+const ROADMAP_HTML: &str = include_str!("../assets/roadmap.html");
 const ICON_512: &[u8] = include_bytes!("../assets/icon-512.png");
 const ICON_192: &[u8] = include_bytes!("../assets/icon-192.png");
 const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../assets/apple-touch-icon.png");
@@ -29,6 +30,19 @@ const MTKV_ICON: &[u8] = include_bytes!("../assets/mtkv-192.png");
 const SHOT_WIZARD: &[u8] = include_bytes!("../assets/shots/wizard.png");
 const SHOT_SETTINGS: &[u8] = include_bytes!("../assets/shots/settings.png");
 const SHOT_SWAGGER: &[u8] = include_bytes!("../assets/shots/swagger.png");
+
+const OFFICIAL_STANDARD_URLS: &[(&str, &str)] = &[
+    ("ФНС России · 54-ФЗ и ККТ", "https://www.nalog.gov.ru/rn77/taxation/reference_work/newkkt/"),
+    ("ФНС России · Реестр ККТ и ФН", "https://kkt-online.nalog.gov.ru/"),
+    ("ЦРПТ · Честный ЗНАК", "https://xn--80ajghhoc2aj1c8b.xn--p1ai/"),
+    ("ЦРПТ · Сообщество markirovka.ru", "https://markirovka.ru/"),
+    ("АТОЛ · Портал интеграции", "https://integration.atol.ru/"),
+    ("АТОЛ · Центр загрузок ДТО 10", "https://fs.atol.ru/"),
+    ("Штрих-М · GitHub fr_drv_ng", "https://github.com/shtrih-m/fr_drv_ng"),
+    ("INPAS · SmartSale / DualConnector", "https://www.inpas.ru/"),
+    ("НСПК · СБП", "https://sbp.nspk.ru/"),
+    ("GS1 · Стандарт DataMatrix", "https://www.gs1.org/standards/barcodes/datamatrix"),
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct IncomingEvent {
@@ -55,6 +69,7 @@ struct IncomingEvent {
 
 struct CollectorState {
     data_file: PathBuf,
+    audit_marker_file: PathBuf,
     recent: Mutex<VecDeque<IncomingEvent>>,
     total_events: Mutex<u64>,
     dashboard_token: Option<String>,
@@ -107,6 +122,7 @@ async fn main() {
     let data_dir = std::env::var("DATA_DIR").unwrap_or_else(|_| "data".to_string());
     let _ = std::fs::create_dir_all(&data_dir);
     let data_file = PathBuf::from(&data_dir).join("telemetry_events.jsonl");
+    let audit_marker_file = PathBuf::from(&data_dir).join("last_standards_audit.txt");
 
     let (initial_recent, initial_total) = load_existing_events(&data_file);
     tracing::info!(
@@ -118,6 +134,7 @@ async fn main() {
 
     let state = Arc::new(CollectorState {
         data_file,
+        audit_marker_file,
         recent: Mutex::new(initial_recent),
         total_events: Mutex::new(initial_total),
         dashboard_token: std::env::var("DASHBOARD_TOKEN")
@@ -144,13 +161,17 @@ async fn main() {
             .unwrap_or_else(|_| reqwest::Client::new()),
     });
 
+    spawn_monthly_standards_audit(state.clone());
+
     let app = Router::new()
         .route("/health", get(health))
         .route("/api/v1/events", post(ingest_event))
         .route("/api/v1/stats", get(get_stats))
         .route("/api/v1/export", get(export_jsonl))
         .route("/api/v1/latest-release", get(latest_release))
+        .route("/api/v1/standards-audit", get(standards_audit_info))
         .route("/swagger", get(swagger_page))
+        .route("/roadmap", get(roadmap_page))
         .route("/openapi.json", get(openapi_json))
         .route("/", get(home))
         .route("/icon-512.png", get(|| png(ICON_512)))
@@ -427,6 +448,85 @@ async fn image(bytes: &'static [u8], mime: &'static str) -> Response {
 
 async fn swagger_page() -> Html<&'static str> {
     Html(SWAGGER_HTML)
+}
+
+async fn roadmap_page() -> Html<&'static str> {
+    Html(ROADMAP_HTML)
+}
+
+async fn standards_audit_info(State(st): State<Arc<CollectorState>>) -> impl IntoResponse {
+    let last_auto_ym = std::fs::read_to_string(&st.audit_marker_file)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let sources: Vec<serde_json::Value> = OFFICIAL_STANDARD_URLS
+        .iter()
+        .map(|(name, url)| json!({ "name": name, "url": url }))
+        .collect();
+    Json(json!({
+        "schedule": "1-е число каждого месяца, 09:00 МСК (06:00 UTC)",
+        "last_full_audit": "2026-12-23",
+        "last_auto_notification_month": last_auto_ym,
+        "standards_doc": "https://github.com/matacoder/openkkm/blob/main/docs/STANDARDS.md",
+        "roadmap_doc": "https://openkkm.mtkv.ru/roadmap",
+        "sources": sources,
+    }))
+}
+
+/// Раз в час проверяет календарь: 1-го числа каждого месяца после 06:00 UTC (09:00 МСК)
+/// проверяет доступность официальных источников и отправляет ежемесячный чек-лист аудита в Telegram.
+fn spawn_monthly_standards_audit(st: Arc<CollectorState>) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            ticker.tick().await;
+            let now = Utc::now();
+            if now.day() != 1 || now.hour() < 6 {
+                continue;
+            }
+            let ym = format!("{:04}-{:02}", now.year(), now.month());
+            let already = std::fs::read_to_string(&st.audit_marker_file)
+                .ok()
+                .map(|s| s.trim() == ym)
+                .unwrap_or(false);
+            if already {
+                continue;
+            }
+
+            let mut lines = Vec::new();
+            for (name, url) in OFFICIAL_STANDARD_URLS {
+                let status = match st.http.head(*url).send().await {
+                    Ok(r) => format!("HTTP {}", r.status().as_u16()),
+                    Err(_) => "проверить вручную".to_string(),
+                };
+                lines.push(format!("• {name}: {status}"));
+            }
+
+            if let (Some(bot), Some(chat)) = (&st.telegram_bot_token, &st.telegram_chat_id) {
+                let text = format!(
+                    "📋 OpenKKM: Ежемесячный аудит стандартов РФ ({ym})\n\n\
+                     Проверка официальных ресурсов:\n{}\n\n\
+                     Чек-лист:\n\
+                     1) Новые приказы ФНС (54-ФЗ, ФФД 1.2, НДС)\n\
+                     2) ЦРПТ Честный ЗНАК (ЛМ ЧЗ 5995, ТС ПИоТ, новые группы)\n\
+                     3) Обновления АТОЛ ДТО 10, Штрих-М, INPAS, Сбербанк, НСПК СБП\n\
+                     4) Поиск новых источников и разбор телеметрии\n\
+                     5) Обновить docs/STANDARDS.md и /roadmap",
+                    lines.join("\n")
+                );
+                let url = format!("https://api.telegram.org/bot{bot}/sendMessage");
+                let _ = st
+                    .http
+                    .post(&url)
+                    .json(&json!({ "chat_id": chat, "text": text }))
+                    .send()
+                    .await;
+            }
+
+            let _ = std::fs::write(&st.audit_marker_file, &ym);
+            tracing::info!(month = %ym, "Monthly standards audit notification completed");
+        }
+    });
 }
 
 async fn openapi_json() -> impl IntoResponse {

@@ -9,6 +9,8 @@
 
 🌐 **Сайт, скачивание последней версии и Swagger API:** [openkkm.mtkv.ru](https://openkkm.mtkv.ru)
 
+🗺️ **Публичный план разработки и реестр официальных стандартов РФ:** [openkkm.mtkv.ru/roadmap](https://openkkm.mtkv.ru/roadmap) · [`docs/ROADMAP.md`](docs/ROADMAP.md) · [`docs/STANDARDS.md`](docs/STANDARDS.md) *(ежемесячный авто-аудит стандартов 1-го числа каждого месяца)*
+
 📖 **Полная иллюстрированная HTML-инструкция со скриншотами и разбором ошибок:** [`docs/guide.html`](docs/guide.html)
 
 ![Главная панель OpenKKM](docs/screenshots/dashboard.png)

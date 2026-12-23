@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>OpenKKM — План разработки и официальные стандарты РФ</title>
+<meta name="description" content="Публичный план разработки OpenKKM (v0.6.0–v1.0.0), бэклог задач и реестр официальных нормативных стандартов РФ (54-ФЗ, ФФД 1.2, приказы ФНС ЕД-7-20/236@ и 1050@, ЦРПТ Честный ЗНАК / ЛМ ЧЗ / ТС ПИоТ) с ежемесячным аудитом." />
+<link rel="icon" type="image/png" href="/icon-192.png" />
+<script>
+(() => {
+  const KEY = 'openkkm-theme';
+  const mq = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
+  let saved = null;
+  try { saved = localStorage.getItem(KEY); } catch (_) {}
+  const theme = (saved === 'dark' || saved === 'light') ? saved : (mq && mq.matches ? 'dark' : 'light');
+  document.documentElement.dataset.theme = theme;
+})();
+</script>
+<style>
+  :root {
+    --bg: #fafaf8;
+    --surface: #ffffff;
+    --subtle: #f3f2ee;
+    --ink: #141518;
+    --muted: #5c606b;
+    --line: #e5e4df;
+    --line-strong: #d3d1c9;
+    --accent: #1d4ed8;
+    --accent-hover: #1e40af;
+    --link: #1d4ed8;
+    --accent-tint: rgba(29,78,216,.08);
+    --ok: #15803d;
+    --ok-tint: rgba(21,128,61,.10);
+    --warn: #b45309;
+    --warn-tint: rgba(180,83,9,.11);
+    --r: 12px;
+  }
+  :root[data-theme="dark"] {
+    --bg: #0d0e11;
+    --surface: #14161b;
+    --subtle: #1a1d24;
+    --ink: #f2f3f5;
+    --muted: #9aa0ad;
+    --line: #252832;
+    --line-strong: #353947;
+    --accent: #2563eb;
+    --accent-hover: #3b82f6;
+    --link: #60a5fa;
+    --accent-tint: rgba(37,99,235,.16);
+    --ok: #4ade80;
+    --ok-tint: rgba(74,222,128,.12);
+    --warn: #fbbf24;
+    --warn-tint: rgba(251,191,36,.14);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font: 15px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, system-ui, sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--link); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  header {
+    position: sticky; top: 0; z-index: 20;
+    background: color-mix(in srgb, var(--surface) 92%, transparent);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--line);
+    padding: 0 24px; height: 60px;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; color: var(--ink); font-weight: 700; font-size: 16px; }
+  .brand:hover { text-decoration: none; }
+  .brand img { width: 28px; height: 28px; border-radius: 7px; }
+  .nav-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 7px 13px; border-radius: 8px; border: 1px solid var(--line-strong);
+    background: var(--surface); color: var(--ink);
+    font: 600 13px/1.2 inherit; cursor: pointer; text-decoration: none;
+  }
+  .btn:hover { border-color: var(--ink); text-decoration: none; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: #fff; }
+
+  main { max-width: 1080px; margin: 32px auto 64px; padding: 0 22px; }
+  .kicker {
+    font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em;
+    color: var(--link); margin-bottom: 8px;
+  }
+  h1 { margin: 0 0 10px; font-size: clamp(26px, 3.6vw, 36px); line-height: 1.15; letter-spacing: -.025em; }
+  .lead { margin: 0 0 22px; color: var(--muted); font-size: 16px; max-width: 760px; }
+
+  .audit-banner {
+    background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--accent);
+    border-radius: var(--r); padding: 16px 20px; margin-bottom: 28px;
+    display: flex; gap: 16px; flex-wrap: wrap; justify-content: space-between; align-items: center;
+  }
+  .audit-banner b { display: block; font-size: 14.5px; margin-bottom: 3px; }
+  .audit-banner span { color: var(--muted); font-size: 13.5px; }
+
+  h2 { margin: 34px 0 12px; font-size: 22px; letter-spacing: -.02em; }
+  .sub { margin: 0 0 16px; color: var(--muted); font-size: 14.5px; }
+
+  .milestone {
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--r);
+    margin-bottom: 18px; overflow: hidden;
+  }
+  .ms-head {
+    padding: 16px 20px; border-bottom: 1px solid var(--line); background: var(--subtle);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .ms-head h3 { margin: 0; font-size: 17px; letter-spacing: -.01em; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap;
+  }
+  .badge.p0 { background: var(--accent-tint); color: var(--link); }
+  .badge.ok { background: var(--ok-tint); color: var(--ok); }
+  .badge.warn { background: var(--warn-tint); color: var(--warn); }
+  .badge.muted { background: var(--surface); color: var(--muted); border: 1px solid var(--line); }
+
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 12px 16px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr:last-child td { border-bottom: none; }
+  th { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); background: var(--surface); }
+  code {
+    font: 12.5px/1.4 ui-monospace, Consolas, monospace;
+    background: var(--subtle); border: 1px solid var(--line); padding: 1px 6px; border-radius: 5px;
+  }
+  .src-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  @media (max-width: 780px) { .src-grid { grid-template-columns: 1fr; } }
+  .src-card {
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); padding: 18px 20px;
+  }
+  .src-card h3 { margin: 6px 0 6px; font-size: 16px; }
+  .src-card p { margin: 0 0 10px; color: var(--muted); font-size: 13.5px; }
+  .src-links { display: flex; gap: 12px; flex-wrap: wrap; font-size: 13px; font-weight: 600; }
+
+  footer {
+    margin-top: 40px; padding-top: 18px; border-top: 1px solid var(--line);
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+    color: var(--muted); font-size: 13.5px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <a class="brand" href="/"><img src="/icon-192.png" alt="OpenKKM" />OpenKKM · План разработки</a>
+  <div class="nav-actions">
+    <a class="btn" href="/">← На главную</a>
+    <a class="btn" href="/swagger">Swagger API</a>
+    <a class="btn" href="https://github.com/matacoder/openkkm/blob/main/docs/STANDARDS.md" target="_blank">STANDARDS.md</a>
+    <a class="btn primary" href="https://github.com/matacoder/openkkm/releases/latest">Скачать</a>
+  </div>
+</header>
+
+<main>
+  <div class="kicker">Открытая дорожная карта</div>
+  <h1>План разработки OpenKKM и стандарты РФ</h1>
+  <p class="lead">
+    Требования к OpenKKM формируются напрямую из официальных нормативных актов ФНС России и ЦРПТ, спецификаций производителей оборудования и реальной телеметрии торговых точек.
+  </p>
+
+  <div class="audit-banner">
+    <div>
+      <b>Правило ежемесячного аудита стандартов и поиска новых источников</b>
+      <span>Каждое 1-е число месяца (09:00 МСК) сервер <code>openkkm.mtkv.ru</code> автоматически проверяет официальные источники и отправляет чек-лист аудита (новые приказы ФНС/ФФД, обновления ЦРПТ / ЛМ ЧЗ / ТС ПИоТ, драйверы вендоров и поиск новых источников). Последний аудит: <code>2026-12-23</code>.</span>
+    </div>
+    <a class="btn" href="https://github.com/matacoder/openkkm/blob/main/docs/STANDARDS.md" target="_blank">Регламент аудита ↗</a>
+  </div>
+
+  <h2>Ближайшие релизы и бэклог</h2>
+  <p class="sub">Текущий стабильный релиз: <strong>v0.5.0</strong> (АТОЛ ДТО 10, Штрих-М ФФД 1.2, INPAS SmartSale, Сбербанк <code>pilot_nt</code>, СБП QR, весы, сканеры ШК, SSE, безопасное фоновое автообновление).</p>
+
+  <div class="milestone">
+    <div class="ms-head">
+      <h3>Этап 1 · v0.6.0 — Полное соответствие приказам ФНС 2025–2026 и контур ЛМ ЧЗ / ТС ПИоТ</h3>
+      <span class="badge p0">Приоритет P0 · Ближайший релиз</span>
+    </div>
+    <table>
+      <thead><tr><th style="width:90px">ID</th><th>Задача</th><th style="width:170px">Источник</th></tr></thead>
+      <tbody>
+        <tr><td><code>STD-01</code></td><td>Передача <b>тега 1011</b> (часовая зона) и <b>тега 2040</b> (номер ФД чека) в уведомлениях по маркировке + проверка обязательности тегов <code>1125</code> / <code>1187</code> / <code>1008</code> для интернет-расчётов.</td><td>Приказ ФНС ЕД-7-20/236@</td></tr>
+        <tr><td><code>STD-02</code></td><td>Автозаполнение группы тегов безналичных оплат <code>1234</code> / <code>1235</code> / <code>1082</code> / <code>1236</code> / <code>1237</code> / <code>1238</code> (карта, СБП, RRN) из ответов INPAS и Сбербанка.</td><td>Приказ ФНС ЕД-7-20/236@</td></tr>
+        <tr><td><code>STD-03</code></td><td>Отказоустойчивый каскад ЦРПТ: <b>Онлайн CDN (≤ 1,5 с) → ТС ПИоТ → Локальный модуль ЧЗ (<code>localhost:5995</code>, Basic Auth, <code>/api/v1/init</code>, <code>/api/v1/cis/outCheck</code>)</b> + автодетект ЛМ ЧЗ в Мастере.</td><td>ПП РФ № 1944 / № 303 / № 515</td></tr>
+        <tr><td><code>STD-04</code></td><td>Полная поддержка <b>чеков коррекции ФФД 1.2</b> (теги <code>1173</code>, <code>1174</code>, <code>1177</code>, <code>1178</code>, <code>1179</code>) в драйверах АТОЛ и Штрих-М.</td><td>54-ФЗ · АТОЛ ДТО 10</td></tr>
+        <tr><td><code>STD-05</code></td><td>Контроль размера QR ≥ 20×20 мм при печати (<code>PrintSbpQr</code>) и алерты в <code>/api/alerts</code> при устаревшем ФФД (&lt; 1.2) или прошивке без НДС 22%.</td><td>Приказы ФНС 236@ и 1050@</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="milestone">
+    <div class="ms-head">
+      <h3>Этап 2 · v0.7.0 — CI/CD, подпись кода Windows и полевая обкатка новых драйверов</h3>
+      <span class="badge warn">Приоритет P1</span>
+    </div>
+    <table>
+      <thead><tr><th style="width:90px">ID</th><th>Задача</th><th style="width:170px">Источник</th></tr></thead>
+      <tbody>
+        <tr><td><code>OPS-01</code></td><td><b>GitHub Actions CI/CD</b>: автоматические проверки <code>clippy</code>/<code>test</code> и кросс-сборка релизов Windows x64 + Linux x64/arm64 по тегу <code>v*</code>.</td><td>Инфраструктура</td></tr>
+        <tr><td><code>OPS-02</code></td><td><b>Подпись кода Windows (Authenticode / Trusted Signing)</b> — запуск на новых ПК без предупреждения SmartScreen.</td><td>UX установки</td></tr>
+        <tr><td><code>HW-01</code></td><td><b>Штрих-М / POScenter ФФД 1.2</b>: полная проверка кодов маркировки через ФН-М (<code>0xFF 0x67</code>–<code>0x69</code>, теги <code>1260</code>/<code>1265</code>/<code>2107</code>) и проверка на реальной кассе.</td><td>Протокол Штрих-М</td></tr>
+        <tr><td><code>HW-02</code></td><td>Полевая проверка драйвера <b>Сбербанк <code>pilot_nt</code></b> на реальном пинпаде (оплата, возврат, сверка, СБП).</td><td>UPOS / pilot_nt</td></tr>
+        <tr><td><code>HW-03</code></td><td><b>АТОЛ ДТО 10</b>: прямая интеграция с ТС ПИоТ, объёмно-сортовой учёт и расширенная диагностика ошибок ИС МП.</td><td>integration.atol.ru</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="milestone">
+    <div class="ms-head">
+      <h3>Этап 3 · v0.8.0 — СБП B2C, цифровой рубль и расширение парка ККТ</h3>
+      <span class="badge muted">Приоритет P2</span>
+    </div>
+    <table>
+      <thead><tr><th style="width:90px">ID</th><th>Задача</th><th style="width:170px">Источник</th></tr></thead>
+      <tbody>
+        <tr><td><code>PAY-01</code></td><td><b>НСПК СБП B2C</b>: динамический QR-код, отслеживание статуса оплаты и автофискализация с тегом <code>1236</code>.</td><td>sbp.nspk.ru</td></tr>
+        <tr><td><code>PAY-02</code></td><td>Подготовка к <b>цифровому рублю</b> (тег <code>1212 = 34</code>, признак оплаты в <code>1236</code>).</td><td>Приказ ФНС 1050@</td></tr>
+        <tr><td><code>HW-04</code></td><td>Поддержка дополнительных ККТ по запросам торговых точек: <b>Меркурий</b>, <b>Дримкас</b>, <b>АТОЛ Онлайн v5</b>.</td><td>Запросы точек</td></tr>
+        <tr><td><code>UX-01</code></td><td>Кнопка <b>«Собрать диагностический ZIP»</b> (обезличенные логи, конфиг, версии драйверов) в 1 клик.</td><td>Поддержка</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="milestone">
+    <div class="ms-head">
+      <h3>Этап 4 · v1.0.0 — Стабильный LTS, Linux POS и управление сетью точек</h3>
+      <span class="badge ok">LTS-веха · P3</span>
+    </div>
+    <table>
+      <thead><tr><th style="width:90px">ID</th><th>Задача</th><th style="width:170px">Источник</th></tr></thead>
+      <tbody>
+        <tr><td><code>API-01</code></td><td>Заморозка OpenAPI 3.1 контракта <code>v1</code> + контрактные тесты обратной совместимости <code>/Execute</code>.</td><td>Архитектура</td></tr>
+        <tr><td><code>LNX-01</code></td><td>Готовые пакеты для <b>Linux POS</b> (<code>.deb</code>, <code>.rpm</code>, <code>systemd</code>, <code>udev</code>-правила без <code>root</code>).</td><td>Linux POS</td></tr>
+        <tr><td><code>FLT-01</code></td><td>Опциональный <b>мониторинг парка касс</b> для сетей 10–500 точек (ОФД, ресурс ФН, версии прошивок и централизованные окна обновлений).</td><td>Сетевой ритейл</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>Реестр официальных источников</h2>
+  <p class="sub">Полная таблица соответствия и журнал ежемесячных аудитов ведутся в <a href="https://github.com/matacoder/openkkm/blob/main/docs/STANDARDS.md" target="_blank">docs/STANDARDS.md</a>.</p>
+
+  <div class="src-grid">
+    <div class="src-card">
+      <span class="badge p0">Законодательство РФ</span>
+      <h3>ФНС России · 54-ФЗ и ФФД 1.2</h3>
+      <p>Приказы ЕД-7-20/662@, ЕД-7-20/236@ (теги 1011, 2040, 1234–1238, шрифт ≥ 2 мм и QR ≥ 20×20 мм) и ЕД-7-20/1050@ (НДС 22%, УСН 5/7%, единый ФФД 1.2).</p>
+      <div class="src-links">
+        <a href="https://www.nalog.gov.ru/rn77/taxation/reference_work/newkkt/" target="_blank">nalog.gov.ru (ККТ) ↗</a>
+        <a href="https://kkt-online.nalog.gov.ru/" target="_blank">Реестр ККТ и ФН ↗</a>
+      </div>
+    </div>
+
+    <div class="src-card">
+      <span class="badge p0">Маркировка</span>
+      <h3>ЦРПТ «Честный ЗНАК» · ЛМ ЧЗ и ТС ПИоТ</h3>
+      <p>Постановления № 1944, № 303, № 515: Разрешительный режим (онлайн CDN ≤ 1,5 с + офлайн Локальный модуль ЧЗ на <code>localhost:5995</code>), ТС ПИоТ, теги 1260/1265.</p>
+      <div class="src-links">
+        <a href="https://xn--80ajghhoc2aj1c8b.xn--p1ai/" target="_blank">честныйзнак.рф ↗</a>
+        <a href="https://markirovka.ru/" target="_blank">markirovka.ru ↗</a>
+      </div>
+    </div>
+
+    <div class="src-card">
+      <span class="badge ok">Производители ККТ</span>
+      <h3>АТОЛ ДТО 10 и Штрих-М / POScenter</h3>
+      <p>Официальный портал интеграции АТОЛ (<code>fptr10</code> JSON API, ФФД 1.2) и открытый репозиторий/протокол ККТ с ФН от Штрих-М.</p>
+      <div class="src-links">
+        <a href="https://integration.atol.ru/" target="_blank">integration.atol.ru ↗</a>
+        <a href="https://github.com/shtrih-m/fr_drv_ng" target="_blank">github.com/shtrih-m ↗</a>
+      </div>
+    </div>
+
+    <div class="src-card">
+      <span class="badge ok">Эквайринг, СБП и периферия</span>
+      <h3>INPAS, Сбербанк, НСПК СБП и GS1</h3>
+      <p>Протоколы INPAS SmartSale, Сбербанк UPOS/<code>pilot_nt</code>, стандарты платёжных QR-кодов НСПК СБП и спецификация GS1 DataMatrix.</p>
+      <div class="src-links">
+        <a href="https://www.inpas.ru/" target="_blank">inpas.ru ↗</a>
+        <a href="https://sbp.nspk.ru/" target="_blank">sbp.nspk.ru ↗</a>
+        <a href="https://www.gs1.org/standards/barcodes/datamatrix" target="_blank">GS1 DataMatrix ↗</a>
+      </div>
+    </div>
+  </div>
+
+  <footer>
+    <span>OpenKKM · <a href="https://github.com/matacoder/openkkm/blob/main/docs/ROADMAP.md" target="_blank">ROADMAP.md</a> · <a href="https://github.com/matacoder/openkkm/blob/main/docs/STANDARDS.md" target="_blank">STANDARDS.md</a></span>
+    <span>Поддержка и развитие: <a href="https://mtkv.ru/?utm_source=openkkm&amp;utm_medium=roadmap">МТКВ</a> · Денис Матаков (<a href="mailto:d@mtkv.ru">d@mtkv.ru</a>)</span>
+  </footer>
+</main>
+</body>
+</html>
