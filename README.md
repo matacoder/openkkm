@@ -127,7 +127,8 @@ OpenKKM отправляет обезличенные отчёты об ошиб
 ## Разработчик и контакты
 
 - **Автор:** Денис Матаков
-- **Сайты:** [mtkv.ru](https://mtkv.ru) • [dmtkv.ru](https://dmtkv.ru)
+- **Сайт:** [mtkv.ru](https://mtkv.ru)
+- **Почта:** [d@mtkv.ru](mailto:d@mtkv.ru)
 - **Репозиторий:** [github.com/matacoder/openkkm](https://github.com/matacoder/openkkm)
 
 ## Лицензия

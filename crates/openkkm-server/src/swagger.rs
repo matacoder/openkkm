@@ -10,10 +10,11 @@ pub fn openapi_spec(port: u16) -> Value {
         "info": {
             "title": "OpenKKM API — Кассовый и эквайринговый сервер на Rust",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Полный интерактивный справочник всех возможностей OpenKKM: фискальные чеки ФФД 1.2 (АТОЛ Платформа 5.0), маркировка Честный ЗНАК (Разрешительный режим + ТС ПИоТ), банковский эквайринг INPAS SmartSale (PAX S300 / PAX Q25 / Verifone), Plug & Play автопоиск, драйверы, браузерный мост и автообновление. Разработчик: Денис Матаков (https://mtkv.ru, https://dmtkv.ru).",
+            "description": "Полный интерактивный справочник всех возможностей OpenKKM: фискальные чеки ФФД 1.2 (АТОЛ Платформа 5.0), маркировка Честный ЗНАК (Разрешительный режим + ТС ПИоТ), банковский эквайринг INPAS SmartSale (PAX S300 / PAX Q25 / Verifone), Plug & Play автопоиск, драйверы, браузерный мост и автообновление. Разработчик: Денис Матаков (https://mtkv.ru, d@mtkv.ru).",
             "contact": {
                 "name": "Денис Матаков",
-                "url": "https://mtkv.ru"
+                "url": "https://mtkv.ru",
+                "email": "d@mtkv.ru"
             }
         },
         "servers": [
@@ -350,7 +351,7 @@ pub const SWAGGER_HTML: &str = r##"<!DOCTYPE html>
   <footer style="text-align:center;color:var(--muted);font-size:12.5px;margin-top:26px;padding-top:16px;border-top:1px solid var(--border);">
     OpenKKM • Разработчик: <b>Денис Матаков</b> •
     <a href="https://mtkv.ru" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;">mtkv.ru</a> •
-    <a href="https://dmtkv.ru" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;">dmtkv.ru</a>
+    <a href="mailto:d@mtkv.ru" style="color:var(--accent);text-decoration:none;">d@mtkv.ru</a>
   </footer>
 </main>
 

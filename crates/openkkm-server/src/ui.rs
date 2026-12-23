@@ -532,11 +532,11 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           <div class="item-row">
             <div>
               <div class="item-title">👨‍💻 О разработчике</div>
-              <div class="meta"><b>Денис Матаков</b> — автор OpenKKM • Сайты и связь: <a href="https://mtkv.ru" target="_blank" rel="noopener" style="color:var(--accent)">mtkv.ru</a> • <a href="https://dmtkv.ru" target="_blank" rel="noopener" style="color:var(--accent)">dmtkv.ru</a></div>
+              <div class="meta"><b>Денис Матаков</b> — автор OpenKKM • Сайт: <a href="https://mtkv.ru" target="_blank" rel="noopener" style="color:var(--accent)">mtkv.ru</a> • Почта: <a href="mailto:d@mtkv.ru" style="color:var(--accent)">d@mtkv.ru</a></div>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <a class="btn sm" href="https://mtkv.ru" target="_blank" rel="noopener">mtkv.ru</a>
-              <a class="btn sm" href="https://dmtkv.ru" target="_blank" rel="noopener">dmtkv.ru</a>
+              <a class="btn sm" href="https://mtkv.ru" target="_blank" rel="noopener">🌐 mtkv.ru</a>
+              <a class="btn sm" href="mailto:d@mtkv.ru">✉️ d@mtkv.ru</a>
             </div>
           </div>
         </div>
@@ -567,7 +567,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <a class="btn sm primary" href="https://mtkv.ru" target="_blank" rel="noopener">🌐 mtkv.ru</a>
-              <a class="btn sm" href="https://dmtkv.ru" target="_blank" rel="noopener">👤 dmtkv.ru</a>
+              <a class="btn sm" href="mailto:d@mtkv.ru">✉️ d@mtkv.ru</a>
               <a class="btn sm" href="https://github.com/matacoder/openkkm" target="_blank" rel="noopener">GitHub</a>
             </div>
           </div>
@@ -581,7 +581,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 <footer style="text-align:center;color:var(--muted);font-size:12.5px;padding:12px 16px 26px;">
   OpenKKM • Разработчик: <b>Денис Матаков</b> •
   <a href="https://mtkv.ru" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;">mtkv.ru</a> •
-  <a href="https://dmtkv.ru" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;">dmtkv.ru</a>
+  <a href="mailto:d@mtkv.ru" style="color:var(--accent);text-decoration:none;">d@mtkv.ru</a>
 </footer>
 
 <script>
