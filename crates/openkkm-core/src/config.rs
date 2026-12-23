@@ -195,8 +195,16 @@ pub struct PermitRegimConfig {
     pub enabled: bool,
     pub sandbox: bool,
     pub api_key: Option<String>,
-    /// Local Module (ТС ПИоТ) URL (e.g., `https://localhost:51401`).
+    /// ТС ПИоТ gateway URL (e.g., `https://localhost:51401`).
     pub local_module_url: Option<String>,
+    /// Offline failover to CRPT Local Module (Локальный модуль ЧЗ, ПП РФ № 1944 / № 303 / № 515).
+    pub lm_chz_enabled: bool,
+    /// Local Module ЧЗ base URL (default `http://127.0.0.1:5995`).
+    pub lm_chz_url: String,
+    /// Local Module ЧЗ Basic Auth login (default `admin`).
+    pub lm_chz_user: String,
+    /// Local Module ЧЗ Basic Auth password (default `admin`).
+    pub lm_chz_password: String,
     pub timeout_ms: u64,
 }
 
@@ -207,6 +215,10 @@ impl Default for PermitRegimConfig {
             sandbox: false,
             api_key: None,
             local_module_url: None,
+            lm_chz_enabled: true,
+            lm_chz_url: "http://127.0.0.1:5995".to_string(),
+            lm_chz_user: "admin".to_string(),
+            lm_chz_password: "admin".to_string(),
             timeout_ms: 1500,
         }
     }
@@ -343,6 +355,8 @@ pub struct AtolDeviceSettings {
     pub idle_close_secs: u64,
     /// Optional explicit path to `fptr10.dll` / `libfptr10.so`. Auto-detected if omitted.
     pub dto10_library_path: Option<String>,
+    /// Optional explicit FFD 1.2 Tag 1011 RF timezone (1..=11, 2 = MSK UTC+3). Auto-detected from host OS if omitted.
+    pub timezone_zone: Option<u8>,
 }
 
 impl Default for AtolDeviceSettings {
@@ -358,6 +372,7 @@ impl Default for AtolDeviceSettings {
             close_port_after_command: false,
             idle_close_secs: 0,
             dto10_library_path: None,
+            timezone_zone: None,
         }
     }
 }
@@ -398,6 +413,8 @@ pub struct ShtrihDeviceSettings {
     pub line_length: i32,
     pub auto_open_shift: bool,
     pub auto_cancel_opened_check: bool,
+    /// Optional explicit FFD 1.2 Tag 1011 RF timezone (1..=11, 2 = MSK UTC+3).
+    pub timezone_zone: Option<u8>,
 }
 
 impl Default for ShtrihDeviceSettings {
@@ -408,6 +425,7 @@ impl Default for ShtrihDeviceSettings {
             line_length: 48,
             auto_open_shift: true,
             auto_cancel_opened_check: true,
+            timezone_zone: None,
         }
     }
 }

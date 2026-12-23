@@ -412,12 +412,61 @@ struct CodesCheckResponse {
 }
 
 /// Format FFD 1.2 tag 1265 (`industryAttribute`) from Честный ЗНАК Permit Mode response fields.
+/// Supports both online CDN (`UUID=...&Time=...`) and offline Local Module ЧЗ (`UUID=...&Time=...&Inst=...&Ver=...`).
 pub fn format_tag_1265(req_id: Option<&str>, req_timestamp: Option<u64>) -> Option<String> {
+    format_tag_1265_full(req_id, req_timestamp, None, None)
+}
+
+pub fn format_tag_1265_full(
+    req_id: Option<&str>,
+    req_timestamp: Option<u64>,
+    inst: Option<&str>,
+    ver: Option<&str>,
+) -> Option<String> {
     let id = req_id.map(str::trim).filter(|s| !s.is_empty())?;
-    match req_timestamp {
-        Some(ts) if ts > 0 => Some(format!("UUID={id}&Time={ts}")),
-        _ => Some(format!("UUID={id}")),
+    let mut out = format!("UUID={id}");
+    if let Some(ts) = req_timestamp.filter(|&t| t > 0) {
+        out.push_str(&format!("&Time={ts}"));
     }
+    if let Some(i) = inst.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("&Inst={i}"));
+    }
+    if let Some(v) = ver.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("&Ver={v}"));
+    }
+    Some(out)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LmChzResponse {
+    #[serde(default)]
+    req_id: Option<String>,
+    #[serde(default)]
+    req_timestamp: Option<u64>,
+    #[serde(default)]
+    inst: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    results: Vec<LmChzResultItem>,
+    #[serde(default)]
+    codes: Vec<CheckedCodeItem>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LmChzResultItem {
+    #[serde(default)]
+    cis: String,
+    #[serde(default)]
+    is_blocked: bool,
+    #[serde(default)]
+    is_grey_g_t_i_n: bool,
+    #[serde(default)]
+    sold: bool,
+    #[serde(default)]
+    valid: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -500,12 +549,19 @@ impl PermitRegimClient {
             }
         }
 
-        // 2. Automatic offline failover to Local Module (ТС ПИоТ) if configured
-        if let Some(lm_url) = cfg.local_module_url.as_deref().filter(|s| !s.trim().is_empty()) {
+        // 2. Automatic failover to ТС ПИоТ gateway if configured (e.g. https://localhost:51401)
+        if let Some(ts_url) = cfg.local_module_url.as_deref().filter(|s| !s.trim().is_empty()) {
             if let Some(res) = self
-                .try_check_host(&cfg, lm_url, &check_str, &code.cis)
+                .try_check_host(&cfg, ts_url, &check_str, &code.cis)
                 .await
             {
+                return res;
+            }
+        }
+
+        // 3. Automatic offline failover to CRPT Local Module ЧЗ (Локальный модуль ЧЗ, localhost:5995)
+        if cfg.lm_chz_enabled && !cfg.lm_chz_url.trim().is_empty() {
+            if let Some(res) = self.try_check_lm_chz(&cfg, &check_str, &code.cis).await {
                 return res;
             }
         }
@@ -513,14 +569,119 @@ impl PermitRegimClient {
         ValidationPrResult {
             validation_result: false,
             validation_disabled: false,
-            decryption_result: "Не удалось связаться с серверами ЧЗ CDN / Локальным модулем"
-                .to_string(),
+            decryption_result:
+                "Не удалось связаться с ЧЗ CDN, ТС ПИоТ и Локальным модулем ЧЗ (localhost:5995)"
+                    .to_string(),
             cis: code.cis.clone(),
             req_id: None,
             req_timestamp: None,
             industry_props: None,
-            log: Some(format!("Tried hosts: {hosts:?}")),
+            log: Some(format!(
+                "Tried CDN={hosts:?}, TS_PIOT={:?}, LM_CHZ={}",
+                cfg.local_module_url, cfg.lm_chz_url
+            )),
         }
+    }
+
+    /// Initialize CRPT Local Module ЧЗ (`POST /api/v1/init` with Basic Auth and organization X-API-KEY).
+    pub async fn init_lm_chz(&self) -> std::result::Result<String, String> {
+        let cfg = self.config.read().await.clone();
+        let base = cfg.lm_chz_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return Err("Не указан URL Локального модуля ЧЗ".to_string());
+        }
+        let token = cfg
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Сначала укажите и сохраните X-API-KEY Честного ЗНАКа".to_string())?;
+        let url = format!("{base}/api/v1/init");
+        let resp = self
+            .http
+            .post(&url)
+            .basic_auth(&cfg.lm_chz_user, Some(&cfg.lm_chz_password))
+            .json(&serde_json::json!({ "token": token }))
+            .send()
+            .await
+            .map_err(|e| format!("Локальный модуль ЧЗ ({base}) недоступен: {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if status.is_success() {
+            Ok(format!("Локальный модуль ЧЗ ({base}) инициализирован (HTTP {})", status.as_u16()))
+        } else {
+            Err(format!("ЛМ ЧЗ ответил HTTP {}: {}", status.as_u16(), text.trim()))
+        }
+    }
+
+    async fn try_check_lm_chz(
+        &self,
+        cfg: &PermitRegimConfig,
+        code_to_check: &str,
+        cis: &str,
+    ) -> Option<ValidationPrResult> {
+        let base = cfg.lm_chz_url.trim().trim_end_matches('/');
+        let url = format!("{base}/api/v1/cis/outCheck");
+        let resp = self
+            .http
+            .post(&url)
+            .basic_auth(&cfg.lm_chz_user, Some(&cfg.lm_chz_password))
+            .json(&serde_json::json!({ "cis_list": [code_to_check] }))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let parsed: LmChzResponse = resp.json().await.ok()?;
+        let industry_props = format_tag_1265_full(
+            parsed.req_id.as_deref(),
+            parsed.req_timestamp,
+            parsed.inst.as_deref(),
+            parsed.version.as_deref(),
+        );
+        if let Some(item) = parsed.results.first() {
+            let ok = !item.is_blocked && !item.sold && item.valid.unwrap_or(true);
+            let desc = if ok {
+                "Офлайн-проверка пройдена в Локальном модуле ЧЗ [ЛМ ЧЗ]".to_string()
+            } else {
+                format!(
+                    "Отклонено Локальным модулем ЧЗ (blocked={}, sold={}, grey={})",
+                    item.is_blocked, item.sold, item.is_grey_g_t_i_n
+                )
+            };
+            return Some(ValidationPrResult {
+                validation_result: ok,
+                validation_disabled: false,
+                decryption_result: desc,
+                cis: if item.cis.is_empty() { cis.to_string() } else { item.cis.clone() },
+                req_id: parsed.req_id,
+                req_timestamp: parsed.req_timestamp,
+                industry_props,
+                log: Some(format!("LM_CHZ={base}")),
+            });
+        }
+        if let Some(item) = parsed.codes.first() {
+            let ok = !item.is_blocked && !item.sold && item.valid;
+            return Some(ValidationPrResult {
+                validation_result: ok,
+                validation_disabled: false,
+                decryption_result: if ok {
+                    "Офлайн-проверка пройдена в Локальном модуле ЧЗ [ЛМ ЧЗ]".to_string()
+                } else {
+                    format!(
+                        "Отклонено Локальным модулем ЧЗ (valid={}, blocked={}, sold={})",
+                        item.valid, item.is_blocked, item.sold
+                    )
+                },
+                cis: if item.cis.is_empty() { cis.to_string() } else { item.cis.clone() },
+                req_id: parsed.req_id,
+                req_timestamp: parsed.req_timestamp,
+                industry_props,
+                log: Some(format!("LM_CHZ={base}")),
+            });
+        }
+        None
     }
 
     async fn get_cdn_hosts(&self, cfg: &PermitRegimConfig) -> Vec<String> {
@@ -708,6 +869,16 @@ mod tests {
         assert_eq!(
             format_tag_1265(Some("abc-123"), Some(1700000000000)).as_deref(),
             Some("UUID=abc-123&Time=1700000000000")
+        );
+        assert_eq!(
+            format_tag_1265_full(
+                Some("abc-123"),
+                Some(1700000000000),
+                Some("inst-01"),
+                Some("1.4.0")
+            )
+            .as_deref(),
+            Some("UUID=abc-123&Time=1700000000000&Inst=inst-01&Ver=1.4.0")
         );
         assert_eq!(format_tag_1265(None, Some(123)), None);
     }

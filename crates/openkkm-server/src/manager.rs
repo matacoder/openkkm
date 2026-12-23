@@ -521,6 +521,15 @@ impl DeviceManager {
         Ok(())
     }
 
+    pub async fn init_lm_chz(&self) -> std::result::Result<String, String> {
+        let res = self.permit_client.init_lm_chz().await;
+        match &res {
+            Ok(msg) => self.audit.log_system("INFO", msg),
+            Err(err) => self.audit.log_system("WARN", err),
+        }
+        res
+    }
+
     pub async fn update_security(
         &self,
         auth_user: String,
@@ -621,6 +630,41 @@ impl DeviceManager {
                                 "Срок действия ФН истекает через {days} дн. ({date_str}). Запланируйте замену ФН."
                             ),
                         });
+                    }
+                }
+            }
+            // STD-05 (FNS Order ЕД-7-20/1050@ & 236@): warn if KKT uses outdated FFD < 1.2 or old ATOL firmware
+            let is_fiscal = self
+                .actors
+                .get(&snap.num_device)
+                .is_some_and(|h| h.config.enabled && h.config.kind.is_fiscal());
+            if is_fiscal && snap.health == DeviceHealth::Online {
+                let ffd = u.ffd_version.trim();
+                if matches!(ffd, "1.05" | "1.1" | "1.0") {
+                    alerts.push(DeviceAlert {
+                        num_device: snap.num_device,
+                        device_name: snap.name.clone(),
+                        severity: "warn".to_string(),
+                        kind: "ffd_outdated".to_string(),
+                        message: format!(
+                            "Устаревший формат фискальных документов ФФД {ffd}. По приказам ФНС рекомендуется переход на единый ФФД 1.2."
+                        ),
+                    });
+                }
+                let fw = u.firmware_version.trim();
+                if let Some(rest) = fw.strip_prefix("5.") {
+                    if let Some(minor) = rest.split('.').next().and_then(|s| s.parse::<u32>().ok()) {
+                        if minor < 16 {
+                            alerts.push(DeviceAlert {
+                                num_device: snap.num_device,
+                                device_name: snap.name.clone(),
+                                severity: "warn".to_string(),
+                                kind: "firmware_outdated".to_string(),
+                                message: format!(
+                                    "Прошивка ККТ {fw} может не поддерживать НДС 22% и теги приказа ФНС ЕД-7-20/236@. Рекомендуется обновить прошивку (5.16+)."
+                                ),
+                            });
+                        }
                     }
                 }
             }
@@ -1154,7 +1198,7 @@ impl DeviceManager {
                 }));
                 return err;
             }
-            processing_result = Some(ProcessingResult {
+            let proc_res = ProcessingResult {
                 universal_id: acq_resp.universal_id.unwrap_or_default(),
                 amount: acq_resp.amount.unwrap_or(0.0),
                 card_number: acq_resp.card_number.unwrap_or_default(),
@@ -1166,7 +1210,49 @@ impl DeviceManager {
                 print_slip_on_terminal: acq_resp.print_slip_on_terminal.unwrap_or(false),
                 terminal_id: acq_resp.terminal_id.unwrap_or_default(),
                 trans_date: acq_resp.trans_date.unwrap_or_default(),
-            });
+            };
+            // STD-02 (FNS Order ЕД-7-20/236@): automatically populate non-cash payment tags 1234-1238
+            // from the approved acquiring transaction (bank card = 1, SBP = 2, RRN in tag 1237).
+            let nc_list = req.non_cash_payments.get_or_insert_with(Vec::new);
+            if nc_list.is_empty() && proc_res.amount > 0.0 {
+                let mut add_parts = Vec::new();
+                if !proc_res.authorization_code.is_empty() {
+                    add_parts.push(format!("AUTH={}", proc_res.authorization_code));
+                }
+                if !proc_res.terminal_id.is_empty() {
+                    add_parts.push(format!("TID={}", proc_res.terminal_id));
+                }
+                nc_list.push(openkkm_core::api::NonCashPaymentDetail {
+                    sum: proc_res.amount,
+                    method: if req.on_sbp == Some(true) { 2 } else { 1 },
+                    id: (!proc_res.rrn_code.is_empty()).then(|| proc_res.rrn_code.clone()),
+                    additional_info: (!add_parts.is_empty()).then(|| add_parts.join(" ")),
+                });
+            }
+            processing_result = Some(proc_res);
+        }
+
+        // STD-01 (FNS Order ЕД-7-20/236@): validate internet receipt mandatory fields (tags 1187 & 1008)
+        let mut internet_warning: Option<String> = None;
+        if req.command == "RegisterCheck"
+            && req.is_fiscal_check.unwrap_or(true)
+            && req.internet_mode == Some(true)
+        {
+            let mut missing = Vec::new();
+            if req.place_market.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                missing.push("PlaceMarket (тег 1187 — адрес сайта)");
+            }
+            if req.client_address.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                missing.push("ClientAddress (тег 1008 — email/телефон покупателя)");
+            }
+            if !missing.is_empty() {
+                let warn_txt = format!(
+                    "Приказ ФНС ЕД-7-20/236@: для интернет-чека (тег 1125) не заполнены обязательные реквизиты: {}",
+                    missing.join(", ")
+                );
+                self.audit.log_system("WARN", &warn_txt);
+                internet_warning = Some(warn_txt);
+            }
         }
 
         let started = std::time::Instant::now();
@@ -1253,6 +1339,15 @@ impl DeviceManager {
                 self.print_slip_on_kkt(target_num, &proc_res.slip, copies).await;
             }
             resp.rezult_processing = Some(Box::new(proc_res));
+        }
+
+        if let Some(w) = internet_warning {
+            if resp.warning.is_empty() {
+                resp.warning = w;
+            } else {
+                resp.warning.push_str("; ");
+                resp.warning.push_str(&w);
+            }
         }
 
         resp

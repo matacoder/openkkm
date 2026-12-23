@@ -2,7 +2,7 @@ pub mod dto10;
 pub mod protocol;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{Local, Utc};
 use dto10::AtolDto10Session;
 use openkkm_core::api::{
     AgentData, CommandRequest, CommandResponse, CounterEntry, ExecuteStatus, KktInfo,
@@ -517,6 +517,72 @@ impl Atol5Driver {
         (pos, has_marking)
     }
 
+    /// Compute official RF timezone tag 1011 (`1..=11`, where `2` = Moscow UTC+3)
+    /// per FNS Order ЕД-7-20/236@.
+    fn resolve_rf_timezone_tag(&self, explicit: Option<u8>) -> u8 {
+        if let Some(z) = explicit.or(self.settings.timezone_zone) {
+            return z.clamp(1, 11);
+        }
+        let offset_hours = Local::now().offset().local_minus_utc() / 3600;
+        // UTC+2 -> 1, UTC+3 (MSK) -> 2, ..., UTC+12 -> 11
+        (offset_hours - 1).clamp(1, 11) as u8
+    }
+
+    /// Synthesize FFD 1.2 correction check positions from `SumTax*` fields when a client
+    /// submits a correction receipt without explicit `CheckStrings`.
+    fn build_correction_fallback_items(req: &CommandRequest) -> Vec<Value> {
+        let tax_buckets: &[(Option<f64>, &str, &str)] = &[
+            (req.sum_tax22, "vat22", "Коррекция (НДС 22%)"),
+            (req.sum_tax20, "vat20", "Коррекция (НДС 20%)"),
+            (req.sum_tax18, "vat20", "Коррекция (НДС 20%)"),
+            (req.sum_tax10, "vat10", "Коррекция (НДС 10%)"),
+            (req.sum_tax7, "vat7", "Коррекция (НДС 7%)"),
+            (req.sum_tax5, "vat5", "Коррекция (НДС 5%)"),
+            (req.sum_tax0, "vat0", "Коррекция (НДС 0%)"),
+            (req.sum_tax_none, "none", "Коррекция (без НДС)"),
+            (req.sum_tax122, "vat122", "Коррекция (НДС 22/122)"),
+            (req.sum_tax120, "vat120", "Коррекция (НДС 20/120)"),
+            (req.sum_tax118, "vat120", "Коррекция (НДС 20/120)"),
+            (req.sum_tax110, "vat110", "Коррекция (НДС 10/110)"),
+            (req.sum_tax107, "vat107", "Коррекция (НДС 7/107)"),
+            (req.sum_tax105, "vat105", "Коррекция (НДС 5/105)"),
+        ];
+        let mut out = Vec::new();
+        for &(maybe_sum, tax_type, label) in tax_buckets {
+            if let Some(sum) = maybe_sum.filter(|v| *v > 0.0) {
+                out.push(json!({
+                    "type": "position",
+                    "name": req.correction_description.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(label),
+                    "price": sum,
+                    "quantity": 1.0,
+                    "amount": sum,
+                    "department": 1,
+                    "tax": { "type": tax_type },
+                    "paymentMethod": "fullPayment",
+                    "paymentObject": "commodity",
+                    "measurementUnit": "piece",
+                }));
+            }
+        }
+        out
+    }
+
+    fn build_barcode_item(bc: &openkkm_core::api::PrintBarcode) -> Value {
+        let bt = bc.barcode_type.to_lowercase();
+        let mut item = json!({
+            "type": "barcode",
+            "barcodeType": bt,
+            "barcode": bc.barcode,
+        });
+        // FNS Order ЕД-7-20/236@ mandates printed QR size >= 20x20 mm (scale >= 5 on 203 dpi tape)
+        if bt == "qr" || bt == "qrcode" {
+            item["barcodeType"] = json!("qr");
+            item["scale"] = json!(5);
+            item["alignment"] = json!("center");
+        }
+        item
+    }
+
     fn build_register_check_task(&self, req: &CommandRequest) -> Value {
         let is_fiscal = req.is_fiscal_check.unwrap_or(true);
         if !is_fiscal {
@@ -535,11 +601,7 @@ impl Atol5Driver {
                         items.push(t);
                     }
                     if let Some(ref bc) = line.bar_code {
-                        items.push(json!({
-                            "type": "barcode",
-                            "barcodeType": bc.barcode_type.to_lowercase(),
-                            "barcode": bc.barcode,
-                        }));
+                        items.push(Self::build_barcode_item(bc));
                     }
                     if let Some(ref img) = line.print_image {
                         items.push(json!({
@@ -578,11 +640,7 @@ impl Atol5Driver {
                     items.push(pos);
                 }
                 if let Some(ref bc) = line.bar_code {
-                    items.push(json!({
-                        "type": "barcode",
-                        "barcodeType": bc.barcode_type.to_lowercase(),
-                        "barcode": bc.barcode,
-                    }));
+                    items.push(Self::build_barcode_item(bc));
                 }
                 if let Some(ref img) = line.print_image {
                     items.push(json!({
@@ -591,6 +649,10 @@ impl Atol5Driver {
                     }));
                 }
             }
+        }
+
+        if matches!(type_check, 2 | 3 | 12 | 13) && items.is_empty() {
+            items = Self::build_correction_fallback_items(req);
         }
 
         let mut payments = Vec::new();
@@ -628,6 +690,42 @@ impl Atol5Driver {
         }
         if any_marking {
             task["validateMarks"] = json!(true);
+        }
+        // FNS Order ЕД-7-20/236@: Tag 1011 (RF timezone 1..=11) — required for marking notifications
+        // and emitted whenever marking is present or TimeZone is explicitly configured.
+        if any_marking || req.time_zone.is_some() || self.settings.timezone_zone.is_some() {
+            task["timeZone"] = json!(self.resolve_rf_timezone_tag(req.time_zone));
+        }
+        // FNS Order ЕД-7-20/236@: Tag 2040 (reference fiscal doc number)
+        if let Some(fd_ref) = req.fiscal_doc_number_ref.filter(|&n| n > 0) {
+            task["fiscalDocumentNumber"] = json!(fd_ref);
+        }
+        // FNS Order ЕД-7-20/236@: Tag 1234/1235/1082/1236/1237/1238 (detailed non-cash payments)
+        if let Some(ref nc_list) = req.non_cash_payments {
+            if !nc_list.is_empty() {
+                let nc_arr: Vec<Value> = nc_list
+                    .iter()
+                    .filter(|p| p.sum > 0.0)
+                    .map(|p| {
+                        let mut entry = json!({
+                            "sum": (p.sum * 100.0).round() / 100.0,
+                            "method": p.method,
+                        });
+                        if let Some(id) = p.id.as_deref().filter(|s| !s.trim().is_empty()) {
+                            entry["id"] = json!(id.trim());
+                        }
+                        if let Some(info) =
+                            p.additional_info.as_deref().filter(|s| !s.trim().is_empty())
+                        {
+                            entry["additionalInfo"] = json!(info.trim());
+                        }
+                        entry
+                    })
+                    .collect();
+                if !nc_arr.is_empty() {
+                    task["nonCashPayments"] = Value::Array(nc_arr);
+                }
+            }
         }
         // Client info (supports both retail email/phone AND B2B client INN + name without email!)
         let has_addr = req
@@ -689,6 +787,13 @@ impl Atol5Driver {
             });
             task["correctionBaseDate"] = json!(req.correction_base_date.as_deref().unwrap_or(""));
             task["correctionBaseNumber"] = json!(req.correction_base_number.as_deref().unwrap_or(""));
+            if let Some(desc) = req
+                .correction_description
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                task["correctionBaseName"] = json!(desc.trim());
+            }
         }
         task
     }
@@ -1342,5 +1447,56 @@ mod tests {
         assert_eq!(task["items"][0]["measurementUnit"], "hour");
         assert_eq!(task["payments"][0]["type"], "electronically");
         assert_eq!(task["payments"][0]["sum"], 450.0);
+    }
+
+    #[test]
+    fn builds_fns_236_tags_correction_check_and_qr_scale() {
+        let drv = test_driver();
+        let corr = CommandRequest {
+            command: "RegisterCheck".to_string(),
+            num_device: 1,
+            is_fiscal_check: Some(true),
+            type_check: Some(2), // sellCorrection
+            time_zone: Some(2),  // MSK
+            fiscal_doc_number_ref: Some(4210),
+            correction_type: Some(0),
+            correction_base_date: Some("2026-12-20".to_string()),
+            correction_base_number: Some("АКТ-15".to_string()),
+            correction_description: Some("Коррекция ошибки кассира".to_string()),
+            sum_tax22: Some(1220.0),
+            electronic_payment: Some(1220.0),
+            non_cash_payments: Some(vec![openkkm_core::api::NonCashPaymentDetail {
+                sum: 1220.0,
+                method: 1,
+                id: Some("RRN998877665544".to_string()),
+                additional_info: Some("AUTH=A12345".to_string()),
+            }]),
+            ..Default::default()
+        };
+        let task = drv.build_register_check_task(&corr);
+        assert_eq!(task["type"], "sellCorrection");
+        assert_eq!(task["timeZone"], 2);
+        assert_eq!(task["fiscalDocumentNumber"], 4210);
+        assert_eq!(task["correctionBaseName"], "Коррекция ошибки кассира");
+        assert_eq!(task["items"][0]["tax"]["type"], "vat22");
+        assert_eq!(task["items"][0]["amount"], 1220.0);
+        assert_eq!(task["nonCashPayments"][0]["id"], "RRN998877665544");
+        assert_eq!(task["nonCashPayments"][0]["method"], 1);
+
+        let qr_doc = CommandRequest {
+            command: "PrintDocument".to_string(),
+            is_fiscal_check: Some(false),
+            check_strings: Some(vec![CheckString {
+                bar_code: Some(openkkm_core::api::PrintBarcode {
+                    barcode_type: "QR".to_string(),
+                    barcode: "https://qr.nspk.ru/test".to_string(),
+                }),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let qr_task = drv.build_register_check_task(&qr_doc);
+        assert_eq!(qr_task["items"][0]["barcodeType"], "qr");
+        assert_eq!(qr_task["items"][0]["scale"], 5);
     }
 }

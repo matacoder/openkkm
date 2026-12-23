@@ -119,6 +119,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/events/stream", get(events_sse_stream))
         .route("/api/alerts", get(list_alerts))
         .route("/api/permit-regim", get(get_permit_regim).post(set_permit_regim))
+        .route("/api/permit-regim/init-lm", post(init_lm_chz_handler))
         .route("/api/security", get(get_security).post(set_security))
         .route("/api/tls/install-cert", post(install_tls_cert))
         .route("/api/telemetry", get(get_telemetry).post(set_telemetry))
@@ -336,6 +337,9 @@ fn coerce_field_value(key: &str, v: &mut serde_json::Value) {
         "Intensity",
         "Teg",
         "FiscalNumber",
+        "FiscalDocNumberRef",
+        "TimeZone",
+        "Method",
         "SetFfdVersion",
     ];
     const UNSIGNED_CLAMP_FIELDS: &[&str] = &["Timeout", "WaitTimeout"];
@@ -343,6 +347,7 @@ fn coerce_field_value(key: &str, v: &mut serde_json::Value) {
         "Quantity",
         "Price",
         "Amount",
+        "Sum",
         "Cash",
         "ElectronicPayment",
         "AdvancePayment",
@@ -852,12 +857,16 @@ async fn list_alerts(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn get_permit_regim(State(state): State<AppState>) -> impl IntoResponse {
     let mut cfg = state.manager.permit_regim_config().await;
-    // Mask stored API key partially in GET responses
+    // Mask stored API key & LM password partially in GET responses
     let has_key = cfg.api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
     if has_key {
         cfg.api_key = Some("••••••••".to_string());
     }
-    Json(json!({ "config": cfg, "has_api_key": has_key }))
+    let has_lm_pass = !cfg.lm_chz_password.is_empty();
+    if has_lm_pass {
+        cfg.lm_chz_password = "••••••••".to_string();
+    }
+    Json(json!({ "config": cfg, "has_api_key": has_key, "has_lm_password": has_lm_pass }))
 }
 
 #[derive(serde::Deserialize)]
@@ -866,6 +875,10 @@ struct PermitRegimUpdateBody {
     sandbox: bool,
     api_key: Option<String>,
     local_module_url: Option<String>,
+    lm_chz_enabled: Option<bool>,
+    lm_chz_url: Option<String>,
+    lm_chz_user: Option<String>,
+    lm_chz_password: Option<String>,
     timeout_ms: Option<u64>,
 }
 
@@ -883,6 +896,11 @@ async fn set_permit_regim(
         Some(k) if !k.trim().is_empty() => Some(k.trim().to_string()),
         _ => None,
     };
+    let lm_chz_password = match body.lm_chz_password {
+        Some(ref p) if p == "••••••••" => current.lm_chz_password,
+        Some(p) => p,
+        None => current.lm_chz_password,
+    };
     let next = openkkm_core::config::PermitRegimConfig {
         enabled: body.enabled,
         sandbox: body.sandbox,
@@ -891,6 +909,18 @@ async fn set_permit_regim(
             .local_module_url
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
+        lm_chz_enabled: body.lm_chz_enabled.unwrap_or(current.lm_chz_enabled),
+        lm_chz_url: body
+            .lm_chz_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(current.lm_chz_url),
+        lm_chz_user: body
+            .lm_chz_user
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(current.lm_chz_user),
+        lm_chz_password,
         timeout_ms: body.timeout_ms.unwrap_or(current.timeout_ms).clamp(500, 10000),
     };
     match state.manager.update_permit_regim(next).await {
@@ -898,6 +928,20 @@ async fn set_permit_regim(
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn init_lm_chz_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !state.check_basic_auth(&headers).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match state.manager.init_lm_chz().await {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
         )
             .into_response(),
     }

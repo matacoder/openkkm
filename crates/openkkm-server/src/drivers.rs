@@ -244,11 +244,45 @@ pub fn diagnose_drivers() -> DriversDiagnosticReport {
         links: vec![],
     };
 
+    let lm_chz_running = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], 5995)),
+        std::time::Duration::from_millis(180),
+    )
+    .is_ok();
+    let lm_chz_item = DriverCheckItem {
+        id: "lm_chz".to_string(),
+        vendor: "ЦРПТ".to_string(),
+        name: "Локальный модуль «Честный ЗНАК» (ЛМ ЧЗ, localhost:5995)".to_string(),
+        installed: lm_chz_running,
+        status: if lm_chz_running {
+            "ok".to_string()
+        } else {
+            "warn".to_string()
+        },
+        version: lm_chz_running.then(|| "Активен на 127.0.0.1:5995".to_string()),
+        path: Some("http://127.0.0.1:5995".to_string()),
+        summary: if lm_chz_running {
+            "Локальный модуль ЧЗ запущен и готов к резервным офлайн-проверкам маркировки (ПП РФ № 1944).".to_string()
+        } else {
+            "Локальный модуль ЧЗ на порту 5995 не обнаружен. Нужен только для розничной продажи маркированных товаров в офлайн-режиме.".to_string()
+        },
+        recommendation: if lm_chz_running {
+            "Перейдите на вкладку «Честный ЗНАК», укажите X-API-KEY и при необходимости нажмите «Инициализировать ЛМ ЧЗ».".to_string()
+        } else {
+            "Если продаёте маркировку (вода, молочка, одежда, обувь, табак) — установите бесплатный Локальный модуль ЧЗ с сайта честныйзнак.рф для бесперебойной работы при обрыве интернета.".to_string()
+        },
+        links: vec![DriverLink {
+            label: "Локальный модуль на честныйзнак.рф".to_string(),
+            url: "https://xn--80ajghhoc2aj1c8b.xn--p1ai/".to_string(),
+            note: "Официальный портал ЦРПТ: Локальный модуль ЧЗ и ТС ПИоТ".to_string(),
+        }],
+    };
+
     DriversDiagnosticReport {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         openkkm_version: env!("CARGO_PKG_VERSION").to_string(),
-        drivers: vec![atol_item, inpas_item, shtrih_item, sber_item, usb_vcp_item],
+        drivers: vec![atol_item, inpas_item, shtrih_item, sber_item, lm_chz_item, usb_vcp_item],
         usb_ports,
     }
 }

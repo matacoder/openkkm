@@ -308,7 +308,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <div class="brand">
     <div class="mark">KKM</div>
     <div>
-      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.5.3</span></div>
+      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.6.0</span></div>
       <div class="brand-sub">АТОЛ · Штрих-М · ФФД 1.2 · Честный ЗНАК · INPAS · Сбербанк</div>
     </div>
   </div>
@@ -616,12 +616,33 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             <input type="password" id="pr-key" placeholder="Вставьте X-API-KEY" />
           </div>
           <div class="field">
-            <label>Локальный модуль (ТС ПИоТ) URL (опционально)</label>
+            <label>Шлюз ТС ПИоТ URL (опционально)</label>
             <input type="text" id="pr-lm" placeholder="https://localhost:51401" />
           </div>
         </div>
-        <div style="display:flex;gap:10px;align-items:center;margin-top:4px;">
+        <label class="toggle-row" style="margin-top:10px;">
+          <div>
+            <h4>Офлайн-резерв: Локальный модуль ЧЗ (localhost:5995)</h4>
+            <p>При задержке &gt; 1,5 с или обрыве интернета OpenKKM автоматически переключится на ЛМ ЧЗ (<code>/api/v1/cis/outCheck</code>) по ПП РФ № 1944.</p>
+          </div>
+          <span class="switch"><input type="checkbox" id="pr-lmchz-en" checked /><span class="slider"></span></span>
+        </label>
+        <div class="form-grid" style="margin-top:10px;">
+          <div class="field">
+            <label>URL Локального модуля ЧЗ</label>
+            <input type="text" id="pr-lmchz-url" placeholder="http://127.0.0.1:5995" />
+          </div>
+          <div class="field">
+            <label>Логин / Пароль ЛМ ЧЗ (Basic Auth)</label>
+            <div style="display:flex;gap:8px;">
+              <input type="text" id="pr-lmchz-user" placeholder="admin" style="flex:1;" />
+              <input type="password" id="pr-lmchz-pass" placeholder="admin" style="flex:1;" />
+            </div>
+          </div>
+        </div>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:6px;">
           <button class="btn primary" onclick="savePermitRegim()">Сохранить настройки ЧЗ</button>
+          <button class="btn" onclick="initLmChzNow()">Инициализировать ЛМ ЧЗ (/api/v1/init)</button>
           <span class="meta">Применяется мгновенно без перезапуска сервера</span>
         </div>
       </div>
@@ -1548,6 +1569,14 @@ async function loadPermitRegim() {
   document.getElementById("pr-sandbox").checked = !!c.sandbox;
   document.getElementById("pr-key").value = c.api_key || "";
   document.getElementById("pr-lm").value = c.local_module_url || "";
+  const lmEn = document.getElementById("pr-lmchz-en");
+  if (lmEn) lmEn.checked = c.lm_chz_enabled !== false;
+  const lmUrl = document.getElementById("pr-lmchz-url");
+  if (lmUrl) lmUrl.value = c.lm_chz_url || "http://127.0.0.1:5995";
+  const lmUser = document.getElementById("pr-lmchz-user");
+  if (lmUser) lmUser.value = c.lm_chz_user || "admin";
+  const lmPass = document.getElementById("pr-lmchz-pass");
+  if (lmPass) lmPass.value = c.lm_chz_password || "";
 }
 async function savePermitRegim() {
   const r = await fetch("/api/permit-regim", {
@@ -1557,11 +1586,21 @@ async function savePermitRegim() {
       enabled: document.getElementById("pr-enabled").checked,
       sandbox: document.getElementById("pr-sandbox").checked,
       api_key: document.getElementById("pr-key").value,
-      local_module_url: document.getElementById("pr-lm").value
+      local_module_url: document.getElementById("pr-lm").value,
+      lm_chz_enabled: document.getElementById("pr-lmchz-en").checked,
+      lm_chz_url: document.getElementById("pr-lmchz-url").value,
+      lm_chz_user: document.getElementById("pr-lmchz-user").value,
+      lm_chz_password: document.getElementById("pr-lmchz-pass").value
     })
   });
   const d = await r.json();
   toast(d.ok ? "Настройки Честного ЗНАКа сохранены" : ("Ошибка: " + d.error));
+}
+async function initLmChzNow() {
+  await savePermitRegim();
+  const r = await fetch("/api/permit-regim/init-lm", { method: "POST" });
+  const d = await r.json();
+  toast(d.ok ? (d.message || "Локальный модуль ЧЗ инициализирован") : ("Ошибка ЛМ ЧЗ: " + (d.error || "")));
 }
 async function loadBrowsersPanel() {
   const st = await (await fetch("/api/browsers")).json();

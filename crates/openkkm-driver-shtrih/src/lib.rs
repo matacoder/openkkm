@@ -240,7 +240,7 @@ impl ShtrihDriver {
             }
         }
 
-        // Optional receipt-level FFD 1.2 TLV tags (client email/phone 1008, B2B 1227/1228, place 1187)
+        // Optional receipt-level FFD 1.2 TLV tags (1008, 1227/1228, 1187, 1125, 1011, 2040, correction 1173/1177/1178/1179)
         if let Some(ref addr) = request.client_address {
             self.send_fn_tlv_str(1008, addr, timeout).await;
         }
@@ -253,18 +253,49 @@ impl ShtrihDriver {
         if let Some(ref place) = request.place_market {
             self.send_fn_tlv_str(1187, place, timeout).await;
         }
+        if request.internet_mode == Some(true) {
+            self.send_fn_tlv_str(1125, "1", timeout).await;
+        }
+        if let Some(tz) = request.time_zone.or(self.settings.timezone_zone) {
+            self.send_fn_tlv_str(1011, &tz.clamp(1, 11).to_string(), timeout).await;
+        }
+        if let Some(fd_ref) = request.fiscal_doc_number_ref.filter(|&n| n > 0) {
+            self.send_fn_tlv_str(2040, &fd_ref.to_string(), timeout).await;
+        }
+        let is_correction = matches!(request.type_check.unwrap_or(0), 2 | 3 | 12 | 13);
+        if is_correction {
+            let corr_type = if request.correction_type.unwrap_or(0) == 1 { "1" } else { "0" };
+            self.send_fn_tlv_str(1173, corr_type, timeout).await;
+            if let Some(ref desc) = request.correction_description {
+                self.send_fn_tlv_str(1177, desc, timeout).await;
+            }
+            if let Some(ref dt) = request.correction_base_date {
+                self.send_fn_tlv_str(1178, dt, timeout).await;
+            }
+            if let Some(ref num_doc) = request.correction_base_number {
+                self.send_fn_tlv_str(1179, num_doc, timeout).await;
+            }
+        }
 
         // Register each position using FFD 1.2 `0xFF 0x46` (FNRegisterOperationV2)
+        let mut registered_any = false;
         if let Some(ref lines) = request.check_strings {
             for line in lines {
                 if let Some(ref reg) = line.register {
+                    registered_any = true;
                     let mut pos = vec![0xFF, 0x46];
                     pos.extend_from_slice(&self.pwd_le());
                     pos.push(op_type + 1); // 1=income, 2=incomeReturn, 3=outcome, 4=outcomeReturn
-                    let qty_scaled = (reg.quantity.max(0.0) * 1_000_000.0).round() as u64;
+                    let qty = if reg.quantity > 0.0 { reg.quantity } else { 1.0 };
+                    let amt = if reg.amount > 0.0 {
+                        reg.amount
+                    } else {
+                        ((reg.price * qty) * 100.0).round() / 100.0
+                    };
+                    let qty_scaled = (qty * 1_000_000.0).round() as u64;
                     Self::push_le_u48(&mut pos, qty_scaled);
                     Self::push_le_u40(&mut pos, Self::rubles_to_kopecks(reg.price));
-                    Self::push_le_u40(&mut pos, Self::rubles_to_kopecks(reg.amount));
+                    Self::push_le_u40(&mut pos, Self::rubles_to_kopecks(amt));
                     Self::push_le_u40(&mut pos, 0x00FF_FFFF_FFFF); // auto tax amount
                     pos.push(Self::map_tax_code(reg.tax));
                     pos.push(reg.department.unwrap_or(1).clamp(1, 16) as u8);
@@ -276,14 +307,50 @@ impl ShtrihDriver {
             }
         }
 
+        // Synthesize correction positions from `SumTax*` when client sent a correction check without items
+        if is_correction && !registered_any {
+            let tax_buckets: &[(Option<f64>, Option<i32>, &str)] = &[
+                (request.sum_tax22, Some(22), "Коррекция (НДС 22%)"),
+                (request.sum_tax20, Some(20), "Коррекция (НДС 20%)"),
+                (request.sum_tax10, Some(10), "Коррекция (НДС 10%)"),
+                (request.sum_tax7, Some(7), "Коррекция (НДС 7%)"),
+                (request.sum_tax5, Some(5), "Коррекция (НДС 5%)"),
+                (request.sum_tax0, Some(0), "Коррекция (НДС 0%)"),
+                (request.sum_tax_none, Some(-1), "Коррекция (без НДС)"),
+            ];
+            for &(maybe_sum, tax_code, label) in tax_buckets {
+                if let Some(sum) = maybe_sum.filter(|v| *v > 0.0) {
+                    let mut pos = vec![0xFF, 0x46];
+                    pos.extend_from_slice(&self.pwd_le());
+                    pos.push(op_type + 1);
+                    Self::push_le_u48(&mut pos, 1_000_000);
+                    Self::push_le_u40(&mut pos, Self::rubles_to_kopecks(sum));
+                    Self::push_le_u40(&mut pos, Self::rubles_to_kopecks(sum));
+                    Self::push_le_u40(&mut pos, 0x00FF_FFFF_FFFF);
+                    pos.push(Self::map_tax_code(tax_code));
+                    pos.push(1);
+                    pos.push(4);
+                    pos.push(1);
+                    let name = request
+                        .correction_description
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(label);
+                    pos.extend_from_slice(&encode_cp1251_fixed(name, 64));
+                    self.run_cmd(&pos, timeout).await?;
+                }
+            }
+        }
+
         // Close check using FFD 1.2 `0xFF 0x45` (FNCloseCheckEx)
+        let elec_total = request.electronic_payment.filter(|v| *v > 0.0).unwrap_or(0.0)
+            + request.cash_less_type1.filter(|v| *v > 0.0).unwrap_or(0.0)
+            + request.cash_less_type2.filter(|v| *v > 0.0).unwrap_or(0.0)
+            + request.cash_less_type3.filter(|v| *v > 0.0).unwrap_or(0.0);
         let mut close = vec![0xFF, 0x45];
         close.extend_from_slice(&self.pwd_le());
         Self::push_le_u40(&mut close, Self::rubles_to_kopecks(request.cash.unwrap_or(0.0)));
-        Self::push_le_u40(
-            &mut close,
-            Self::rubles_to_kopecks(request.electronic_payment.unwrap_or(0.0)),
-        );
+        Self::push_le_u40(&mut close, Self::rubles_to_kopecks(elec_total));
         Self::push_le_u40(&mut close, 0); // payment type 3
         Self::push_le_u40(&mut close, 0); // payment type 4
         Self::push_le_u40(&mut close, 0); // payment type 5

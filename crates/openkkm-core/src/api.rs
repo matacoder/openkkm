@@ -79,6 +79,12 @@ pub struct CommandRequest {
     pub address_settle: Option<String>,
     pub place_market: Option<String>,
     pub internet_mode: Option<bool>,
+    /// FFD 1.2 Tag 1011 (Приказ ФНС ЕД-7-20/236@): RF timezone zone 1..=11 (2 = MSK UTC+3).
+    pub time_zone: Option<u8>,
+    /// FFD 1.2 Tag 2040 (Приказ ФНС ЕД-7-20/236@): Reference fiscal document number of receipt / correction.
+    pub fiscal_doc_number_ref: Option<u64>,
+    /// FFD 1.2 Tag 1234 (Приказ ФНС ЕД-7-20/236@): Detailed non-cash payment records (tags 1235/1082/1236/1237/1238).
+    pub non_cash_payments: Option<Vec<NonCashPaymentDetail>>,
     pub agent_sign: Option<i32>,
     pub agent_data: Option<AgentData>,
     pub purveyor_data: Option<PurveyorData>,
@@ -95,10 +101,11 @@ pub struct CommandRequest {
     pub cash_less_type2: Option<f64>,
     pub cash_less_type3: Option<f64>,
 
-    // Correction check fields
+    // Correction check fields (FFD 1.2 tags 1173, 1174, 1177, 1178, 1179)
     pub correction_type: Option<i32>,
     pub correction_base_date: Option<String>,
     pub correction_base_number: Option<String>,
+    pub correction_description: Option<String>,
     pub sum_tax_none: Option<f64>,
     pub sum_tax22: Option<f64>,
     pub sum_tax20: Option<f64>,
@@ -163,6 +170,19 @@ pub struct CommandRequest {
     pub code_qr: Option<String>,
     pub tare_weight: Option<f64>,
     pub sound: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct NonCashPaymentDetail {
+    /// Tag 1082: Non-cash payment sum (rubles).
+    pub sum: f64,
+    /// Tag 1236: Payment method identifier (1 = bank card, 2 = SBP, 3 = digital ruble, etc.).
+    pub method: u8,
+    /// Tag 1237: Payment transaction identifier (RRN / SBP transaction ID).
+    pub id: Option<String>,
+    /// Tag 1238: Additional non-cash payment details (e.g. AuthCode / TerminalID).
+    pub additional_info: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
