@@ -226,6 +226,11 @@ impl DeviceDriver for InpasDriver {
                 })?;
                 let mut msg = self.base_message(ops::SALE);
                 msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount));
+                if request.on_sbp == Some(true) {
+                    // INPAS SmartSale SBP QR mode (tag 26 = "1" / SBP indicator)
+                    msg.set_str(tags::COMMAND_MODE, "1");
+                    msg.set_str(tags::COMMAND_MODE_2, "10");
+                }
                 if let Some(ref rn) = request.receipt_number {
                     msg.set_str(tags::SLIP_NUMBER, rn);
                 }

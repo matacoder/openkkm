@@ -225,7 +225,10 @@ async fn chaos_atol5_recovers_from_disconnect_and_garbage() {
         auto_managed: true,
         transport: TransportConfig::Virtual,
         atol: None,
+        shtrih: None,
         inpas: None,
+        sberbank: None,
+        scale: None,
     };
 
     let mut driver = Atol5Driver::new(cfg, Box::new(mock));
@@ -276,7 +279,10 @@ async fn chaos_inpas_recovers_from_nak_and_completes_payment() {
         auto_managed: true,
         transport: TransportConfig::Virtual,
         atol: None,
+        shtrih: None,
         inpas: None,
+        sberbank: None,
+        scale: None,
     };
 
     let mut driver = InpasDriver::new(cfg, Box::new(mock));

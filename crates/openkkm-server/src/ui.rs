@@ -308,8 +308,8 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <div class="brand">
     <div class="mark">KKM</div>
     <div>
-      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.4.0</span></div>
-      <div class="brand-sub">АТОЛ ФФД 1.2 · Честный ЗНАК · INPAS SmartSale</div>
+      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.5.0</span></div>
+      <div class="brand-sub">АТОЛ · Штрих-М · ФФД 1.2 · Честный ЗНАК · INPAS · Сбербанк</div>
     </div>
   </div>
   <div class="top-actions">
@@ -497,7 +497,42 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button class="btn primary" id="btn-discover" onclick="discoverNow()">Найти оборудование</button>
+            <button class="btn" onclick="toggleAddDeviceForm()">+ Добавить вручную</button>
             <button class="btn" onclick="refreshAll()">Обновить</button>
+          </div>
+        </div>
+        <div id="add-device-form" class="item-card hidden" style="margin-bottom:14px;">
+          <div class="item-title" style="margin-bottom:6px;">Добавить устройство (Штрих-М, Сбербанк, весы, сканер ШК)</div>
+          <div class="form-grid">
+            <div class="field">
+              <label>Тип оборудования</label>
+              <select id="new-dev-kind" onchange="onNewDevKindChange()">
+                <option value="ShtrihM">ККТ Штрих-М / Ритейл-01Ф (COM / TCP)</option>
+                <option value="SberbankPilot">Эквайринг Сбербанк (UPOS / pilot_nt.dll)</option>
+                <option value="Atol5">ККТ АТОЛ (USB Auto / COM / TCP)</option>
+                <option value="InpasSmartSale">Эквайринг INPAS (PAX S300 / Q25)</option>
+                <option value="Scale">Электронные весы (Масса-К / Штрих-Принт)</option>
+                <option value="BarcodeScanner">Сканер штрихкодов (COM / SSE)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Название (лейбл)</label>
+              <input type="text" id="new-dev-name" placeholder="Например: Ритейл-01Ф (Касса 2)" />
+            </div>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label>Подключение (COM-порт, IP:порт или пусто для USB/DLL)</label>
+              <input type="text" id="new-dev-conn" placeholder="COM4 или 192.168.1.50:7778" />
+            </div>
+            <div class="field">
+              <label>Доп. параметр (протокол весов massa_k / shtrih_print или путь к pilot_nt.dll)</label>
+              <input type="text" id="new-dev-extra" placeholder="Опционально" />
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn primary sm" onclick="addManualDevice()">Добавить устройство</button>
+            <button class="btn sm" onclick="toggleAddDeviceForm()">Отмена</button>
           </div>
         </div>
         <div id="devices-list" class="grid-list">Загрузка...</div>
@@ -701,6 +736,16 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             </div>
           </div>
           <div id="sys-update-progress" class="hidden" style="margin-top:8px;"></div>
+          <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line);display:grid;gap:8px;">
+            <label style="display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;">
+              <span class="meta" style="color:var(--ink);font-weight:500;">Устанавливать обновления автоматически в фоне (проверка каждые 6 ч)</span>
+              <span class="switch"><input type="checkbox" id="sys-upd-auto" onchange="saveUpdaterPolicy()" /><span class="slider"></span></span>
+            </label>
+            <label style="display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;">
+              <span class="meta">Только при закрытой смене (чтобы не прерывать кассира посреди работы)</span>
+              <span class="switch"><input type="checkbox" id="sys-upd-shift" checked onchange="saveUpdaterPolicy()" /><span class="slider"></span></span>
+            </label>
+          </div>
         </div>
 
         <div class="item-card" style="margin-top:10px;">
@@ -1355,7 +1400,9 @@ async function refreshAll(quiet = false) {
     const health = snap ? snap.health : "Offline";
     const hCls = health === "Online" ? "ok" : (health === "Degraded" ? "warn" : "err");
     const tr = cfg.transport ? JSON.stringify(cfg.transport) : "";
-    const isFiscal = cfg.kind === "Atol5" || cfg.kind === "KktEmulator";
+    const isFiscal = cfg.kind === "Atol5" || cfg.kind === "ShtrihM" || cfg.kind === "KktEmulator";
+    const isScale = cfg.kind === "Scale";
+    const isScanner = cfg.kind === "BarcodeScanner";
     return `
       <div class="item-card">
         <div class="item-row">
@@ -1372,11 +1419,78 @@ async function refreshAll(quiet = false) {
           ${isFiscal ? `<button class="btn sm" onclick="quickCmd('OfdReport', ${cfg.num_device})">Статус ОФД</button>` : ""}
           ${isFiscal ? `<button class="btn sm" onclick="quickCmd('OpenCashDrawer', ${cfg.num_device})">Денежный ящик</button>` : ""}
           ${isFiscal ? `<button class="btn sm" onclick="closeShiftAndSettle(${cfg.num_device})">Закрыть смену + сверка</button>` : ""}
-          <button class="btn sm" onclick="quickCmd('${isFiscal ? "GetDataKKT" : "DeviceTest"}', ${cfg.num_device})">${isFiscal ? "Состояние" : "Проверить связь"}</button>
+          ${isScale ? `<button class="btn sm ok" onclick="quickCmd('GetWeight', ${cfg.num_device})">Взвесить (GetWeight)</button>` : ""}
+          ${isScanner ? `<button class="btn sm ok" onclick="quickCmd('ReadBarcode', ${cfg.num_device})">Считать ШК</button>` : ""}
+          ${!isScale && !isScanner ? `<button class="btn sm" onclick="quickCmd('${isFiscal ? "GetDataKKT" : "DeviceTest"}', ${cfg.num_device})">${isFiscal ? "Состояние" : "Проверить связь"}</button>` : ""}
           <button class="btn sm danger" onclick="removeDevice(${cfg.num_device})">Удалить</button>
         </div>
       </div>`;
   }).join("");
+}
+
+function toggleAddDeviceForm() {
+  document.getElementById("add-device-form").classList.toggle("hidden");
+  onNewDevKindChange();
+}
+function onNewDevKindChange() {
+  const kind = document.getElementById("new-dev-kind").value;
+  const conn = document.getElementById("new-dev-conn");
+  const extra = document.getElementById("new-dev-extra");
+  if (kind === "SberbankPilot") {
+    conn.placeholder = "Не требуется (используется pilot_nt.dll)";
+    extra.placeholder = "C:\\sc552\\pilot_nt.dll (опционально)";
+  } else if (kind === "Scale") {
+    conn.placeholder = "COM5 или 192.168.1.60:5001";
+    extra.placeholder = "massa_k или shtrih_print";
+  } else if (kind === "BarcodeScanner") {
+    conn.placeholder = "COM7";
+    extra.placeholder = "Не требуется";
+  } else {
+    conn.placeholder = "COM4, 192.168.1.50:7778 или пусто (USB Auto)";
+    extra.placeholder = "Опционально";
+  }
+}
+async function addManualDevice() {
+  const kind = document.getElementById("new-dev-kind").value;
+  const name = document.getElementById("new-dev-name").value.trim() || kind;
+  const conn = document.getElementById("new-dev-conn").value.trim();
+  const extra = document.getElementById("new-dev-extra").value.trim();
+
+  let transport = { type: "usbauto" };
+  if (kind === "SberbankPilot") {
+    transport = { type: "virtual" };
+  } else if (conn.includes(":")) {
+    const [host, portStr] = conn.split(":");
+    transport = { type: "tcp", host: host.trim(), port: Number(portStr) || 5555, timeout_ms: 5000 };
+  } else if (conn) {
+    transport = { type: "serial", port: conn, baud_rate: kind === "Scale" || kind === "BarcodeScanner" ? 9600 : 115200, timeout_ms: 5000 };
+  }
+
+  const maxNum = currentDevices.reduce((m, d) => Math.max(m, d.num_device || 0), 0);
+  const cfg = {
+    num_device: maxNum + 1,
+    id_device: "manual-" + Date.now(),
+    name,
+    kind,
+    enabled: true,
+    auto_managed: false,
+    transport
+  };
+  if (kind === "SberbankPilot" && extra) cfg.sberbank = { pilot_library_path: extra };
+  if (kind === "Scale") cfg.scale = { protocol: extra || "massa_k", password: 30 };
+
+  const d = await (await fetch("/api/devices", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(cfg)
+  })).json();
+  if (d.ok) {
+    toast("Устройство добавлено: " + name);
+    document.getElementById("add-device-form").classList.add("hidden");
+    refreshAll();
+  } else {
+    toast("Ошибка: " + (d.error || ""));
+  }
 }
 
 async function renameDevice(num) {
@@ -1542,13 +1656,28 @@ function fmtVer(v) {
 function renderUpdateStatus(st) {
   const txt = document.getElementById("sys-update-text");
   const btn = document.getElementById("btn-apply-update");
+  const autoCb = document.getElementById("sys-upd-auto");
+  const shiftCb = document.getElementById("sys-upd-shift");
+  if (autoCb) autoCb.checked = !!st.auto_apply;
+  if (shiftCb) shiftCb.checked = st.auto_apply_only_when_shift_closed !== false;
   if (st.update_available && st.latest_version) {
-    txt.textContent = `Доступна новая версия ${fmtVer(st.latest_version)} (текущая ${fmtVer(st.current_version)})`;
+    const defNote = st.deferred_until_shift_closed ? " · ждёт закрытия смены" : "";
+    txt.textContent = `Доступна новая версия ${fmtVer(st.latest_version)} (текущая ${fmtVer(st.current_version)})${defNote}`;
     btn.classList.remove("hidden");
   } else {
     txt.textContent = `Установлена актуальная версия ${fmtVer(st.current_version)}` + (st.last_error ? ` (${st.last_error})` : "");
     btn.classList.add("hidden");
   }
+}
+async function saveUpdaterPolicy() {
+  const auto_apply = document.getElementById("sys-upd-auto").checked;
+  const auto_apply_only_when_shift_closed = document.getElementById("sys-upd-shift").checked;
+  const d = await (await fetch("/api/update/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ auto_apply, auto_apply_only_when_shift_closed })
+  })).json();
+  toast(d.ok ? (auto_apply ? "Фоновое автообновление включено" : "Фоновое автообновление отключено") : ("Ошибка: " + d.error));
 }
 async function toggleAutostart(enabled) {
   await fetch("/api/autostart", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }) });

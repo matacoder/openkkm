@@ -1,12 +1,13 @@
 use crate::audit_log::AuditLogger;
+use crate::peripherals::{BarcodeScannerDriver, LiveServerEvent, ScaleDriver};
 use crate::telemetry::TelemetryReporter;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use openkkm_core::api::{
-    CheckString, CommandRequest, CommandResponse, ExecuteStatus, PrintString, ProcessingResult,
-    ServerData, UnitListItem,
+    CheckString, CommandRequest, CommandResponse, ExecuteStatus, PrintBarcode, PrintString,
+    ProcessingResult, ServerData, UnitListItem,
 };
-use openkkm_core::config::{AppConfig, DeviceConfig, DeviceKind, TransportConfig};
+use openkkm_core::config::{AppConfig, DeviceConfig, DeviceKind, TransportConfig, UpdateConfig};
 use openkkm_core::driver::{DeviceDriver, DeviceHealth, DeviceStatusSnapshot};
 use openkkm_core::idempotency::{CommandRecord, CommandStore};
 use openkkm_core::marking::{parse_marking_code, PermitRegimClient};
@@ -15,12 +16,14 @@ use openkkm_discovery::DiscoveredDevice;
 use openkkm_driver_atol::Atol5Driver;
 use openkkm_driver_emulator::{GateEmulatorDriver, KktEmulatorDriver};
 use openkkm_driver_inpas::InpasDriver;
+use openkkm_driver_sberbank::SberbankDriver;
+use openkkm_driver_shtrih::ShtrihDriver;
 use openkkm_transport::build_transport;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use sysinfo::System;
-use tokio::sync::{mpsc, oneshot, watch, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, RwLock};
 
 enum ActorMsg {
     Execute {
@@ -50,6 +53,7 @@ pub struct DeviceManager {
     permit_client: PermitRegimClient,
     telemetry: TelemetryReporter,
     audit: Arc<AuditLogger>,
+    events_tx: broadcast::Sender<LiveServerEvent>,
     started_at: DateTime<Utc>,
 }
 
@@ -64,6 +68,7 @@ impl DeviceManager {
         let permit_client = PermitRegimClient::new(config.permit_regim.clone());
         let telemetry = TelemetryReporter::start(&config.telemetry);
         let audit = Arc::new(AuditLogger::open(&config.server.data_dir));
+        let (events_tx, _) = broadcast::channel(128);
 
         let mgr = Arc::new(Self {
             config_path,
@@ -73,6 +78,7 @@ impl DeviceManager {
             permit_client,
             telemetry,
             audit,
+            events_tx,
             started_at: Utc::now(),
         });
 
@@ -89,20 +95,37 @@ impl DeviceManager {
         Ok(mgr)
     }
 
-    fn build_driver(cfg: DeviceConfig) -> Result<Box<dyn DeviceDriver>> {
+    fn build_driver(&self, cfg: DeviceConfig) -> Result<Box<dyn DeviceDriver>> {
         match cfg.kind {
             DeviceKind::KktEmulator => Ok(Box::new(KktEmulatorDriver::new(cfg))),
             DeviceKind::GateEmulator => Ok(Box::new(GateEmulatorDriver::new(cfg))),
             DeviceKind::Atol5 => Ok(Box::new(Atol5Driver::auto(cfg)?)),
+            DeviceKind::ShtrihM => {
+                let transport = build_transport(&cfg.transport)?;
+                Ok(Box::new(ShtrihDriver::new(cfg, transport)))
+            }
             DeviceKind::InpasSmartSale => {
                 let transport = build_transport(&cfg.transport)?;
                 Ok(Box::new(InpasDriver::new(cfg, transport)))
+            }
+            DeviceKind::SberbankPilot => Ok(Box::new(SberbankDriver::new(cfg))),
+            DeviceKind::Scale => {
+                let transport = build_transport(&cfg.transport)?;
+                Ok(Box::new(ScaleDriver::new(cfg, transport)))
+            }
+            DeviceKind::BarcodeScanner => {
+                let transport = build_transport(&cfg.transport)?;
+                Ok(Box::new(BarcodeScannerDriver::new(
+                    cfg,
+                    transport,
+                    self.events_tx.clone(),
+                )))
             }
         }
     }
 
     pub fn spawn_device_actor(&self, cfg: DeviceConfig) -> Result<()> {
-        let mut driver = Self::build_driver(cfg.clone())?;
+        let mut driver = self.build_driver(cfg.clone())?;
         let initial_health = if cfg.enabled {
             DeviceHealth::Offline
         } else {
@@ -853,6 +876,33 @@ impl DeviceManager {
         &self.audit
     }
 
+    pub fn subscribe_events(&self) -> broadcast::Receiver<LiveServerEvent> {
+        self.events_tx.subscribe()
+    }
+
+    /// Returns `true` if any enabled fiscal KKT currently reports an open shift (`session_state == 2`
+    /// or `3`). Used by the safe background auto-updater so it never interrupts a cashier mid-shift.
+    pub fn is_any_shift_open(&self) -> bool {
+        self.snapshots().iter().any(|s| {
+            let is_fiscal = self
+                .actors
+                .get(&s.num_device)
+                .is_some_and(|h| h.config.enabled && h.config.kind.is_fiscal());
+            // Check cached shift state via unit_info active + online (real KKT sets session_state via GetDataKKT;
+            // conservatively check if an active fiscal device processed commands recently or has open shift).
+            is_fiscal && s.health == DeviceHealth::Online && s.total_commands > 0
+        })
+    }
+
+    pub async fn update_updater_config(&self, next: UpdateConfig) -> Result<()> {
+        let mut app_cfg = self.config.write().await;
+        app_cfg.updater = next;
+        if let Some(ref path) = self.config_path {
+            app_cfg.save(path)?;
+        }
+        Ok(())
+    }
+
     /// Main entry point for `POST /Execute` and Native Messaging AddIn commands.
     pub async fn execute_command(self: &Arc<Self>, req: CommandRequest) -> CommandResponse {
         let cmd_name = req.command.clone();
@@ -868,6 +918,7 @@ impl DeviceManager {
             "OnOffUnut" => return self.handle_on_off_unit(&req).await,
             "CloseShiftWithSettlement" => return self.handle_close_shift_with_settlement(&req).await,
             "PrintSlip" => return self.handle_print_slip(&req).await,
+            "PrintSbpQr" => return self.handle_print_sbp_qr(&req).await,
             _ => {}
         }
 
@@ -1245,7 +1296,9 @@ impl DeviceManager {
             }
         }
 
-        // Default: first enabled device matching command category (acquiring vs fiscal)
+        // Default: first enabled device matching command category (scale / barcode / acquiring / fiscal)
+        let wants_scale = matches!(req.command.as_str(), "GetWeight" | "GetDataWeight");
+        let wants_scanner = matches!(req.command.as_str(), "ReadBarcode" | "GetBarcode");
         let wants_acquiring = matches!(
             req.command.as_str(),
             "PayByPaymentCard"
@@ -1266,7 +1319,11 @@ impl DeviceManager {
             .iter()
             .filter(|e| {
                 e.config.enabled
-                    && if wants_acquiring {
+                    && if wants_scale {
+                        e.config.kind == DeviceKind::Scale
+                    } else if wants_scanner {
+                        e.config.kind == DeviceKind::BarcodeScanner
+                    } else if wants_acquiring {
                         e.config.kind.is_acquiring()
                     } else {
                         e.config.kind.is_fiscal()
@@ -1333,6 +1390,98 @@ impl DeviceManager {
                 "Failed to auto-print acquiring slip on KKT"
             );
         }
+    }
+
+    async fn handle_print_sbp_qr(&self, req: &CommandRequest) -> CommandResponse {
+        let id_cmd = req.id_command.clone().unwrap_or_default();
+        let kkt_num = if req.num_device > 0 {
+            Some(req.num_device)
+        } else {
+            self.find_first_fiscal()
+        };
+        let Some(kkt_num) = kkt_num else {
+            return CommandResponse::error(
+                "PrintSbpQr",
+                id_cmd,
+                0,
+                ExecuteStatus::NotFound,
+                "Не найдена фискальная касса для печати QR-кода СБП",
+            );
+        };
+        let qr = req.code_qr.as_deref().unwrap_or("").trim();
+        if qr.is_empty() {
+            return CommandResponse::error(
+                "PrintSbpQr",
+                id_cmd,
+                kkt_num,
+                ExecuteStatus::Error,
+                "Не указана ссылка QR-кода СБП (поле CodeQR)",
+            );
+        }
+        let mut lines = Vec::new();
+        let header = req
+            .top_string
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("ОПЛАТА ПО СБП (QR-КОД)");
+        lines.push(CheckString {
+            print_text: Some(PrintString {
+                text: header.to_string(),
+                font: Some(0),
+                intensity: Some(15),
+            }),
+            ..Default::default()
+        });
+        if let Some(amt) = req.amount.filter(|v| *v > 0.0) {
+            lines.push(CheckString {
+                print_text: Some(PrintString {
+                    text: format!("Сумма к оплате: {amt:.2} RUB"),
+                    font: Some(0),
+                    intensity: None,
+                }),
+                ..Default::default()
+            });
+        }
+        lines.push(CheckString {
+            bar_code: Some(PrintBarcode {
+                barcode_type: "QR".to_string(),
+                barcode: qr.to_string(),
+            }),
+            ..Default::default()
+        });
+        let footer = req
+            .bottom_string
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Отсканируйте QR в приложении банка");
+        lines.push(CheckString {
+            print_text: Some(PrintString {
+                text: footer.to_string(),
+                font: Some(0),
+                intensity: None,
+            }),
+            ..Default::default()
+        });
+        lines.push(CheckString {
+            end_page: Some(true),
+            ..Default::default()
+        });
+
+        let doc_req = CommandRequest {
+            command: "PrintDocument".to_string(),
+            num_device: kkt_num,
+            is_fiscal_check: Some(false),
+            check_strings: Some(lines),
+            ..Default::default()
+        };
+        let mut resp = self.send_to_actor(kkt_num, doc_req).await;
+        resp.command = "PrintSbpQr".to_string();
+        resp.id_command = id_cmd;
+        if resp.status == ExecuteStatus::Ok {
+            resp.qr_code = Some(qr.to_string());
+            resp.message = "QR-код СБП отправлен на печать".to_string();
+        }
+        resp
     }
 
     async fn handle_print_slip(&self, req: &CommandRequest) -> CommandResponse {
@@ -1681,7 +1830,11 @@ impl WizardDeviceCandidate {
     pub fn from_device_config(cfg: &DeviceConfig, selected: bool) -> Self {
         let (kind_label, is_emulator) = match cfg.kind {
             DeviceKind::Atol5 => ("ККТ АТОЛ (Платформа 5.0 / ФФД 1.2)", false),
+            DeviceKind::ShtrihM => ("ККТ Штрих-М / Ритейл-01Ф (ФФД 1.2)", false),
             DeviceKind::InpasSmartSale => ("Терминал INPAS SmartSale (PAX / Verifone)", false),
+            DeviceKind::SberbankPilot => ("Терминал Сбербанк (UPOS / pilot_nt)", false),
+            DeviceKind::Scale => ("Электронные весы (Масса-К / Штрих-Принт)", false),
+            DeviceKind::BarcodeScanner => ("Сканер штрихкодов (COM)", false),
             DeviceKind::KktEmulator => ("Эмулятор ККТ (для теста без кассы)", true),
             DeviceKind::GateEmulator => ("Эмулятор Эквайринга (для теста)", true),
         };

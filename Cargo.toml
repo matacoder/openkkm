@@ -4,7 +4,9 @@ members = [
     "crates/openkkm-core",
     "crates/openkkm-transport",
     "crates/openkkm-driver-atol",
+    "crates/openkkm-driver-shtrih",
     "crates/openkkm-driver-inpas",
+    "crates/openkkm-driver-sberbank",
     "crates/openkkm-driver-emulator",
     "crates/openkkm-discovery",
     "crates/openkkm-server",
@@ -13,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 

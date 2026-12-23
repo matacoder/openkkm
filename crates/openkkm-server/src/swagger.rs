@@ -269,6 +269,27 @@ const _tp = new URLSearchParams(location.search).get("theme");
 if (_tp === "light" || _tp === "dark") document.documentElement.setAttribute("data-theme", _tp);
 const OPS = [
   {
+    id: "print_sbp_qr", cat: "inpas", method: "POST", path: "/Execute", cmd: "PrintSbpQr",
+    title: "PrintSbpQr — Печать QR-кода оплаты СБП на чековой ленте",
+    why: "Печатает QR-код Системы быстрых платежей (ссылка CodeQR + сумма + подсказка) на ККТ АТОЛ или Штрих-М. Для вывода QR на экране терминала INPAS/Сбербанк передавайте OnSBP: true в PayByPaymentCard.",
+    tip: "Удобно, если терминал без экрана или клиент платит по QR с предчека.",
+    body: { Command: "PrintSbpQr", NumDevice: 1, Amount: 1250.0, CodeQR: "https://qr.nspk.ru/AD100004BAL7227F9BNP6K1G3J4K5L6M" }
+  },
+  {
+    id: "get_weight", cat: "sys", method: "POST", path: "/Execute", cmd: "GetWeight",
+    title: "GetWeight — Считать вес с электронных весов (Масса-К / Штрих-Принт)",
+    why: "Возвращает точный вес в килограммах (Weight) с подключённых по COM/TCP торговых весов.",
+    tip: "Добавьте весы во вкладке «Устройства → + Добавить вручную» (протокол massa_k или shtrih_print).",
+    body: { Command: "GetWeight", NumDevice: 3 }
+  },
+  {
+    id: "read_barcode", cat: "sys", method: "POST", path: "/Execute", cmd: "ReadBarcode",
+    title: "ReadBarcode — Считать штрихкод с COM-сканера (и поток SSE /api/events/stream)",
+    why: "Считывает штрихкод с подключённого COM-сканера и автоматически транслирует событие в браузер по Server-Sent Events (GET /api/events/stream).",
+    tip: "В веб-кассе подключитесь через new EventSource('http://127.0.0.1:5893/api/events/stream').",
+    body: { Command: "ReadBarcode", NumDevice: 4, Timeout: 10 }
+  },
+  {
     id: "close_shift_settle", cat: "kkt", method: "POST", path: "/Execute", cmd: "CloseShiftWithSettlement",
     title: "CloseShiftWithSettlement — Закрыть смену ККТ + сверка итогов INPAS",
     why: "Одной командой снимает Z-отчёт на кассе АТОЛ, делает сверку итогов (Settlement) на терминале INPAS и печатает банковский слип сверки на чековой ленте.",

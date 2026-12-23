@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>OpenKKM — Swagger &amp; Справочник API</title>
-<meta name="description" content="Интерактивный Swagger OpenKKM: команды ФФД 1.2 (АТОЛ, НДС 5/7/10/20/22%), маркировка Честный ЗНАК (теги 1260/1265), эквайринг INPAS SmartSale и асинхронный GetRezult." />
+<meta name="description" content="Интерактивный Swagger OpenKKM: ФФД 1.2 (АТОЛ, Штрих-М, НДС 5/7/10/20/22%), маркировка Честный ЗНАК (1260/1265), эквайринг INPAS SmartSale и Сбербанк pilot_nt, СБП QR, весы, сканеры ШК и SSE-события." />
 <link rel="icon" type="image/png" href="/icon-192.png" />
 <style>
   :root {
@@ -163,7 +163,7 @@
     <img src="/icon-192.png" alt="OpenKKM" />
     <div>
       <h1>OpenKKM Swagger — Полный справочник API</h1>
-      <small>OpenAPI 3.1 · ФФД 1.2 (НДС 5/7/10/20/22%) · Честный ЗНАК · INPAS SmartSale</small>
+      <small>OpenAPI 3.1 · ФФД 1.2 (АТОЛ, Штрих-М) · Честный ЗНАК · INPAS &amp; Сбербанк · СБП · Весы / ШК</small>
     </div>
   </div>
   <div class="nav-actions">
@@ -189,12 +189,13 @@
   </div>
 
   <div class="toolbar">
-    <input id="search" class="search" placeholder="Поиск по командам (чек, НДС 22, маркировка, ОФД, X-отчёт, карта, HTTPS)..." oninput="renderList()" />
+    <input id="search" class="search" placeholder="Поиск по командам (чек, НДС 22, маркировка, СБП, весы, сканер, Сбербанк, SSE)..." oninput="renderList()" />
     <button class="pill active" data-cat="all" onclick="setCat('all', this)">Все</button>
     <button class="pill" data-cat="kkt" onclick="setCat('kkt', this)">Касса (ФФД 1.2)</button>
     <button class="pill" data-cat="marking" onclick="setCat('marking', this)">Честный ЗНАК</button>
-    <button class="pill" data-cat="inpas" onclick="setCat('inpas', this)">Эквайринг INPAS</button>
-    <button class="pill" data-cat="sys" onclick="setCat('sys', this)">Система и HTTPS</button>
+    <button class="pill" data-cat="inpas" onclick="setCat('inpas', this)">Эквайринг и СБП</button>
+    <button class="pill" data-cat="periph" onclick="setCat('periph', this)">Весы и сканеры</button>
+    <button class="pill" data-cat="sys" onclick="setCat('sys', this)">Система и SSE</button>
   </div>
 
   <div id="ops"></div>
@@ -212,15 +213,21 @@ const OPS = [
   { id: "xreport", cat: "kkt", method: "POST", path: "/Execute", cmd: "XReport", title: "XReport — Печать X-отчёта (без гашения смены)", why: "Безопасная проверка связи, бумаги и итогов смены без закрытия смены.", tip: "Поддерживаются оба имени: XReport и ReportX.", body: { Command: "XReport", NumDevice: 1, IdCommand: "test-x-001" } },
   { id: "ofd", cat: "kkt", method: "POST", path: "/Execute", cmd: "OfdReport", title: "OfdReport — Статус обмена с ОФД", why: "Возвращает число неотправленных документов в ОФД и дату первого застрявшего чека.", tip: "Также доступно в /api/alerts для мониторинга.", body: { Command: "OfdReport", NumDevice: 1, IdCommand: "ofd-001" } },
   { id: "check", cat: "kkt", method: "POST", path: "/Execute", cmd: "RegisterCheck", title: "RegisterCheck — Чек ФФД 1.2 (НДС 5/7/10/20/22%, ЧЗ 1260/1265, карта)", why: "Регистрирует приход/возврат/коррекцию, проводит оплату по INPAS (PayByProcessing=true), проверяет КМ в ЧЗ и подставляет теги 1260/1265.", tip: "Ставки Tax: -1, 0, 5, 7, 10, 20, 22, 105, 107, 110, 120, 122.", body: { Command: "RegisterCheck", NumDevice: 1, IdCommand: "check-demo-001", IsFiscalCheck: true, TypeCheck: 0, CashierName: "Иванова А.С.", CashierVATIN: "770708389300", ElectronicPayment: 189.90, PayByProcessing: true, NumDeviceByProcessing: 2, CheckStrings: [{ Register: { Name: "Молоко 3.2% 1л", Quantity: 1, Price: 189.90, Amount: 189.90, Tax: 10, SignMethodCalculation: 4, SignCalculationObject: 33, MeasureOfQuantity: 0, GoodCodeData: { BarCode: "010463010678999621VI3)2oZSN_nXf\u001d91EE06\u001d92qb+DR9KnvMyxLaK+lTQweY+e2rWD85W+QrauD1pVzTk=" } } }] } },
-  { id: "openshift", cat: "kkt", method: "POST", path: "/Execute", cmd: "OpenShift", title: "OpenShift / CloseShift — Открытие и закрытие смены (Z-отчёт)", why: "Фискально открывает смену или закрывает её с выгрузкой Z-отчёта в ОФД.", tip: "Передавайте CashierName и CashierVATIN (12 цифр).", body: { Command: "OpenShift", NumDevice: 1, IdCommand: "shift-open-001", CashierName: "Иванова А.С.", CashierVATIN: "770708389300" } },
+  { id: "openshift", cat: "kkt", method: "POST", path: "/Execute", cmd: "OpenShift", title: "OpenShift / CloseShift — Открытие и закрытие смены (Z-отчёт)", why: "Фискально открывает смену или закрывает её с выгрузкой Z-отчёта в ОФД. При RegisterCheck смена открывается автоматически, если закрыта.", tip: "Передавайте CashierName и CashierVATIN (12 цифр).", body: { Command: "OpenShift", NumDevice: 1, IdCommand: "shift-open-001", CashierName: "Иванова А.С.", CashierVATIN: "770708389300" } },
+  { id: "closesettle", cat: "kkt", method: "POST", path: "/Execute", cmd: "CloseShiftWithSettlement", title: "CloseShiftWithSettlement — Сверка терминала + печать слипа + Z-отчёт", why: "Закрывает банковский день на терминале (INPAS / Сбербанк), печатает банковский слип на кассе и закрывает кассовую смену одной командой.", tip: "Идеальная кнопка «Закрыть день» для кассира без риска забыть сверку.", body: { Command: "CloseShiftWithSettlement", NumDevice: 1, NumDeviceByProcessing: 2, IdCommand: "close-day-001", CashierName: "Иванова А.С." } },
+  { id: "printslip", cat: "kkt", method: "POST", path: "/Execute", cmd: "PrintSlip", title: "PrintSlip — Печать произвольного нефискального слипа", why: "Печатает банковский слип, предчек или служебный текст на чековой ленте АТОЛ или Штрих-М.", tip: "Слипы оплаты по INPAS и Сбербанку также печатаются автоматически, если в настройках включена автопечать.", body: { Command: "PrintSlip", NumDevice: 1, IdCommand: "slip-001", Slip: "=== БАНКОВСКИЙ СЛИП ===\nОДОБРЕНО · RRN 123456789012" } },
   { id: "drawer", cat: "kkt", method: "POST", path: "/Execute", cmd: "OpenCashDrawer", title: "OpenCashDrawer / DepositingCash / PaymentCash / GetCounters", why: "Открытие денежного ящика, внесение/выплата наличных и чтение счётчиков смены.", tip: "GetDataCheck с FiscalNumber читает пробитый документ из ФН.", body: { Command: "OpenCashDrawer", NumDevice: 1, IdCommand: "drawer-001" } },
   { id: "marking", cat: "marking", method: "POST", path: "/Execute", cmd: "GetGoodCodeData", title: "GetGoodCodeData — Разбор GS1 DataMatrix и проверка ЧЗ", why: "Разбирает GTIN/серийник/криптохвост и проверяет код в ЧЗ CDN (с автопингом) или ТС ПИоТ, возвращая тег 1265.", tip: "Понимает разделитель GS (0x1D) и пробелы от сканеров.", body: { Command: "GetGoodCodeData", BarCode: "010463010678999621VI3)2oZSN_nXf\u001d91EE06\u001d92qb+DR9KnvMyxLaK+lTQweY+e2rWD85W+QrauD1pVzTk=" } },
   { id: "valmarks", cat: "marking", method: "POST", path: "/Execute", cmd: "ValidationMarkingCode", title: "ValidationMarkingCode — Пакетная предпроверка кодов маркировки", why: "Проверяет список GoodCodeDatas в Разрешительном режиме до открытия чека и возвращает IndustryProps (тег 1265).", tip: "Настраивается на вкладке «Честный ЗНАК» в окне настроек.", body: { Command: "ValidationMarkingCode", GoodCodeDatas: [{ Name: "Молоко 3.2%", BarCode: "010463010678999621VI3)2oZSN_nXf\u001d91EE06\u001d92qb+DR9KnvMyxLaK+lTQweY+e2rWD85W+QrauD1pVzTk=" }] } },
-  { id: "paycard", cat: "inpas", method: "POST", path: "/Execute", cmd: "PayByPaymentCard", title: "PayByPaymentCard — Оплата картой INPAS (PAX S300 / Q25)", why: "Прямой бинарный протокол SmartSale без сторонних DLL: RRN, код авторизации и готовый слип.", tip: "Передайте Timeout: 0 для неблокирующего запуска (Status=1) + опрос GetRezult.", body: { Command: "PayByPaymentCard", NumDevice: 2, IdCommand: "pay-card-001", Amount: 250.00 } },
+  { id: "paycard", cat: "inpas", method: "POST", path: "/Execute", cmd: "PayByPaymentCard", title: "PayByPaymentCard — Оплата картой или СБП (INPAS / Сбербанк pilot_nt)", why: "Работает с терминалами INPAS SmartSale (PAX S300/Q25) и Сбербанк (pilot_nt): возвращает RRN, код авторизации и готовый слип.", tip: "Передайте Timeout: 0 для неблокирующего запуска (Status=1) + опрос GetRezult. Для СБП передайте OnSBP: true.", body: { Command: "PayByPaymentCard", NumDevice: 2, IdCommand: "pay-card-001", Amount: 250.00, OnSBP: false } },
+  { id: "sbpqr", cat: "inpas", method: "POST", path: "/Execute", cmd: "PrintSbpQr", title: "PrintSbpQr — Печать платёжного QR-кода СБП на чековой ленте", why: "Печатает крупный QR-код СБП (https://qr.nspk.ru/...) с суммой и заголовком на кассе АТОЛ или Штрих-М.", tip: "Подходит, когда у кассы нет клиентского дисплея для показа QR-кода.", body: { Command: "PrintSbpQr", NumDevice: 1, IdCommand: "sbp-qr-001", QrData: "https://qr.nspk.ru/AD100004BAL7227F9BNP6K1141740829?type=02&bank=100000000004&sum=25000&cur=RUB&crc=AB75", Amount: 250.00, Caption: "Оплата по СБП" } },
   { id: "getrezult", cat: "inpas", method: "POST", path: "/Execute", cmd: "GetRezult", title: "GetRezult — Получение результата асинхронной команды", why: "Отдаёт Status=1 пока команда в работе, и сохранённый ответ из WAL после завершения.", tip: "Убирает HTTP-таймауты на долгих оплатах по терминалу.", body: { Command: "GetRezult", IdCommand: "pay-card-001" } },
-  { id: "settlement", cat: "inpas", method: "POST", path: "/Execute", cmd: "Settlement", title: "Settlement / ReturnPaymentByPaymentCard — Сверка итогов и возврат", why: "Закрывает банковский день на PAX или оформляет возврат на карту по RRN.", tip: "Выполняйте Settlement перед CloseShift.", body: { Command: "Settlement", NumDevice: 2, IdCommand: "settle-001" } },
+  { id: "settlement", cat: "inpas", method: "POST", path: "/Execute", cmd: "Settlement", title: "Settlement / ReturnPaymentByPaymentCard — Сверка итогов и возврат", why: "Закрывает банковский день на терминале или оформляет возврат на карту по RRN.", tip: "Или используйте CloseShiftWithSettlement, чтобы совместить сверку с закрытием смены.", body: { Command: "Settlement", NumDevice: 2, IdCommand: "settle-001" } },
+  { id: "scale", cat: "periph", method: "POST", path: "/Execute", cmd: "GetWeight", title: "GetWeight — Считывание веса с электронных весов (Масса-К / Штрих-Принт)", why: "Опрашивает весы по COM-порту и возвращает вес в граммах и килограммах с флагом стабилизации.", tip: "Весы добавляются на вкладке «Устройства» → «+ Добавить вручную».", body: { Command: "GetWeight", NumDevice: 3, IdCommand: "weight-001" } },
+  { id: "scanner", cat: "periph", method: "POST", path: "/Execute", cmd: "ReadBarcode", title: "ReadBarcode — Считывание штрихкода / DataMatrix с COM-сканера", why: "Читает последний считанный код со сканера (включая GS1 DataMatrix с байтом 0x1D) и дублирует его в SSE-поток.", tip: "Для мгновенной реакции кассового интерфейса подпишитесь на GET /api/events/stream.", body: { Command: "ReadBarcode", NumDevice: 4, IdCommand: "scan-001" } },
+  { id: "sse", cat: "sys", method: "GET", path: "/api/events/stream", cmd: "", title: "GET /api/events/stream — Живой поток событий (Server-Sent Events)", why: "Отдаёт события в реальном времени (barcode, scale_weight, device_status) без постоянного опроса.", tip: "В браузере подключается через new EventSource('http://127.0.0.1:5893/api/events/stream').", body: null },
   { id: "alerts", cat: "sys", method: "GET", path: "/api/alerts", cmd: "", title: "GET /api/alerts — Алерты ОФД, срока ФН и чековой ленты", why: "Предупреждает о застрявших чеках ОФД, скором окончании ФН (<= 14 дней) и конце бумаги.", tip: "Подключается к любому внешнему мониторингу.", body: null },
-  { id: "drivers", cat: "sys", method: "GET", path: "/api/drivers", cmd: "", title: "GET /api/drivers — Проверка версий драйверов АТОЛ и INPAS", why: "Определяет наличие и точную версию fptr10.dll, встроенный Rust INPAS и USB-COM порты.", tip: "Подскажет, если установлена 32-битная версия ДТО 10 вместо x64.", body: null },
+  { id: "drivers", cat: "sys", method: "GET", path: "/api/drivers", cmd: "", title: "GET /api/drivers — Проверка драйверов АТОЛ, Штрих-М, INPAS и Сбербанк", why: "Определяет наличие и версии fptr10.dll, pilot_nt.dll, встроенных Rust-драйверов Штрих-М/INPAS и COM-портов.", tip: "Подскажет, если установлена 32-битная версия ДТО 10 вместо x64.", body: null },
   { id: "tls", cat: "sys", method: "POST", path: "/api/tls/install-cert", cmd: "", title: "POST /api/tls/install-cert — Доверенный localhost HTTPS без админа", why: "Создаёт сертификат localhost и устанавливает его в хранилище текущего пользователя Windows.", tip: "Позволяет HTTPS-сайтам обращаться на https://localhost:5894/Execute без предупреждений.", body: { https_port: 5894 } }
 ];
 
@@ -243,7 +250,7 @@ function renderList() {
   });
   container.innerHTML = filtered.map((op, idx) => {
     const bodyText = op.body ? JSON.stringify(op.body, null, 2) : "";
-    const catName = { kkt: "Касса (ФФД 1.2)", marking: "Честный ЗНАК", inpas: "Эквайринг INPAS", sys: "Система" }[op.cat] || "";
+    const catName = { kkt: "Касса (ФФД 1.2)", marking: "Честный ЗНАК", inpas: "Эквайринг и СБП", periph: "Весы и сканеры", sys: "Система и SSE" }[op.cat] || "";
     return `
       <div class="op-card ${idx === 0 ? "open" : ""}" id="card-${op.id}">
         <div class="op-head" onclick="document.getElementById('card-${op.id}').classList.toggle('open')">

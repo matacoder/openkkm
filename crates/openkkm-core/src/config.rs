@@ -31,7 +31,10 @@ impl Default for AppConfig {
                     auto_managed: true,
                     transport: TransportConfig::Virtual,
                     atol: None,
+                    shtrih: None,
                     inpas: None,
+                    sberbank: None,
+                    scale: None,
                 },
                 DeviceConfig {
                     num_device: 2,
@@ -43,7 +46,10 @@ impl Default for AppConfig {
                     auto_managed: true,
                     transport: TransportConfig::Virtual,
                     atol: None,
+                    shtrih: None,
                     inpas: None,
+                    sberbank: None,
+                    scale: None,
                 },
             ],
         }
@@ -84,6 +90,9 @@ pub struct UpdateConfig {
     pub enabled: bool,
     /// Automatically download and stage updates in background (false = notify in Web UI only).
     pub auto_apply: bool,
+    /// When `auto_apply` is enabled, only install & restart when no fiscal shift is currently open
+    /// (prevents interrupting a cashier mid-receipt).
+    pub auto_apply_only_when_shift_closed: bool,
     /// GitHub repository in `owner/repo` format.
     pub github_repo: String,
     /// Interval between update checks in hours.
@@ -95,6 +104,7 @@ impl Default for UpdateConfig {
         Self {
             enabled: true,
             auto_apply: false,
+            auto_apply_only_when_shift_closed: true,
             github_repo: "matacoder/openkkm".to_string(),
             check_interval_hours: 6,
         }
@@ -205,7 +215,11 @@ impl Default for PermitRegimConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeviceKind {
     Atol5,
+    ShtrihM,
     InpasSmartSale,
+    SberbankPilot,
+    Scale,
+    BarcodeScanner,
     KktEmulator,
     GateEmulator,
 }
@@ -213,26 +227,42 @@ pub enum DeviceKind {
 impl DeviceKind {
     pub fn kkm_type_device(&self) -> &'static str {
         match self {
-            DeviceKind::Atol5 | DeviceKind::KktEmulator => "Фискальный регистратор",
-            DeviceKind::InpasSmartSale | DeviceKind::GateEmulator => "Эквайринговый терминал",
+            DeviceKind::Atol5 | DeviceKind::ShtrihM | DeviceKind::KktEmulator => {
+                "Фискальный регистратор"
+            }
+            DeviceKind::InpasSmartSale
+            | DeviceKind::SberbankPilot
+            | DeviceKind::GateEmulator => "Эквайринговый терминал",
+            DeviceKind::Scale => "Электронные весы",
+            DeviceKind::BarcodeScanner => "Сканер штрихкодов",
         }
     }
 
     pub fn kkm_id_type_device(&self) -> &'static str {
         match self {
             DeviceKind::Atol5 => "Atol5",
+            DeviceKind::ShtrihM => "ShtrihM",
             DeviceKind::InpasSmartSale => "GateINPAS",
+            DeviceKind::SberbankPilot => "GateSberbank",
+            DeviceKind::Scale => "Scale",
+            DeviceKind::BarcodeScanner => "BarCode",
             DeviceKind::KktEmulator => "KktEmulator",
             DeviceKind::GateEmulator => "GateEmulator",
         }
     }
 
     pub fn is_fiscal(&self) -> bool {
-        matches!(self, DeviceKind::Atol5 | DeviceKind::KktEmulator)
+        matches!(
+            self,
+            DeviceKind::Atol5 | DeviceKind::ShtrihM | DeviceKind::KktEmulator
+        )
     }
 
     pub fn is_acquiring(&self) -> bool {
-        matches!(self, DeviceKind::InpasSmartSale | DeviceKind::GateEmulator)
+        matches!(
+            self,
+            DeviceKind::InpasSmartSale | DeviceKind::SberbankPilot | DeviceKind::GateEmulator
+        )
     }
 }
 
@@ -255,7 +285,13 @@ pub struct DeviceConfig {
     #[serde(default)]
     pub atol: Option<AtolDeviceSettings>,
     #[serde(default)]
+    pub shtrih: Option<ShtrihDeviceSettings>,
+    #[serde(default)]
     pub inpas: Option<InpasDeviceSettings>,
+    #[serde(default)]
+    pub sberbank: Option<SberbankDeviceSettings>,
+    #[serde(default)]
+    pub scale: Option<ScaleDeviceSettings>,
 }
 
 fn default_true() -> bool {
@@ -348,6 +384,68 @@ impl Default for InpasDeviceSettings {
             print_slip_on_terminal: false,
             auto_print_slip_on_kkt: true,
             model_no: "EFT:SW:OpenKKM;0.1;;SA:;2;".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShtrihDeviceSettings {
+    /// Operator password (default `30` on Shtrih-M / Retail-01F / Elves-MF).
+    pub operator_password: u32,
+    /// Admin password (default `30` on Shtrih-M).
+    pub admin_password: u32,
+    pub line_length: i32,
+    pub auto_open_shift: bool,
+    pub auto_cancel_opened_check: bool,
+}
+
+impl Default for ShtrihDeviceSettings {
+    fn default() -> Self {
+        Self {
+            operator_password: 30,
+            admin_password: 30,
+            line_length: 48,
+            auto_open_shift: true,
+            auto_cancel_opened_check: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SberbankDeviceSettings {
+    /// Optional explicit path to `pilot_nt.dll` / `libpilot_nt.so`. Auto-detected in `C:\sc552\` if omitted.
+    pub pilot_library_path: Option<String>,
+    pub command_timeout_ms: u64,
+    pub print_slip_on_terminal: bool,
+    pub auto_print_slip_on_kkt: bool,
+}
+
+impl Default for SberbankDeviceSettings {
+    fn default() -> Self {
+        Self {
+            pilot_library_path: None,
+            command_timeout_ms: 60_000,
+            print_slip_on_terminal: false,
+            auto_print_slip_on_kkt: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScaleDeviceSettings {
+    /// Scale protocol: `"massa_k"` (Масса-К 100-й протокол) or `"shtrih_print"` (Штрих-Принт).
+    pub protocol: String,
+    pub password: u32,
+}
+
+impl Default for ScaleDeviceSettings {
+    fn default() -> Self {
+        Self {
+            protocol: "massa_k".to_string(),
+            password: 30,
         }
     }
 }

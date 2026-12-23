@@ -1156,7 +1156,10 @@ mod tests {
             auto_managed: false,
             transport: TransportConfig::Virtual,
             atol: Some(AtolDeviceSettings::default()),
+            shtrih: None,
             inpas: None,
+            sberbank: None,
+            scale: None,
         };
         Atol5Driver::new(cfg, Box::new(MockTransport::new("mock-atol")))
     }

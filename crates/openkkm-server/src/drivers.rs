@@ -207,11 +207,48 @@ pub fn diagnose_drivers() -> DriversDiagnosticReport {
         links: vec![],
     };
 
+    let sber = openkkm_driver_sberbank::probe_driver_info(None);
+    let sber_item = DriverCheckItem {
+        id: "sberbank_pilot".to_string(),
+        vendor: "Сбербанк".to_string(),
+        name: "Эквайринг Сбербанк (UPOS / pilot_nt.dll)".to_string(),
+        installed: sber.installed,
+        status: if sber.installed {
+            "ok".to_string()
+        } else if sber.wrong_arch_detected {
+            "warn".to_string()
+        } else {
+            "missing".to_string()
+        },
+        version: sber.installed.then(|| "pilot_nt (x64)".to_string()),
+        path: sber.path,
+        summary: sber.note,
+        recommendation: if sber.installed {
+            "Библиотека pilot_nt.dll готова к работе. Добавьте терминал Сбербанка на вкладке «Устройства».".to_string()
+        } else {
+            "Нужен только если на кассе стоит терминал Сбербанка (UPOS / C:\\sc552\\pilot_nt.dll). Для терминалов INPAS не требуется.".to_string()
+        },
+        links: vec![],
+    };
+
+    let shtrih_item = DriverCheckItem {
+        id: "shtrih_m".to_string(),
+        vendor: "Штрих-М".to_string(),
+        name: "ККТ Штрих-М / Ритейл-01Ф / Элвес-МФ (ФФД 1.2)".to_string(),
+        installed: true,
+        status: "ok".to_string(),
+        version: Some(format!("Встроенный Rust {}", env!("CARGO_PKG_VERSION"))),
+        path: Some("Встроен в openkkm-server".to_string()),
+        summary: "Бинарный протокол Штрих-М (COM / USB-COM / TCP) полностью встроен в OpenKKM без сторонних DLL.".to_string(),
+        recommendation: "Подключите кассу Штрих-М / Ритейл по USB-COM или Ethernet и добавьте её на вкладке «Устройства».".to_string(),
+        links: vec![],
+    };
+
     DriversDiagnosticReport {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         openkkm_version: env!("CARGO_PKG_VERSION").to_string(),
-        drivers: vec![atol_item, inpas_item, usb_vcp_item],
+        drivers: vec![atol_item, inpas_item, shtrih_item, sber_item, usb_vcp_item],
         usb_ports,
     }
 }

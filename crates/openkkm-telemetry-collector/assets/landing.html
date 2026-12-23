@@ -129,13 +129,13 @@ nav .wrap{display:flex;align-items:center;gap:24px;height:60px}
 :root[data-theme="dark"] .theme-toggle .moon{display:block}
 
 /* Asymmetric editorial Hero */
-.hero{padding:64px 0 56px;border-bottom:1px solid var(--line)}
-.hero-grid{display:grid;grid-template-columns:minmax(0,1.02fr) minmax(0,1.15fr);gap:48px;align-items:center}
+.hero{padding:36px 0 46px;border-bottom:1px solid var(--line)}
+.hero-grid{display:grid;grid-template-columns:minmax(0,1.02fr) minmax(0,1.15fr);gap:44px;align-items:center}
 .ver-chip{
   display:inline-flex;align-items:center;gap:8px;
-  font-size:13px;font-weight:500;color:var(--muted);
-  padding:5px 12px;border-radius:999px;border:1px solid var(--line);background:var(--surface);
-  margin-bottom:20px;
+  font-size:12.5px;font-weight:500;color:var(--muted);
+  padding:4px 12px;border-radius:999px;border:1px solid var(--line);background:var(--surface);
+  margin-bottom:16px;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis;
 }
 .ver-dot{width:7px;height:7px;border-radius:50%;background:var(--ok);flex:none}
 h1{
@@ -671,8 +671,13 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') closeLightbo
     const date = rel.published_at
       ? new Date(rel.published_at).toLocaleDateString('ru-RU', {day: 'numeric', month: 'long', year: 'numeric'}).replace(/ г\.$/, '')
       : '';
+    const dateShort = rel.published_at
+      ? new Date(rel.published_at).toLocaleDateString('ru-RU', {day: 'numeric', month: 'short', year: 'numeric'}).replace(/ г\.$/, '')
+      : '';
     const verMeta = date ? `Версия ${rel.tag_name} от ${date}` : `Версия ${rel.tag_name}`;
-    document.getElementById('hero-meta').textContent = `${verMeta} · Windows 10/11 и Linux · бесплатно`;
+    document.getElementById('hero-meta').textContent = dateShort
+      ? `${rel.tag_name} · ${dateShort} · Windows / Linux · бесплатно`
+      : `${rel.tag_name} · Windows / Linux · бесплатно`;
     document.getElementById('dl-sub').textContent = `${verMeta}. Каждый файл сверяется по SHA-256.`;
     document.getElementById('dl-title').textContent = `OpenKKM ${rel.tag_name} для Windows (x64)`;
     document.getElementById('cta-main-label').textContent = `Скачать ${rel.tag_name} для Windows`;

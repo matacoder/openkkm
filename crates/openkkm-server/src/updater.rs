@@ -142,6 +142,9 @@ pub struct UpdateStatus {
     pub checked_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub staged_restart_required: bool,
+    pub auto_apply: bool,
+    pub auto_apply_only_when_shift_closed: bool,
+    pub deferred_until_shift_closed: bool,
 }
 
 impl Default for UpdateStatus {
@@ -158,6 +161,9 @@ impl Default for UpdateStatus {
             checked_at: None,
             last_error: None,
             staged_restart_required: false,
+            auto_apply: false,
+            auto_apply_only_when_shift_closed: true,
+            deferred_until_shift_closed: false,
         }
     }
 }
@@ -237,15 +243,40 @@ impl AutoUpdater {
             .connect_timeout(Duration::from_secs(5))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let st = UpdateStatus {
+            auto_apply: cfg.auto_apply,
+            auto_apply_only_when_shift_closed: cfg.auto_apply_only_when_shift_closed,
+            ..UpdateStatus::default()
+        };
         Arc::new(Self {
             config: RwLock::new(cfg),
-            status: RwLock::new(UpdateStatus::default()),
+            status: RwLock::new(st),
             http,
         })
     }
 
     pub async fn status(&self) -> UpdateStatus {
-        self.status.read().await.clone()
+        let cfg = self.config.read().await.clone();
+        let mut st = self.status.read().await.clone();
+        st.auto_apply = cfg.auto_apply;
+        st.auto_apply_only_when_shift_closed = cfg.auto_apply_only_when_shift_closed;
+        st
+    }
+
+    pub async fn config_snapshot(&self) -> UpdateConfig {
+        self.config.read().await.clone()
+    }
+
+    pub async fn update_config(&self, cfg: UpdateConfig) {
+        {
+            let mut st = self.status.write().await;
+            st.auto_apply = cfg.auto_apply;
+            st.auto_apply_only_when_shift_closed = cfg.auto_apply_only_when_shift_closed;
+            if !cfg.auto_apply {
+                st.deferred_until_shift_closed = false;
+            }
+        }
+        *self.config.write().await = cfg;
     }
 
     pub async fn check_now(&self) -> UpdateStatus {
@@ -448,15 +479,11 @@ impl AutoUpdater {
     pub fn spawn_background_checker(
         self: &Arc<Self>,
         mut shutdown_rx: watch::Receiver<bool>,
+        is_any_shift_open: Arc<dyn Fn() -> bool + Send + Sync>,
+        shutdown_tx: Option<watch::Sender<bool>>,
     ) {
         let updater = Arc::clone(self);
         tokio::spawn(async move {
-            let cfg = updater.config.read().await.clone();
-            if !cfg.enabled {
-                return;
-            }
-            let interval = Duration::from_secs(cfg.check_interval_hours.max(1) * 3600);
-
             // Delay initial check slightly so startup is instant
             tokio::select! {
                 _ = shutdown_rx.changed() => return,
@@ -464,19 +491,51 @@ impl AutoUpdater {
             }
 
             loop {
-                let st = updater.check_now().await;
-                if st.update_available && updater.config.read().await.auto_apply {
-                    if let Err(e) = updater.apply_update().await {
-                        tracing::warn!(error = %e, "Background auto-update failed");
+                let cfg = updater.config.read().await.clone();
+                if cfg.enabled {
+                    let st = updater.check_now().await;
+                    if st.update_available && cfg.auto_apply {
+                        let shift_open = is_any_shift_open();
+                        if cfg.auto_apply_only_when_shift_closed && shift_open {
+                            updater.status.write().await.deferred_until_shift_closed = true;
+                            tracing::info!(
+                                latest = ?st.latest_version,
+                                "Auto-update deferred because a fiscal shift is currently open"
+                            );
+                        } else {
+                            updater.status.write().await.deferred_until_shift_closed = false;
+                            match updater.apply_update().await {
+                                Ok(applied) if applied.staged_restart_required => {
+                                    tracing::info!(
+                                        version = ?applied.latest_version,
+                                        "Background auto-update applied; triggering graceful restart"
+                                    );
+                                    if let Some(ref tx) = shutdown_tx {
+                                        let _ = tx.send(true);
+                                        break;
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "Background auto-update failed");
+                                }
+                            }
+                        }
                     }
                 }
+                let interval_secs = if updater.status.read().await.deferred_until_shift_closed {
+                    // Check every 10 minutes while waiting for shift close
+                    600
+                } else {
+                    cfg.check_interval_hours.max(1) * 3600
+                };
                 tokio::select! {
                     changed = shutdown_rx.changed() => {
                         if changed.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
                     }
-                    _ = tokio::time::sleep(interval) => {}
+                    _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
                 }
             }
         });

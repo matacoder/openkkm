@@ -1,0 +1,17 @@
+[package]
+name = "openkkm-driver-shtrih"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openkkm-core = { path = "../openkkm-core" }
+openkkm-transport = { path = "../openkkm-transport" }
+tokio.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+encoding_rs.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -4,6 +4,7 @@ pub mod browsers;
 pub mod drivers;
 pub mod http;
 pub mod manager;
+pub mod peripherals;
 pub mod service;
 pub mod swagger;
 pub mod telemetry;

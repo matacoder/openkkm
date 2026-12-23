@@ -1,0 +1,26 @@
+[package]
+name = "openkkm-driver-sberbank"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openkkm-core = { path = "../openkkm-core" }
+tokio.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+encoding_rs.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

@@ -39,7 +39,12 @@ pub async fn run_server_with_desktop(
     manager.spawn_plug_and_play_watcher(shutdown_rx.clone());
     manager.telemetry().spawn_heartbeat(shutdown_rx.clone());
     let updater = AutoUpdater::new(config.updater.clone());
-    updater.spawn_background_checker(shutdown_rx.clone());
+    let mgr_for_upd = manager.clone();
+    updater.spawn_background_checker(
+        shutdown_rx.clone(),
+        std::sync::Arc::new(move || mgr_for_upd.is_any_shift_open()),
+        tray_shutdown_tx.clone(),
+    );
     let state = AppState {
         manager: manager.clone(),
         updater,

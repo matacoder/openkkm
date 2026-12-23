@@ -4,13 +4,16 @@ use crate::ui::INDEX_HTML;
 use crate::updater::AutoUpdater;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine;
+use futures_util::stream::Stream;
 use openkkm_core::api::{CommandRequest, CommandResponse, ExecuteStatus};
 use openkkm_core::config::DeviceConfig;
 use serde_json::json;
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -116,6 +119,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/logs", get(get_logs))
         .route("/api/logs/download/{file}", get(download_log_file))
         .route("/api/logs/open-folder", post(open_logs_folder))
+        .route("/api/events/stream", get(events_sse_stream))
         .route("/api/alerts", get(list_alerts))
         .route("/api/permit-regim", get(get_permit_regim).post(set_permit_regim))
         .route("/api/security", get(get_security).post(set_security))
@@ -123,6 +127,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/telemetry", get(get_telemetry).post(set_telemetry))
         .route("/api/autostart", get(get_autostart).post(set_autostart))
         .route("/api/update/status", get(update_status))
+        .route("/api/update/config", post(update_config))
         .route("/api/update/check", post(update_check))
         .route("/api/update/apply", post(update_apply))
         .route("/api/shutdown", post(graceful_shutdown_handler))
@@ -534,6 +539,60 @@ async fn set_autostart(
 
 async fn update_status(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.updater.status().await)
+}
+
+#[derive(serde::Deserialize)]
+struct UpdateConfigBody {
+    auto_apply: bool,
+    auto_apply_only_when_shift_closed: Option<bool>,
+    check_interval_hours: Option<u64>,
+}
+
+async fn update_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<UpdateConfigBody>,
+) -> Response {
+    if !state.check_basic_auth(&headers).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut cfg = state.updater.config_snapshot().await;
+    cfg.auto_apply = body.auto_apply;
+    if let Some(only_closed) = body.auto_apply_only_when_shift_closed {
+        cfg.auto_apply_only_when_shift_closed = only_closed;
+    }
+    if let Some(hours) = body.check_interval_hours {
+        cfg.check_interval_hours = hours.clamp(1, 168);
+    }
+    state.updater.update_config(cfg.clone()).await;
+    match state.manager.update_updater_config(cfg).await {
+        Ok(()) => Json(json!({ "ok": true, "status": state.updater.status().await })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// Real-time Server-Sent Events (SSE) stream of barcode scans, device status changes, and updates.
+async fn events_sse_stream(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.manager.subscribe_events();
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                    return Some((Ok(Event::default().event("openkkm").data(payload)), rx));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
 }
 
 async fn update_check(State(state): State<AppState>, headers: HeaderMap) -> Response {
