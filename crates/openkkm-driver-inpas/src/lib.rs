@@ -77,46 +77,142 @@ impl InpasDriver {
     ) -> Result<SmartSaleMessage> {
         self.transport.ensure_connected(3).await?;
         let io_timeout = Duration::from_secs(5);
-        let res = protocol::run_command(self.transport.as_mut(), msg, io_timeout, cmd_timeout).await;
-        match res {
-            Ok(mut reply) => {
-                // For financial/settlement ops, if terminal requests explicit session completion
-                // or omits receipt slip, fetch slip (Op 63 Mode2=16) and send Confirm (Op 63 Mode2=17)
-                // so PAX S300/Q25 returns cleanly to idle screen ("ОЖИДАНИЕ КОМАНДЫ ОТ ККМ").
-                let is_financial = matches!(
-                    msg.get_str(tags::OPERATION_CODE).as_deref(),
-                    Some(ops::SALE | ops::RETURN | ops::CANCEL | ops::PRE_AUTH | ops::EMERGENCY_REVERSAL)
-                );
-                let approved = matches!(
-                    reply.get_str(tags::STATUS).as_deref(),
-                    Some("1" | "00")
-                ) || reply.get_str(tags::RESPONSE_CODE_HOST).as_deref() == Some("00");
+        self.transport.purge_rx().await;
 
-                if is_financial && approved && reply.get_str(tags::RECEIPT_DATA_90).is_none() && reply.get_str(tags::RECEIPT_DATA_76).is_none() {
-                    let mut slip_req = self.base_message(ops::SERVICE);
-                    slip_req.set_str(tags::COMMAND_MODE_2, "16");
-                    if let Ok(slip_reply) = protocol::run_command(
-                        self.transport.as_mut(),
-                        &slip_req,
-                        io_timeout,
-                        Duration::from_secs(5),
-                    )
-                    .await
-                    {
-                        if let Some(s) = slip_reply.fields.get(&tags::RECEIPT_DATA_90) {
-                            reply.set_bytes(tags::RECEIPT_DATA_90, s.clone());
-                        }
-                    }
-                }
-                Ok(reply)
+        if let Err(e) = protocol::send_frame(self.transport.as_mut(), msg, io_timeout).await {
+            if e.is_retryable_transport() {
+                self.transport.disconnect().await;
             }
-            Err(e) => {
-                if e.is_retryable_transport() {
-                    self.transport.disconnect().await;
+            return Err(e);
+        }
+
+        let deadline = tokio::time::Instant::now() + cmd_timeout;
+        let mut accumulated_slip = String::new();
+        let mut final_reply: Option<SmartSaleMessage> = None;
+
+        // INPAS SmartSale SA terminals without a built-in printer (PAX S300 / Q25)
+        // emit intermediate service frames (display prompts, host-wait, print-slip callbacks)
+        // WITHOUT Tag 39 (STATUS) and WITHOUT Tag 15 (RESPONSE_CODE_HOST) before the final frame.
+        for _step in 0..32 {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return Err(OpenKkmError::Timeout {
+                    timeout_ms: cmd_timeout.as_millis() as u64,
+                    context: "Тайм-аут ожидания финального ответа терминала INPAS".to_string(),
+                });
+            }
+
+            let reply = match protocol::receive_frame(self.transport.as_mut(), rem).await {
+                Ok(r) => r,
+                Err(e) => {
+                    if e.is_retryable_transport() {
+                        self.transport.disconnect().await;
+                    }
+                    return Err(e);
                 }
-                Err(e)
+            };
+
+            // Accumulate any receipt slip chunk sent in intermediate or final frames
+            if let Some(s) = reply
+                .get_str(tags::RECEIPT_DATA_90)
+                .or_else(|| reply.get_str(tags::RECEIPT_DATA_76))
+            {
+                if !s.trim().is_empty() {
+                    if !accumulated_slip.is_empty() {
+                        accumulated_slip.push('\n');
+                    }
+                    accumulated_slip.push_str(&s);
+                }
+            }
+
+            let has_status = reply
+                .get_str(tags::STATUS)
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_host = reply
+                .get_str(tags::RESPONSE_CODE_HOST)
+                .is_some_and(|s| !s.trim().is_empty());
+
+            if has_status || has_host {
+                final_reply = Some(reply);
+                break;
+            }
+
+            // Intermediate frame (no Tag 39 and no Tag 15): log and acknowledge service callback
+            tracing::info!(
+                tags = %Self::format_diagnostic_tags(&reply),
+                "INPAS intermediate frame received; continuing to wait for final response"
+            );
+
+            let is_service_callback = reply.get_str(tags::OPERATION_CODE).as_deref()
+                == Some(ops::SERVICE)
+                || reply.fields.contains_key(&tags::COMMAND_MODE)
+                || reply.fields.contains_key(&tags::COMMAND_MODE_2)
+                || reply.fields.contains_key(&tags::RECEIPT_DATA_90)
+                || reply.fields.contains_key(&tags::RECEIPT_DATA_76);
+
+            if is_service_callback {
+                let mut cb_ack = SmartSaleMessage::new();
+                cb_ack.set_str(tags::OPERATION_CODE, ops::SERVICE);
+                if let Some(m1) = reply.get_str(tags::COMMAND_MODE) {
+                    cb_ack.set_str(tags::COMMAND_MODE, &m1);
+                }
+                if let Some(m2) = reply.get_str(tags::COMMAND_MODE_2) {
+                    cb_ack.set_str(tags::COMMAND_MODE_2, &m2);
+                }
+                if let Some(tid) = reply.get_str(tags::TERMINAL_ID) {
+                    cb_ack.set_str(tags::TERMINAL_ID, &tid);
+                }
+                cb_ack.set_str(tags::COMMAND_RESULT, "0");
+                if let Err(e) =
+                    protocol::send_frame(self.transport.as_mut(), &cb_ack, io_timeout).await
+                {
+                    tracing::warn!(error = %e, "Failed to send INPAS intermediate callback ACK");
+                }
             }
         }
+
+        let mut reply = final_reply.ok_or_else(|| OpenKkmError::Protocol {
+            protocol: "INPAS-SA".to_string(),
+            message: "Терминал INPAS прислал слишком много промежуточных кадров без финального статуса".to_string(),
+        })?;
+
+        if !accumulated_slip.is_empty()
+            && reply.get_str(tags::RECEIPT_DATA_90).is_none()
+            && reply.get_str(tags::RECEIPT_DATA_76).is_none()
+        {
+            reply.set_str(tags::RECEIPT_DATA_90, &accumulated_slip);
+        }
+
+        // For financial ops, if approved and still no slip was received, try requesting slip (Op 63 Mode2=16)
+        let is_financial = matches!(
+            msg.get_str(tags::OPERATION_CODE).as_deref(),
+            Some(ops::SALE | ops::RETURN | ops::CANCEL | ops::PRE_AUTH | ops::EMERGENCY_REVERSAL)
+        );
+        let approved = matches!(reply.get_str(tags::STATUS).as_deref(), Some("1" | "00"))
+            || reply.get_str(tags::RESPONSE_CODE_HOST).as_deref() == Some("00");
+
+        if is_financial
+            && approved
+            && reply.get_str(tags::RECEIPT_DATA_90).is_none()
+            && reply.get_str(tags::RECEIPT_DATA_76).is_none()
+        {
+            let mut slip_req = self.base_message(ops::SERVICE);
+            slip_req.set_str(tags::COMMAND_MODE_2, "16");
+            if let Ok(slip_reply) = protocol::run_command(
+                self.transport.as_mut(),
+                &slip_req,
+                io_timeout,
+                Duration::from_secs(5),
+            )
+            .await
+            {
+                if let Some(s) = slip_reply.fields.get(&tags::RECEIPT_DATA_90) {
+                    reply.set_bytes(tags::RECEIPT_DATA_90, s.clone());
+                }
+            }
+        }
+
+        Ok(reply)
     }
 
     fn map_response(
@@ -386,5 +482,86 @@ impl DeviceDriver for InpasDriver {
 
     async fn reset_connection(&mut self) {
         self.transport.disconnect().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openkkm_core::config::{DeviceKind, TransportConfig};
+    use openkkm_transport::mock::{MockAction, MockTransport};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn handles_intermediate_display_and_slip_frames_before_final_approval() {
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_c = Arc::clone(&step);
+
+        let mock = MockTransport::with_responder("inpas-intermediate", move |written| {
+            // Host ACK for a received frame -> no reply needed
+            if written.len() == 1 && written[0] == protocol::ACK {
+                return vec![];
+            }
+            let n = step_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Step 1: terminal sends intermediate slip/service frame WITHOUT tag 39 / tag 15
+                let mut inter = SmartSaleMessage::new();
+                inter.set_str(tags::OPERATION_CODE, ops::SERVICE);
+                inter.set_str(tags::COMMAND_MODE_2, "16");
+                inter.set_str(tags::TERMINAL_ID, "95039854");
+                inter.set_str(tags::RECEIPT_DATA_90, "=== БАНКОВСКИЙ СЛИП ===\nОДОБРЕНО");
+                let mut bytes = vec![protocol::ACK];
+                bytes.extend_from_slice(&inter.encode_frame().unwrap_or_default());
+                return vec![MockAction::Bytes(bytes)];
+            }
+            // Step 2: after host acknowledges callback (Op=63, Tag 67=0), terminal sends final approval
+            let mut fin = SmartSaleMessage::new();
+            fin.set_str(tags::STATUS, "1");
+            fin.set_str(tags::RESPONSE_CODE_HOST, "00");
+            fin.set_str(tags::REFERENCE_NUMBER, "987654321012");
+            fin.set_str(tags::AUTHORIZATION_CODE, "A55555");
+            fin.set_str(tags::TERMINAL_ID, "95039854");
+            let mut bytes = vec![protocol::ACK];
+            bytes.extend_from_slice(&fin.encode_frame().unwrap_or_default());
+            vec![MockAction::Bytes(bytes)]
+        });
+
+        let cfg = DeviceConfig {
+            num_device: 2,
+            id_device: "inpas-test".to_string(),
+            name: "PAX S300".to_string(),
+            kind: DeviceKind::InpasSmartSale,
+            enabled: true,
+            hardware_id: Some("inpas:95039854".to_string()),
+            auto_managed: true,
+            transport: TransportConfig::Virtual,
+            atol: None,
+            shtrih: None,
+            inpas: Some(InpasDeviceSettings {
+                terminal_id: "95039854".to_string(),
+                ..Default::default()
+            }),
+            sberbank: None,
+            scale: None,
+        };
+
+        let mut drv = InpasDriver::new(cfg, Box::new(mock));
+        let req = CommandRequest {
+            command: "PayByPaymentCard".to_string(),
+            num_device: 2,
+            amount: Some(1050.0),
+            id_command: Some("bp-test-1050".to_string()),
+            ..Default::default()
+        };
+
+        let resp = drv.execute(&req).await;
+        assert!(resp.is_ok(), "unexpected error: {:?}", resp.err());
+        if let Ok(r) = resp {
+            assert_eq!(r.status, ExecuteStatus::Ok);
+            assert_eq!(r.rrn_code.as_deref(), Some("987654321012"));
+            assert_eq!(r.authorization_code.as_deref(), Some("A55555"));
+            assert!(r.slip.as_deref().unwrap_or("").contains("БАНКОВСКИЙ СЛИП"));
+        }
     }
 }
