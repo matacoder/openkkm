@@ -6,6 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
+/// How often a running cash desk reports that it is alive (version + OS only, no PII).
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
 /// Anonymous technical event payload sent to the OpenKKM telemetry collector.
 /// Contains strictly non-PII diagnostic fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,14 +152,14 @@ impl TelemetryReporter {
         reporter
     }
 
-    /// Spawn periodic 6-hour anonymous heartbeat so the collector can track active installations & versions.
+    /// Spawn a periodic anonymous heartbeat so the collector can tell which cash desks are alive right now.
     pub fn spawn_heartbeat(&self, mut shutdown_rx: watch::Receiver<bool>) {
         if !self.send_heartbeat {
             return;
         }
         let reporter = self.clone();
         tokio::spawn(async move {
-            let interval = Duration::from_secs(6 * 3600);
+            let interval = HEARTBEAT_INTERVAL;
             loop {
                 tokio::select! {
                     changed = shutdown_rx.changed() => {

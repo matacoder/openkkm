@@ -67,7 +67,7 @@ pub struct TelemetryConfig {
     pub endpoint: String,
     /// Random anonymous installation UUID (not tied to hardware or user identity).
     pub instance_id: Option<String>,
-    /// Send periodic anonymous version/health heartbeat every 6 hours.
+    /// Send an anonymous "alive" heartbeat (version + OS) every 15 minutes. On by default.
     pub send_heartbeat: bool,
 }
 
