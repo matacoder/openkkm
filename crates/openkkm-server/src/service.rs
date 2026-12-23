@@ -53,9 +53,7 @@ pub async fn run_server_with_desktop(
         .parse()
         .map_err(|e| OpenKkmError::InvalidRequest(format!("Некорректный адрес привязки: {e}")))?;
 
-    let listener = tokio::net::TcpListener::bind(http_addr).await.map_err(|e| {
-        OpenKkmError::Internal(format!("Не удалось открыть HTTP порт {http_addr}: {e}"))
-    })?;
+    let listener = bind_or_replace_previous_instance(http_addr).await?;
     tracing::info!("OpenKKM HTTP server listening on http://{http_addr}");
 
     // Spawn native OS tray icon (Windows taskbar) and optionally open the Settings/Wizard window
@@ -122,6 +120,99 @@ pub async fn run_server_with_desktop(
     manager.shutdown_all().await;
 
     http_res.map_err(|e| OpenKkmError::Internal(format!("HTTP server error: {e}")))
+}
+
+/// Bind `http_addr`; if another OpenKKM instance is already running on the same port,
+/// ask it to shut down gracefully (and on Windows, stop older `openkkm-server*.exe` instances
+/// cleanly without flashing any console window) so launching a newly downloaded `.exe` seamlessly
+/// replaces the previous version.
+async fn bind_or_replace_previous_instance(
+    http_addr: SocketAddr,
+) -> Result<tokio::net::TcpListener> {
+    match tokio::net::TcpListener::bind(http_addr).await {
+        Ok(l) => return Ok(l),
+        Err(e) if e.kind() != std::io::ErrorKind::AddrInUse => {
+            return Err(OpenKkmError::Internal(format!(
+                "Не удалось открыть HTTP порт {http_addr}: {e}"
+            )));
+        }
+        Err(_) => {}
+    }
+
+    tracing::info!(
+        addr = %http_addr,
+        "Port already in use — asking previous OpenKKM instance to shut down"
+    );
+
+    // 1. Polite HTTP takeover request (works for v0.3.2+)
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(1200))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let _ = client
+        .post(format!("http://127.0.0.1:{}/api/shutdown", http_addr.port()))
+        .header("X-OpenKKM-Takeover", "1")
+        .send()
+        .await;
+
+    for _ in 0..6 {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if let Ok(l) = tokio::net::TcpListener::bind(http_addr).await {
+            return Ok(l);
+        }
+    }
+
+    // 2. On Windows, cleanly terminate any older openkkm-server*.exe (e.g. v0.2.0 / v0.3.0 / v0.3.1)
+    //    with CREATE_NO_WINDOW so upgrading by double-clicking a new .exe works in 1 click.
+    #[cfg(windows)]
+    {
+        terminate_other_openkkm_instances_windows();
+        for _ in 0..10 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if let Ok(l) = tokio::net::TcpListener::bind(http_addr).await {
+                return Ok(l);
+            }
+        }
+    }
+
+    tokio::net::TcpListener::bind(http_addr).await.map_err(|e| {
+        OpenKkmError::Internal(format!(
+            "Порт {http_addr} занят другой программой: {e}"
+        ))
+    })
+}
+
+#[cfg(windows)]
+fn terminate_other_openkkm_instances_windows() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let my_pid = std::process::id();
+    let Ok(out) = std::process::Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return;
+    };
+
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let mut cols = line.split("\",\"");
+        let Some(img_raw) = cols.next() else { continue };
+        let Some(pid_raw) = cols.next() else { continue };
+        let img = img_raw.trim_matches('"').to_ascii_lowercase();
+        let Ok(pid) = pid_raw.trim_matches('"').parse::<u32>() else {
+            continue;
+        };
+        if pid != my_pid && img.starts_with("openkkm-server") && img.ends_with(".exe") {
+            tracing::info!(pid, image = %img, "Stopping previous OpenKKM instance for takeover");
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+    }
 }
 
 async fn load_or_generate_tls_config(

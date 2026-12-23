@@ -308,7 +308,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <div class="brand">
     <div class="mark">KKM</div>
     <div>
-      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.3.1</span></div>
+      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.3.2</span></div>
       <div class="brand-sub">АТОЛ ФФД 1.2 · Честный ЗНАК · INPAS SmartSale</div>
     </div>
   </div>
@@ -689,10 +689,11 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
               <div id="sys-update-text" class="meta">Проверка статуса...</div>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button class="btn" onclick="checkUpdates()">Проверить обновления</button>
+              <button class="btn" id="btn-check-update" onclick="checkUpdates()">Проверить обновления</button>
               <button class="btn ok hidden" id="btn-apply-update" onclick="applyUpdate()">Установить обновление</button>
             </div>
           </div>
+          <div id="sys-update-progress" class="hidden" style="margin-top:8px;"></div>
         </div>
 
         <div class="item-card" style="margin-top:10px;">
@@ -1458,26 +1459,62 @@ async function toggleTelemetry(enabled) {
   loadSystemPanel();
 }
 async function checkUpdates() {
-  const st = await (await fetch("/api/update/check", { method: "POST" })).json();
-  renderUpdateStatus(st);
-  toast("Проверка обновлений завершена");
+  const btn = document.getElementById("btn-check-update");
+  if (btn) { btn.disabled = true; btn.textContent = "Проверяем…"; }
+  try {
+    const st = await (await fetch("/api/update/check", { method: "POST" })).json();
+    renderUpdateStatus(st);
+    toast(st.update_available ? ("Доступна версия " + fmtVer(st.latest_version)) : "Установлена актуальная версия");
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "Проверить обновления"; }
+  }
 }
 async function applyUpdate() {
   const btn = document.getElementById("btn-apply-update");
+  const checkBtn = document.getElementById("btn-check-update");
   const txt = document.getElementById("sys-update-text");
+  const progBox = document.getElementById("sys-update-progress");
+
   btn.disabled = true;
-  btn.textContent = "Скачивание и проверка SHA-256…";
+  if (checkBtn) checkBtn.disabled = true;
+  btn.textContent = "Обновление…";
+  progBox.classList.remove("hidden");
+  const t0 = performance.now();
+  progBox.innerHTML = `
+    <div class="scan-box" style="padding:12px 14px;">
+      <div class="scan-head" style="margin-bottom:8px;">
+        <div class="scan-title" style="font-size:13.5px;"><span class="spinner"></span><span id="upd-stage">Скачивание обновления с GitHub и проверка SHA-256…</span></div>
+        <span class="meta" id="upd-sec">0 сек</span>
+      </div>
+      <div class="prog-track" style="margin-bottom:0;"><div class="prog-fill" id="upd-bar" style="width:14%"></div></div>
+    </div>`;
+
+  const updTimer = setInterval(() => {
+    const sec = Math.floor((performance.now() - t0) / 1000);
+    const secEl = document.getElementById("upd-sec");
+    const barEl = document.getElementById("upd-bar");
+    if (secEl) secEl.textContent = sec + " сек";
+    if (barEl) barEl.style.width = Math.min(86, 14 + sec * 8) + "%";
+  }, 400);
+
   try {
     const d = await (await fetch("/api/update/apply", { method: "POST" })).json();
+    clearInterval(updTimer);
     if (!d.ok) {
-      toast("Ошибка обновления: " + (d.error || ""));
+      progBox.innerHTML = `<div class="alert-bar error" style="margin:0;"><b>Не удалось установить обновление</b>${esc(d.error || "Повторите попытку позже.")}</div>`;
+      toast("Ошибка обновления");
       btn.disabled = false;
+      if (checkBtn) checkBtn.disabled = false;
       btn.textContent = "Установить обновление";
       return;
     }
+    const barEl = document.getElementById("upd-bar");
+    const stageEl = document.getElementById("upd-stage");
+    if (barEl) barEl.style.width = "100%";
     toast(d.message || "Обновление установлено");
     if (d.restarting) {
-      txt.textContent = "Обновление установлено — перезапускаем OpenKKM и обновляем страницу…";
+      if (stageEl) stageEl.textContent = "Обновление установлено — перезапускаем OpenKKM и обновляем страницу…";
+      txt.textContent = "Перезапуск на новую версию…";
       btn.textContent = "Перезапуск…";
       const poll = setInterval(async () => {
         try {
@@ -1487,14 +1524,19 @@ async function applyUpdate() {
             location.reload();
           }
         } catch (_) {}
-      }, 1200);
+      }, 1000);
     } else {
+      if (stageEl) stageEl.textContent = d.message || "Обновление установлено.";
       btn.disabled = false;
+      if (checkBtn) checkBtn.disabled = false;
       btn.textContent = "Установить обновление";
     }
   } catch (e) {
-    toast("Ошибка обновления: " + e);
+    clearInterval(updTimer);
+    progBox.innerHTML = `<div class="alert-bar error" style="margin:0;"><b>Ошибка соединения при обновлении</b>${esc(e)}</div>`;
+    toast("Ошибка обновления");
     btn.disabled = false;
+    if (checkBtn) checkBtn.disabled = false;
     btn.textContent = "Установить обновление";
   }
 }

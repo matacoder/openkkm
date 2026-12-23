@@ -60,7 +60,9 @@ fn resolve_paths(config_path: Option<&Path>) -> Result<(PathBuf, PathBuf, PathBu
 
 #[cfg(windows)]
 pub fn enable_autostart(config_path: Option<&Path>) -> Result<AutostartStatus> {
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let (exe_dir, exe, cfg) = resolve_paths(config_path)?;
     let vbs_path = exe_dir.join("openkkm-autostart.vbs");
@@ -85,6 +87,7 @@ pub fn enable_autostart(config_path: Option<&Path>) -> Result<AutostartStatus> {
             &cmd_value,
             "/f",
         ])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| OpenKkmError::Storage(format!("Не удалось вызвать reg.exe: {e}")))?;
 
@@ -109,7 +112,9 @@ pub fn enable_autostart(config_path: Option<&Path>) -> Result<AutostartStatus> {
 
 #[cfg(windows)]
 pub fn disable_autostart() -> Result<AutostartStatus> {
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let _ = Command::new("reg")
         .args([
@@ -119,6 +124,7 @@ pub fn disable_autostart() -> Result<AutostartStatus> {
             "OpenKKM",
             "/f",
         ])
+        .creation_flags(CREATE_NO_WINDOW)
         .output();
 
     if let Ok((exe_dir, _, _)) = resolve_paths(None) {
@@ -135,7 +141,9 @@ pub fn disable_autostart() -> Result<AutostartStatus> {
 
 #[cfg(windows)]
 pub fn check_autostart() -> AutostartStatus {
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let output = Command::new("reg")
         .args([
@@ -144,6 +152,7 @@ pub fn check_autostart() -> AutostartStatus {
             "/v",
             "OpenKKM",
         ])
+        .creation_flags(CREATE_NO_WINDOW)
         .output();
 
     match output {

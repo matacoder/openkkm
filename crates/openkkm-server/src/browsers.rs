@@ -315,8 +315,11 @@ pub fn open_settings_window(url: &str) {
                 }
             }
         }
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = std::process::Command::new("cmd")
             .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
     #[cfg(not(windows))]
@@ -431,8 +434,11 @@ fn detect_os_browsers() -> Vec<BrowserStatus> {
 
 #[cfg(windows)]
 fn reg_key_exists(key: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     std::process::Command::new("reg")
         .args(["query", key])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -440,6 +446,8 @@ fn reg_key_exists(key: &str) -> bool {
 
 #[cfg(windows)]
 fn register_native_hosts(chrome_manifest: &Path, firefox_manifest: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let chrome_val = chrome_manifest.display().to_string();
     let firefox_val = firefox_manifest.display().to_string();
     let chrome_keys = [
@@ -451,6 +459,7 @@ fn register_native_hosts(chrome_manifest: &Path, firefox_manifest: &Path) {
     for key in chrome_keys {
         let _ = std::process::Command::new("reg")
             .args(["add", key, "/ve", "/t", "REG_SZ", "/d", &chrome_val, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
             .output();
     }
     let _ = std::process::Command::new("reg")
@@ -464,6 +473,7 @@ fn register_native_hosts(chrome_manifest: &Path, firefox_manifest: &Path) {
             &firefox_val,
             "/f",
         ])
+        .creation_flags(CREATE_NO_WINDOW)
         .output();
 }
 

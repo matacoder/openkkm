@@ -112,12 +112,17 @@ fn is_unicast_ipv4(s: &str) -> bool {
 /// plus up to 32 recent dynamic LAN hosts.
 pub fn enumerate_lan_candidates() -> Vec<LanCandidate> {
     #[cfg(windows)]
-    let mut list = Command::new("arp")
-        .arg("-a")
-        .output()
-        .ok()
-        .map(|o| parse_windows_arp(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default();
+    let mut list = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("arp")
+            .arg("-a")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()
+            .map(|o| parse_windows_arp(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default()
+    };
 
     #[cfg(not(windows))]
     let mut list = std::fs::read_to_string("/proc/net/arp")

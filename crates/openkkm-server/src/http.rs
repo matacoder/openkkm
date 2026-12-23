@@ -121,6 +121,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/update/status", get(update_status))
         .route("/api/update/check", post(update_check))
         .route("/api/update/apply", post(update_apply))
+        .route("/api/shutdown", post(graceful_shutdown_handler))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .layer(TimeoutLayer::with_status_code(
@@ -508,6 +509,34 @@ async fn update_apply(State(state): State<AppState>, headers: HeaderMap) -> Resp
             Json(json!({ "ok": false, "error": e.to_string() })),
         )
             .into_response(),
+    }
+}
+
+async fn graceful_shutdown_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    // Allow same-machine takeover requests (from a newly launched OpenKKM executable)
+    // or authenticated admin requests; reject cross-origin browser calls.
+    if headers.contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let is_takeover = headers
+        .get("x-openkkm-takeover")
+        .and_then(|v| v.to_str().ok())
+        == Some("1");
+    if !is_takeover && !state.check_basic_auth(&headers).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if let Some(tx) = state.shutdown_tx.clone() {
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = tx.send(true);
+        });
+        Json(json!({ "ok": true, "message": "Останавливаем OpenKKM…" })).into_response()
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Перезапуск недоступен в этом режиме" })),
+        )
+            .into_response()
     }
 }
 

@@ -67,6 +67,8 @@ pub fn install_trusted_localhost_cert(data_dir: &Path, https_port: u16) -> Resul
 
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let output = std::process::Command::new("certutil")
             .args([
                 "-user",
@@ -74,6 +76,7 @@ pub fn install_trusted_localhost_cert(data_dir: &Path, https_port: u16) -> Resul
                 "Root",
                 &der_path.to_string_lossy(),
             ])
+            .creation_flags(CREATE_NO_WINDOW)
             .output();
         match output {
             Ok(out) if out.status.success() => Ok(TlsInstallResult {
