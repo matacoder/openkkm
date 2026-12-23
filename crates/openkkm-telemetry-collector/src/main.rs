@@ -26,6 +26,9 @@ const ICON_192: &[u8] = include_bytes!("../assets/icon-192.png");
 const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../assets/apple-touch-icon.png");
 const DENIS_PHOTO: &[u8] = include_bytes!("../assets/denis.jpg");
 const MTKV_ICON: &[u8] = include_bytes!("../assets/mtkv-192.png");
+const SHOT_WIZARD: &[u8] = include_bytes!("../assets/shots/wizard.png");
+const SHOT_SETTINGS: &[u8] = include_bytes!("../assets/shots/settings.png");
+const SHOT_SWAGGER: &[u8] = include_bytes!("../assets/shots/swagger.png");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct IncomingEvent {
@@ -156,6 +159,9 @@ async fn main() {
         .route("/favicon.ico", get(|| png(ICON_192)))
         .route("/mtkv-192.png", get(|| png(MTKV_ICON)))
         .route("/denis.jpg", get(|| image(DENIS_PHOTO, "image/jpeg")))
+        .route("/shots/wizard.png", get(|| png(SHOT_WIZARD)))
+        .route("/shots/settings.png", get(|| png(SHOT_SETTINGS)))
+        .route("/shots/swagger.png", get(|| png(SHOT_SWAGGER)))
         .with_state(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));

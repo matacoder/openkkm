@@ -3,312 +3,600 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OpenKKM — кассовый сервер, который просто работает</title>
-<meta name="description" content="OpenKKM — бесплатный отказоустойчивый кассовый сервер для АТОЛ, Честного ЗНАКа и терминалов INPAS. Скачайте, запустите — кассы найдутся сами.">
-<meta name="theme-color" content="#0b1020">
+<title>OpenKKM — кассовый сервер для АТОЛ и INPAS</title>
+<meta name="description" content="OpenKKM — открытый кассовый и эквайринговый сервер на Rust для АТОЛ (ФФД 1.2), Честного ЗНАКа и терминалов INPAS. Один файл, пошаговый мастер, без прав администратора.">
+<meta name="theme-color" content="#fafaf8">
 <link rel="icon" type="image/png" href="/icon-192.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<meta property="og:title" content="OpenKKM — кассовый сервер, который просто работает">
-<meta property="og:description" content="Скачайте, запустите — кассы АТОЛ и терминалы INPAS найдутся сами.">
+<meta property="og:title" content="OpenKKM — кассовый сервер для АТОЛ и INPAS">
+<meta property="og:description" content="Один файл без прав администратора. Сам проверит драйверы, найдёт кассы по USB и сети, поможет напечатать X-отчёт.">
 <meta property="og:image" content="https://openkkm.mtkv.ru/icon-512.png">
 <style>
 :root{
-  --bg:#fbfbfd;--fg:#1d1d1f;--muted:#6e6e73;--line:#e5e5ea;--card:#fff;
-  --accent:#2f6bff;--accent2:#14b8a6;--soft:#f2f4f8;
-  --r:22px;--shadow:0 1px 2px rgba(0,0,0,.04),0 12px 40px rgba(20,30,60,.08);
+  --bg:#fafaf8;
+  --surface:#ffffff;
+  --subtle:#f3f2ee;
+  --ink:#141518;
+  --muted:#5c606b;
+  --line:#e5e4df;
+  --line-strong:#d3d1c9;
+  --accent:#1d4ed8;
+  --accent-hover:#1e40af;
+  --link:#1d4ed8;
+  --accent-tint:rgba(29,78,216,.08);
+  --ok:#15803d;
+  --ok-tint:rgba(21,128,61,.10);
+  --warn:#b45309;
+  --warn-tint:rgba(180,83,9,.10);
+  --code-bg:#111318;
+  --code-fg:#e6e8ee;
+  --r:14px;
 }
 @media (prefers-color-scheme:dark){
-  :root{--bg:#0b0d12;--fg:#f5f5f7;--muted:#9a9aa3;--line:#23262f;--card:#13161d;--soft:#171a22;
-    --shadow:0 1px 2px rgba(0,0,0,.3),0 12px 40px rgba(0,0,0,.35)}
+  :root{
+    --bg:#0d0e11;
+    --surface:#14161b;
+    --subtle:#1a1d24;
+    --ink:#f2f3f5;
+    --muted:#9aa0ad;
+    --line:#252832;
+    --line-strong:#353947;
+    --accent:#2563eb;
+    --accent-hover:#3b82f6;
+    --link:#60a5fa;
+    --accent-tint:rgba(37,99,235,.16);
+    --ok:#4ade80;
+    --ok-tint:rgba(74,222,128,.12);
+    --warn:#fbbf24;
+    --warn-tint:rgba(251,191,36,.12);
+    --code-bg:#090a0d;
+    --code-fg:#e6e8ee;
+  }
 }
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
-body{margin:0;background:var(--bg);color:var(--fg);
-  font:17px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Inter,Roboto,system-ui,sans-serif;
-  -webkit-font-smoothing:antialiased}
-a{color:var(--accent);text-decoration:none}
-a:hover{text-decoration:underline}
-.wrap{max-width:1040px;margin:0 auto;padding:0 24px}
-nav{position:sticky;top:0;z-index:5;backdrop-filter:saturate(180%) blur(20px);-webkit-backdrop-filter:saturate(180%) blur(20px);
-  background:color-mix(in srgb,var(--bg) 78%,transparent);border-bottom:1px solid var(--line)}
-nav .wrap{display:flex;align-items:center;gap:28px;height:56px}
-nav .brand{display:flex;align-items:center;gap:10px;font-weight:600;color:var(--fg)}
-nav .brand img{width:28px;height:28px;border-radius:7px}
-nav .links{margin-left:auto;display:flex;gap:24px;font-size:14px}
-nav .links a{color:var(--muted)}
-nav .links a:hover{color:var(--fg);text-decoration:none}
-.hero{text-align:center;padding:88px 0 64px}
-.hero .icon{width:132px;height:132px;border-radius:30px;box-shadow:0 20px 50px rgba(47,107,255,.35);margin-bottom:32px}
-h1{font-size:clamp(40px,6vw,68px);line-height:1.05;letter-spacing:-.025em;margin:0 0 20px;font-weight:700}
-h1 .grad{background:linear-gradient(90deg,var(--accent),var(--accent2));-webkit-background-clip:text;background-clip:text;color:transparent}
-.lead{font-size:clamp(19px,2.2vw,23px);color:var(--muted);max-width:720px;margin:0 auto 36px}
-.cta{display:flex;gap:14px;justify-content:center;flex-wrap:wrap}
-.btn{display:inline-flex;align-items:center;gap:10px;padding:15px 28px;border-radius:999px;font-weight:600;font-size:17px;
-  transition:transform .15s ease,box-shadow .15s ease}
-.btn:hover{text-decoration:none;transform:translateY(-1px)}
-.btn.primary{background:var(--accent);color:#fff;box-shadow:0 8px 24px rgba(47,107,255,.35)}
-.btn.ghost{color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,transparent)}
-.btn svg{width:20px;height:20px}
-.meta{margin-top:16px;font-size:14px;color:var(--muted)}
-section{padding:72px 0}
-h2{font-size:clamp(30px,4vw,44px);letter-spacing:-.02em;line-height:1.1;margin:0 0 12px;text-align:center}
-.sub{color:var(--muted);text-align:center;max-width:640px;margin:0 auto 48px;font-size:19px}
-.steps{display:grid;grid-template-columns:repeat(4,1fr);gap:18px;counter-reset:s}
-.step{background:var(--card);border-radius:var(--r);padding:28px 24px;box-shadow:var(--shadow);position:relative}
-.step:before{counter-increment:s;content:counter(s);display:grid;place-items:center;width:36px;height:36px;border-radius:50%;
-  background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;font-weight:700;margin-bottom:18px}
-.step h3{margin:0 0 8px;font-size:19px}
-.step p{margin:0;color:var(--muted);font-size:15px}
-.downloads{display:grid;gap:14px;max-width:760px;margin:0 auto}
-.dl{display:flex;align-items:center;gap:18px;background:var(--card);border-radius:var(--r);padding:20px 24px;box-shadow:var(--shadow);color:var(--fg)}
-.dl:hover{text-decoration:none;transform:translateY(-1px)}
-.dl .ico{flex:none;width:48px;height:48px;border-radius:12px;display:grid;place-items:center;background:var(--soft);color:var(--accent)}
-.dl .ico svg{width:26px;height:26px}
-.dl .t{flex:1;min-width:0}
-.dl .t b{display:block;font-size:17px}
-.dl .t span{color:var(--muted);font-size:14px}
-.dl .size{color:var(--muted);font-size:14px;white-space:nowrap}
-.dl .arrow{color:var(--accent);font-weight:600;white-space:nowrap}
-.dl.main{background:linear-gradient(135deg,var(--accent),#5b5bf7 60%,var(--accent2));color:#fff}
-.dl.main .t span,.dl.main .size,.dl.main .arrow{color:rgba(255,255,255,.85)}
-.dl.main .ico{background:rgba(255,255,255,.18);color:#fff}
-.rel-notes{max-width:760px;margin:18px auto 0;background:var(--card);border-radius:var(--r);padding:20px 24px;box-shadow:var(--shadow);display:none}
-.rel-notes.show{display:block}
-.rel-notes h3{margin:0 0 10px;font-size:16px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
-.rel-notes ul{margin:0;padding-left:20px;color:var(--muted);font-size:14.5px}
-.rel-notes li{margin:5px 0}
-.note{max-width:760px;margin:18px auto 0;color:var(--muted);font-size:14px;text-align:center}
-.install{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px}
-.panel{background:var(--card);border-radius:var(--r);padding:32px;box-shadow:var(--shadow)}
-.panel h3{margin:0 0 6px;font-size:22px}
-.panel .tag{display:inline-block;font-size:12px;font-weight:600;color:var(--accent2);background:color-mix(in srgb,var(--accent2) 12%,transparent);
-  padding:3px 10px;border-radius:999px;margin-bottom:14px}
-.panel ol{margin:0;padding-left:22px}
-.panel li{margin:10px 0;color:var(--muted)}
-.panel li b{color:var(--fg);font-weight:600}
-code,pre{font:14px/1.5 ui-monospace,"SF Mono",Menlo,Consolas,monospace}
-code{background:var(--soft);padding:2px 7px;border-radius:6px;color:var(--fg)}
-pre{background:#0d1117;color:#e6edf3;padding:16px 18px;border-radius:14px;overflow:auto;margin:14px 0 0;white-space:pre-wrap;word-break:break-all}
-.features{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
-.f{background:var(--card);border-radius:var(--r);padding:28px;box-shadow:var(--shadow)}
-.f .e{font-size:28px;margin-bottom:12px}
-.f h3{margin:0 0 6px;font-size:18px}
-.f p{margin:0;color:var(--muted);font-size:15px}
-.faq{max-width:760px;margin:0 auto}
-details{background:var(--card);border-radius:16px;padding:18px 22px;margin:10px 0;box-shadow:var(--shadow)}
-summary{cursor:pointer;font-weight:600;list-style:none;display:flex;justify-content:space-between;gap:12px}
-summary::-webkit-details-marker{display:none}
-summary:after{content:"+";color:var(--muted);font-weight:400;font-size:22px;line-height:1}
-details[open] summary:after{content:"–"}
-details p{color:var(--muted);margin:12px 0 0;font-size:15px}
-.about{display:grid;grid-template-columns:200px minmax(0,1fr);gap:48px;align-items:start;max-width:880px;margin:0 auto}
-.about img{width:200px;height:200px;border-radius:50%;object-fit:cover;box-shadow:var(--shadow)}
-.about h2{text-align:left;margin-bottom:20px}
-.about p{color:var(--muted);margin:0 0 16px}
-.about .lead2{color:var(--fg);font-size:21px;line-height:1.5}
-.brand-name{font-weight:500;letter-spacing:.04em}
-.signature{display:inline-flex;align-items:center;gap:8px;min-height:44px;margin-top:4px;font-weight:500}
-.signature .arr{transition:transform .15s ease}
-.signature:hover .arr{transform:translate(2px,-2px)}
-.credit{display:inline-flex;align-items:center;gap:10px;color:var(--muted)}
-.credit a{display:inline-flex;align-items:center;gap:9px;min-height:44px;color:var(--fg)}
-.credit img{width:22px;height:22px;border-radius:5px}
-@media (max-width:760px){.about{grid-template-columns:1fr;gap:24px;text-align:left}.about img{width:144px;height:144px}}
-footer{border-top:1px solid var(--line);padding:32px 0 48px;color:var(--muted);font-size:14px}
-footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between;align-items:center}
-@media (max-width:860px){
-  .steps{grid-template-columns:1fr 1fr}.features{grid-template-columns:1fr 1fr}.install{grid-template-columns:1fr}
-  nav .links{display:none}
+body{
+  margin:0;
+  background:var(--bg);
+  color:var(--ink);
+  font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","SF Pro Text",Inter,Roboto,system-ui,sans-serif;
+  -webkit-font-smoothing:antialiased;
 }
-@media (max-width:560px){
-  .steps,.features{grid-template-columns:1fr}.hero{padding:56px 0 40px}
-  .dl{padding:16px 18px}.dl .size,.dl .arrow{display:none}
+a{color:var(--link);text-decoration:none}
+a:hover{text-decoration:underline}
+.wrap{max-width:1120px;margin:0 auto;padding:0 24px}
+
+/* Header */
+nav{
+  position:sticky;top:0;z-index:20;
+  background:color-mix(in srgb,var(--bg) 88%,transparent);
+  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  border-bottom:1px solid var(--line);
+}
+nav .wrap{display:flex;align-items:center;gap:24px;height:60px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:15px;color:var(--ink);letter-spacing:-.01em}
+.brand:hover{text-decoration:none}
+.brand img{width:26px;height:26px;border-radius:6px}
+.nav-links{display:flex;gap:22px;margin-left:auto;font-size:14px}
+.nav-links a{color:var(--muted);font-weight:500}
+.nav-links a:hover{color:var(--ink);text-decoration:none}
+.nav-cta{
+  padding:7px 14px;border-radius:8px;background:var(--ink);color:var(--bg);
+  font-size:13px;font-weight:600;white-space:nowrap;
+}
+.nav-cta:hover{opacity:.88;text-decoration:none}
+
+/* Asymmetric editorial Hero */
+.hero{padding:64px 0 56px;border-bottom:1px solid var(--line)}
+.hero-grid{display:grid;grid-template-columns:minmax(0,1.02fr) minmax(0,1.15fr);gap:48px;align-items:center}
+.ver-chip{
+  display:inline-flex;align-items:center;gap:8px;
+  font-size:13px;font-weight:500;color:var(--muted);
+  padding:5px 12px;border-radius:999px;border:1px solid var(--line);background:var(--surface);
+  margin-bottom:20px;
+}
+.ver-dot{width:7px;height:7px;border-radius:50%;background:var(--ok);flex:none}
+h1{
+  margin:0 0 18px;
+  font-size:clamp(32px,4.2vw,48px);
+  line-height:1.1;
+  letter-spacing:-.03em;
+  font-weight:700;
+}
+.lead{margin:0 0 28px;font-size:18px;line-height:1.55;color:var(--muted);max-width:520px}
+.hero-actions{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.btn{
+  display:inline-flex;align-items:center;gap:9px;
+  padding:13px 22px;border-radius:10px;font-size:15px;font-weight:600;
+  border:1px solid var(--line-strong);background:var(--surface);color:var(--ink);
+  cursor:pointer;transition:background .15s ease,border-color .15s ease;
+}
+.btn:hover{text-decoration:none;border-color:var(--ink)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.primary:hover{background:var(--accent-hover);border-color:var(--accent-hover);color:#fff}
+.btn svg{width:18px;height:18px;flex:none}
+.hero-meta{margin-top:16px;font-size:13.5px;color:var(--muted);display:flex;gap:16px;flex-wrap:wrap}
+
+/* Interactive real app screenshot stage */
+.stage{
+  background:var(--surface);
+  border:1px solid var(--line);
+  border-radius:16px;
+  overflow:hidden;
+  box-shadow:0 20px 50px rgba(0,0,0,.09);
+}
+.stage-bar{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:10px 14px;border-bottom:1px solid var(--line);background:var(--subtle);
+  flex-wrap:wrap;
+}
+.dots{display:flex;gap:6px}
+.dots i{width:10px;height:10px;border-radius:50%;background:var(--line-strong);display:block}
+.shot-tabs{display:flex;gap:4px;flex-wrap:wrap}
+.shot-tab{
+  border:1px solid transparent;background:transparent;color:var(--muted);
+  font:600 12.5px/1 inherit;padding:6px 11px;border-radius:7px;cursor:pointer;
+}
+.shot-tab:hover{color:var(--ink)}
+.shot-tab.active{background:var(--surface);color:var(--ink);border-color:var(--line)}
+.stage-img-wrap{position:relative;background:#0b1120;cursor:zoom-in}
+.stage-img-wrap img{display:block;width:100%;height:auto;aspect-ratio:1280/920;object-fit:cover;object-position:top}
+.stage-cap{
+  padding:11px 16px;border-top:1px solid var(--line);font-size:13px;color:var(--muted);
+  display:flex;justify-content:space-between;gap:12px;align-items:center;
+}
+.stage-cap button{
+  border:none;background:none;color:var(--accent);font:600 12.5px/1 inherit;cursor:pointer;padding:4px 0;white-space:nowrap;
+}
+
+/* Metrics / facts strip */
+.facts{border-bottom:1px solid var(--line);background:var(--surface)}
+.facts-grid{display:grid;grid-template-columns:repeat(4,1fr)}
+.fact{padding:24px 22px;border-right:1px solid var(--line)}
+.fact:last-child{border-right:none}
+.fact b{display:block;font-size:20px;letter-spacing:-.02em;margin-bottom:4px}
+.fact span{font-size:13.5px;color:var(--muted);display:block;line-height:1.45}
+
+/* Generic editorial sections */
+section{padding:68px 0;border-bottom:1px solid var(--line)}
+section.alt{background:var(--surface)}
+.sec-head{max-width:680px;margin-bottom:36px}
+.kicker{font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-bottom:8px}
+h2{margin:0 0 10px;font-size:clamp(26px,3.2vw,34px);letter-spacing:-.025em;line-height:1.15}
+.sec-head p{margin:0;color:var(--muted);font-size:16.5px}
+
+/* Step-by-step gentle install timeline */
+.timeline{display:grid;grid-template-columns:1fr;border-top:1px solid var(--line)}
+.t-row{
+  display:grid;grid-template-columns:72px minmax(0,260px) minmax(0,1fr);gap:20px;
+  padding:22px 0;border-bottom:1px solid var(--line);align-items:baseline;
+}
+.t-num{font-family:ui-monospace,"SF Mono",Consolas,monospace;font-size:13px;font-weight:700;color:var(--muted)}
+.t-title{font-size:16.5px;font-weight:600}
+.t-desc{font-size:15px;color:var(--muted)}
+.t-desc b{color:var(--ink);font-weight:600}
+code,pre{font:13.5px/1.5 ui-monospace,"SF Mono",Menlo,Consolas,monospace}
+code{background:var(--subtle);padding:2px 6px;border-radius:5px;color:var(--ink);border:1px solid var(--line)}
+pre{background:var(--code-bg);color:var(--code-fg);padding:16px 18px;border-radius:10px;overflow:auto;margin:12px 0 0;white-space:pre-wrap;word-break:break-word}
+
+/* Visual gallery of 3 screens */
+.gallery{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;margin-top:34px}
+.shot-card{
+  background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:hidden;
+  cursor:zoom-in;transition:border-color .15s ease,transform .15s ease;
+}
+.shot-card:hover{border-color:var(--line-strong);transform:translateY(-2px)}
+.shot-card img{display:block;width:100%;aspect-ratio:1280/860;object-fit:cover;object-position:top;border-bottom:1px solid var(--line)}
+.shot-card .cap{padding:14px 16px}
+.shot-card .cap b{display:block;font-size:14.5px;margin-bottom:4px}
+.shot-card .cap span{font-size:13px;color:var(--muted);display:block;line-height:1.45}
+
+/* Drivers comparison */
+.two-col{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px}
+.card{
+  background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:26px;
+}
+section.alt .card{background:var(--bg)}
+.pill{
+  display:inline-flex;align-items:center;gap:6px;
+  font-size:12px;font-weight:700;padding:4px 10px;border-radius:999px;margin-bottom:12px;
+}
+.pill.ok{background:var(--ok-tint);color:var(--ok)}
+.pill.warn{background:var(--warn-tint);color:var(--warn)}
+.card h3{margin:0 0 8px;font-size:19px;letter-spacing:-.01em}
+.card p{margin:0 0 12px;color:var(--muted);font-size:15px}
+.card p b{color:var(--ink)}
+.links-row{display:flex;gap:16px;flex-wrap:wrap;font-size:14px;font-weight:600;margin-top:14px}
+
+/* Single clear download box */
+.dl-box{
+  display:grid;grid-template-columns:minmax(0,1fr) auto;gap:24px;align-items:center;
+  background:var(--surface);border:1px solid var(--line-strong);border-radius:16px;padding:28px 30px;
+}
+.dl-box h3{margin:0 0 6px;font-size:21px;letter-spacing:-.015em}
+.dl-box p{margin:0;color:var(--muted);font-size:15px}
+.dl-right{display:flex;flex-direction:column;align-items:flex-end;gap:8px}
+.dl-subrow{
+  display:flex;gap:18px;flex-wrap:wrap;margin-top:16px;font-size:13.5px;color:var(--muted);align-items:center;
+}
+.rel-notes{
+  margin-top:18px;background:var(--surface);border:1px solid var(--line);border-radius:12px;
+  padding:18px 22px;display:none;
+}
+.rel-notes.show{display:block}
+.rel-notes h4{margin:0 0 10px;font-size:15px;display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.rel-notes ul{margin:0;padding-left:18px;color:var(--muted);font-size:14px}
+.rel-notes li{margin:4px 0}
+
+/* Clean engineering table for why it's stable */
+.spec-list{display:grid;grid-template-columns:repeat(2,1fr);gap:1px;background:var(--line);border:1px solid var(--line);border-radius:var(--r);overflow:hidden}
+.spec-item{background:var(--surface);padding:24px 26px}
+.spec-item h3{margin:0 0 6px;font-size:16px}
+.spec-item p{margin:0;color:var(--muted);font-size:14.5px}
+
+/* FAQ & collapsible admin */
+details{
+  background:var(--surface);border:1px solid var(--line);border-radius:12px;
+  padding:16px 20px;margin:10px 0;
+}
+summary{
+  cursor:pointer;font-weight:600;font-size:15.5px;list-style:none;
+  display:flex;justify-content:space-between;align-items:center;gap:12px;
+}
+summary::-webkit-details-marker{display:none}
+summary:after{content:"+";color:var(--muted);font-size:20px;font-weight:400;line-height:1}
+details[open] summary:after{content:"–"}
+details p{margin:10px 0 0;color:var(--muted);font-size:14.5px}
+
+/* About Denis & MTKV */
+.about{display:grid;grid-template-columns:180px minmax(0,1fr);gap:40px;align-items:start;max-width:880px}
+.about img{width:180px;height:180px;border-radius:50%;object-fit:cover;border:1px solid var(--line)}
+.about h2{margin-bottom:14px}
+.about .lead2{color:var(--ink);font-size:18px;margin:0 0 14px}
+.about p{color:var(--muted);margin:0 0 12px;font-size:15.5px}
+.brand-name{font-weight:600;letter-spacing:.03em;color:var(--ink)}
+.signature{display:inline-flex;align-items:center;gap:6px;margin-top:6px;font-weight:600;font-size:15px}
+
+/* Footer */
+footer{padding:28px 0 44px;color:var(--muted);font-size:13.5px}
+footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between;align-items:center}
+.credit{display:inline-flex;align-items:center;gap:9px}
+.credit a{display:inline-flex;align-items:center;gap:8px;color:var(--ink);font-weight:600}
+.credit img{width:20px;height:20px;border-radius:4px}
+
+/* Lightbox */
+.lightbox{
+  position:fixed;inset:0;z-index:100;background:rgba(10,12,18,.86);
+  display:none;align-items:center;justify-content:center;padding:24px;cursor:zoom-out;
+}
+.lightbox.open{display:flex}
+.lightbox img{max-width:96vw;max-height:90vh;border-radius:12px;border:1px solid rgba(255,255,255,.15);box-shadow:0 24px 64px rgba(0,0,0,.6)}
+
+@media (max-width:960px){
+  .hero-grid{grid-template-columns:1fr;gap:32px}
+  .facts-grid{grid-template-columns:repeat(2,1fr)}
+  .fact:nth-child(2){border-right:none}
+  .fact:nth-child(1),.fact:nth-child(2){border-bottom:1px solid var(--line)}
+  .gallery{grid-template-columns:1fr}
+  .two-col,.spec-list{grid-template-columns:1fr}
+  .dl-box{grid-template-columns:1fr}
+  .dl-right{align-items:flex-start}
+}
+@media (max-width:740px){
+  .nav-links{display:none}
+  .t-row{grid-template-columns:46px minmax(0,1fr);gap:8px 14px}
+  .t-desc{grid-column:2}
+  .about{grid-template-columns:1fr;gap:20px}
+  .about img{width:132px;height:132px}
 }
 </style>
 </head>
 <body>
+
 <nav><div class="wrap">
   <a class="brand" href="#"><img src="/icon-192.png" alt="">OpenKKM</a>
-  <div class="links">
-    <a href="#how">Как это работает</a><a href="#download">Скачать</a><a href="#install">Установка</a><a href="#drivers">Драйверы</a><a href="#faq">Вопросы</a>
-    <a href="/swagger">Swagger API</a><a href="#mtkv">МТКВ</a><a href="https://github.com/matacoder/openkkm">GitHub</a>
+  <div class="nav-links">
+    <a href="#install">Установка</a>
+    <a href="#drivers">Драйверы</a>
+    <a href="#download">Скачать</a>
+    <a href="/swagger">Swagger API</a>
+    <a href="#faq">Вопросы</a>
+    <a href="#mtkv">О проекте</a>
   </div>
+  <a class="nav-cta" id="nav-dl" href="https://github.com/matacoder/openkkm/releases/latest/download/openkkm-server-windows-x86_64.exe">Скачать</a>
 </div></nav>
 
-<header class="hero"><div class="wrap">
-  <img class="icon" src="/icon-512.png" alt="OpenKKM">
-  <h1>Кассовый сервер,<br><span class="grad">который просто работает.</span></h1>
-  <p class="lead">АТОЛ, Честный ЗНАК и терминалы INPAS — одна программа без установщика и прав администратора. Запустите её, и кассы найдутся сами.</p>
-  <div class="cta">
-    <a class="btn primary" id="cta-main" href="https://github.com/matacoder/openkkm/releases/latest/download/openkkm-server-windows-x86_64.exe">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 5-5m-5 5-5-5M4 19h16"/></svg>
-      <span id="cta-main-label">Скачать для Windows</span>
-    </a>
-    <a class="btn ghost" href="#install">Как установить</a>
+<header class="hero"><div class="wrap hero-grid">
+  <div>
+    <div class="ver-chip"><span class="ver-dot"></span><span id="hero-meta">Windows 10/11 и Linux · открытый код · бесплатно</span></div>
+    <h1>Кассовый сервер для АТОЛ и INPAS, который настраивается за 2 минуты</h1>
+    <p class="lead">Один файл без установщика и пароля администратора. Сам проверит драйверы, найдёт кассы по USB и терминалы в сети, пропишется в автозапуск и поможет напечатать контрольный X-отчёт.</p>
+    <div class="hero-actions">
+      <a class="btn primary" id="cta-main" href="https://github.com/matacoder/openkkm/releases/latest/download/openkkm-server-windows-x86_64.exe">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 5-5m-5 5-5-5M4 19h16"/></svg>
+        <span id="cta-main-label">Скачать для Windows</span>
+      </a>
+      <a class="btn" href="/swagger">Открыть Swagger API</a>
+    </div>
+    <div class="hero-meta">
+      <span>Без прав администратора · Расширение Chrome / Яндекс внутри · ФФД 1.2 и Честный ЗНАК</span>
+    </div>
   </div>
-  <div class="meta" id="hero-meta">Бесплатно · открытый код · Windows 10/11, Linux</div>
+
+  <div class="stage">
+    <div class="stage-bar">
+      <div class="dots"><i></i><i></i><i></i></div>
+      <div class="shot-tabs" role="tablist">
+        <button class="shot-tab active" onclick="showShot('wizard', this)">Мастер и драйверы</button>
+        <button class="shot-tab" onclick="showShot('settings', this)">Окно настроек</button>
+        <button class="shot-tab" onclick="showShot('swagger', this)">Swagger API</button>
+      </div>
+    </div>
+    <div class="stage-img-wrap" onclick="openLightbox(document.getElementById('stage-img').src)">
+      <img id="stage-img" src="/shots/wizard.png" alt="Мастер первичной настройки OpenKKM" />
+    </div>
+    <div class="stage-cap">
+      <span id="stage-caption">Шаг 1 Мастера: живая проверка драйверов АТОЛ ДТО 10 и INPAS со ссылками</span>
+      <button type="button" onclick="openLightbox(document.getElementById('stage-img').src)">Увеличить ↗</button>
+    </div>
+  </div>
 </div></header>
 
-<section id="how"><div class="wrap">
-  <h2>Четыре шага до первого чека</h2>
-  <p class="sub">Без драйверов-посредников, служб и долгой настройки.</p>
-  <div class="steps">
-    <div class="step"><h3>Скачайте</h3><p>Один файл <code>.exe</code>. Положите его в любую папку, например <code>C:\OpenKKM</code>.</p></div>
-    <div class="step"><h3>Запустите</h3><p>Двойной клик — откроется пошаговый Мастер настройки и иконка в трее. Права администратора не нужны.</p></div>
-    <div class="step"><h3>Выберите кассы</h3><p>Мастер проверит драйверы АТОЛ/INPAS, найдёт кассы по USB и сети, даст подписать их лейблами.</p></div>
-    <div class="step"><h3>Напечатайте X-отчёт</h3><p>Проверьте печать в 1 клик, подключите расширение Chrome/Яндекс и откройте встроенный Swagger.</p></div>
-  </div>
-</div></section>
-
-<section id="download" style="background:var(--soft)"><div class="wrap">
-  <h2>Скачать</h2>
-  <p class="sub" id="dl-sub">Последняя версия с GitHub Releases. Каждый файл подписан контрольной суммой SHA-256.</p>
-  <div class="downloads" id="downloads">
-    <a class="dl main" href="https://github.com/matacoder/openkkm/releases/latest/download/openkkm-server-windows-x86_64.exe">
-      <span class="ico"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 5.5 10.5 4.5v7H3zM11.5 4.4 21 3v8.5h-9.5zM3 12.5h7.5v7L3 18.5zM11.5 12.5H21V21l-9.5-1.4z"/></svg></span>
-      <span class="t"><b>OpenKKM Server для Windows</b><span>Основная программа: кассы, эквайринг, веб-панель</span></span>
-      <span class="arrow">Скачать ↓</span>
-    </a>
-    <a class="dl" href="https://github.com/matacoder/openkkm/releases/latest/download/openkkm-addin-windows-x86_64.exe">
-      <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v3M15 3v3M7 6h10v5a5 5 0 0 1-10 0zM12 16v5"/></svg></span>
-      <span class="t"><b>Мост для браузера (необязательно)</b><span>Для веб-касс: связь расширения Chrome или Firefox с сервером</span></span>
-      <span class="arrow">Скачать ↓</span>
-    </a>
-    <a class="dl" href="https://github.com/matacoder/openkkm/releases/latest/download/SHA256SUMS.txt">
-      <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 4.5 3.4 8.3 8 9 4.6-.7 8-4.5 8-9V6z"/><path d="m9 12 2 2 4-4"/></svg></span>
-      <span class="t"><b>Контрольные суммы SHA-256</b><span>Чтобы убедиться, что файл скачался целым</span></span>
-      <span class="arrow">Открыть</span>
-    </a>
-  </div>
-  <div class="rel-notes" id="rel-notes">
-    <h3><span id="rel-notes-title">Что нового в свежем релизе</span><a id="rel-notes-link" href="https://github.com/matacoder/openkkm/releases/latest" style="font-size:13px;font-weight:600">Подробнее на GitHub →</a></h3>
-    <ul id="rel-notes-list"></ul>
-  </div>
-  <p class="note">Все версии и история изменений — на <a href="https://github.com/matacoder/openkkm/releases">странице релизов</a>. Обновления программа ставит сама и откатывает, если что-то пошло не так.</p>
-</div></section>
+<div class="facts"><div class="wrap facts-grid">
+  <div class="fact"><b>1 файл .exe</b><span>Сервер, трей Windows, Мастер, Swagger и расширение браузера уже внутри</span></div>
+  <div class="fact"><b>0 прав админа</b><span>Работает из папки пользователя и сам встаёт в автозапуск через HKCU</span></div>
+  <div class="fact"><b>Без двойных чеков</b><span>Журнал WAL помнит каждый IdCommand даже после перезагрузки ПК</span></div>
+  <div class="fact"><b>Plug &amp; Play</b><span>Сменился COM-порт или IP терминала — OpenKKM переподключит его сам</span></div>
+</div></div>
 
 <section id="install"><div class="wrap">
-  <h2>Установка</h2>
-  <p class="sub">Выберите способ. Для большинства касс подходит первый.</p>
-  <div class="install">
-    <div class="panel">
-      <span class="tag">Рекомендуем · без прав администратора</span>
-      <h3>Пошаговый Мастер установки (1–2 минуты)</h3>
-      <ol>
-        <li><b>Скачайте и запустите</b> <code>openkkm-server-windows-x86_64.exe</code> в любую папку (например, <code>C:\Users\Кассир\OpenKKM</code>) двойным кликом. В трее возле часов появится иконка OpenKKM, а окно Мастера откроется само. <i>Если Windows SmartScreen покажет предупреждение — нажмите «Подробнее» → «Выполнить в любом случае».</i></li>
-        <li><b>Шаг 1 — Автопроверка драйверов:</b> Мастер сам проверит наличие и точную версию АТОЛ ДТО 10 и встроенного драйвера INPAS, и покажет официальные ссылки, если нужно что-то докачать.</li>
-        <li><b>Шаг 2 — Выбор касс и лейблы:</b> Plug &amp; Play найдёт кассы по USB и терминалы в локальной сети. Снимите галочку с лишних сетевых устройств (например, соседней кассы) и подпишите свои понятными названиями (<i>«Касса 1 (зал)»</i>).</li>
-        <li><b>Шаг 3 — Система:</b> подтвердите автозапуск (работает без админа через <code>HKCU</code>), автообновление (SHA-256) и анонимную отправку ошибок (без ПДн).</li>
-        <li><b>Шаг 4 — Браузер (опционально):</b> если касса работает через браузер, в 1 клик подготовьте расширение для Google Chrome, Яндекс Браузера, Edge или Firefox.</li>
-        <li><b>Шаг 5 — Проверка печати:</b> нажмите <b>«Напечатать X-отчёт»</b> (безопасно, смену не закрывает) — всё готово к работе!</li>
-      </ol>
-      <p style="color:var(--muted);font-size:14px;margin:16px 0 0">Позже настройки и Swagger всегда открываются в 1 клик по иконке OpenKKM в системном трее.</p>
+  <div class="sec-head">
+    <div class="kicker">Пошаговый запуск</div>
+    <h2>Как проходит настройка на кассе</h2>
+    <p>Никаких прав администратора и ручной правки конфигов. Скачали, кликнули дважды — дальше ведёт Мастер.</p>
+  </div>
+
+  <div class="timeline">
+    <div class="t-row">
+      <div class="t-num">01</div>
+      <div class="t-title">Запуск двойным кликом</div>
+      <div class="t-desc">Положите <code>openkkm-server-windows-x86_64.exe</code> в любую папку (например <code>C:\Users\Кассир\OpenKKM</code>) и запустите. Возле часов появится иконка OpenKKM, а окно Мастера откроется само. <i>Если Windows SmartScreen спросит подтверждение — «Подробнее» → «Выполнить в любом случае».</i></div>
     </div>
-    <div class="panel">
-      <span class="tag">Для администраторов</span>
-      <h3>Как служба Windows</h3>
-      <ol>
-        <li><b>Положите</b> файл в <code>C:\OpenKKM\openkkm-server.exe</code>.</li>
-        <li><b>Создайте службу</b> в PowerShell от администратора:</li>
-      </ol>
+    <div class="t-row">
+      <div class="t-num">02</div>
+      <div class="t-title">Проверка драйверов АТОЛ и INPAS</div>
+      <div class="t-desc">Мастер сам проверяет наличие и точную версию <code>fptr10.dll</code>, встроенный драйвер INPAS и USB-порты. Если чего-то не хватает — прямо на экране будут официальные ссылки.</div>
+    </div>
+    <div class="t-row">
+      <div class="t-num">03</div>
+      <div class="t-title">Выбор касс и свои названия</div>
+      <div class="t-desc">Plug &amp; Play сканирует USB и локальную сеть. Напротив найденного оборудования стоят галочки — <b>снимите галочку с лишних сетевых терминалов</b> (например, с соседней кассы) и подпишите свои удобными лейблами (<i>«Касса 1 (зал)»</i>).</div>
+    </div>
+    <div class="t-row">
+      <div class="t-num">04</div>
+      <div class="t-title">Автозапуск, обновления и браузер</div>
+      <div class="t-desc">Подтвердите автозапуск (работает без админа), автообновление с проверкой SHA-256 и анонимную отправку ошибок. Если касса работает в Chrome, Яндекс Браузере или Edge — настройте встроенное расширение в 1 клик (или пропустите шаг).</div>
+    </div>
+    <div class="t-row">
+      <div class="t-num">05</div>
+      <div class="t-title">Контрольный X-отчёт</div>
+      <div class="t-desc">Нажмите <b>«Напечатать X-отчёт»</b> — это безопасно и не закрывает смену. Касса ответила — можно торговать. В дальнейшем всё управление доступно по клику на иконку в трее.</div>
+    </div>
+  </div>
+
+  <div class="gallery">
+    <figure class="shot-card" style="margin:0" onclick="openLightbox('/shots/wizard.png')">
+      <img src="/shots/wizard.png" alt="Мастер настройки OpenKKM" loading="lazy" />
+      <figcaption class="cap"><b>Мастер настройки (5 шагов)</b><span>Автопроверка драйверов, выбор нужных касс с лейблами и печать X-отчёта.</span></figcaption>
+    </figure>
+    <figure class="shot-card" style="margin:0" onclick="openLightbox('/shots/settings.png')">
+      <img src="/shots/settings.png" alt="Окно настроек OpenKKM" loading="lazy" />
+      <figcaption class="cap"><b>Настройки в 1 клик из трея</b><span>Статус касс, смена лейблов, обновления и быстрая проверка команд.</span></figcaption>
+    </figure>
+    <figure class="shot-card" style="margin:0" onclick="openLightbox('/shots/swagger.png')">
+      <img src="/shots/swagger.png" alt="Swagger API OpenKKM" loading="lazy" />
+      <figcaption class="cap"><b>Встроенный Swagger API</b><span>Все команды с объяснением «зачем нужно», подсказками и проверкой на месте.</span></figcaption>
+    </figure>
+  </div>
+</div></section>
+
+<section id="drivers" class="alt"><div class="wrap">
+  <div class="sec-head">
+    <div class="kicker">Оборудование</div>
+    <h2>Что с драйверами для АТОЛ и INPAS</h2>
+    <p>OpenKKM сам проверяет всё при первом запуске и на вкладке «Драйверы». Ниже — коротко, что может понадобиться заранее.</p>
+  </div>
+
+  <div class="two-col">
+    <div class="card">
+      <span class="pill warn">Для USB нужен ДТО 10 (x64)</span>
+      <h3>Кассы АТОЛ (55Ф, 22Ф, 30Ф, 77Ф, Sigma)</h3>
+      <p>Для подключения по <b>USB</b> рекомендуем поставить официальный <b>Драйвер ККТ АТОЛ v.10 (64-бит / x64)</b>. OpenKKM сам найдёт <code>fptr10.dll</code>, покажет его точную версию и подключится через <code>USB Auto</code> без поиска COM-портов.</p>
+      <p><b>Важно:</b> ставьте именно <b>x64</b>. Если на ПК стоит 32-битная версия, Мастер предупредит об этом. Для подключения по COM или TCP встроенный Rust-драйвер работает и без ДТО 10.</p>
+      <div class="links-row">
+        <a href="https://fs.atol.ru/" target="_blank" rel="noopener">Центр загрузок АТОЛ (fs.atol.ru) ↗</a>
+        <a href="https://integration.atol.ru/" target="_blank" rel="noopener">Документация ДТО 10 ↗</a>
+      </div>
+    </div>
+
+    <div class="card">
+      <span class="pill ok">Встроен на Rust — для сети ничего ставить не нужно</span>
+      <h3>Терминалы INPAS SmartSale (PAX S300, Q25, Verifone)</h3>
+      <p>Для <b>Ethernet (LAN)</b> никакие сторонние драйверы <b>не нужны</b>: бинарный протокол SmartSale (TLV, CRC-16, слипы CP1251) полностью встроен в OpenKKM. Терминал находится в сети автоматически по MAC-адресу. Главное перевести PAX в режим <i>«Интеграция с ККМ»</i>.</p>
+      <p>Если подключаете PAX по <b>USB-кабелю</b> и в Диспетчере устройств Windows не появился COM-порт — установите USB VCP драйвер с официального сайта.</p>
+      <div class="links-row">
+        <a href="https://www.inpas.ru/support/" target="_blank" rel="noopener">Драйверы и поддержка INPAS ↗</a>
+        <a href="https://www.paxtechnology.com/" target="_blank" rel="noopener">Сайт PAX ↗</a>
+      </div>
+    </div>
+  </div>
+</div></section>
+
+<section id="download"><div class="wrap">
+  <div class="sec-head">
+    <div class="kicker">Релиз</div>
+    <h2>Скачать OpenKKM</h2>
+    <p id="dl-sub">Свежая сборка с GitHub Releases. Каждый файл проверяется по контрольной сумме SHA-256.</p>
+  </div>
+
+  <div class="dl-box">
+    <div>
+      <h3 id="dl-title">OpenKKM для Windows (x64)</h3>
+      <p>Один файл: кассовый сервер, иконка в трее, 5-шаговый Мастер, проверка драйверов, Swagger и расширение для Chrome / Яндекс Браузера / Edge уже внутри.</p>
+    </div>
+    <div class="dl-right">
+      <a class="btn primary" id="dl-main-btn" href="https://github.com/matacoder/openkkm/releases/latest/download/openkkm-server-windows-x86_64.exe">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 5-5m-5 5-5-5M4 19h16"/></svg>
+        <span id="dl-btn-label">Скачать .exe</span>
+      </a>
+      <span id="dl-size" style="font-size:13px;color:var(--muted)">Windows 10 / 11 (64-бит)</span>
+    </div>
+  </div>
+
+  <div class="rel-notes" id="rel-notes">
+    <h4><span id="rel-notes-title">Что нового в свежем релизе</span><a id="rel-notes-link" href="https://github.com/matacoder/openkkm/releases/latest" style="font-size:13px">Полный список на GitHub →</a></h4>
+    <ul id="rel-notes-list"></ul>
+  </div>
+
+  <div class="dl-subrow">
+    <a id="sha-link" href="https://github.com/matacoder/openkkm/releases/latest/download/SHA256SUMS.txt">Контрольные суммы SHA-256</a>
+    <span>·</span>
+    <a href="https://github.com/matacoder/openkkm/releases">Все релизы и исходный код</a>
+    <span>·</span>
+    <span>Автообновление встроено: программа проверяет SHA-256 и откатывается при ошибке</span>
+  </div>
+
+  <details style="margin-top:20px">
+    <summary>Для системных администраторов: установка как службы Windows и сборка на Linux</summary>
+    <p>Если на кассе есть права администратора и нужна классическая системная служба Windows:</p>
 <pre>sc.exe create OpenKKM binPath= "C:\OpenKKM\openkkm-server.exe --config C:\OpenKKM\openkkm.toml service" start= auto
 sc.exe failure OpenKKM reset= 60 actions= restart/5000/restart/5000/restart/10000
 sc.exe start OpenKKM</pre>
-      <p style="color:var(--muted);font-size:14px;margin:16px 0 0">Служба перезапустится сама, если упадёт. Linux: сборка из исходников — <code>cargo build --release</code>.</p>
-    </div>
+    <p>На Linux достаточно собрать релиз командой <code>cargo build --release</code>; автозапуск создаёт <code>~/.config/autostart/openkkm.desktop</code>.</p>
+  </details>
+</div></section>
+
+<section id="api" class="alt"><div class="wrap">
+  <div class="sec-head">
+    <div class="kicker">Интеграция</div>
+    <h2>Подключение к вашей учётной системе и Swagger</h2>
+    <p>Единый локальный HTTP-запрос <code>POST http://127.0.0.1:5893/Execute</code>. Все команды с объяснением «зачем нужно», подсказками и живым тестом — в Swagger прямо на этом сайте и внутри самой программы.</p>
   </div>
-  <div class="panel" id="drivers" style="margin-top:18px">
-    <span class="tag">Проверка версий встроена в OpenKKM</span>
-    <h3>Что нужно по драйверам для АТОЛ и INPAS</h3>
-    <p style="color:var(--muted);margin:6px 0 18px">При первом запуске OpenKKM сам проверяет установленные драйверы, их разрядность и точную версию, а на вкладке «Драйверы» всегда держит официальные ссылки:</p>
-    <div class="install">
-      <div style="background:var(--soft);border-radius:16px;padding:22px">
-        <b style="display:block;font-size:17px;margin-bottom:6px">Онлайн-кассы АТОЛ (55Ф, 22Ф, 30Ф, 77Ф, Sigma)</b>
-        <p style="margin:0 0 10px;color:var(--muted);font-size:15px">
-          Для подключения по <b>USB</b> рекомендуем официальный <b>Драйвер ККТ АТОЛ v.10 (ДТО 10, x64)</b> — OpenKKM сам подхватит <code>fptr10.dll</code>, покажет точную версию и подключится через <code>USB Auto</code> без привязки к COM-портам.
-        </p>
-        <p style="margin:0 0 12px;color:var(--muted);font-size:14px">
-          <b>Важно:</b> ставьте именно <b>64-битную (x64)</b> версию (если стоит 32-битная — Мастер предупредит). По COM и TCP/IP встроенный Rust-драйвер работает и без ДТО 10.
-        </p>
-        <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:14px;font-weight:600">
-          <a href="https://fs.atol.ru/" target="_blank" rel="noopener">Скачать ДТО 10 (fs.atol.ru) ↗</a>
-          <a href="https://integration.atol.ru/" target="_blank" rel="noopener">Документация АТОЛ ↗</a>
-        </div>
-      </div>
-      <div style="background:var(--soft);border-radius:16px;padding:22px">
-        <b style="display:block;font-size:17px;margin-bottom:6px">Банковские терминалы INPAS SmartSale (PAX S300, Q25, Verifone)</b>
-        <p style="margin:0 0 10px;color:var(--muted);font-size:15px">
-          Для <b>Ethernet (LAN)</b> внешние драйверы <b>вообще не нужны</b> — полный протокол SmartSale встроен в OpenKKM на чистом Rust, а терминал находится в сети автоматически по MAC-адресу. Главное перевести PAX в режим <i>«Интеграция с ККМ»</i>.
-        </p>
-        <p style="margin:0 0 12px;color:var(--muted);font-size:14px">
-          Если подключаете PAX по <b>USB-кабелю</b> и в Диспетчере устройств Windows нет COM-порта — установите USB VCP драйвер с сайта INPAS или PAX.
-        </p>
-        <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:14px;font-weight:600">
-          <a href="https://www.inpas.ru/support/" target="_blank" rel="noopener">Поддержка и драйверы INPAS ↗</a>
-          <a href="https://www.paxtechnology.com/" target="_blank" rel="noopener">Драйверы PAX ↗</a>
-        </div>
+
+  <div class="two-col" style="align-items:start">
+    <div class="card">
+      <h3>Интерактивный Swagger API</h3>
+      <p>Открывается прямо здесь в браузере (и автономно на <code>127.0.0.1:5893/swagger</code> без интернета). Если OpenKKM уже запущен на этом ПК — можно проверить любую команду нажатием одной кнопки.</p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px">
+        <a class="btn primary" href="/swagger">Открыть Swagger API →</a>
+        <a class="btn" href="/openapi.json" target="_blank">openapi.json</a>
       </div>
     </div>
-  </div>
-  <div class="panel" id="api" style="margin-top:18px">
-    <h3>Подключение к своей системе и Swagger API</h3>
-    <p style="color:var(--muted);margin:6px 0 14px">Одна HTTP-команда на любое действие. Повторный запрос с тем же <code>IdCommand</code> не пробьёт второй чек.
-    Все команды с подробным объяснением «зачем нужно», рекомендациями, примерами JSON и кнопкой «Попробовать» доступны прямо здесь в Swagger (а также локально на <code>127.0.0.1:5893/swagger</code> без интернета):</p>
-    <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:12px">
-      <a class="btn primary" style="padding:10px 20px;font-size:15px" href="/swagger">Открыть Swagger API →</a>
-      <a class="btn ghost" style="padding:10px 20px;font-size:15px" href="/openapi.json" target="_blank">Скачать openapi.json</a>
-    </div>
-<pre>curl -X POST http://127.0.0.1:5893/Execute -H "Content-Type: application/json" \
+    <div class="card">
+      <h3>Пример запроса (оплата картой INPAS)</h3>
+      <p>Уникальный <code>IdCommand</code> гарантирует, что при обрыве связи повторный запрос не спишет деньги дважды.</p>
+<pre>curl -X POST http://127.0.0.1:5893/Execute \
+  -H "Content-Type: application/json" \
   -d '{"Command":"PayByPaymentCard","NumDevice":2,"Amount":250.00,"IdCommand":"pay-001"}'</pre>
+    </div>
   </div>
 </div></section>
 
-<section style="background:var(--soft)"><div class="wrap">
-  <h2>Почему не ломается</h2>
-  <p class="sub">Его делали для касс, которые работают без выходных.</p>
-  <div class="features">
-    <div class="f"><div class="e">🔌</div><h3>Plug &amp; Play</h3><p>COM3 сменился на COM7, у терминала новый IP — сервер найдёт устройство по заводскому номеру.</p></div>
-    <div class="f"><div class="e">🧾</div><h3>Без двойных чеков</h3><p>Журнал на диске помнит каждую команду, даже после перезапуска.</p></div>
-    <div class="f"><div class="e">🧱</div><h3>Устройства изолированы</h3><p>Зависший терминал не тормозит кассу: у каждого устройства своя очередь.</p></div>
-    <div class="f"><div class="e">✅</div><h3>ФФД 1.2 и маркировка</h3><p>АТОЛ Платформа 5.0, Честный ЗНАК в разрешительном режиме и ТС ПИоТ.</p></div>
-    <div class="f"><div class="e">🔄</div><h3>Автообновление</h3><p>Новые версии ставятся сами, сверяются по SHA-256 и откатываются при сбое.</p></div>
-    <div class="f"><div class="e">🛡️</div><h3>Без личных данных</h3><p>Анонимные отчёты об ошибках без ИНН, карт и сумм. Отключаются одной галочкой.</p></div>
+<section><div class="wrap">
+  <div class="sec-head">
+    <div class="kicker">Архитектура</div>
+    <h2>Почему OpenKKM не зависает на смене</h2>
+  </div>
+  <div class="spec-list">
+    <div class="spec-item">
+      <h3>Изолированные акторы устройств</h3>
+      <p>Каждая касса и банковский терминал работают в собственной асинхронной очереди. Зависший терминал никогда не заблокирует печать чека на ККТ.</p>
+    </div>
+    <div class="spec-item">
+      <h3>Защита от двойных чеков (WAL)</h3>
+      <p>Результаты команд записываются в журнал на диск. Повторная отправка с тем же <code>IdCommand</code> возвращает сохранённый ответ (<code>Status = 5</code>).</p>
+    </div>
+    <div class="spec-item">
+      <h3>ФФД 1.2 и Честный ЗНАК</h3>
+      <p>Полная поддержка тегов ФФД 1.2, разбор GS1 DataMatrix (включая сканеры с пробелами вместо GS), Разрешительный режим и ТС ПИоТ.</p>
+    </div>
+    <div class="spec-item">
+      <h3>Анонимная диагностика (Opt-Out)</h3>
+      <p>Ошибки оборудования очищаются от ИНН, карт, ФИО, IP и сумм перед отправкой. Отключается одной галочкой в настройках или <code>OPENKKM_TELEMETRY=0</code>.</p>
+    </div>
   </div>
 </div></section>
 
-<section id="faq"><div class="wrap">
-  <h2>Вопросы</h2>
-  <p class="sub">Самое частое. Остальное — в <a href="https://github.com/matacoder/openkkm/blob/main/docs/guide.html">подробной инструкции</a>.</p>
-  <div class="faq">
-    <details><summary>Какое оборудование поддерживается?</summary><p>Онлайн-кассы АТОЛ (Платформа 5.0, ФФД 1.2) и банковские терминалы INPAS SmartSale: PAX S300, PAX Q25, Verifone.</p></details>
-    <details><summary>Касса не находится: «порт занят»</summary><p>Закройте другую кассовую программу, которая держит COM или USB-порт, и переподключите кабель. Сервер восстановит связь сам.</p></details>
-    <details><summary>Терминал INPAS не отвечает</summary><p>На экране PAX должно быть «ОЖИДАНИЕ КОМАНДЫ ОТ ККМ». Затем нажмите «Найти оборудование» в панели.</p></details>
-    <details><summary>Ответ «Status = 5 (AlreadyDone)»</summary><p>Это защита от двойного чека: команда с таким <code>IdCommand</code> уже выполнена, сервер вернул сохранённый результат.</p></details>
-    <details><summary>Как отключить анонимные отчёты?</summary><p>Снимите галочку в панели, или задайте <code>[telemetry] enabled = false</code> в <code>openkkm.toml</code>, или переменную <code>OPENKKM_TELEMETRY=0</code>.</p></details>
-    <details><summary>Сколько это стоит?</summary><p>Нисколько. Открытый код под лицензиями MIT и Apache-2.0.</p></details>
+<section id="faq" class="alt"><div class="wrap">
+  <div class="sec-head">
+    <div class="kicker">Ответы</div>
+    <h2>Частые вопросы</h2>
+  </div>
+  <div style="max-width:780px">
+    <details><summary>Нужны ли права администратора для установки и автозапуска?</summary><p>Нет. Достаточно положить файл в папку пользователя и запустить двойным кликом. Автозапуск и расширение браузера регистрируются в пользовательской ветке <code>HKCU</code> без пароля администратора.</p></details>
+    <details><summary>Касса не находится: «порт занят»</summary><p>Закройте другую кассовую программу, которая удерживает COM/USB-порт, и переподключите USB-кабель — Plug &amp; Play восстановит связь сам за 3 секунды.</p></details>
+    <details><summary>Терминал INPAS не отвечает по сети</summary><p>Проверьте, что на экране PAX написано <i>«ОЖИДАНИЕ КОМАНДЫ ОТ ККМ»</i> и терминал находится в той же подсети, затем нажмите «Найти оборудование» в окне настроек.</p></details>
+    <details><summary>Что означает ответ «Status = 5 (AlreadyDone)»?</summary><p>Это сработала защита от дублей: чек с этим <code>IdCommand</code> уже был пробит ранее, и сервер вернул исходный результат без повторной фискализации.</p></details>
+    <details><summary>Сколько стоит OpenKKM?</summary><p>Бесплатно. Исходный код полностью открыт под лицензиями MIT и Apache-2.0.</p></details>
   </div>
 </div></section>
 
 <section id="mtkv"><div class="wrap">
   <div class="about">
-    <img src="/denis.jpg" width="200" height="200" alt="Денис Матаков" loading="lazy">
+    <img src="/denis.jpg" width="180" height="180" alt="Денис Матаков" loading="lazy">
     <div>
-      <h2>О проекте</h2>
-      <p class="lead2">OpenKKM создаёт и поддерживает команда <span class="brand-name">МТКВ</span>. Мы сделали его открытым, чтобы кассы на точках работали без сбоев и двойных чеков.</p>
-      <p>Командой руководит <a href="https://matakov.com/cv/">Денис Матаков</a>. Он в ИТ с 2006 года, руководил архитектурой и платформой разработки в группе «Самолёт», а через <span class="brand-name">МТКВ</span> работает CTO сети падел-клубов Buenos Padel.</p>
-      <p><span class="brand-name">МТКВ</span> — ИТ-отдел по подписке для клубов, клиник, студий и магазинов: серверы, бэкапы, сайты, CRM и интеграции с 1С, кассами и приёмом оплаты. Если нужно внедрить OpenKKM или навести порядок в ИТ, <a href="https://t.me/matakov">напишите Денису в Telegram</a> или на <a href="mailto:d@mtkv.ru">d@mtkv.ru</a> / <a href="mailto:hi@mtkv.ru">hi@mtkv.ru</a>.</p>
-      <a class="signature" href="https://mtkv.ru/?utm_source=openkkm&amp;utm_medium=referral">Денис Матаков и команда МТКВ <span class="arr" aria-hidden="true">↗</span></a>
+      <div class="kicker">О проекте</div>
+      <h2>Делает и поддерживает команда МТКВ</h2>
+      <p class="lead2">Мы сделали OpenKKM открытым, чтобы кассы на точках работали спокойно, без зависаний и двойных чеков.</p>
+      <p>Командой руководит <a href="https://matakov.com/cv/">Денис Матаков</a> — в ИТ с 2006 года, руководил архитектурой и платформой разработки в группе «Самолёт», а через <span class="brand-name">МТКВ</span> работает CTO сети падел-клубов Buenos Padel.</p>
+      <p><span class="brand-name">МТКВ</span> — ИТ-отдел по подписке для клубов, клиник, студий и магазинов: серверы, бэкапы, сайты, CRM и интеграции с 1С, кассами и эквайрингом. Если нужно внедрить OpenKKM или навести порядок в ИТ — <a href="https://t.me/matakov">напишите в Telegram</a> или на <a href="mailto:d@mtkv.ru">d@mtkv.ru</a> / <a href="mailto:hi@mtkv.ru">hi@mtkv.ru</a>.</p>
+      <a class="signature" href="https://mtkv.ru/?utm_source=openkkm&amp;utm_medium=referral">Сайт МТКВ (mtkv.ru) ↗</a>
     </div>
   </div>
 </div></section>
 
 <footer><div class="wrap">
   <span>OpenKKM · MIT / Apache-2.0</span>
-  <span class="credit">Поддержка и развитие <a href="https://mtkv.ru/?utm_source=openkkm&amp;utm_medium=footer" aria-label="МТКВ — основной сайт"><img src="/mtkv-192.png" alt=""><span class="brand-name">МТКВ</span></a></span>
+  <span class="credit">Поддержка и развитие <a href="https://mtkv.ru/?utm_source=openkkm&amp;utm_medium=footer" aria-label="МТКВ — основной сайт"><img src="/mtkv-192.png" alt=""><span>МТКВ</span></a></span>
   <span><a href="/swagger">Swagger API</a> · <a href="https://github.com/matacoder/openkkm">GitHub</a> · <a href="https://github.com/matacoder/openkkm/releases">Релизы</a> · <a href="https://github.com/matacoder/openkkm/blob/main/docs/guide.html">Инструкция</a></span>
 </div></footer>
 
+<div id="lightbox" class="lightbox" onclick="closeLightbox()"><img id="lightbox-img" src="" alt="Просмотр скриншота"></div>
+
 <script>
+const SHOTS = {
+  wizard: {
+    src: '/shots/wizard.png',
+    cap: 'Шаг 1 Мастера: живая проверка драйверов АТОЛ ДТО 10 и INPAS со ссылками'
+  },
+  settings: {
+    src: '/shots/settings.png',
+    cap: 'Окно настроек: подключённые кассы с лейблами, быстрый X-отчёт и консоль'
+  },
+  swagger: {
+    src: '/shots/swagger.png',
+    cap: 'Встроенный Swagger API: зачем нужна каждая команда, рекомендации и живой запуск'
+  }
+};
+
+function showShot(key, btn) {
+  const s = SHOTS[key];
+  if (!s) return;
+  document.getElementById('stage-img').src = s.src;
+  document.getElementById('stage-caption').textContent = s.cap;
+  document.querySelectorAll('.shot-tab').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+}
+
+function openLightbox(src) {
+  document.getElementById('lightbox-img').src = src;
+  document.getElementById('lightbox').classList.add('open');
+}
+function closeLightbox() {
+  document.getElementById('lightbox').classList.remove('open');
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeLightbox(); });
+
 // Loads the newest GitHub release via our server-cached endpoint (zero browser rate-limits),
 // falling back to GitHub API and static /releases/latest links.
 (async () => {
@@ -332,20 +620,23 @@ sc.exe start OpenKKM</pre>
       ? new Date(rel.published_at).toLocaleDateString('ru-RU', {day: 'numeric', month: 'long', year: 'numeric'}).replace(/ г\.$/, '')
       : '';
     const verMeta = date ? `Версия ${rel.tag_name} от ${date}` : `Версия ${rel.tag_name}`;
-    document.getElementById('hero-meta').textContent = `${verMeta} · бесплатно · открытый код · Windows 10/11, Linux`;
+    document.getElementById('hero-meta').textContent = `${verMeta} · Windows 10/11 и Linux · бесплатно`;
     document.getElementById('dl-sub').textContent = `${verMeta}. Каждый файл сверяется по SHA-256.`;
-    const ctaLabel = document.getElementById('cta-main-label');
-    if (ctaLabel) ctaLabel.textContent = `Скачать ${rel.tag_name} для Windows`;
-    for (const a of rel.assets || []) {
-      for (const link of document.querySelectorAll(`a[href$="/${CSS.escape(a.name)}"]`)) {
-        link.href = a.browser_download_url;
-        const arrow = link.querySelector('.arrow');
-        if (arrow && !a.name.endsWith('.txt') && !link.querySelector('.size')) {
-          arrow.insertAdjacentHTML('beforebegin', `<span class="size">${mb(a.size)}</span>`);
-        }
+    document.getElementById('dl-title').textContent = `OpenKKM ${rel.tag_name} для Windows (x64)`;
+    document.getElementById('cta-main-label').textContent = `Скачать ${rel.tag_name} для Windows`;
+    document.getElementById('dl-btn-label').textContent = `Скачать ${rel.tag_name}`;
+
+    const srvAsset = (rel.assets || []).find(a => a.name === 'openkkm-server-windows-x86_64.exe');
+    if (srvAsset) {
+      for (const id of ['cta-main', 'dl-main-btn', 'nav-dl']) {
+        const el = document.getElementById(id);
+        if (el) el.href = srvAsset.browser_download_url;
       }
+      document.getElementById('dl-size').textContent = `Windows 10 / 11 (64-бит) · ${mb(srvAsset.size)}`;
     }
-    // Render bullet highlights from release notes
+    const shaAsset = (rel.assets || []).find(a => a.name === 'SHA256SUMS.txt');
+    if (shaAsset) document.getElementById('sha-link').href = shaAsset.browser_download_url;
+
     if (rel.body) {
       const bullets = rel.body.split(/\r?\n/)
         .map(l => l.trim())
