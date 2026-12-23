@@ -34,6 +34,10 @@ pub async fn run_server_with_desktop(
             tracing::warn!(error = %e, "Could not register automatic user autostart");
         }
     }
+    // Ensure Desktop & Start Menu shortcuts exist and point to the active OpenKKM executable
+    if let Err(e) = autostart::ensure_desktop_shortcuts() {
+        tracing::warn!(error = %e, "Could not create/update Desktop shortcut");
+    }
 
     let http_addr: SocketAddr = format!("{}:{}", config.server.bind_addr, config.server.port)
         .parse()
@@ -251,7 +255,7 @@ async fn bind_or_replace_previous_instance(
 }
 
 #[cfg(windows)]
-fn terminate_other_openkkm_instances_windows() -> usize {
+pub(crate) fn terminate_other_openkkm_instances_windows() -> usize {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 

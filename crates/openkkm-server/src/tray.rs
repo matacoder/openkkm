@@ -90,6 +90,28 @@ pub fn build_tray_icon_dib() -> Vec<u8> {
     buf
 }
 
+/// Wrap the 32x32 ARGB tray icon DIB in a standard Windows `.ico` file container
+/// (6-byte `ICONDIR` + 16-byte `ICONDIRENTRY` + DIB) for Desktop and Start Menu shortcuts.
+pub fn build_windows_ico_bytes() -> Vec<u8> {
+    let dib = build_tray_icon_dib();
+    let mut ico = Vec::with_capacity(22 + dib.len());
+    // ICONDIR
+    ico.extend_from_slice(&0u16.to_le_bytes()); // idReserved = 0
+    ico.extend_from_slice(&1u16.to_le_bytes()); // idType = 1 (ICO)
+    ico.extend_from_slice(&1u16.to_le_bytes()); // idCount = 1
+    // ICONDIRENTRY
+    ico.push(32); // bWidth
+    ico.push(32); // bHeight
+    ico.push(0); // bColorCount
+    ico.push(0); // bReserved
+    ico.extend_from_slice(&1u16.to_le_bytes()); // wPlanes
+    ico.extend_from_slice(&32u16.to_le_bytes()); // wBitCount
+    ico.extend_from_slice(&(dib.len() as u32).to_le_bytes()); // dwBytesInRes
+    ico.extend_from_slice(&22u32.to_le_bytes()); // dwImageOffset (6 + 16)
+    ico.extend_from_slice(&dib);
+    ico
+}
+
 fn render_icon_pixel(x: i32, y: i32) -> (u8, u8, u8, u8) {
     // Rounded square bounds [2..29], corner radius 7
     let in_rect = (2..=29).contains(&x) && (2..=29).contains(&y);
@@ -438,5 +460,19 @@ mod tests {
         // 40-byte BITMAPINFOHEADER + 32*32*4 BGRA + 32*32/8 AND mask = 4264 bytes
         assert_eq!(dib.len(), 40 + 4096 + 128);
         assert_eq!(u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]), 40);
+    }
+
+    #[test]
+    fn builds_valid_windows_ico_container() {
+        let dib = build_tray_icon_dib();
+        let ico = build_windows_ico_bytes();
+        assert_eq!(ico.len(), 22 + dib.len());
+        assert_eq!(&ico[0..6], &[0, 0, 1, 0, 1, 0]);
+        assert_eq!(ico[6], 32);
+        assert_eq!(ico[7], 32);
+        let declared_len = u32::from_le_bytes([ico[14], ico[15], ico[16], ico[17]]) as usize;
+        let offset = u32::from_le_bytes([ico[18], ico[19], ico[20], ico[21]]) as usize;
+        assert_eq!(declared_len, dib.len());
+        assert_eq!(offset, 22);
     }
 }

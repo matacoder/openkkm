@@ -141,6 +141,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/tls/install-cert", post(install_tls_cert))
         .route("/api/telemetry", get(get_telemetry).post(set_telemetry))
         .route("/api/autostart", get(get_autostart).post(set_autostart))
+        .route("/api/shortcuts", get(get_shortcuts).post(create_shortcuts))
         .route("/api/update/status", get(update_status))
         .route("/api/update/config", post(update_config))
         .route("/api/update/check", post(update_check))
@@ -1064,6 +1065,33 @@ async fn set_security(
         .await
     {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_shortcuts() -> impl IntoResponse {
+    let st = tokio::task::spawn_blocking(crate::autostart::check_shortcuts)
+        .await
+        .unwrap_or_else(|_| crate::autostart::check_shortcuts());
+    Json(st)
+}
+
+async fn create_shortcuts(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !state.check_basic_auth(&headers).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let res = tokio::task::spawn_blocking(crate::autostart::ensure_desktop_shortcuts).await;
+    match res {
+        Ok(Ok(st)) => Json(json!({ "ok": true, "status": st })).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e.to_string() })),

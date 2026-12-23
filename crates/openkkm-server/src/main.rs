@@ -168,6 +168,14 @@ async fn main() {
             // If double-clicked in Windows Explorer, hide the attached console window cleanly
             openkkm_server::tray::hide_console_if_standalone();
 
+            let explicit_config = std::env::var_os("OPENKKM_CONFIG").is_some()
+                || std::env::args().skip(1).any(|a| {
+                    a == "--config"
+                        || a == "-c"
+                        || a.starts_with("--config=")
+                        || a.starts_with("-c=")
+                });
+
             let mut config = match AppConfig::load_or_default(&config_path) {
                 Ok(c) => c,
                 Err(e) => {
@@ -175,6 +183,41 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
+            let effective_port = port.unwrap_or(config.server.port);
+
+            // If the exact same OpenKKM version is already running and installed (or user launched
+            // via Desktop shortcut), simply open the Settings UI without restarting the active
+            // fiscal/acquiring server or interrupting an open shift!
+            let can_fast_focus = if explicit_config {
+                true
+            } else {
+                !openkkm_server::autostart::current_exe_needs_relocation()
+                    || openkkm_server::autostart::installed_exe_exists()
+            };
+            if !silent
+                && can_fast_focus
+                && openkkm_server::autostart::try_focus_running_same_version(effective_port).await
+            {
+                let _ = openkkm_server::autostart::ensure_desktop_shortcuts();
+                std::process::exit(0);
+            }
+
+            // On Windows, if launched from Downloads/Desktop/Temp (e.g. freshly downloaded
+            // `openkkm-server-windows-x86_64 (3).exe`), automatically install into
+            // `%LOCALAPPDATA%\OpenKKM\openkkm-server.exe`, migrate config/data on first install,
+            // create Desktop + Start Menu shortcuts, and relaunch from the permanent folder.
+            if !explicit_config {
+                let forward_args: Vec<String> = std::env::args().skip(1).collect();
+                if openkkm_server::autostart::maybe_relocate_to_install_dir(
+                    effective_port,
+                    &forward_args,
+                )
+                .await
+                {
+                    std::process::exit(0);
+                }
+            }
+
             // Keep relative `data_dir` anchored to the config/exe folder so autostart never loses WAL/logs/TLS
             if !config.server.data_dir.is_empty() && !std::path::Path::new(&config.server.data_dir).is_absolute() {
                 if let Some(base) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {

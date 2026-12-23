@@ -309,7 +309,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <div class="brand">
     <div class="mark">KKM</div>
     <div>
-      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.6.6</span></div>
+      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.6.7</span></div>
       <div class="brand-sub">АТОЛ · Штрих-М · ФФД 1.2 · Честный ЗНАК · INPAS · Сбербанк</div>
     </div>
   </div>
@@ -762,6 +762,16 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           </div>
           <span class="switch"><input type="checkbox" id="sys-autostart" onchange="toggleAutostart(this.checked)" /><span class="slider"></span></span>
         </label>
+
+        <div class="item-card" style="margin-top:10px;">
+          <div class="item-row">
+            <div>
+              <div class="item-title">Ярлык на Рабочем столе и папка программы</div>
+              <div id="sys-shortcuts-desc" class="meta">Проверка расположения...</div>
+            </div>
+            <button class="btn" id="btn-create-shortcut" onclick="createShortcutsNow()">Создать ярлык</button>
+          </div>
+        </div>
 
         <label class="toggle-row">
           <div>
@@ -1856,18 +1866,40 @@ async function installTrustedHttps() {
   }
 }
 async function loadSystemPanel() {
-  const [asD, telD, updD] = await Promise.all([
+  const [asD, scD, telD, updD] = await Promise.all([
     fetch("/api/autostart").then(r => r.json()),
+    fetch("/api/shortcuts").then(r => r.json()).catch(() => null),
     fetch("/api/telemetry").then(r => r.json()),
     fetch("/api/update/status").then(r => r.json())
   ]);
   document.getElementById("sys-autostart").checked = !!asD.enabled;
   document.getElementById("sys-autostart-desc").textContent = (asD.enabled ? "Включён · " : "Отключён · ") + (asD.method || "");
+  if (scD) {
+    const scEl = document.getElementById("sys-shortcuts-desc");
+    const scBtn = document.getElementById("btn-create-shortcut");
+    if (scEl) {
+      scEl.textContent = (scD.desktop_exists ? "Ярлык OpenKKM создан · " : "Ярлык не найден · ") + (scD.exe_path || "");
+    }
+    if (scBtn) {
+      scBtn.textContent = scD.desktop_exists ? "Обновить ярлык" : "Создать ярлык";
+    }
+  }
   document.getElementById("sys-telemetry").checked = !!telD.enabled;
   document.getElementById("sys-telemetry-desc").textContent = telD.enabled
     ? `Включена (отправка обезличенных ошибок на ${telD.endpoint})`
     : "Отключена пользователем";
   renderUpdateStatus(updD);
+}
+async function createShortcutsNow() {
+  const btn = document.getElementById("btn-create-shortcut");
+  if (btn) { btn.disabled = true; btn.textContent = "Создаём…"; }
+  try {
+    const d = await (await fetch("/api/shortcuts", { method: "POST" })).json();
+    toast(d.ok ? "Ярлык OpenKKM создан на Рабочем столе и в меню «Пуск»" : ("Ошибка: " + (d.error || "")));
+    await loadSystemPanel();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 function fmtVer(v) {
   const s = String(v || "").trim().replace(/^v+/i, "");
