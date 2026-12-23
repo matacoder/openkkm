@@ -23,6 +23,8 @@ const LANDING_HTML: &str = include_str!("../assets/landing.html");
 const ICON_512: &[u8] = include_bytes!("../assets/icon-512.png");
 const ICON_192: &[u8] = include_bytes!("../assets/icon-192.png");
 const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../assets/apple-touch-icon.png");
+const DENIS_PHOTO: &[u8] = include_bytes!("../assets/denis.jpg");
+const MTKV_ICON: &[u8] = include_bytes!("../assets/mtkv-192.png");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct IncomingEvent {
@@ -149,6 +151,8 @@ async fn main() {
         .route("/icon-192.png", get(|| png(ICON_192)))
         .route("/apple-touch-icon.png", get(|| png(APPLE_TOUCH_ICON)))
         .route("/favicon.ico", get(|| png(ICON_192)))
+        .route("/mtkv-192.png", get(|| png(MTKV_ICON)))
+        .route("/denis.jpg", get(|| image(DENIS_PHOTO, "image/jpeg")))
         .with_state(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -376,9 +380,13 @@ async fn latest_release(State(st): State<Arc<CollectorState>>) -> Response {
 }
 
 async fn png(bytes: &'static [u8]) -> Response {
+    image(bytes, "image/png").await
+}
+
+async fn image(bytes: &'static [u8], mime: &'static str) -> Response {
     (
         [
-            (header::CONTENT_TYPE, "image/png"),
+            (header::CONTENT_TYPE, mime),
             (header::CACHE_CONTROL, "public, max-age=86400"),
         ],
         bytes,
