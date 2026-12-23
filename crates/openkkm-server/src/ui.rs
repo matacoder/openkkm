@@ -308,7 +308,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <div class="brand">
     <div class="mark">KKM</div>
     <div>
-      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.3.0</span></div>
+      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.3.1</span></div>
       <div class="brand-sub">АТОЛ ФФД 1.2 · Честный ЗНАК · INPAS SmartSale</div>
     </div>
   </div>
@@ -1432,14 +1432,18 @@ async function loadSystemPanel() {
     : "Отключена пользователем";
   renderUpdateStatus(updD);
 }
+function fmtVer(v) {
+  const s = String(v || "").trim().replace(/^v+/i, "");
+  return s ? ("v" + s) : "";
+}
 function renderUpdateStatus(st) {
   const txt = document.getElementById("sys-update-text");
   const btn = document.getElementById("btn-apply-update");
   if (st.update_available && st.latest_version) {
-    txt.textContent = `Доступна новая версия v${st.latest_version} (текущая v${st.current_version})`;
+    txt.textContent = `Доступна новая версия ${fmtVer(st.latest_version)} (текущая ${fmtVer(st.current_version)})`;
     btn.classList.remove("hidden");
   } else {
-    txt.textContent = `Установлена актуальная версия v${st.current_version}` + (st.last_error ? ` (${st.last_error})` : "");
+    txt.textContent = `Установлена актуальная версия ${fmtVer(st.current_version)}` + (st.last_error ? ` (${st.last_error})` : "");
     btn.classList.add("hidden");
   }
 }
@@ -1459,8 +1463,40 @@ async function checkUpdates() {
   toast("Проверка обновлений завершена");
 }
 async function applyUpdate() {
-  const d = await (await fetch("/api/update/apply", { method: "POST" })).json();
-  toast(d.ok ? (d.message || "Обновление установлено") : ("Ошибка: " + d.error));
+  const btn = document.getElementById("btn-apply-update");
+  const txt = document.getElementById("sys-update-text");
+  btn.disabled = true;
+  btn.textContent = "Скачивание и проверка SHA-256…";
+  try {
+    const d = await (await fetch("/api/update/apply", { method: "POST" })).json();
+    if (!d.ok) {
+      toast("Ошибка обновления: " + (d.error || ""));
+      btn.disabled = false;
+      btn.textContent = "Установить обновление";
+      return;
+    }
+    toast(d.message || "Обновление установлено");
+    if (d.restarting) {
+      txt.textContent = "Обновление установлено — перезапускаем OpenKKM и обновляем страницу…";
+      btn.textContent = "Перезапуск…";
+      const poll = setInterval(async () => {
+        try {
+          const r = await fetch("/api/wizard/status", { cache: "no-store" });
+          if (r.ok) {
+            clearInterval(poll);
+            location.reload();
+          }
+        } catch (_) {}
+      }, 1200);
+    } else {
+      btn.disabled = false;
+      btn.textContent = "Установить обновление";
+    }
+  } catch (e) {
+    toast("Ошибка обновления: " + e);
+    btn.disabled = false;
+    btn.textContent = "Установить обновление";
+  }
 }
 function preset(name) {
   const map = {

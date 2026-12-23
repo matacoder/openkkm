@@ -3,10 +3,120 @@ use openkkm_core::config::UpdateConfig;
 use openkkm_core::{OpenKkmError, Result};
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{watch, RwLock};
+
+/// Clean up leftover temporary files from a previous self-update (`.old.*.exe`, `.exe.bak`, `.exe.new`).
+pub fn cleanup_old_update_artifacts() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy().to_ascii_lowercase();
+        if s.ends_with(".exe.bak")
+            || s.ends_with(".exe.new")
+            || (s.contains(".old.") && s.ends_with(".exe"))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn build_windows_update_helper_script(
+    current_exe: &Path,
+    new_exe: Option<&Path>,
+    relaunch_args: &[String],
+) -> String {
+    let cur = current_exe.display();
+    let args_str = relaunch_args
+        .iter()
+        .map(|a| {
+            if a.contains(' ') || a.contains('\t') {
+                format!("\"{}\"", a.replace('"', "\"\""))
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let mut script = String::from("@echo off\r\nchcp 65001 >nul\r\n");
+    // Wait briefly so the old openkkm-server.exe process exits and releases file locks
+    script.push_str("ping -n 2 127.0.0.1 >nul\r\n");
+
+    if let Some(new_path) = new_exe {
+        let new_p = new_path.display();
+        script.push_str("set RETRIES=30\r\n");
+        script.push_str(":loop\r\n");
+        script.push_str(&format!("move /Y \"{new_p}\" \"{cur}\" >nul 2>&1\r\n"));
+        script.push_str("if not errorlevel 1 goto launch\r\n");
+        script.push_str("set /a RETRIES-=1\r\n");
+        script.push_str("if %RETRIES% LEQ 0 goto cleanup\r\n");
+        script.push_str("ping -n 2 127.0.0.1 >nul\r\n");
+        script.push_str("goto loop\r\n");
+    }
+
+    script.push_str(":launch\r\n");
+    if args_str.is_empty() {
+        script.push_str(&format!("start \"\" \"{cur}\" run --silent\r\n"));
+    } else {
+        script.push_str(&format!("start \"\" \"{cur}\" {args_str}\r\n"));
+    }
+    script.push_str(":cleanup\r\n");
+    script.push_str("del \"%~f0\" >nul 2>&1\r\n");
+    script
+}
+
+#[cfg(windows)]
+fn collect_relaunch_args() -> Vec<String> {
+    let mut raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.is_empty() {
+        return vec!["run".to_string(), "--silent".to_string()];
+    }
+    if !raw.iter().any(|a| a == "--silent") {
+        // Ensure a silent restart in the tray so the existing browser tab reloads cleanly
+        if !raw.iter().any(|a| a == "run" || a == "service") {
+            raw.push("run".to_string());
+        }
+        if !raw.iter().any(|a| a == "service") {
+            raw.push("--silent".to_string());
+        }
+    }
+    raw
+}
+
+#[cfg(windows)]
+fn spawn_windows_update_helper(current_exe: &Path, new_exe: Option<&Path>) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let pid = std::process::id();
+    let script_path = std::env::temp_dir().join(format!("openkkm-update-{pid}.cmd"));
+    let args = collect_relaunch_args();
+    let script = build_windows_update_helper_script(current_exe, new_exe, &args);
+    std::fs::write(&script_path, script.as_bytes()).map_err(|e| {
+        OpenKkmError::Storage(format!("Не удалось создать скрипт автообновления: {e}"))
+    })?;
+
+    std::process::Command::new("cmd.exe")
+        .args(["/C", &script_path.to_string_lossy()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| {
+            OpenKkmError::Storage(format!("Не удалось запустить помощник автообновления: {e}"))
+        })?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateStatus {
@@ -247,30 +357,79 @@ impl AutoUpdater {
         let current_exe: PathBuf = std::env::current_exe().map_err(|e| {
             OpenKkmError::Storage(format!("Не удалось определить путь к текущему бинарнику: {e}"))
         })?;
+        let pid = std::process::id();
         let new_exe = current_exe.with_extension("exe.new");
-        let bak_exe = current_exe.with_extension("exe.bak");
+        let old_exe = current_exe.with_extension(format!("old.{pid}.exe"));
 
-        std::fs::write(&new_exe, &bytes)
-            .map_err(|e| OpenKkmError::Storage(format!("Ошибка записи нового бинарника: {e}")))?;
-
-        let _ = std::fs::remove_file(&bak_exe);
-        std::fs::rename(&current_exe, &bak_exe).map_err(|e| {
-            let _ = std::fs::remove_file(&new_exe);
-            OpenKkmError::Storage(format!("Не удалось переименовать текущий исполняемый файл: {e}"))
+        std::fs::write(&new_exe, &bytes).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                OpenKkmError::Storage(
+                    "Папка с программой защищена от записи (например, Program Files). Перенесите openkkm-server.exe в папку пользователя (например, C:\\Users\\...\\OpenKKM).".into()
+                )
+            } else {
+                OpenKkmError::Storage(format!("Ошибка записи нового бинарника: {e}"))
+            }
         })?;
-        if let Err(e) = std::fs::rename(&new_exe, &current_exe) {
-            let _ = std::fs::rename(&bak_exe, &current_exe);
-            return Err(OpenKkmError::Storage(format!(
-                "Не удалось активировать новый бинарник (выполнен откат): {e}"
-            )));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&new_exe, std::fs::Permissions::from_mode(0o755));
         }
+
+        let swapped_directly = match std::fs::rename(&current_exe, &old_exe) {
+            Ok(()) => match std::fs::rename(&new_exe, &current_exe) {
+                Ok(()) => true,
+                Err(e) => {
+                    let _ = std::fs::rename(&old_exe, &current_exe);
+                    let _ = std::fs::remove_file(&new_exe);
+                    return Err(OpenKkmError::Storage(format!(
+                        "Не удалось активировать новый бинарник (выполнен откат): {e}"
+                    )));
+                }
+            },
+            Err(e) => {
+                #[cfg(windows)]
+                {
+                    // On Windows, AV/Defender or NTFS image locks can return os error 5 (Access Denied)
+                    // or os error 32 (Sharing Violation) when renaming a running .exe in place.
+                    // Fall back to a hidden post-exit helper that waits for this process to exit,
+                    // atomically moves new_exe -> current_exe, and relaunches OpenKKM automatically.
+                    tracing::info!(
+                        error = %e,
+                        "Direct in-place exe rename blocked on Windows; using post-exit helper"
+                    );
+                    false
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = std::fs::remove_file(&new_exe);
+                    return Err(OpenKkmError::Storage(format!(
+                        "Не удалось переименовать текущий исполняемый файл: {e}"
+                    )));
+                }
+            }
+        };
+
+        #[cfg(windows)]
+        {
+            let pending_new = if swapped_directly {
+                None
+            } else {
+                Some(new_exe.as_path())
+            };
+            spawn_windows_update_helper(&current_exe, pending_new)?;
+        }
+
+        #[cfg(not(windows))]
+        let _ = swapped_directly;
 
         let mut updated = self.status.write().await;
         updated.staged_restart_required = true;
         updated.last_error = None;
         tracing::info!(
             version = ?updated.latest_version,
-            "OpenKKM binary updated on disk; restart service/process to apply"
+            "OpenKKM binary updated; initiating graceful restart"
         );
         Ok(updated.clone())
     }
@@ -333,5 +492,20 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn builds_windows_post_exit_update_script() {
+        let cur = Path::new(r"C:\Users\Cashier\OpenKKM\openkkm-server.exe");
+        let new = Path::new(r"C:\Users\Cashier\OpenKKM\openkkm-server.exe.new");
+        let s = build_windows_update_helper_script(
+            cur,
+            Some(new),
+            &["run".to_string(), "--silent".to_string()],
+        );
+        assert!(s.contains("move /Y"));
+        assert!(s.contains("openkkm-server.exe.new"));
+        assert!(s.contains("run --silent"));
     }
 }

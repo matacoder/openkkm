@@ -44,6 +44,7 @@ async fn full_fiscal_bridge_http_lifecycle_and_idempotency() {
         updater: openkkm_server::updater::AutoUpdater::new(Default::default()),
         auth_user: String::new(),
         auth_password: String::new(),
+        shutdown_tx: None,
     });
 
     // 1. List devices

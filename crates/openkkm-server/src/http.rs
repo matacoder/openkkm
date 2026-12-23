@@ -13,6 +13,7 @@ use openkkm_core::config::DeviceConfig;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
@@ -23,6 +24,7 @@ pub struct AppState {
     pub updater: Arc<AutoUpdater>,
     pub auth_user: String,
     pub auth_password: String,
+    pub shutdown_tx: Option<watch::Sender<bool>>,
 }
 
 impl AppState {
@@ -476,7 +478,31 @@ async fn update_apply(State(state): State<AppState>, headers: HeaderMap) -> Resp
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match state.updater.apply_update().await {
-        Ok(st) => Json(json!({ "ok": true, "status": st })).into_response(),
+        Ok(st) => {
+            let restarting = st.staged_restart_required && state.shutdown_tx.is_some();
+            if restarting {
+                if let Some(tx) = state.shutdown_tx.clone() {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        let _ = tx.send(true);
+                    });
+                }
+            }
+            let message = if restarting {
+                "Обновление установлено — перезапускаем OpenKKM…"
+            } else if st.staged_restart_required {
+                "Обновление установлено на диск — перезапустите OpenKKM"
+            } else {
+                "Уже установлена актуальная версия"
+            };
+            Json(json!({
+                "ok": true,
+                "restarting": restarting,
+                "message": message,
+                "status": st
+            }))
+            .into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e.to_string() })),

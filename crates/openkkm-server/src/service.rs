@@ -26,6 +26,8 @@ pub async fn run_server_with_desktop(
     tray_shutdown_tx: Option<watch::Sender<bool>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
+    crate::updater::cleanup_old_update_artifacts();
+
     // Automatically register in current-user autostart (works without admin rights!)
     if config.server.auto_start {
         if let Err(e) = autostart::enable_autostart(config_path.as_deref()) {
@@ -43,6 +45,7 @@ pub async fn run_server_with_desktop(
         updater,
         auth_user: config.server.auth_user.clone(),
         auth_password: config.server.auth_password.clone(),
+        shutdown_tx: tray_shutdown_tx.clone(),
     };
     let router = build_router(state);
 
