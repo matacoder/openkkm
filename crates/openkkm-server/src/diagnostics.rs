@@ -1,0 +1,1030 @@
+//! Built-in 1-click host diagnostics and conflict auto-fixer for OpenKKM.
+//!
+//! Detects the real-world causes of `ATOL DTO10 код 3: Порт занят`, `COMx: Отказано в доступе`,
+//! duplicate server instances, WatchDog respawners, DualConnector conflicts, and slot numbering
+//! drift — and repairs them in 1 click (with clean UAC elevation on Windows when a system service
+//! requires administrator privileges to stop/disable).
+
+use crate::manager::DeviceManager;
+use openkkm_core::config::{DeviceKind, TransportConfig};
+use openkkm_core::driver::DeviceHealth;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use sysinfo::{ProcessesToUpdate, System};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticFixAction {
+    /// Action identifier consumed by `POST /api/diagnostics/fix`.
+    pub action: String,
+    /// Human-readable button caption (Russian).
+    pub label: String,
+    /// Optional target (Windows service name, numeric PID, COM port, or URL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Whether this fix may trigger a Windows UAC administrator prompt.
+    pub needs_admin: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticCheck {
+    pub id: String,
+    pub title: String,
+    /// `"ok"` | `"warn"` | `"error"`
+    pub severity: String,
+    pub details: String,
+    pub recommendation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<DiagnosticFixAction>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsReport {
+    pub overall: String,
+    pub summary: String,
+    pub fixable_count: usize,
+    pub checked_at: String,
+    pub checks: Vec<DiagnosticCheck>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DiagnosticFixRequest {
+    pub action: String,
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiagnosticFixResponse {
+    pub ok: bool,
+    pub message: String,
+    pub steps: Vec<String>,
+    pub report: DiagnosticsReport,
+}
+
+#[derive(Debug, Clone)]
+struct RunningProcessInfo {
+    pid: u32,
+    name: String,
+    cmd_hint: String,
+}
+
+#[derive(Debug, Clone)]
+struct WindowsServiceInfo {
+    name: String,
+    display_name: String,
+    running: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConflictCategory {
+    AtolWebServer,
+    DualConnectorService,
+    WatchDog,
+    DuplicateOpenKkm,
+}
+
+fn classify_process_or_service(name: &str, display_or_cmd: &str) -> Option<ConflictCategory> {
+    let n = name.to_ascii_lowercase();
+    let d = display_or_cmd.to_ascii_lowercase();
+    let combined = format!("{n} {d}");
+
+    // Never match EoU (ATOL Ethernet-over-USB OFD bridge — required for OFD!)
+    if combined.contains("eou") && !combined.contains("web") {
+        return None;
+    }
+
+    if n.starts_with("openkkm-server") {
+        return Some(ConflictCategory::DuplicateOpenKkm);
+    }
+
+    if combined.contains("web requests kkt")
+        || combined.contains("webrequestskkt")
+        || combined.contains("fptr10_web")
+        || combined.contains("fptr10-web")
+        || combined.contains("atolwebserver")
+        || combined.contains("atol web")
+        || combined.contains("atol_web")
+    {
+        return Some(ConflictCategory::AtolWebServer);
+    }
+
+    if combined.contains("dualconnector")
+        || combined.contains("dual connector")
+        || combined.contains("dcservice")
+        || combined.contains("dc service")
+        || combined.contains("dcproxy")
+        || combined.contains("dc proxy")
+        || combined.contains("dccontrol")
+    {
+        return Some(ConflictCategory::DualConnectorService);
+    }
+
+    if combined.contains("software watchdog")
+        || n == "watchdog.exe"
+        || n == "softwarewatchdog.exe"
+        || d.contains("software watchdog")
+    {
+        return Some(ConflictCategory::WatchDog);
+    }
+
+    None
+}
+
+/// Validate that a Windows service name contains only safe characters (prevents injection).
+pub fn is_safe_service_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.'))
+}
+
+fn list_running_processes() -> Vec<RunningProcessInfo> {
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let my_pid = std::process::id();
+    let mut out = Vec::new();
+    for (pid, proc_info) in sys.processes() {
+        let pid_u32 = pid.as_u32();
+        if pid_u32 == my_pid {
+            continue;
+        }
+        let name = proc_info.name().to_string_lossy().into_owned();
+        let cmd_hint = proc_info
+            .exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        out.push(RunningProcessInfo {
+            pid: pid_u32,
+            name,
+            cmd_hint,
+        });
+    }
+    out
+}
+
+#[cfg(windows)]
+fn list_running_windows_services() -> Vec<WindowsServiceInfo> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let Ok(out) = std::process::Command::new("sc")
+        .args(["query", "type=", "service", "state=", "active"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = decode_windows_console(&out.stdout);
+    parse_sc_query_output(&text)
+}
+
+#[cfg(not(windows))]
+fn list_running_windows_services() -> Vec<WindowsServiceInfo> {
+    Vec::new()
+}
+
+#[cfg(windows)]
+fn decode_windows_console(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    let (decoded, _, _) = encoding_rs::IBM866.decode(bytes);
+    decoded.into_owned()
+}
+
+/// Parse `sc query` output (works for both English and Russian Windows locales).
+fn parse_sc_query_output(text: &str) -> Vec<WindowsServiceInfo> {
+    let mut services = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_display = String::new();
+    let mut cur_running = true;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line
+            .strip_prefix("SERVICE_NAME:")
+            .or_else(|| line.strip_prefix("ИМЯ_СЛУЖБЫ:"))
+        {
+            if let Some(prev) = cur_name.take() {
+                services.push(WindowsServiceInfo {
+                    name: prev,
+                    display_name: std::mem::take(&mut cur_display),
+                    running: cur_running,
+                });
+            }
+            cur_name = Some(rest.trim().to_string());
+            cur_display.clear();
+            cur_running = true;
+        } else if let Some(rest) = line
+            .strip_prefix("DISPLAY_NAME:")
+            .or_else(|| line.strip_prefix("ОТОБРАЖАЕМОЕ_ИМЯ:"))
+        {
+            cur_display = rest.trim().to_string();
+        } else if line.contains("STOPPED") || line.contains("ОСТАНОВЛЕНА") {
+            cur_running = false;
+        }
+    }
+    if let Some(prev) = cur_name {
+        services.push(WindowsServiceInfo {
+            name: prev,
+            display_name: cur_display,
+            running: cur_running,
+        });
+    }
+    services
+}
+
+/// Probe a COM port non-destructively to detect `ERROR_ACCESS_DENIED` (`Отказано в доступе`).
+fn is_com_port_access_denied(port_name: &str) -> Option<String> {
+    match serialport::new(port_name, 115_200)
+        .timeout(std::time::Duration::from_millis(200))
+        .open()
+    {
+        Ok(port) => {
+            drop(port);
+            None
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let lower = msg.to_ascii_lowercase();
+            if e.kind() == serialport::ErrorKind::Io(std::io::ErrorKind::PermissionDenied)
+                || lower.contains("отказано в доступе")
+                || lower.contains("access is denied")
+                || lower.contains("permission denied")
+            {
+                Some(msg)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Run a full live diagnostics scan of conflicting services/processes, COM locks,
+/// DualConnector 2.0 availability, slot layout, and offline hardware.
+pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
+    let cfg = manager.config_snapshot().await;
+    let snaps = manager.snapshots();
+    let busy_online = manager.busy_online_endpoints();
+
+    let (procs, services, dc_port, dc_listening, locked_ports) =
+        tokio::task::spawn_blocking(move || {
+            let procs = list_running_processes();
+            let services = list_running_windows_services();
+            let dc_port = openkkm_driver_inpas::dualconnector::detect_local_dualconnector_port();
+            let dc_listening =
+                openkkm_driver_inpas::dualconnector::is_local_dualconnector_listening(dc_port);
+
+            let mut ports_to_check = HashSet::new();
+            for dev in &cfg.devices {
+                if !dev.enabled {
+                    continue;
+                }
+                if let TransportConfig::Serial { port, .. } = &dev.transport {
+                    if !busy_online.contains(&format!("serial://{port}")) {
+                        ports_to_check.insert(port.clone());
+                    }
+                }
+            }
+            for cand in openkkm_discovery::usb::enumerate_serial_candidates() {
+                if matches!(
+                    cand.hint,
+                    openkkm_discovery::usb::UsbVendorHint::Atol
+                        | openkkm_discovery::usb::UsbVendorHint::InpasTerminal
+                ) && !busy_online.contains(&format!("serial://{}", cand.port_name))
+                {
+                    ports_to_check.insert(cand.port_name);
+                }
+            }
+
+            let mut locked = Vec::new();
+            let mut sorted_ports: Vec<String> = ports_to_check.into_iter().collect();
+            sorted_ports.sort();
+            for port in sorted_ports {
+                if let Some(reason) = is_com_port_access_denied(&port) {
+                    locked.push((port, reason));
+                }
+            }
+
+            (procs, services, dc_port, dc_listening, locked)
+        })
+        .await
+        .unwrap_or_else(|_| (Vec::new(), Vec::new(), 9015, false, Vec::new()));
+
+    let mut checks = Vec::new();
+
+    // 1. Detect conflicting Windows services (ATOL Web-Server, DualConnector, WatchDog)
+    let mut seen_services = HashSet::new();
+    for svc in &services {
+        if !svc.running {
+            continue;
+        }
+        let Some(cat) = classify_process_or_service(&svc.name, &svc.display_name) else {
+            continue;
+        };
+        if !seen_services.insert(svc.name.to_ascii_lowercase()) {
+            continue;
+        }
+        let (id, title, details, rec, label) = match cat {
+            ConflictCategory::AtolWebServer => (
+                format!("svc-atol-web-{}", svc.name),
+                format!("Конфликт: служба АТОЛ Web-сервер ({})", svc.display_name),
+                format!(
+                    "Активна служба «{}» ({}). Она монопольно захватывает USB/COM-порт кассы АТОЛ, вызывая ошибку «код 3: Порт занят».",
+                    svc.display_name, svc.name
+                ),
+                "Остановите и отключите автозапуск этой службы — OpenKKM работает с ДТО 10 напрямую.".to_string(),
+                "Остановить и отключить службу",
+            ),
+            ConflictCategory::DualConnectorService => {
+                if dc_listening {
+                    (
+                        format!("svc-dc-{}", svc.name),
+                        format!("Запущена служба INPAS DualConnector ({})", svc.display_name),
+                        format!(
+                            "Служба «{}» ({}) активна и держит COM-порт терминала, при этом её HTTP-шлюз слушает http://127.0.0.1:{dc_port}.",
+                            svc.display_name, svc.name
+                        ),
+                        format!("Либо переключите INPAS в OpenKKM на http://127.0.0.1:{dc_port} (хост-прокси), либо остановите службу для прямой работы по COM."),
+                        "Остановить и отключить службу",
+                    )
+                } else {
+                    (
+                        format!("svc-dc-{}", svc.name),
+                        format!("Конфликт: служба INPAS DualConnector ({})", svc.display_name),
+                        format!(
+                            "Служба «{}» ({}) активна и может монопольно занимать COM-порт терминала (вызывая «Отказано в доступе»), при этом порт {dc_port} не отвечает.",
+                            svc.display_name, svc.name
+                        ),
+                        "Остановите службу DualConnector, чтобы освободить COM-порт для OpenKKM.".to_string(),
+                        "Остановить и отключить службу",
+                    )
+                }
+            }
+            ConflictCategory::WatchDog => (
+                format!("svc-watchdog-{}", svc.name),
+                format!("Сторожевая служба WatchDog ({})", svc.display_name),
+                format!(
+                    "Служба «{}» ({}) автоматически перезапускает сторонние кассовые процессы, которые снова занимают ККТ и COM-порты.",
+                    svc.display_name, svc.name
+                ),
+                "Остановите и отключите WatchDog, чтобы сторонний софт не перехватывал порты обратно.".to_string(),
+                "Остановить и отключить службу",
+            ),
+            ConflictCategory::DuplicateOpenKkm => continue,
+        };
+        let severity = if cat == ConflictCategory::DualConnectorService && dc_listening {
+            "warn"
+        } else {
+            "error"
+        };
+        checks.push(DiagnosticCheck {
+            id,
+            title,
+            severity: severity.to_string(),
+            details,
+            recommendation: rec,
+            fix: is_safe_service_name(&svc.name).then(|| DiagnosticFixAction {
+                action: "stop_service".to_string(),
+                label: label.to_string(),
+                target: Some(svc.name.clone()),
+                needs_admin: true,
+            }),
+        });
+    }
+
+    // 2. Detect conflicting processes (extra openkkm-server, WEB Requests KKT, Software WatchDog, DualConnector)
+    let mut java_procs = Vec::new();
+    for p in &procs {
+        let low = p.name.to_ascii_lowercase();
+        if low.starts_with("java") || low.contains("openjdk") {
+            java_procs.push(format!("{} (PID {})", p.name, p.pid));
+        }
+        let Some(cat) = classify_process_or_service(&p.name, &p.cmd_hint) else {
+            continue;
+        };
+        let (title, details, rec, label, needs_admin) = match cat {
+            ConflictCategory::DuplicateOpenKkm => (
+                format!("Обнаружена вторая копия OpenKKM ({}, PID {})", p.name, p.pid),
+                "Две запущенные копии OpenKKM одновременно делят одни и те же COM/USB порты ККТ и терминала.".to_string(),
+                "Завершите лишнюю копию OpenKKM и переподключите оборудование.".to_string(),
+                "Завершить лишнюю копию",
+                false,
+            ),
+            ConflictCategory::AtolWebServer => (
+                format!("Конфликтный процесс АТОЛ Web-сервер ({}, PID {})", p.name, p.pid),
+                "Процесс WEB Requests KKT удерживает кассу АТОЛ и мешает OpenKKM открыть USB/COM.".to_string(),
+                "Завершите процесс (и отключите его службу, если она установлена).".to_string(),
+                "Завершить процесс",
+                true,
+            ),
+            ConflictCategory::DualConnectorService => (
+                format!("Процесс INPAS DualConnector ({}, PID {})", p.name, p.pid),
+                "Процесс DualConnector может монопольно удерживать COM-порт банковского терминала.".to_string(),
+                "Завершите процесс для прямого доступа по COM или переключите INPAS на DualConnector HTTP.".to_string(),
+                "Завершить процесс",
+                true,
+            ),
+            ConflictCategory::WatchDog => (
+                format!("Сторожевой процесс WatchDog ({}, PID {})", p.name, p.pid),
+                "Сторожевой процесс может автоматически перезапускать сторонний кассовый сервер.".to_string(),
+                "Завершите WatchDog перед остановкой конфликтующих процессов.".to_string(),
+                "Завершить WatchDog",
+                true,
+            ),
+        };
+        checks.push(DiagnosticCheck {
+            id: format!("proc-{}", p.pid),
+            title,
+            severity: "error".to_string(),
+            details,
+            recommendation: rec,
+            fix: Some(DiagnosticFixAction {
+                action: "kill_process".to_string(),
+                label: label.to_string(),
+                target: Some(p.pid.to_string()),
+                needs_admin,
+            }),
+        });
+    }
+
+    // 3. DualConnector 2.0 HTTP proxy switch suggestion if listening while Serial INPAS is Offline
+    let cfg_now = manager.config_snapshot().await;
+    let has_offline_serial_inpas = cfg_now.devices.iter().any(|d| {
+        d.enabled
+            && d.kind == DeviceKind::InpasSmartSale
+            && matches!(d.transport, TransportConfig::Serial { .. })
+            && snaps
+                .iter()
+                .find(|s| s.num_device == d.num_device)
+                .map(|s| s.health != DeviceHealth::Online)
+                .unwrap_or(true)
+    });
+    if dc_listening && has_offline_serial_inpas {
+        checks.push(DiagnosticCheck {
+            id: "dc-http-switch".to_string(),
+            title: format!("Доступен хост-прокси INPAS DualConnector 2.0 (127.0.0.1:{dc_port})"),
+            severity: "warn".to_string(),
+            details: format!(
+                "Прямой COM-порт INPAS сейчас недоступен, но на компьютере активна служба DualConnector 2.0 на http://127.0.0.1:{dc_port}."
+            ),
+            recommendation: "Переключите терминал INPAS в OpenKKM на транспорт DualConnector 2.0 HTTP в 1 клик.".to_string(),
+            fix: Some(DiagnosticFixAction {
+                action: "switch_inpas_dualconnector".to_string(),
+                label: format!("Переключить на 127.0.0.1:{dc_port}"),
+                target: Some(format!("http://127.0.0.1:{dc_port}")),
+                needs_admin: false,
+            }),
+        });
+    }
+
+    // 4. Busy / Access-Denied COM ports
+    for (port, reason) in &locked_ports {
+        let java_hint = if !java_procs.is_empty() {
+            format!(
+                " Также в системе запущены Java-процессы: {} (часто это служба DualConnector / EoU / УТМ).",
+                java_procs.join(", ")
+            )
+        } else {
+            String::new()
+        };
+        checks.push(DiagnosticCheck {
+            id: format!("busy-com-{port}"),
+            title: format!("Порт {port} занят другим процессом (Отказано в доступе)"),
+            severity: "error".to_string(),
+            details: format!(
+                "Windows не даёт открыть {port}: {reason}.{java_hint}"
+            ),
+            recommendation: "Остановите конфликтующие службы выше (или проверьте в Мониторе ресурсов resmon.exe → ЦП → Связанные дескрипторы → USBSER), затем нажмите «Переподключить».".to_string(),
+            fix: Some(DiagnosticFixAction {
+                action: "reconnect_all".to_string(),
+                label: "Проверить и переподключить".to_string(),
+                target: Some(port.clone()),
+                needs_admin: false,
+            }),
+        });
+    }
+
+    // 5. Slot numbering check (sole KKT != 1 or sole acquiring != 2)
+    let fiscal_nums: Vec<u32> = cfg_now
+        .devices
+        .iter()
+        .filter(|d| d.enabled && d.kind.is_fiscal() && d.kind != DeviceKind::KktEmulator)
+        .map(|d| d.num_device)
+        .collect();
+    let acq_nums: Vec<u32> = cfg_now
+        .devices
+        .iter()
+        .filter(|d| d.enabled && d.kind.is_acquiring() && d.kind != DeviceKind::GateEmulator)
+        .map(|d| d.num_device)
+        .collect();
+    let needs_slot_norm = (fiscal_nums.len() == 1 && fiscal_nums[0] != 1)
+        || (acq_nums.len() == 1 && acq_nums[0] != 2);
+    if needs_slot_norm {
+        checks.push(DiagnosticCheck {
+            id: "slot-numbering".to_string(),
+            title: "Нестандартная нумерация слотов оборудования".to_string(),
+            severity: "warn".to_string(),
+            details: format!(
+                "Текущие слоты: ККТ={fiscal_nums:?}, Эквайринг={acq_nums:?}. Большинство учётных систем ожидают ККТ на №1 и эквайринг на №2."
+            ),
+            recommendation: "Нажмите «Привести к №1 / №2», чтобы выровнять номера слотов (авто-fallback в v0.6.3+ также подстраховывает, но штатные №1/№2 надёжнее).".to_string(),
+            fix: Some(DiagnosticFixAction {
+                action: "normalize_slots".to_string(),
+                label: "Привести слоты к №1 / №2".to_string(),
+                target: None,
+                needs_admin: false,
+            }),
+        });
+    }
+
+    // 6. Offline configured devices
+    let offline_devs: Vec<String> = snaps
+        .iter()
+        .filter(|s| s.health == DeviceHealth::Offline)
+        .map(|s| {
+            format!(
+                "№{} {} ({})",
+                s.num_device,
+                s.name,
+                s.last_error.as_deref().unwrap_or("нет связи")
+            )
+        })
+        .collect();
+    if !offline_devs.is_empty() {
+        checks.push(DiagnosticCheck {
+            id: "offline-devices".to_string(),
+            title: format!("Оффлайн-устройств: {}", offline_devs.len()),
+            severity: "warn".to_string(),
+            details: offline_devs.join("; "),
+            recommendation: "После устранения конфликтов портов нажмите «Переподключить все устройства».".to_string(),
+            fix: Some(DiagnosticFixAction {
+                action: "reconnect_all".to_string(),
+                label: "Переподключить все устройства".to_string(),
+                target: None,
+                needs_admin: false,
+            }),
+        });
+    }
+
+    // If zero issues found, return a clean green report!
+    if checks.is_empty() {
+        checks.push(DiagnosticCheck {
+            id: "all-clear".to_string(),
+            title: "Конфликтов служб, процессов и COM-портов не обнаружено".to_string(),
+            severity: "ok".to_string(),
+            details: format!(
+                "Активных устройств: {}. Конфликтующих служб АТОЛ Web-сервера, WatchDog, лишних копий OpenKKM и заблокированных COM-портов нет.",
+                snaps.iter().filter(|s| s.health == DeviceHealth::Online).count()
+            ),
+            recommendation: "Всё готово к работе. Если оборудование только что подключили — нажмите «Найти оборудование».".to_string(),
+            fix: None,
+        });
+    }
+
+    let err_count = checks.iter().filter(|c| c.severity == "error").count();
+    let warn_count = checks.iter().filter(|c| c.severity == "warn").count();
+    let fixable_count = checks.iter().filter(|c| c.fix.is_some()).count();
+
+    let (overall, summary) = if err_count > 0 {
+        (
+            "error".to_string(),
+            format!("Найдено проблем: {err_count} (предупреждений: {warn_count}) — можно починить в 1 клик"),
+        )
+    } else if warn_count > 0 {
+        (
+            "warn".to_string(),
+            format!("Есть предупреждений: {warn_count} — рекомендуем применить автопочинку"),
+        )
+    } else {
+        (
+            "ok".to_string(),
+            "Конфликтов не обнаружено — касса и терминал готовы к работе".to_string(),
+        )
+    };
+
+    DiagnosticsReport {
+        overall,
+        summary,
+        fixable_count,
+        checked_at: chrono::Utc::now().to_rfc3339(),
+        checks,
+    }
+}
+
+/// Apply a safe, validated 1-click fix (with automatic UAC elevation on Windows if needed),
+/// then re-run diagnostics and return the refreshed report.
+pub async fn apply_diagnostic_fix(
+    manager: &DeviceManager,
+    req: DiagnosticFixRequest,
+) -> DiagnosticFixResponse {
+    let mut steps = Vec::new();
+    let mut ok = true;
+
+    match req.action.as_str() {
+        "stop_service" => {
+            let svc = req.target.unwrap_or_default();
+            if !is_safe_service_name(&svc) {
+                ok = false;
+                steps.push("Некорректное имя службы Windows".to_string());
+            } else {
+                let svc_clone = svc.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    stop_and_disable_windows_services(&[svc_clone])
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Ошибка выполнения: {e}")));
+                match res {
+                    Ok(msg) => steps.push(msg),
+                    Err(e) => {
+                        ok = false;
+                        steps.push(e);
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let reconnected = manager.reconnect_all_devices().await;
+                steps.push(format!("Переподключено устройств: {reconnected}"));
+            }
+        }
+        "kill_process" => {
+            let pid_opt = req
+                .target
+                .as_deref()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .filter(|&pid| pid > 0 && pid != std::process::id());
+            let Some(pid) = pid_opt else {
+                ok = false;
+                steps.push("Некорректный PID процесса".to_string());
+                let report = run_diagnostics(manager).await;
+                return DiagnosticFixResponse {
+                    ok,
+                    message: steps.join("; "),
+                    steps,
+                    report,
+                };
+            };
+            // Verify PID is still a known conflicting process (never kill arbitrary processes!)
+            let allowed = tokio::task::spawn_blocking(move || {
+                list_running_processes().into_iter().any(|p| {
+                    p.pid == pid && classify_process_or_service(&p.name, &p.cmd_hint).is_some()
+                })
+            })
+            .await
+            .unwrap_or(false);
+            if !allowed {
+                ok = false;
+                steps.push(format!(
+                    "Процесс PID {pid} уже завершён или не относится к конфликтующим"
+                ));
+            } else {
+                let res = tokio::task::spawn_blocking(move || kill_windows_pids(&[pid]))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Ошибка завершения процесса: {e}")));
+                match res {
+                    Ok(msg) => steps.push(msg),
+                    Err(e) => {
+                        ok = false;
+                        steps.push(e);
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let reconnected = manager.reconnect_all_devices().await;
+                steps.push(format!("Переподключено устройств: {reconnected}"));
+            }
+        }
+        "switch_inpas_dualconnector" => {
+            let dc_port = openkkm_driver_inpas::dualconnector::detect_local_dualconnector_port();
+            let url = req
+                .target
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .unwrap_or_else(|| format!("http://127.0.0.1:{dc_port}"));
+            match manager.switch_inpas_to_dualconnector_http(url.clone()).await {
+                Ok(num) => steps.push(format!(
+                    "Терминал INPAS №{num} переключён на хост-прокси DualConnector ({url})"
+                )),
+                Err(e) => {
+                    ok = false;
+                    steps.push(format!("Не удалось переключить INPAS: {e}"));
+                }
+            }
+        }
+        "normalize_slots" => {
+            let moved = manager.normalize_standard_slots().await;
+            steps.push(if moved == 0 {
+                "Слоты уже в порядке (ККТ=№1, Эквайринг=№2)".to_string()
+            } else {
+                format!("Выровнено слотов: {moved} (ККТ=№1, Эквайринг=№2)")
+            });
+        }
+        "reconnect_all" => {
+            let reconnected = manager.reconnect_all_devices().await;
+            let found = manager.run_discovery_once().await;
+            steps.push(format!(
+                "Переподключено устройств: {reconnected}, найдено Plug & Play: {}",
+                found.len()
+            ));
+        }
+        "fix_all" => {
+            let pre = run_diagnostics(manager).await;
+            let mut svcs_to_stop = Vec::new();
+            let mut pids_to_kill = Vec::new();
+            let mut want_dc_switch: Option<String> = None;
+            let mut want_norm_slots = false;
+
+            for c in &pre.checks {
+                let Some(fix) = &c.fix else { continue };
+                match fix.action.as_str() {
+                    // Only stop services marked as hard errors (do not stop DualConnector if DC HTTP is healthy!)
+                    "stop_service" if c.severity == "error" => {
+                        if let Some(ref s) = fix.target {
+                            if is_safe_service_name(s) && !svcs_to_stop.contains(s) {
+                                svcs_to_stop.push(s.clone());
+                            }
+                        }
+                    }
+                    "kill_process" => {
+                        if let Some(pid) = fix.target.as_deref().and_then(|s| s.parse::<u32>().ok())
+                        {
+                            if !pids_to_kill.contains(&pid) {
+                                pids_to_kill.push(pid);
+                            }
+                        }
+                    }
+                    "switch_inpas_dualconnector" => {
+                        want_dc_switch = fix.target.clone();
+                    }
+                    "normalize_slots" => {
+                        want_norm_slots = true;
+                    }
+                    _ => {}
+                }
+            }
+
+            if !svcs_to_stop.is_empty() || !pids_to_kill.is_empty() {
+                let svcs_c = svcs_to_stop.clone();
+                let pids_c = pids_to_kill.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    stop_services_and_pids_batched(&svcs_c, &pids_c)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Ошибка пакетной починки: {e}")));
+                match res {
+                    Ok(msg) => steps.push(msg),
+                    Err(e) => {
+                        ok = false;
+                        steps.push(e);
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            }
+
+            if let Some(url) = want_dc_switch {
+                if let Ok(num) = manager.switch_inpas_to_dualconnector_http(url.clone()).await {
+                    steps.push(format!("INPAS №{num} переключён на DualConnector ({url})"));
+                }
+            }
+            if want_norm_slots {
+                let moved = manager.normalize_standard_slots().await;
+                if moved > 0 {
+                    steps.push(format!("Выровнено слотов: {moved} (ККТ=№1, Эквайринг=№2)"));
+                }
+            }
+
+            let reconnected = manager.reconnect_all_devices().await;
+            let found = manager.run_discovery_once().await;
+            steps.push(format!(
+                "Переподключено устройств: {reconnected}, автопоиск Plug & Play нашёл: {}",
+                found.len()
+            ));
+        }
+        other => {
+            ok = false;
+            steps.push(format!("Неизвестное действие починки: {other}"));
+        }
+    }
+
+    let report = run_diagnostics(manager).await;
+    let message = if steps.is_empty() {
+        "Диагностика обновлена".to_string()
+    } else {
+        steps.join(" · ")
+    };
+    manager.audit().log_system("INFO", &format!("Диагностика/починка: {message}"));
+
+    DiagnosticFixResponse {
+        ok,
+        message,
+        steps,
+        report,
+    }
+}
+
+#[cfg(windows)]
+fn stop_and_disable_windows_services(services: &[String]) -> std::result::Result<String, String> {
+    stop_services_and_pids_batched(services, &[])
+}
+
+#[cfg(not(windows))]
+fn stop_and_disable_windows_services(_services: &[String]) -> std::result::Result<String, String> {
+    Err("Управление службами Windows доступно только в Windows".to_string())
+}
+
+#[cfg(windows)]
+fn kill_windows_pids(pids: &[u32]) -> std::result::Result<String, String> {
+    stop_services_and_pids_batched(&[], pids)
+}
+
+#[cfg(not(windows))]
+fn kill_windows_pids(_pids: &[u32]) -> std::result::Result<String, String> {
+    Err("Автоматическое завершение конфликтующих процессов поддерживается в Windows".to_string())
+}
+
+/// Stop/disable validated services and terminate validated PIDs.
+/// Tries silently first (`CREATE_NO_WINDOW`); if Windows denies access (needs elevation),
+/// invokes ONE single UAC-elevated PowerShell script so the user clicks "Да" at most once.
+#[cfg(windows)]
+fn stop_services_and_pids_batched(
+    services: &[String],
+    pids: &[u32],
+) -> std::result::Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut need_uac_services = Vec::new();
+    let mut need_uac_pids = Vec::new();
+    let mut done_notes = Vec::new();
+
+    for svc in services {
+        if !is_safe_service_name(svc) {
+            continue;
+        }
+        let stop_out = std::process::Command::new("sc")
+            .args(["stop", svc])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let cfg_out = std::process::Command::new("sc")
+            .args(["config", svc, "start=", "disabled"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+
+        let stop_code = stop_out.as_ref().ok().and_then(|o| o.status.code()).unwrap_or(5);
+        let cfg_code = cfg_out.as_ref().ok().and_then(|o| o.status.code()).unwrap_or(5);
+        // sc stop returns 0 (ok) or 1062 (already stopped); 5 = ERROR_ACCESS_DENIED
+        if stop_code == 5 || cfg_code == 5 {
+            need_uac_services.push(svc.clone());
+        } else {
+            done_notes.push(format!("служба «{svc}» остановлена и отключена"));
+        }
+    }
+
+    for &pid in pids {
+        let out = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let ok_kill = out.as_ref().map(|o| o.status.success()).unwrap_or(false);
+        if ok_kill {
+            done_notes.push(format!("процесс PID {pid} завершён"));
+        } else {
+            need_uac_pids.push(pid);
+        }
+    }
+
+    if !need_uac_services.is_empty() || !need_uac_pids.is_empty() {
+        let mut script = String::from("$ErrorActionPreference = 'SilentlyContinue'\r\n");
+        for svc in &need_uac_services {
+            // Single-quoted PowerShell literal; `is_safe_service_name` guarantees no quotes/metachars
+            script.push_str(&format!(
+                "Stop-Service -Name '{svc}' -Force\r\nSet-Service -Name '{svc}' -StartupType Disabled\r\nsc.exe config \"{svc}\" start= disabled | Out-Null\r\n"
+            ));
+        }
+        for &pid in &need_uac_pids {
+            script.push_str(&format!("Stop-Process -Id {pid} -Force\r\n"));
+        }
+
+        let ps1_path = std::env::temp_dir().join(format!(
+            "openkkm-fix-{}-{}.ps1",
+            std::process::id(),
+            chrono::Utc::now().timestamp_millis()
+        ));
+        std::fs::write(&ps1_path, script)
+            .map_err(|e| format!("Не удалось создать временный скрипт починки: {e}"))?;
+
+        let ps_arg = format!(
+            "Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{}')",
+            ps1_path.display()
+        );
+        let uac = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_arg])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = std::fs::remove_file(&ps1_path);
+
+        match uac {
+            Ok(o) if o.status.success() => {
+                if !need_uac_services.is_empty() {
+                    done_notes.push(format!(
+                        "службы ({}) остановлены и отключены от имени администратора",
+                        need_uac_services.join(", ")
+                    ));
+                }
+                if !need_uac_pids.is_empty() {
+                    done_notes.push(format!(
+                        "процессы PID {:?} завершены от имени администратора",
+                        need_uac_pids
+                    ));
+                }
+            }
+            Ok(_) => {
+                return Err(
+                    "Запрос прав администратора (UAC) был отклонён — службы не остановлены. Подтвердите окно UAC или остановите службу вручную в services.msc."
+                        .to_string(),
+                );
+            }
+            Err(e) => {
+                return Err(format!("Не удалось запросить права администратора: {e}"));
+            }
+        }
+    }
+
+    if done_notes.is_empty() {
+        Ok("Конфликтующие процессы уже остановлены".to_string())
+    } else {
+        Ok(done_notes.join("; "))
+    }
+}
+
+#[cfg(not(windows))]
+fn stop_services_and_pids_batched(
+    _services: &[String],
+    _pids: &[u32],
+) -> std::result::Result<String, String> {
+    Err("Автоматическая остановка служб поддерживается только в Windows".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_conflicting_services_and_ignores_eou() {
+        assert_eq!(
+            classify_process_or_service("fptr10_web_server.exe", "WEB Requests KKT (32 бита)"),
+            Some(ConflictCategory::AtolWebServer)
+        );
+        assert_eq!(
+            classify_process_or_service("DualConnectorService", "INPAS Dual Connector Service"),
+            Some(ConflictCategory::DualConnectorService)
+        );
+        assert_eq!(
+            classify_process_or_service("WatchDog.exe", "Software WatchDog"),
+            Some(ConflictCategory::WatchDog)
+        );
+        assert_eq!(
+            classify_process_or_service("openkkm-server-windows-x86_64.exe", ""),
+            Some(ConflictCategory::DuplicateOpenKkm)
+        );
+        // EoU is required for ATOL OFD over USB — must NEVER be flagged as a conflict!
+        assert_eq!(
+            classify_process_or_service("EoU.exe", "ATOL Ethernet over USB"),
+            None
+        );
+        assert_eq!(
+            classify_process_or_service("notepad.exe", "Блокнот"),
+            None
+        );
+    }
+
+    #[test]
+    fn validates_safe_windows_service_names() {
+        assert!(is_safe_service_name("AtolWebServer"));
+        assert!(is_safe_service_name("WEB Requests KKT"));
+        assert!(is_safe_service_name("DualConnector.Service_2"));
+        assert!(!is_safe_service_name(""));
+        assert!(!is_safe_service_name("foo; rm -rf /"));
+        assert!(!is_safe_service_name("foo' && calc"));
+    }
+
+    #[test]
+    fn parses_russian_and_english_sc_query_output() {
+        let sample = "\
+ИМЯ_СЛУЖБЫ: AtolWebServer
+ОТОБРАЖАЕМОЕ_ИМЯ: WEB Requests KKT
+        ТИП               : 10  WIN32_OWN_PROCESS
+        СОСТОЯНИЕ         : 4  RUNNING
+
+SERVICE_NAME: DualConnectorService
+DISPLAY_NAME: INPAS Dual Connector Service
+        STATE             : 4  RUNNING
+";
+        let svcs = parse_sc_query_output(sample);
+        assert_eq!(svcs.len(), 2);
+        assert_eq!(svcs[0].name, "AtolWebServer");
+        assert_eq!(svcs[0].display_name, "WEB Requests KKT");
+        assert!(svcs[0].running);
+        assert_eq!(svcs[1].name, "DualConnectorService");
+        assert_eq!(svcs[1].display_name, "INPAS Dual Connector Service");
+    }
+}

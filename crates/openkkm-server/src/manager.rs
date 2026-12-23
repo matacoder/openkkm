@@ -730,6 +730,117 @@ impl DeviceManager {
         Ok(existed)
     }
 
+    /// Re-initialize all enabled devices (releases stale handles and retries `init()`).
+    pub async fn reconnect_all_devices(&self) -> usize {
+        let targets: Vec<(u32, mpsc::Sender<ActorMsg>)> = self
+            .actors
+            .iter()
+            .filter(|e| e.config.enabled)
+            .map(|e| (e.config.num_device, e.tx.clone()))
+            .collect();
+        let mut count = 0usize;
+        for (_, tx) in targets {
+            let (rtx, rrx) = oneshot::channel();
+            if tx
+                .send(ActorMsg::SetEnabled {
+                    enabled: true,
+                    reply: rtx,
+                })
+                .await
+                .is_ok()
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(6), rrx).await;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Switch an existing (or new slot 2) INPAS terminal to the local DualConnector 2.0 HTTP proxy.
+    pub async fn switch_inpas_to_dualconnector_http(&self, url: String) -> Result<u32> {
+        let cfg = self.config.read().await.clone();
+        let existing = cfg
+            .devices
+            .iter()
+            .find(|d| d.kind == DeviceKind::InpasSmartSale)
+            .cloned();
+        let new_cfg = if let Some(mut dev) = existing {
+            dev.transport = TransportConfig::Http {
+                url,
+                timeout_ms: 60_000,
+            };
+            dev.enabled = true;
+            dev
+        } else {
+            DeviceConfig {
+                num_device: 2,
+                id_device: uuid::Uuid::new_v4().to_string(),
+                name: "INPAS DualConnector 2.0".to_string(),
+                kind: DeviceKind::InpasSmartSale,
+                enabled: true,
+                hardware_id: Some("inpas:dualconnector-http".to_string()),
+                auto_managed: true,
+                transport: TransportConfig::Http {
+                    url,
+                    timeout_ms: 60_000,
+                },
+                atol: None,
+                shtrih: None,
+                inpas: Some(Default::default()),
+                sberbank: None,
+                scale: None,
+            }
+        };
+        let slot = new_cfg.num_device;
+        self.upsert_device(new_cfg).await?;
+        Ok(slot)
+    }
+
+    /// Normalize standard POS slot numbers when a sole real KKT drifted off slot 1
+    /// or a sole real acquiring terminal drifted off slot 2 (e.g. onto slot 3).
+    pub async fn normalize_standard_slots(&self) -> usize {
+        let mut moved = 0usize;
+        let snapshot = self.config.read().await.devices.clone();
+
+        let real_fiscals: Vec<&DeviceConfig> = snapshot
+            .iter()
+            .filter(|d| d.enabled && d.kind.is_fiscal() && d.kind != DeviceKind::KktEmulator)
+            .collect();
+        if real_fiscals.len() == 1 && real_fiscals[0].num_device != 1 {
+            let slot_1_free = !snapshot.iter().any(|d| d.num_device == 1);
+            if slot_1_free {
+                let old_num = real_fiscals[0].num_device;
+                let mut moved_cfg = real_fiscals[0].clone();
+                moved_cfg.num_device = 1;
+                if self.remove_device(old_num).await.is_ok()
+                    && self.upsert_device(moved_cfg).await.is_ok()
+                {
+                    moved += 1;
+                }
+            }
+        }
+
+        let snapshot2 = self.config.read().await.devices.clone();
+        let real_acqs: Vec<&DeviceConfig> = snapshot2
+            .iter()
+            .filter(|d| d.enabled && d.kind.is_acquiring() && d.kind != DeviceKind::GateEmulator)
+            .collect();
+        if real_acqs.len() == 1 && real_acqs[0].num_device != 2 {
+            let slot_2_free = !snapshot2.iter().any(|d| d.num_device == 2);
+            if slot_2_free {
+                let old_num = real_acqs[0].num_device;
+                let mut moved_cfg = real_acqs[0].clone();
+                moved_cfg.num_device = 2;
+                if self.remove_device(old_num).await.is_ok()
+                    && self.upsert_device(moved_cfg).await.is_ok()
+                {
+                    moved += 1;
+                }
+            }
+        }
+        moved
+    }
+
     /// Collect transport endpoints currently held by `Online` devices so Plug-and-Play scanning
     /// never disrupts an active, healthy KKT or acquiring terminal.
     pub fn busy_online_endpoints(&self) -> std::collections::HashSet<String> {

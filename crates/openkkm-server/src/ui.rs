@@ -308,7 +308,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <div class="brand">
     <div class="mark">KKM</div>
     <div>
-      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.6.3</span></div>
+      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.6.4</span></div>
       <div class="brand-sub">АТОЛ · Штрих-М · ФФД 1.2 · Честный ЗНАК · INPAS · Сбербанк</div>
     </div>
   </div>
@@ -446,6 +446,10 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
       <svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8M8 11h8M8 15h5"/></svg>
       Устройства
     </button>
+    <button class="nav-item" data-tab="diagnostics" onclick="switchTab('diagnostics', this)">
+      <svg viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+      Диагностика и починка
+    </button>
     <button class="nav-item" data-tab="drivers" onclick="switchTab('drivers', this)">
       <svg viewBox="0 0 24 24"><path d="M12 2v6M8 4v4M16 4v4M6 8h12v5a6 6 0 0 1-12 0V8zM12 19v3"/></svg>
       Драйверы
@@ -488,6 +492,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <section>
     <!-- TAB: DEVICES -->
     <div id="tab-devices" class="tab-pane active">
+      <div id="port-conflict-banner"></div>
       <div id="alerts-box"></div>
       <div class="card">
         <div class="card-head">
@@ -497,6 +502,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button class="btn primary" id="btn-discover" onclick="discoverNow()">Найти оборудование</button>
+            <button class="btn" onclick="openDiagnosticsTab()">Диагностика и починка</button>
             <button class="btn" onclick="toggleAddDeviceForm()">+ Добавить вручную</button>
             <button class="btn" onclick="refreshAll()">Обновить</button>
           </div>
@@ -561,6 +567,25 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           <span id="exec-meta" class="meta"></span>
         </div>
         <pre id="cmd-out" class="out hidden"></pre>
+      </div>
+    </div>
+
+    <!-- TAB: DIAGNOSTICS -->
+    <div id="tab-diagnostics" class="tab-pane">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Диагностика конфликтов и автопочинка</h2>
+            <p class="sub">Проверка занятых COM/USB портов, служб АТОЛ Web-сервера, DualConnector, WatchDog, лишних копий OpenKKM и слотов №1/№2</p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn primary" id="btn-diag-fix-all" onclick="runDiagnosticFix('fix_all', null)">Починить всё автоматически</button>
+            <button class="btn" id="btn-diag-scan" onclick="loadDiagnosticsPanel()">Проверить снова</button>
+          </div>
+        </div>
+        <div id="diag-summary-box" style="margin-bottom:12px;"></div>
+        <div id="diag-last-result" class="hidden" style="margin-bottom:12px;"></div>
+        <div id="diag-checks-list" class="grid-list">Нажмите «Проверить снова» для сканирования…</div>
       </div>
     </div>
 
@@ -883,6 +908,7 @@ function switchTab(id, btn) {
   const pane = document.getElementById("tab-" + id);
   if (pane) pane.classList.add("active");
   if (btn) btn.classList.add("active");
+  if (id === "diagnostics") loadDiagnosticsPanel();
   if (id === "drivers") loadDriversPanel();
   if (id === "marking") loadPermitRegim();
   if (id === "browsers") loadBrowsersPanel();
@@ -1443,6 +1469,24 @@ async function refreshAll(quiet = false) {
 
   currentDevices = data.configs || [];
   const snaps = data.snapshots || [];
+
+  // Auto-banner when any device reports a port lock ("Порт занят" / "Отказано в доступе")
+  const hasPortConflict = snaps.some(s => {
+    const err = (s.last_error || "").toLowerCase();
+    return s.health === "Offline" && (err.includes("порт занят") || err.includes("отказано в доступе") || err.includes("access is denied"));
+  });
+  const bannerEl = document.getElementById("port-conflict-banner");
+  if (bannerEl) {
+    bannerEl.innerHTML = hasPortConflict
+      ? `<div class="alert-bar error" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+           <div><b>Обнаружен конфликт порта (устройство занято другой службой/процессом)</b><br>Нажмите «Диагностировать и починить» — OpenKKM найдёт мешающую службу (например, WEB Requests KKT / DualConnector / WatchDog) и освободит порт.</div>
+           <div style="display:flex;gap:8px;flex-wrap:wrap;">
+             <button class="btn primary sm" onclick="openDiagnosticsTab()">Диагностировать и починить</button>
+           </div>
+         </div>`
+      : "";
+  }
+
   const listEl = document.getElementById("devices-list");
   if (!currentDevices.length) {
     listEl.innerHTML = `<div class="callout warn">Нет настроенных устройств. Нажмите «Найти оборудование» или запустите Мастер.</div>`;
@@ -1595,6 +1639,96 @@ async function discoverNow() {
     refreshAll();
   } finally { btn.disabled = false; }
 }
+function openDiagnosticsTab() {
+  const btn = document.querySelector('[data-tab="diagnostics"]');
+  switchTab("diagnostics", btn);
+}
+
+function renderDiagnosticsReport(report) {
+  const sumEl = document.getElementById("diag-summary-box");
+  const listEl = document.getElementById("diag-checks-list");
+  const fixAllBtn = document.getElementById("btn-diag-fix-all");
+  if (!report) return;
+
+  const cls = report.overall === "ok" ? "ok" : (report.overall === "warn" ? "warn" : "err");
+  const calloutCls = report.overall === "ok" ? "callout ok" : (report.overall === "warn" ? "callout warn" : "alert-bar error");
+  sumEl.innerHTML = `<div class="${calloutCls}" style="margin:0;"><b>${esc(report.summary)}</b></div>`;
+  if (fixAllBtn) {
+    fixAllBtn.disabled = !(report.fixable_count > 0);
+  }
+
+  const checks = report.checks || [];
+  listEl.innerHTML = checks.map(c => {
+    const bCls = c.severity === "ok" ? "ok" : (c.severity === "warn" ? "warn" : "err");
+    const bTxt = c.severity === "ok" ? "В порядке" : (c.severity === "warn" ? "Внимание" : "Конфликт");
+    const fixBtn = c.fix
+      ? `<button class="btn primary sm" onclick='runDiagnosticFix(${JSON.stringify(c.fix.action)}, ${JSON.stringify(c.fix.target || null)})'>${esc(c.fix.label)}${c.fix.needs_admin ? " (UAC)" : ""}</button>`
+      : "";
+    return `
+      <div class="item-card">
+        <div class="item-row">
+          <div class="item-title">${esc(c.title)}</div>
+          <span class="badge ${bCls}">${bTxt}</span>
+        </div>
+        <div class="meta">${esc(c.details)}</div>
+        <div style="font-size:13px;color:var(--ink-muted);margin-top:6px;">${esc(c.recommendation)}</div>
+        ${fixBtn ? `<div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">${fixBtn}</div>` : ""}
+      </div>`;
+  }).join("");
+}
+
+async function loadDiagnosticsPanel() {
+  const btn = document.getElementById("btn-diag-scan");
+  const listEl = document.getElementById("diag-checks-list");
+  if (btn) btn.disabled = true;
+  if (listEl) listEl.innerHTML = `<div class="meta"><span class="spinner"></span>Сканируем службы Windows, процессы, COM-порты и слоты…</div>`;
+  try {
+    const resp = await fetch("/api/diagnostics", { cache: "no-store" });
+    if (!resp.ok) {
+      listEl.innerHTML = `<div class="alert-bar error">Не удалось выполнить диагностику (HTTP ${resp.status})</div>`;
+      return;
+    }
+    const report = await resp.json();
+    renderDiagnosticsReport(report);
+  } catch (e) {
+    listEl.innerHTML = `<div class="alert-bar error">Ошибка диагностики: ${esc(e)}</div>`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function runDiagnosticFix(action, target) {
+  const fixAllBtn = document.getElementById("btn-diag-fix-all");
+  const scanBtn = document.getElementById("btn-diag-scan");
+  const resEl = document.getElementById("diag-last-result");
+  if (fixAllBtn) fixAllBtn.disabled = true;
+  if (scanBtn) scanBtn.disabled = true;
+  if (resEl) {
+    resEl.classList.remove("hidden");
+    resEl.innerHTML = `<div class="callout" style="margin:0;"><span class="spinner"></span>Выполняем починку… Если Windows покажет окно UAC («Разрешить этому приложению вносить изменения»), нажмите «Да».</div>`;
+  }
+  try {
+    const resp = await fetch("/api/diagnostics/fix", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, target })
+    });
+    const data = await resp.json();
+    if (resEl) {
+      const boxCls = data.ok ? "callout ok" : "alert-bar error";
+      const lines = (data.steps || []).map(s => `<div>• ${esc(s)}</div>`).join("");
+      resEl.innerHTML = `<div class="${boxCls}" style="margin:0;"><b>${data.ok ? "Починка выполнена" : "Починка завершена с замечаниями"}</b>${lines || `<div>${esc(data.message || "")}</div>`}</div>`;
+    }
+    if (data.report) renderDiagnosticsReport(data.report);
+    toast(data.ok ? "Починка выполнена!" : (data.message || "Не всё удалось починить"));
+    refreshAll();
+  } catch (e) {
+    if (resEl) resEl.innerHTML = `<div class="alert-bar error" style="margin:0;">Ошибка починки: ${esc(e)}</div>`;
+  } finally {
+    if (scanBtn) scanBtn.disabled = false;
+  }
+}
+
 async function loadDriversPanel() {
   const data = await (await fetch("/api/drivers")).json();
   document.getElementById("drivers-panel").innerHTML = renderDriversHtml(data);

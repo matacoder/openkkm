@@ -116,6 +116,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/devices", get(list_devices).post(upsert_device))
         .route("/api/devices/{num}", delete(delete_device))
         .route("/api/discover", post(discover_now))
+        .route("/api/diagnostics", get(get_diagnostics))
+        .route("/api/diagnostics/fix", post(fix_diagnostics))
         .route("/api/drivers", get(get_drivers))
         .route("/api/browsers", get(get_browsers))
         .route("/api/browsers/install", post(install_browsers))
@@ -714,6 +716,26 @@ async fn open_logs_folder(State(state): State<AppState>, headers: HeaderMap) -> 
         )
             .into_response(),
     }
+}
+
+async fn get_diagnostics(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !state.check_basic_auth(&headers).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let report = crate::diagnostics::run_diagnostics(&state.manager).await;
+    Json(report).into_response()
+}
+
+async fn fix_diagnostics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<crate::diagnostics::DiagnosticFixRequest>,
+) -> Response {
+    if !state.check_basic_auth(&headers).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let res = crate::diagnostics::apply_diagnostic_fix(&state.manager, req).await;
+    Json(res).into_response()
 }
 
 #[derive(serde::Deserialize)]

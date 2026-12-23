@@ -1,6 +1,7 @@
 pub mod audit_log;
 pub mod autostart;
 pub mod browsers;
+pub mod diagnostics;
 pub mod drivers;
 pub mod http;
 pub mod manager;

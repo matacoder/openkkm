@@ -740,6 +740,64 @@ async fn single_device_slot_fallback_routes_missing_slot_2_to_sole_acquiring_on_
 }
 
 #[tokio::test]
+async fn diagnostics_api_reports_and_rejects_unsafe_service_fix() {
+    let mut cfg = AppConfig::default();
+    cfg.server.data_dir = String::new();
+    let mgr = DeviceManager::new(cfg, None).unwrap_or_else(|_| unreachable!());
+    let app = build_router(AppState {
+        manager: mgr.clone(),
+        updater: openkkm_server::updater::AutoUpdater::new(Default::default()),
+        auth_user: String::new(),
+        auth_password: String::new(),
+        shutdown_tx: None,
+    });
+
+    // 1. GET /api/diagnostics returns valid DiagnosticsReport JSON
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/diagnostics")
+                .body(Body::empty())
+                .unwrap_or_else(|_| unreachable!()),
+        )
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| unreachable!());
+    assert!(v.get("overall").is_some());
+    assert!(v.get("checks").and_then(Value::as_array).is_some());
+
+    // 2. POST /api/diagnostics/fix rejects shell-injection service names cleanly
+    let bad_fix = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/diagnostics/fix")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"action":"stop_service","target":"foo; calc.exe"}"#,
+                ))
+                .unwrap_or_else(|_| unreachable!()),
+        )
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(bad_fix.status(), StatusCode::OK);
+    let body2 = axum::body::to_bytes(bad_fix.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let v2: Value = serde_json::from_slice(&body2).unwrap_or_else(|_| unreachable!());
+    assert_eq!(v2.get("ok").and_then(Value::as_bool), Some(false));
+
+    mgr.shutdown_all().await;
+}
+
+#[tokio::test]
 async fn blocks_localhost_origin_spoofing_and_handles_async_and_correction_safely() {
     let mut cfg = AppConfig::default();
     cfg.server.data_dir = String::new();

@@ -33,6 +33,7 @@ clap.workspace = true
 dashmap.workspace = true
 serialport.workspace = true
 sysinfo.workspace = true
+encoding_rs.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 async-trait.workspace = true
 
