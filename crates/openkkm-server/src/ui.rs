@@ -1513,18 +1513,28 @@ async function applyUpdate() {
     if (barEl) barEl.style.width = "100%";
     toast(d.message || "Обновление установлено");
     if (d.restarting) {
+      const prevVer = document.getElementById("ver-pill").textContent.trim();
+      let seenDown = false;
       if (stageEl) stageEl.textContent = "Обновление установлено — перезапускаем OpenKKM и обновляем страницу…";
       txt.textContent = "Перезапуск на новую версию…";
       btn.textContent = "Перезапуск…";
       const poll = setInterval(async () => {
         try {
-          const r = await fetch("/api/wizard/status", { cache: "no-store" });
+          const r = await fetch("/api/wizard/status?t=" + Date.now(), { cache: "no-store" });
           if (r.ok) {
-            clearInterval(poll);
-            location.reload();
+            const st = await r.json();
+            const curVer = fmtVer(st.version);
+            if (seenDown || (curVer && curVer !== prevVer)) {
+              clearInterval(poll);
+              location.reload();
+            }
+          } else {
+            seenDown = true;
           }
-        } catch (_) {}
-      }, 1000);
+        } catch (_) {
+          seenDown = true;
+        }
+      }, 900);
     } else {
       if (stageEl) stageEl.textContent = d.message || "Обновление установлено.";
       btn.disabled = false;

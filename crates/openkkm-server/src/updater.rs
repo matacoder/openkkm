@@ -33,6 +33,7 @@ pub fn cleanup_old_update_artifacts() {
 
 #[cfg(windows)]
 fn build_windows_update_helper_script(
+    old_pid: u32,
     current_exe: &Path,
     new_exe: Option<&Path>,
     relaunch_args: &[String],
@@ -51,12 +52,22 @@ fn build_windows_update_helper_script(
         .join(" ");
 
     let mut script = String::from("@echo off\r\nchcp 65001 >nul\r\n");
-    // Wait briefly so the old openkkm-server.exe process exits and releases file locks
+    // Wait until the old openkkm-server.exe PID actually exits (up to ~15 seconds)
+    script.push_str("set WAIT_LEFT=30\r\n");
+    script.push_str(":wait_exit\r\n");
+    script.push_str(&format!(
+        "tasklist /FI \"PID eq {old_pid}\" /NH 2>nul | findstr /C:\"{old_pid}\" >nul\r\n"
+    ));
+    script.push_str("if errorlevel 1 goto apply_swap\r\n");
+    script.push_str("set /a WAIT_LEFT-=1\r\n");
+    script.push_str("if %WAIT_LEFT% LEQ 0 goto apply_swap\r\n");
     script.push_str("ping -n 2 127.0.0.1 >nul\r\n");
+    script.push_str("goto wait_exit\r\n");
+    script.push_str(":apply_swap\r\n");
 
     if let Some(new_path) = new_exe {
         let new_p = new_path.display();
-        script.push_str("set RETRIES=30\r\n");
+        script.push_str("set RETRIES=20\r\n");
         script.push_str(":loop\r\n");
         script.push_str(&format!("move /Y \"{new_p}\" \"{cur}\" >nul 2>&1\r\n"));
         script.push_str("if not errorlevel 1 goto launch\r\n");
@@ -103,7 +114,7 @@ fn spawn_windows_update_helper(current_exe: &Path, new_exe: Option<&Path>) -> Re
     let pid = std::process::id();
     let script_path = std::env::temp_dir().join(format!("openkkm-update-{pid}.cmd"));
     let args = collect_relaunch_args();
-    let script = build_windows_update_helper_script(current_exe, new_exe, &args);
+    let script = build_windows_update_helper_script(pid, current_exe, new_exe, &args);
     std::fs::write(&script_path, script.as_bytes()).map_err(|e| {
         OpenKkmError::Storage(format!("Не удалось создать скрипт автообновления: {e}"))
     })?;
@@ -500,10 +511,12 @@ mod tests {
         let cur = Path::new(r"C:\Users\Cashier\OpenKKM\openkkm-server.exe");
         let new = Path::new(r"C:\Users\Cashier\OpenKKM\openkkm-server.exe.new");
         let s = build_windows_update_helper_script(
+            4242,
             cur,
             Some(new),
             &["run".to_string(), "--silent".to_string()],
         );
+        assert!(s.contains("PID eq 4242"));
         assert!(s.contains("move /Y"));
         assert!(s.contains("openkkm-server.exe.new"));
         assert!(s.contains("run --silent"));
