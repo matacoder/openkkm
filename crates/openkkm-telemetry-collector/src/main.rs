@@ -20,6 +20,7 @@ use tokio::sync::RwLock;
 const MAX_RECENT_EVENTS: usize = 500;
 const RELEASE_CACHE_TTL: Duration = Duration::from_secs(300);
 const LANDING_HTML: &str = include_str!("../assets/landing.html");
+const SWAGGER_HTML: &str = include_str!("../assets/swagger.html");
 const ICON_512: &[u8] = include_bytes!("../assets/icon-512.png");
 const ICON_192: &[u8] = include_bytes!("../assets/icon-192.png");
 const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../assets/apple-touch-icon.png");
@@ -146,6 +147,8 @@ async fn main() {
         .route("/api/v1/stats", get(get_stats))
         .route("/api/v1/export", get(export_jsonl))
         .route("/api/v1/latest-release", get(latest_release))
+        .route("/swagger", get(swagger_page))
+        .route("/openapi.json", get(openapi_json))
         .route("/", get(home))
         .route("/icon-512.png", get(|| png(ICON_512)))
         .route("/icon-192.png", get(|| png(ICON_192)))
@@ -392,6 +395,62 @@ async fn image(bytes: &'static [u8], mime: &'static str) -> Response {
         bytes,
     )
         .into_response()
+}
+
+async fn swagger_page() -> Html<&'static str> {
+    Html(SWAGGER_HTML)
+}
+
+async fn openapi_json() -> impl IntoResponse {
+    Json(json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "OpenKKM API — Кассовый и эквайринговый сервер на Rust",
+            "version": env!("CARGO_PKG_VERSION"),
+            "description": "Полный справочник API OpenKKM: фискальные чеки ФФД 1.2 (АТОЛ Платформа 5.0), маркировка Честный ЗНАК (Разрешительный режим + ТС ПИоТ), банковский эквайринг INPAS SmartSale (PAX S300 / PAX Q25 / Verifone), Plug & Play автопоиск, проверка драйверов и автообновление.",
+            "contact": {
+                "name": "Денис Матаков (МТКВ)",
+                "url": "https://mtkv.ru",
+                "email": "d@mtkv.ru"
+            }
+        },
+        "servers": [
+            { "url": "http://127.0.0.1:5893", "description": "Локальный сервер OpenKKM на кассе" }
+        ],
+        "paths": {
+            "/Execute": {
+                "post": {
+                    "summary": "Выполнение команд ККТ и эквайринга (List, XReport, OpenShift, RegisterCheck, CloseShift, PayByPaymentCard, ReturnPaymentByPaymentCard, Settlement, GetGoodCodeData, GetDataKKT)",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["Command"],
+                                    "properties": {
+                                        "Command": { "type": "string" },
+                                        "NumDevice": { "type": "integer" },
+                                        "IdCommand": { "type": "string" }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": { "200": { "description": "Результат выполнения команды (Status: 0 = Ок, 5 = AlreadyDone из WAL, 2 = Ошибка)" } }
+                }
+            },
+            "/health": { "get": { "summary": "Статус сервера и подключённых устройств", "responses": { "200": { "description": "OK" } } } },
+            "/api/drivers": { "get": { "summary": "Проверка драйверов АТОЛ ДТО 10 (fptr10) и INPAS SmartSale", "responses": { "200": { "description": "Диагностический отчёт" } } } },
+            "/api/devices": { "get": { "summary": "Список настроенных устройств", "responses": { "200": { "description": "Устройства" } } } },
+            "/api/discover": { "post": { "summary": "Plug & Play поиск касс и терминалов (USB + LAN)", "responses": { "200": { "description": "Найденное оборудование" } } } },
+            "/api/browsers": { "get": { "summary": "Статус браузеров Chrome / Яндекс / Edge и расширения", "responses": { "200": { "description": "Статус браузеров" } } } },
+            "/api/browsers/install": { "post": { "summary": "Установка расширения Manifest V3 и Native Host в HKCU без прав админа", "responses": { "200": { "description": "OK" } } } },
+            "/api/autostart": { "get": { "summary": "Статус автозапуска без прав администратора", "responses": { "200": { "description": "OK" } } } },
+            "/api/telemetry": { "get": { "summary": "Статус анонимной отправки ошибок (Opt-Out)", "responses": { "200": { "description": "OK" } } } },
+            "/api/update/status": { "get": { "summary": "Статус автообновления (GitHub Releases + SHA-256)", "responses": { "200": { "description": "OK" } } } }
+        }
+    }))
 }
 
 /// Public landing page; `/?token=<DASHBOARD_TOKEN>` keeps opening the dashboard.

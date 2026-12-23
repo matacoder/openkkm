@@ -130,8 +130,8 @@ footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between;
 <nav><div class="wrap">
   <a class="brand" href="#"><img src="/icon-192.png" alt="">OpenKKM</a>
   <div class="links">
-    <a href="#how">Как это работает</a><a href="#download">Скачать</a><a href="#install">Установка</a><a href="#faq">Вопросы</a>
-    <a href="#api">API</a><a href="#mtkv">МТКВ</a><a href="https://github.com/matacoder/openkkm">GitHub</a>
+    <a href="#how">Как это работает</a><a href="#download">Скачать</a><a href="#install">Установка</a><a href="#drivers">Драйверы</a><a href="#faq">Вопросы</a>
+    <a href="/swagger">Swagger API</a><a href="#mtkv">МТКВ</a><a href="https://github.com/matacoder/openkkm">GitHub</a>
   </div>
 </div></nav>
 
@@ -192,15 +192,17 @@ footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between;
   <p class="sub">Выберите способ. Для большинства касс подходит первый.</p>
   <div class="install">
     <div class="panel">
-      <span class="tag">Рекомендуем</span>
-      <h3>Обычный запуск</h3>
+      <span class="tag">Рекомендуем · без прав администратора</span>
+      <h3>Пошаговый Мастер установки (1–2 минуты)</h3>
       <ol>
-        <li><b>Скачайте</b> <code>openkkm-server-windows-x86_64.exe</code> в папку пользователя, например <code>C:\Users\Кассир\OpenKKM</code>.</li>
-        <li><b>Запустите</b> двойным кликом. Если Windows покажет «Система Windows защитила компьютер», нажмите «Подробнее» → «Выполнить в любом случае».</li>
-        <li><b>Подключите</b> кассу и терминал. Устройства появятся в панели сами.</li>
-        <li><b>Откройте</b> панель <a href="http://127.0.0.1:5893/">http://127.0.0.1:5893</a> и пробейте тестовый чек.</li>
+        <li><b>Скачайте и запустите</b> <code>openkkm-server-windows-x86_64.exe</code> в любую папку (например, <code>C:\Users\Кассир\OpenKKM</code>) двойным кликом. В трее возле часов появится иконка OpenKKM, а окно Мастера откроется само. <i>Если Windows SmartScreen покажет предупреждение — нажмите «Подробнее» → «Выполнить в любом случае».</i></li>
+        <li><b>Шаг 1 — Автопроверка драйверов:</b> Мастер сам проверит наличие и точную версию АТОЛ ДТО 10 и встроенного драйвера INPAS, и покажет официальные ссылки, если нужно что-то докачать.</li>
+        <li><b>Шаг 2 — Выбор касс и лейблы:</b> Plug &amp; Play найдёт кассы по USB и терминалы в локальной сети. Снимите галочку с лишних сетевых устройств (например, соседней кассы) и подпишите свои понятными названиями (<i>«Касса 1 (зал)»</i>).</li>
+        <li><b>Шаг 3 — Система:</b> подтвердите автозапуск (работает без админа через <code>HKCU</code>), автообновление (SHA-256) и анонимную отправку ошибок (без ПДн).</li>
+        <li><b>Шаг 4 — Браузер (опционально):</b> если касса работает через браузер, в 1 клик подготовьте расширение для Google Chrome, Яндекс Браузера, Edge или Firefox.</li>
+        <li><b>Шаг 5 — Проверка печати:</b> нажмите <b>«Напечатать X-отчёт»</b> (безопасно, смену не закрывает) — всё готово к работе!</li>
       </ol>
-      <p style="color:var(--muted);font-size:14px;margin:16px 0 0">Автозапуск включается при первом запуске. Выключить его можно галочкой в панели.</p>
+      <p style="color:var(--muted);font-size:14px;margin:16px 0 0">Позже настройки и Swagger всегда открываются в 1 клик по иконке OpenKKM в системном трее.</p>
     </div>
     <div class="panel">
       <span class="tag">Для администраторов</span>
@@ -215,10 +217,47 @@ sc.exe start OpenKKM</pre>
       <p style="color:var(--muted);font-size:14px;margin:16px 0 0">Служба перезапустится сама, если упадёт. Linux: сборка из исходников — <code>cargo build --release</code>.</p>
     </div>
   </div>
+  <div class="panel" id="drivers" style="margin-top:18px">
+    <span class="tag">Проверка версий встроена в OpenKKM</span>
+    <h3>Что нужно по драйверам для АТОЛ и INPAS</h3>
+    <p style="color:var(--muted);margin:6px 0 18px">При первом запуске OpenKKM сам проверяет установленные драйверы, их разрядность и точную версию, а на вкладке «Драйверы» всегда держит официальные ссылки:</p>
+    <div class="install">
+      <div style="background:var(--soft);border-radius:16px;padding:22px">
+        <b style="display:block;font-size:17px;margin-bottom:6px">Онлайн-кассы АТОЛ (55Ф, 22Ф, 30Ф, 77Ф, Sigma)</b>
+        <p style="margin:0 0 10px;color:var(--muted);font-size:15px">
+          Для подключения по <b>USB</b> рекомендуем официальный <b>Драйвер ККТ АТОЛ v.10 (ДТО 10, x64)</b> — OpenKKM сам подхватит <code>fptr10.dll</code>, покажет точную версию и подключится через <code>USB Auto</code> без привязки к COM-портам.
+        </p>
+        <p style="margin:0 0 12px;color:var(--muted);font-size:14px">
+          <b>Важно:</b> ставьте именно <b>64-битную (x64)</b> версию (если стоит 32-битная — Мастер предупредит). По COM и TCP/IP встроенный Rust-драйвер работает и без ДТО 10.
+        </p>
+        <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:14px;font-weight:600">
+          <a href="https://fs.atol.ru/" target="_blank" rel="noopener">Скачать ДТО 10 (fs.atol.ru) ↗</a>
+          <a href="https://integration.atol.ru/" target="_blank" rel="noopener">Документация АТОЛ ↗</a>
+        </div>
+      </div>
+      <div style="background:var(--soft);border-radius:16px;padding:22px">
+        <b style="display:block;font-size:17px;margin-bottom:6px">Банковские терминалы INPAS SmartSale (PAX S300, Q25, Verifone)</b>
+        <p style="margin:0 0 10px;color:var(--muted);font-size:15px">
+          Для <b>Ethernet (LAN)</b> внешние драйверы <b>вообще не нужны</b> — полный протокол SmartSale встроен в OpenKKM на чистом Rust, а терминал находится в сети автоматически по MAC-адресу. Главное перевести PAX в режим <i>«Интеграция с ККМ»</i>.
+        </p>
+        <p style="margin:0 0 12px;color:var(--muted);font-size:14px">
+          Если подключаете PAX по <b>USB-кабелю</b> и в Диспетчере устройств Windows нет COM-порта — установите USB VCP драйвер с сайта INPAS или PAX.
+        </p>
+        <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:14px;font-weight:600">
+          <a href="https://www.inpas.ru/support/" target="_blank" rel="noopener">Поддержка и драйверы INPAS ↗</a>
+          <a href="https://www.paxtechnology.com/" target="_blank" rel="noopener">Драйверы PAX ↗</a>
+        </div>
+      </div>
+    </div>
+  </div>
   <div class="panel" id="api" style="margin-top:18px">
-    <h3>Подключение к своей системе</h3>
-    <p style="color:var(--muted);margin:6px 0 0">Одна HTTP-команда на любое действие. Повторный запрос с тем же <code>IdCommand</code> не пробьёт второй чек.
-    Все команды с примерами и кнопкой «Попробовать» — в Swagger: <a id="swagger" href="http://127.0.0.1:5893/swagger">127.0.0.1:5893/swagger</a> (открывается на компьютере, где запущен OpenKKM).</p>
+    <h3>Подключение к своей системе и Swagger API</h3>
+    <p style="color:var(--muted);margin:6px 0 14px">Одна HTTP-команда на любое действие. Повторный запрос с тем же <code>IdCommand</code> не пробьёт второй чек.
+    Все команды с подробным объяснением «зачем нужно», рекомендациями, примерами JSON и кнопкой «Попробовать» доступны прямо здесь в Swagger (а также локально на <code>127.0.0.1:5893/swagger</code> без интернета):</p>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:12px">
+      <a class="btn primary" style="padding:10px 20px;font-size:15px" href="/swagger">Открыть Swagger API →</a>
+      <a class="btn ghost" style="padding:10px 20px;font-size:15px" href="/openapi.json" target="_blank">Скачать openapi.json</a>
+    </div>
 <pre>curl -X POST http://127.0.0.1:5893/Execute -H "Content-Type: application/json" \
   -d '{"Command":"PayByPaymentCard","NumDevice":2,"Amount":250.00,"IdCommand":"pay-001"}'</pre>
   </div>
@@ -266,7 +305,7 @@ sc.exe start OpenKKM</pre>
 <footer><div class="wrap">
   <span>OpenKKM · MIT / Apache-2.0</span>
   <span class="credit">Поддержка и развитие <a href="https://mtkv.ru/?utm_source=openkkm&amp;utm_medium=footer" aria-label="МТКВ — основной сайт"><img src="/mtkv-192.png" alt=""><span class="brand-name">МТКВ</span></a></span>
-  <span><a href="https://github.com/matacoder/openkkm">GitHub</a> · <a href="https://github.com/matacoder/openkkm/releases">Релизы</a> · <a href="https://github.com/matacoder/openkkm/blob/main/docs/guide.html">Инструкция</a></span>
+  <span><a href="/swagger">Swagger API</a> · <a href="https://github.com/matacoder/openkkm">GitHub</a> · <a href="https://github.com/matacoder/openkkm/releases">Релизы</a> · <a href="https://github.com/matacoder/openkkm/blob/main/docs/guide.html">Инструкция</a></span>
 </div></footer>
 
 <script>
