@@ -1,3 +1,4 @@
+pub mod dualconnector;
 pub mod protocol;
 
 use async_trait::async_trait;
@@ -10,12 +11,21 @@ use openkkm_transport::ByteTransport;
 use protocol::{ops, tags, SmartSaleMessage};
 use std::time::Duration;
 
-/// Pure-Rust INPAS SmartSale (DualConnector SA) acquiring terminal driver.
-/// Works natively over TCP and COM/USB-serial on both Windows and Linux without DualConnector COM DLLs.
+enum InpasBackend {
+    /// Direct pure-Rust binary SmartSale SA transport (COM/USB-serial or TCP/LAN).
+    DirectSa(Box<dyn ByteTransport>),
+    /// Official INPAS DualConnector 2.0 (`DC Service` / `DCProxy`) HTTP XML gateway (`http://127.0.0.1:9015`).
+    DualConnectorHttp(dualconnector::DualConnectorHttpClient),
+}
+
+/// INPAS SmartSale acquiring terminal driver supporting both:
+/// - pure-Rust direct SmartSale SA over COM/USB-serial & TCP/LAN (no external DLLs);
+/// - INPAS DualConnector 2.0 HTTP XML proxy (`http://127.0.0.1:9015`) for USB-only terminals
+///   that route banking host traffic through `DC Service` / `DCProxy`.
 pub struct InpasDriver {
     config: DeviceConfig,
     settings: InpasDeviceSettings,
-    transport: Box<dyn ByteTransport>,
+    backend: InpasBackend,
 }
 
 impl InpasDriver {
@@ -24,8 +34,40 @@ impl InpasDriver {
         Self {
             config,
             settings,
-            transport,
+            backend: InpasBackend::DirectSa(transport),
         }
+    }
+
+    pub fn new_dualconnector_http(config: DeviceConfig, url: String) -> Result<Self> {
+        let settings = config.inpas.clone().unwrap_or_default();
+        let client = dualconnector::DualConnectorHttpClient::new(url)?;
+        Ok(Self {
+            config,
+            settings,
+            backend: InpasBackend::DualConnectorHttp(client),
+        })
+    }
+
+    fn enrich_direct_transport_error(err: OpenKkmError) -> OpenKkmError {
+        if let OpenKkmError::Transport { endpoint, message } = err {
+            let lower = message.to_ascii_lowercase();
+            let access_denied = lower.contains("отказано в доступе")
+                || lower.contains("access is denied")
+                || lower.contains("permission denied");
+            if access_denied {
+                let dc_port = dualconnector::detect_local_dualconnector_port();
+                if dualconnector::is_local_dualconnector_listening(dc_port) {
+                    return OpenKkmError::Transport {
+                        endpoint,
+                        message: format!(
+                            "{message} — порт занят службой INPAS DualConnector 2.0 (http://127.0.0.1:{dc_port}). Нажмите «Найти оборудование» или добавьте терминал с адресом http://127.0.0.1:{dc_port}"
+                        ),
+                    };
+                }
+            }
+            return OpenKkmError::Transport { endpoint, message };
+        }
+        err
     }
 
     fn base_message(&self, op_code: &str) -> SmartSaleMessage {
@@ -162,23 +204,46 @@ impl InpasDriver {
         msg: &SmartSaleMessage,
         cmd_timeout: Duration,
     ) -> Result<SmartSaleMessage> {
-        self.transport.ensure_connected(3).await?;
-        let io_timeout = Duration::from_secs(5);
-        self.transport.purge_rx().await;
-
         let req_op = msg.get_str(tags::OPERATION_CODE).unwrap_or_default();
         let is_financial = matches!(
             req_op.as_str(),
             ops::SALE | ops::RETURN | ops::CANCEL | ops::PRE_AUTH | ops::EMERGENCY_REVERSAL
         );
 
-        let send_outcome = match protocol::send_frame(self.transport.as_mut(), msg, io_timeout).await {
+        match &mut self.backend {
+            InpasBackend::DualConnectorHttp(client) => {
+                let mut reply = client.exchange(msg, cmd_timeout).await?;
+                if let Some(s) = reply.get_str(tags::RECEIPT_DATA_90) {
+                    let clean = Self::sanitize_receipt_slip(&s);
+                    if !clean.is_empty() {
+                        reply.set_str(tags::RECEIPT_DATA_90, &clean);
+                    }
+                }
+                return Ok(reply);
+            }
+            InpasBackend::DirectSa(_) => {}
+        }
+
+        let InpasBackend::DirectSa(transport) = &mut self.backend else {
+            return Err(OpenKkmError::Internal(
+                "Неожиданное состояние транспорта INPAS".to_string(),
+            ));
+        };
+
+        transport
+            .ensure_connected(3)
+            .await
+            .map_err(Self::enrich_direct_transport_error)?;
+        let io_timeout = Duration::from_secs(5);
+        transport.purge_rx().await;
+
+        let send_outcome = match protocol::send_frame(transport.as_mut(), msg, io_timeout).await {
             Ok(o) => o,
             Err(e) => {
                 if e.is_retryable_transport() {
-                    self.transport.disconnect().await;
+                    transport.disconnect().await;
                 }
-                return Err(e);
+                return Err(Self::enrich_direct_transport_error(e));
             }
         };
 
@@ -206,7 +271,7 @@ impl InpasDriver {
             }
 
             let reply = match protocol::receive_frame_ex(
-                self.transport.as_mut(),
+                transport.as_mut(),
                 io_timeout,
                 rem,
                 saw_initial_stx,
@@ -219,11 +284,37 @@ impl InpasDriver {
                 }
                 Err(e) => {
                     if e.is_retryable_transport() {
-                        self.transport.disconnect().await;
+                        transport.disconnect().await;
+                    }
+                    if let (OpenKkmError::Timeout { timeout_ms, context }, Some(ref first)) =
+                        (&e, &first_inter_diag)
+                    {
+                        return Err(OpenKkmError::Timeout {
+                            timeout_ms: *timeout_ms,
+                            context: format!(
+                                "{context} (промежуточные кадры: кадр1=[{first}], посл=[{last_inter_diag}])"
+                            ),
+                        });
                     }
                     return Err(e);
                 }
             };
+
+            let reply_op = reply.get_str(tags::OPERATION_CODE).unwrap_or_default();
+            // Drop stale late replies from a previously timed-out operation (e.g. Op=26 arriving during Op=59)
+            if !reply_op.is_empty()
+                && !req_op.is_empty()
+                && reply_op != req_op
+                && reply_op != ops::SERVICE
+            {
+                tracing::warn!(
+                    expected_op = %req_op,
+                    got_op = %reply_op,
+                    tags = %Self::format_diagnostic_tags(&reply),
+                    "Ignoring stale INPAS frame from a previous operation"
+                );
+                continue;
+            }
 
             // Accumulate any receipt slip chunk (Tag 90)
             if let Some(s) = reply.get_str(tags::RECEIPT_DATA_90) {
@@ -248,7 +339,6 @@ impl InpasDriver {
             let has_totals = reply.fields.contains_key(&tags::DEBIT_AMOUNT)
                 || reply.fields.contains_key(&tags::DEBIT_COUNT)
                 || reply.fields.contains_key(&tags::CREDIT_AMOUNT);
-            let reply_op = reply.get_str(tags::OPERATION_CODE).unwrap_or_default();
 
             let is_final = if is_financial {
                 has_status || has_host
@@ -300,21 +390,23 @@ impl InpasDriver {
         if is_financial && approved && reply.get_str(tags::RECEIPT_DATA_90).is_none() {
             let mut slip_req = self.base_message(ops::SERVICE);
             slip_req.set_str(tags::COMMAND_MODE_2, "16");
-            if let Ok(outcome) =
-                protocol::send_frame(self.transport.as_mut(), &slip_req, io_timeout).await
-            {
-                if let Ok(slip_reply) = protocol::receive_frame_ex(
-                    self.transport.as_mut(),
-                    io_timeout,
-                    Duration::from_secs(5),
-                    outcome == protocol::SendOutcome::IncomingStx,
-                )
-                .await
+            if let InpasBackend::DirectSa(transport) = &mut self.backend {
+                if let Ok(outcome) =
+                    protocol::send_frame(transport.as_mut(), &slip_req, io_timeout).await
                 {
-                    if let Some(s) = slip_reply.get_str(tags::RECEIPT_DATA_90) {
-                        let clean = Self::sanitize_receipt_slip(&s);
-                        if !clean.is_empty() {
-                            reply.set_str(tags::RECEIPT_DATA_90, &clean);
+                    if let Ok(slip_reply) = protocol::receive_frame_ex(
+                        transport.as_mut(),
+                        io_timeout,
+                        Duration::from_secs(5),
+                        outcome == protocol::SendOutcome::IncomingStx,
+                    )
+                    .await
+                    {
+                        if let Some(s) = slip_reply.get_str(tags::RECEIPT_DATA_90) {
+                            let clean = Self::sanitize_receipt_slip(&s);
+                            if !clean.is_empty() {
+                                reply.set_str(tags::RECEIPT_DATA_90, &clean);
+                            }
                         }
                     }
                 }
@@ -390,13 +482,24 @@ impl InpasDriver {
         } else {
             let diag = Self::format_diagnostic_tags(reply);
             let status_desc = Self::status_description(&status_code);
+            let host_hint = if status_code.trim() == "34"
+                && matches!(self.backend, InpasBackend::DirectSa(_))
+            {
+                " — связь ПК↔терминал работает, но у терминала нет выхода к хосту банка (проверьте Ethernet-кабель терминала или установите INPAS DualConnector 2.0 с DC Service на http://127.0.0.1:9015)"
+            } else {
+                ""
+            };
             let err_text = if !text_resp.is_empty() {
-                format!("INPAS отказ (код {host_code}/{status_code}): {text_resp} [{diag}]")
+                format!(
+                    "INPAS отказ (код {host_code}/{status_code}): {text_resp} [{diag}]{host_hint}"
+                )
             } else if !status_desc.is_empty() {
-                format!("Ошибка проведения транзакции: {status_code} - {status_desc} (host={host_code}) [{diag}]")
+                format!(
+                    "Ошибка проведения транзакции: {status_code} - {status_desc} (host={host_code}) [{diag}]{host_hint}"
+                )
             } else {
                 format!(
-                    "INPAS операция отклонена (status={status_code}, host={host_code}) [{diag}]"
+                    "INPAS операция отклонена (status={status_code}, host={host_code}) [{diag}]{host_hint}"
                 )
             };
             CommandResponse::error(&request.command, id_cmd, num, ExecuteStatus::Error, err_text)
@@ -469,7 +572,13 @@ impl DeviceDriver for InpasDriver {
     }
 
     async fn init(&mut self) -> Result<()> {
-        self.transport.ensure_connected(3).await
+        match &mut self.backend {
+            InpasBackend::DirectSa(transport) => transport
+                .ensure_connected(3)
+                .await
+                .map_err(Self::enrich_direct_transport_error),
+            InpasBackend::DualConnectorHttp(client) => client.check_reachable().await,
+        }
     }
 
     async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
@@ -492,7 +601,8 @@ impl DeviceDriver for InpasDriver {
                 Ok(resp)
             }
             "DeviceTest" => {
-                // Standard INPAS SmartSale SA link test (OperationCode = 26)
+                // Standard INPAS SmartSale SA link test (OperationCode = 26).
+                // Allow up to 45s because PAX S300 banking-host timeouts commonly take ~34–35s.
                 let mut msg = SmartSaleMessage::new();
                 msg.set_str(tags::OPERATION_CODE, ops::TEST_LINK);
                 let tid = self.settings.terminal_id.trim();
@@ -500,7 +610,9 @@ impl DeviceDriver for InpasDriver {
                     msg.set_str(tags::TERMINAL_ID, tid);
                 }
                 msg.set_str(tags::MODEL_NO, &self.settings.model_no);
-                let reply = self.exchange(&msg, cmd_timeout.min(Duration::from_secs(30))).await?;
+                let reply = self
+                    .exchange(&msg, cmd_timeout.min(Duration::from_secs(45)))
+                    .await?;
                 Ok(self.map_response(request, &reply))
             }
             "PrintSlipOnTerminal" => {
@@ -618,6 +730,9 @@ impl DeviceDriver for InpasDriver {
                 (String::new(), format!("{port}@{baud_rate}"))
             }
             openkkm_core::TransportConfig::UsbAuto => (String::new(), "USB (auto)".to_string()),
+            openkkm_core::TransportConfig::Http { url, .. } => {
+                (url.clone(), "DualConnector-HTTP".to_string())
+            }
             openkkm_core::TransportConfig::Virtual => (String::new(), "virtual".to_string()),
         };
         UnitListItem {
@@ -627,7 +742,10 @@ impl DeviceDriver for InpasDriver {
             active,
             type_device: self.config.kind.kkm_type_device().to_string(),
             id_type_device: self.config.kind.kkm_id_type_device().to_string(),
-            firmware_version: "INPAS-SA-2.2".to_string(),
+            firmware_version: match &self.backend {
+                InpasBackend::DirectSa(_) => "INPAS-SA-2.2".to_string(),
+                InpasBackend::DualConnectorHttp(_) => "INPAS-DC-2.0-HTTP".to_string(),
+            },
             ip,
             port,
             name_device: self.config.name.clone(),
@@ -639,7 +757,9 @@ impl DeviceDriver for InpasDriver {
     }
 
     async fn reset_connection(&mut self) {
-        self.transport.disconnect().await;
+        if let InpasBackend::DirectSa(transport) = &mut self.backend {
+            transport.disconnect().await;
+        }
     }
 }
 
@@ -1037,5 +1157,116 @@ mod tests {
         assert_eq!(msgs[2].get_str(tags::TERMINAL_TRX_ID).as_deref(), Some("99"));
 
         assert_eq!(msgs[3].get_str(tags::OPERATION_CODE).as_deref(), Some("59"));
+    }
+
+    #[tokio::test]
+    async fn ignores_stale_reply_from_previous_operation_and_waits_for_matching_op() {
+        let mut mock = MockTransport::with_responder("inpas-stale-op", move |written| {
+            if written.len() == 1 && written[0] == protocol::ACK {
+                return vec![];
+            }
+            // Send a stale late Op=26 (DeviceTest) frame followed by the real Op=59 (Settlement) frame
+            let mut stale = SmartSaleMessage::new();
+            stale.set_str(tags::OPERATION_CODE, ops::TEST_LINK);
+            stale.set_str(tags::STATUS, "34");
+            stale.set_str(tags::TEXT_RESPONSE, "НЕТ ОТВЕТА ОТ ХОСТА");
+
+            let mut real = SmartSaleMessage::new();
+            real.set_str(tags::OPERATION_CODE, ops::SETTLEMENT);
+            real.set_str(tags::STATUS, "1");
+            real.set_str(tags::RESPONSE_CODE_HOST, "00");
+            real.set_str(tags::TEXT_RESPONSE, "СВЕРКА ВЫПОЛНЕНА");
+            real.set_str(tags::DEBIT_COUNT, "3");
+
+            let mut bytes = vec![protocol::ACK];
+            bytes.extend_from_slice(&stale.encode_frame().unwrap_or_default());
+            bytes.extend_from_slice(&real.encode_frame().unwrap_or_default());
+            vec![MockAction::Bytes(bytes)]
+        });
+        let _ = mock.connect().await;
+
+        let mut drv = InpasDriver::new(test_inpas_cfg("95039854"), Box::new(mock));
+        let resp = drv
+            .execute(&CommandRequest {
+                command: "Settlement".to_string(),
+                num_device: 2,
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(resp.status, ExecuteStatus::Ok);
+        assert_eq!(resp.message, "СВЕРКА ВЫПОЛНЕНА");
+    }
+
+    #[tokio::test]
+    async fn dualconnector_http_proxy_executes_sale_and_sanitizes_cp1251_slip() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let addr = listener.local_addr().unwrap_or_else(|e| unreachable!("{e}"));
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                assert!(req_str.contains("<field id=\"00\">25000</field>"), "req: {req_str}");
+                assert!(req_str.contains("<field id=\"25\">1</field>"), "req: {req_str}");
+
+                let body_utf8 = "<?xml version=\"1.0\" encoding=\"windows-1251\"?>\
+<response>\
+<field id=\"00\">25000</field>\
+<field id=\"10\">4276****5678</field>\
+<field id=\"13\">B98765</field>\
+<field id=\"14\">999888777666</field>\
+<field id=\"15\">00</field>\
+<field id=\"19\">ОДОБРЕНО</field>\
+<field id=\"25\">1</field>\
+<field id=\"27\">95039854</field>\
+<field id=\"39\">1</field>\
+<field id=\"90\">~0xDF^^СЛИП ЧЕРЕЗ DUALCONNECTOR~0xDD^^/~\nОДОБРЕНО</field>\
+</response>";
+                let (body_cp1251, _, _) = encoding_rs::WINDOWS_1251.encode(body_utf8);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/xml;charset=windows-1251\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_cp1251.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&body_cp1251).await;
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let mut cfg = test_inpas_cfg("95039854");
+        cfg.transport = TransportConfig::Http {
+            url: url.clone(),
+            timeout_ms: 15_000,
+        };
+        let mut drv = InpasDriver::new_dualconnector_http(cfg, url)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let resp = drv
+            .execute(&CommandRequest {
+                command: "PayByPaymentCard".to_string(),
+                num_device: 2,
+                amount: Some(250.0),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+
+        let _ = server.await;
+        assert_eq!(resp.status, ExecuteStatus::Ok);
+        assert_eq!(resp.rrn_code.as_deref(), Some("999888777666"));
+        assert_eq!(resp.authorization_code.as_deref(), Some("B98765"));
+        assert_eq!(
+            resp.slip.as_deref(),
+            Some("СЛИП ЧЕРЕЗ DUALCONNECTOR\nОДОБРЕНО")
+        );
+        assert_eq!(
+            resp.universal_id.as_deref(),
+            Some("CN:4276****5678;RRN:999888777666;AC:B98765")
+        );
     }
 }

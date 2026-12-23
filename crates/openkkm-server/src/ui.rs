@@ -308,7 +308,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <div class="brand">
     <div class="mark">KKM</div>
     <div>
-      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.6.1</span></div>
+      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.6.2</span></div>
       <div class="brand-sub">АТОЛ · Штрих-М · ФФД 1.2 · Честный ЗНАК · INPAS · Сбербанк</div>
     </div>
   </div>
@@ -522,8 +522,8 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           </div>
           <div class="form-grid">
             <div class="field">
-              <label>Подключение (COM-порт, IP:порт или пусто для USB/DLL)</label>
-              <input type="text" id="new-dev-conn" placeholder="COM4 или 192.168.1.50:7778" />
+              <label>Подключение (COM-порт, IP:порт, http://127.0.0.1:9015 или пусто для USB/DLL)</label>
+              <input type="text" id="new-dev-conn" placeholder="COM4, 192.168.1.50:7778 или http://127.0.0.1:9015" />
             </div>
             <div class="field">
               <label>Доп. параметр (протокол весов massa_k / shtrih_print или путь к pilot_nt.dll)</label>
@@ -1320,6 +1320,32 @@ function buildDeviceResultHtml(isFiscal, cmd, data) {
   return { ok: true, html: `<div class="callout ok" style="margin:0;"><b>${headline}</b>${details}</div>` };
 }
 
+async function executeWithPoll(body, onProgress) {
+  let data = await (await fetch("/Execute", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  })).json();
+  const idCmd = data.IdCommand || body.IdCommand;
+  let waited = 0;
+  while (data.Status === 1 && idCmd && waited < 60) {
+    if (onProgress) onProgress(waited, data);
+    await new Promise(r => setTimeout(r, 1000));
+    waited += 1;
+    const poll = await (await fetch("/Execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ Command: "GetRezult", IdCommand: idCmd })
+    })).json();
+    const inner = poll && poll.Rezult ? poll.Rezult : poll;
+    if (inner && inner.Status !== 1) {
+      data = inner;
+      break;
+    }
+  }
+  return data;
+}
+
 async function runWizardDeviceCheck(num, cmd) {
   const dev = wizardTestDevices.find(d => d.num_device === num);
   const isFiscal = !dev || dev.kind === "Atol5" || dev.kind === "KktEmulator";
@@ -1333,11 +1359,18 @@ async function runWizardDeviceCheck(num, cmd) {
   try {
     const body = { Command: cmd, NumDevice: num };
     if (cmd === "XReport") body.IdCommand = "wiz-x-" + Date.now();
-    const data = await (await fetch("/Execute", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
-    })).json();
+    if (cmd === "DeviceTest") {
+      body.IdCommand = "wiz-dt-" + Date.now();
+      body.Timeout = 45;
+    }
+    const data = await executeWithPoll(body, (sec) => {
+      wizardTestResults[num] = {
+        loading: true,
+        ok: false,
+        html: `<div class="wiz-ok-row"><div class="wiz-ok-left"><span class="spinner"></span>Ожидаем ответ устройства… (${sec} сек)</div></div>`
+      };
+      renderWizardTestCards();
+    });
     document.getElementById("wiz-test-raw-wrap").classList.remove("hidden");
     document.getElementById("wiz-test-out").textContent = JSON.stringify(data, null, 2);
     const parsed = buildDeviceResultHtml(isFiscal, cmd, data);
@@ -1466,6 +1499,9 @@ function onNewDevKindChange() {
   } else if (kind === "BarcodeScanner") {
     conn.placeholder = "COM7";
     extra.placeholder = "Не требуется";
+  } else if (kind === "InpasSmartSale") {
+    conn.placeholder = "http://127.0.0.1:9015 (DualConnector 2.0), COM6 или 192.168.1.50:5555";
+    extra.placeholder = "Опционально";
   } else {
     conn.placeholder = "COM4, 192.168.1.50:7778 или пусто (USB Auto)";
     extra.placeholder = "Опционально";
@@ -1480,6 +1516,8 @@ async function addManualDevice() {
   let transport = { type: "usbauto" };
   if (kind === "SberbankPilot") {
     transport = { type: "virtual" };
+  } else if (/^https?:\/\//i.test(conn)) {
+    transport = { type: "http", url: conn, timeout_ms: 60000 };
   } else if (conn.includes(":")) {
     const [host, portStr] = conn.split(":");
     transport = { type: "tcp", host: host.trim(), port: Number(portStr) || 5555, timeout_ms: 5000 };
@@ -1537,13 +1575,16 @@ async function closeShiftAndSettle(num) {
 async function quickCmd(cmd, num) {
   const body = { Command: cmd, NumDevice: num };
   if (cmd !== "GetDataKKT") body.IdCommand = "ui-" + cmd.toLowerCase() + "-" + Date.now();
-  const data = await (await fetch("/Execute", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
-  })).json();
+  if (cmd === "DeviceTest") body.Timeout = 45;
   const out = document.getElementById("cmd-out");
   out.classList.remove("hidden");
+  out.textContent = `Выполняем ${cmd} на устройстве №${num}…`;
+  const data = await executeWithPoll(body, (sec) => {
+    out.textContent = `Выполняем ${cmd} на устройстве №${num}… ожидание ответа терминала (${sec} сек)`;
+  });
   out.textContent = JSON.stringify(data, null, 2);
-  toast(data.Status === 0 ? `${cmd}: выполнено` : `Ошибка: ${data.Error}`);
+  toast(data.Status === 0 ? `${cmd}: выполнено` : `Ошибка: ${data.Error || data.Message || "см. вывод"}`);
+  refreshAll();
 }
 async function discoverNow() {
   const btn = document.getElementById("btn-discover");

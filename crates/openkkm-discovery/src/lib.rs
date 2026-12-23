@@ -136,6 +136,39 @@ pub async fn scan_all(
         }
     }
 
+    // 0b. Fast local probe for INPAS DualConnector 2.0 (DC Service / DCProxy HTTP XML on 127.0.0.1:9015)
+    let dc_probe = tokio::task::spawn_blocking(|| {
+        let port = openkkm_driver_inpas::dualconnector::detect_local_dualconnector_port();
+        if openkkm_driver_inpas::dualconnector::is_local_dualconnector_listening(port) {
+            Some(port)
+        } else {
+            None
+        }
+    })
+    .await;
+    if let Ok(Some(dc_port)) = dc_probe {
+        let http_url = format!("http://127.0.0.1:{dc_port}");
+        if !busy_endpoints.contains(&http_url) {
+            let hw_id = format!("inpas:dualconnector-http-{dc_port}");
+            if seen_hw_ids.insert(hw_id.clone()) {
+                found.push(DiscoveredDevice {
+                    kind: DeviceKind::InpasSmartSale,
+                    display_name: format!("INPAS DualConnector 2.0 (127.0.0.1:{dc_port})"),
+                    hardware_id: hw_id,
+                    transport: TransportConfig::Http {
+                        url: http_url,
+                        timeout_ms: 60_000,
+                    },
+                    serial_number: None,
+                    terminal_id: None,
+                    mac_address: None,
+                    usb_vid_pid: None,
+                    firmware_version: Some("INPAS-DC-2.0-HTTP".to_string()),
+                });
+            }
+        }
+    }
+
     // 1. Scan USB / Serial ports in parallel
     let serial_candidates = usb::enumerate_serial_candidates();
     let mut serial_tasks = Vec::new();

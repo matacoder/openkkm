@@ -1,0 +1,536 @@
+//! INPAS DualConnector 2.0 (`DC Service` / `DCProxy`) HTTP XML client.
+//!
+//! Official INPAS DualConnector 2.0 exposes a local HTTP XML gateway (default `http://127.0.0.1:9015`,
+//! configured via `SERVERPORT` in `connector.xml`). When a PAX / Verifone terminal is connected only
+//! via USB/COM and proxies banking host traffic through the PC (`DC Service` / `DCProxy`), OpenKKM
+//! speaks the official DualConnector 2.0 SA XML protocol directly to that service so:
+//! - `DC Service` retains exclusive ownership of the COM port and handles bank-host / TMS / SBP routing;
+//! - OpenKKM reuses the exact same SA TLV tags, status validation, slip sanitization and `UniversalID`.
+
+use crate::protocol::SmartSaleMessage;
+use encoding_rs::WINDOWS_1251;
+use openkkm_core::{OpenKkmError, Result};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+/// Default local HTTP port of INPAS DualConnector 2.0 (`DC Service`, `SERVERPORT` in `connector.xml`).
+pub const DEFAULT_DUALCONNECTOR_PORT: u16 = 9015;
+
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Probe well-known INPAS DualConnector `connector.xml` locations (and env overrides)
+/// to determine the configured `SERVERPORT` (defaults to `9015`).
+pub fn detect_local_dualconnector_port() -> u16 {
+    if let Ok(port_str) = std::env::var("OPENKKM_DUALCONNECTOR_PORT") {
+        if let Ok(port) = port_str.trim().parse::<u16>() {
+            if port > 0 {
+                return port;
+            }
+        }
+    }
+
+    let candidates = [
+        r"C:\Program Files (x86)\INPAS\DualConnector\Service\config\connector.xml",
+        r"C:\Program Files\INPAS\DualConnector\Service\config\connector.xml",
+        r"C:\INPAS\DualConnector\Service\config\connector.xml",
+        r"C:\Program Files (x86)\INPAS\DualConnector\connector.xml",
+        r"C:\Program Files\INPAS\DualConnector\connector.xml",
+        "/opt/inpas/dualconnector/config/connector.xml",
+        "/etc/inpas/connector.xml",
+    ];
+
+    for path in candidates {
+        if let Ok(raw) = std::fs::read_to_string(Path::new(path)) {
+            if let Some(port) = parse_connector_xml_port(&raw) {
+                return port;
+            }
+        }
+    }
+
+    DEFAULT_DUALCONNECTOR_PORT
+}
+
+/// Extract `<SERVERPORT>9015</SERVERPORT>` (case-insensitive) from `connector.xml`.
+pub fn parse_connector_xml_port(xml: &str) -> Option<u16> {
+    let lower = xml.to_ascii_lowercase();
+    let start_tag = "<serverport>";
+    let end_tag = "</serverport>";
+    let s = lower.find(start_tag)? + start_tag.len();
+    let e = lower[s..].find(end_tag)? + s;
+    let port = xml[s..e].trim().parse::<u16>().ok()?;
+    (port > 0).then_some(port)
+}
+
+/// Fast local TCP probe to verify whether INPAS DualConnector 2.0 (`DC Service`) is listening.
+pub fn is_local_dualconnector_listening(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+}
+
+/// Parse `host:port` out of an HTTP/HTTPS URL for fast TCP reachability probing.
+fn extract_host_port(url: &str) -> Option<(String, u16)> {
+    let stripped = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))?;
+    let is_https = url.trim().starts_with("https://");
+    let authority = stripped.split('/').next()?;
+    let host_port = authority.rsplit('@').next()?;
+    if let Some((h, p)) = host_port.rsplit_once(':') {
+        let port = p.parse::<u16>().ok()?;
+        Some((h.trim_matches(['[', ']']).to_string(), port))
+    } else {
+        Some((
+            host_port.trim_matches(['[', ']']).to_string(),
+            if is_https { 443 } else { 80 },
+        ))
+    }
+}
+
+/// Escape special XML characters in a text value.
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Unescape XML character entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#10;`, `&#x0A;`).
+fn xml_unescape(input: &str) -> String {
+    let trimmed = input
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+        .unwrap_or(input);
+
+    let mut out = String::with_capacity(trimmed.len());
+    let mut chars = trimmed.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '&' {
+            out.push(c);
+            continue;
+        }
+        let mut entity = String::new();
+        let mut closed = false;
+        while let Some(&nc) = chars.peek() {
+            let _ = chars.next();
+            if nc == ';' {
+                closed = true;
+                break;
+            }
+            if entity.len() > 12 {
+                break;
+            }
+            entity.push(nc);
+        }
+        if !closed {
+            out.push('&');
+            out.push_str(&entity);
+            continue;
+        }
+        match entity.as_str() {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            s if s.starts_with("#x") || s.starts_with("#X") => {
+                if let Some(ch) = u32::from_str_radix(&s[2..], 16).ok().and_then(char::from_u32) {
+                    out.push(ch);
+                }
+            }
+            s if s.starts_with('#') => {
+                if let Some(ch) = s[1..].parse::<u32>().ok().and_then(char::from_u32) {
+                    out.push(ch);
+                }
+            }
+            other => {
+                out.push('&');
+                out.push_str(other);
+                out.push(';');
+            }
+        }
+    }
+    out
+}
+
+/// Serialize a `SmartSaleMessage` into the official DualConnector 2.0 XML `<request>` body.
+pub fn build_xml_request(
+    msg: &SmartSaleMessage,
+    timeout_secs: u64,
+    session_id: &str,
+) -> String {
+    let mut xml = String::with_capacity(512);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"windows-1251\"?>\n<request>\n");
+    for &tag in msg.fields.keys() {
+        if let Some(val) = msg.get_str(tag) {
+            // DualConnector 2.0 XML uses zero-padded 2-digit IDs for tags 0..9 (e.g. id="00", id="04")
+            let id_str = if tag < 10 {
+                format!("{tag:02}")
+            } else {
+                tag.to_string()
+            };
+            xml.push_str("  <field id=\"");
+            xml.push_str(&id_str);
+            xml.push_str("\">");
+            xml.push_str(&xml_escape(&val));
+            xml.push_str("</field>\n");
+        }
+    }
+    let eff_timeout = timeout_secs.clamp(5, 300);
+    xml.push_str(&format!("  <timeout>{eff_timeout}</timeout>\n"));
+    xml.push_str(&format!("  <sessionID>{}</sessionID>\n", xml_escape(session_id)));
+    xml.push_str("</request>\n");
+    xml
+}
+
+/// Decode DualConnector HTTP XML response bytes (supporting both `windows-1251` and `utf-8`).
+fn decode_xml_bytes(raw: &[u8]) -> String {
+    let head = String::from_utf8_lossy(&raw[..raw.len().min(200)]).to_ascii_lowercase();
+    if head.contains("windows-1251") || head.contains("cp1251") {
+        let (decoded, _, _) = WINDOWS_1251.decode(raw);
+        return decoded.into_owned();
+    }
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return s.to_string();
+    }
+    let (decoded, _, _) = WINDOWS_1251.decode(raw);
+    decoded.into_owned()
+}
+
+/// Human-readable DualConnector error description (official DualConnector SDK error table).
+fn dualconnector_error_desc(code: &str) -> &'static str {
+    match code.trim() {
+        "1" => "истёк тайм-аут операции (TIMEOUT)",
+        "2" => "ошибка создания LOG-файла (LOG_ERROR)",
+        "3" => "общая системная ошибка DualConnector (SYSTEM_ERROR)",
+        "4" => "ошибка данных запроса (REQUEST_ERROR)",
+        "6" => "не найден файл конфигурации connector.xml (CONFIG_NOT_FOUND)",
+        "7" => "ошибка формата файла конфигурации (CONFIG_ERROR_FORMAT)",
+        "9" => "ошибка в параметрах терминала (CONFIG_ERROR_DEVICES)",
+        "10" => "ошибка настройки COM-порта в DualConnector (CONFIG_ERROR_DUBLCOMPORTS)",
+        "13" => "ошибка установки связи DualConnector с терминалом (ERROR_CONNECT)",
+        "15" => "операция отменена (CANCEL_OPERATION)",
+        _ => "ошибка службы DualConnector",
+    }
+}
+
+fn extract_simple_tag(xml: &str, tag_name: &str) -> Option<String> {
+    let lower = xml.to_ascii_lowercase();
+    let open = format!("<{tag_name}>");
+    let close = format!("</{tag_name}>");
+    let s = lower.find(&open)? + open.len();
+    let e = lower[s..].find(&close)? + s;
+    Some(xml_unescape(xml[s..e].trim()))
+}
+
+/// Parse an INPAS DualConnector 2.0 XML `<response>` into `SmartSaleMessage`.
+pub fn parse_xml_response(raw_bytes: &[u8]) -> Result<SmartSaleMessage> {
+    if raw_bytes.is_empty() {
+        return Err(OpenKkmError::Protocol {
+            protocol: "INPAS-DC-HTTP".to_string(),
+            message: "Пустой ответ от службы INPAS DualConnector 2.0 (тайм-аут или разрыв соединения)".to_string(),
+        });
+    }
+
+    let xml = decode_xml_bytes(raw_bytes);
+
+    if let Some(err_code) = extract_simple_tag(&xml, "errorcode") {
+        let trimmed = err_code.trim();
+        if !trimmed.is_empty() && trimmed != "0" {
+            let err_text = extract_simple_tag(&xml, "errortext")
+                .or_else(|| extract_simple_tag(&xml, "errordescription"))
+                .unwrap_or_default();
+            let desc = dualconnector_error_desc(trimmed);
+            let detail = if err_text.is_empty() {
+                format!("INPAS DualConnector вернул ошибку (errorcode={trimmed}): {desc}")
+            } else {
+                format!("INPAS DualConnector вернул ошибку (errorcode={trimmed}): {err_text} ({desc})")
+            };
+            return Err(OpenKkmError::AcquiringDevice {
+                code: trimmed.to_string(),
+                message: detail,
+            });
+        }
+    }
+
+    let mut msg = SmartSaleMessage::new();
+    let mut cursor = 0usize;
+    let bytes = xml.as_bytes();
+    while cursor < bytes.len() {
+        let Some(rel_start) = xml[cursor..].find("<field") else {
+            break;
+        };
+        let tag_start = cursor + rel_start;
+        let Some(rel_gt) = xml[tag_start..].find('>') else {
+            break;
+        };
+        let open_end = tag_start + rel_gt;
+        let open_header = &xml[tag_start..=open_end];
+
+        // Self-closing <field id="19"/>
+        if open_header.ends_with("/>") {
+            cursor = open_end + 1;
+            continue;
+        }
+
+        let Some(rel_close) = xml[open_end + 1..].find("</field>") else {
+            break;
+        };
+        let val_start = open_end + 1;
+        let val_end = val_start + rel_close;
+        cursor = val_end + "</field>".len();
+
+        // Extract id="XX" or id='XX'
+        let id_val = extract_id_attr(open_header);
+        if let Some(tag_num) = id_val.and_then(|s| s.trim().parse::<u8>().ok()) {
+            let decoded_val = xml_unescape(&xml[val_start..val_end]);
+            msg.set_str(tag_num, &decoded_val);
+        }
+    }
+
+    if msg.fields.is_empty() {
+        let snippet: String = xml
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(160)
+            .collect();
+        return Err(OpenKkmError::Protocol {
+            protocol: "INPAS-DC-HTTP".to_string(),
+            message: format!("Не удалось разобрать XML-ответ INPAS DualConnector: {}", snippet.trim()),
+        });
+    }
+
+    Ok(msg)
+}
+
+fn extract_id_attr(open_tag: &str) -> Option<&str> {
+    let lower = open_tag.to_ascii_lowercase();
+    let pos = lower.find("id=")?;
+    let rest = &open_tag[pos + 3..];
+    let mut chars = rest.chars();
+    let quote = chars.next()?;
+    if quote == '"' || quote == '\'' {
+        let inner = &rest[1..];
+        let end = inner.find(quote)?;
+        Some(&inner[..end])
+    } else {
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .unwrap_or(rest.len());
+        Some(&rest[..end])
+    }
+}
+
+/// HTTP XML client for INPAS DualConnector 2.0 (`DC Service` / `DCProxy`).
+pub struct DualConnectorHttpClient {
+    url: String,
+    client: reqwest::Client,
+}
+
+impl DualConnectorHttpClient {
+    pub fn new(url: String) -> Result<Self> {
+        let normalized = url.trim().to_string();
+        if !normalized.starts_with("http://") && !normalized.starts_with("https://") {
+            return Err(OpenKkmError::InvalidRequest(format!(
+                "Некорректный URL DualConnector HTTP: '{normalized}' (ожидается http://127.0.0.1:9015)"
+            )));
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .user_agent(concat!("OpenKKM/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| OpenKkmError::Transport {
+                endpoint: normalized.clone(),
+                message: format!("Не удалось инициализировать HTTP-клиент DualConnector: {e}"),
+            })?;
+        Ok(Self {
+            url: normalized,
+            client,
+        })
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Lightweight reachability check against `DC Service` (TCP connect without hitting the bank host).
+    pub async fn check_reachable(&self) -> Result<()> {
+        let Some((host, port)) = extract_host_port(&self.url) else {
+            return Err(OpenKkmError::InvalidRequest(format!(
+                "Не удалось извлечь host:port из URL DualConnector: {}",
+                self.url
+            )));
+        };
+        let ep = self.url.clone();
+        let addr_str = format!("{host}:{port}");
+        tokio::task::spawn_blocking(move || {
+            let mut addrs = addr_str.to_socket_addrs().map_err(|e| OpenKkmError::Transport {
+                endpoint: ep.clone(),
+                message: format!("Не удалось разрешить адрес DualConnector ({addr_str}): {e}"),
+            })?;
+            let Some(sock) = addrs.next() else {
+                return Err(OpenKkmError::Transport {
+                    endpoint: ep.clone(),
+                    message: format!("Адрес DualConnector ({addr_str}) не разрешён"),
+                });
+            };
+            TcpStream::connect_timeout(&sock, Duration::from_secs(2)).map_err(|e| {
+                OpenKkmError::Transport {
+                    endpoint: ep,
+                    message: format!(
+                        "Служба INPAS DualConnector 2.0 ({addr_str}) недоступна: {e}. Убедитесь, что служба DC Service запущена."
+                    ),
+                }
+            })?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| OpenKkmError::Internal(format!("Join error DualConnector probe: {e}")))?
+    }
+
+    /// Send an SA command to `DC Service` via HTTP POST XML and parse the XML response.
+    pub async fn exchange(
+        &self,
+        msg: &SmartSaleMessage,
+        cmd_timeout: Duration,
+    ) -> Result<SmartSaleMessage> {
+        let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!(
+            "OPENKKM_{}_{seq}",
+            chrono::Utc::now().timestamp_millis()
+        );
+        let timeout_secs = cmd_timeout.as_secs().max(5);
+        let xml_body = build_xml_request(msg, timeout_secs, &session_id);
+        let (encoded_body, _, _) = WINDOWS_1251.encode(&xml_body);
+
+        let http_timeout = cmd_timeout + Duration::from_secs(5);
+        let resp = self
+            .client
+            .post(&self.url)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "text/xml;charset=windows-1251",
+            )
+            .header(reqwest::header::ACCEPT, "text/xml")
+            .timeout(http_timeout)
+            .body(encoded_body.into_owned())
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    OpenKkmError::Timeout {
+                        timeout_ms: http_timeout.as_millis() as u64,
+                        context: format!(
+                            "Тайм-аут ответа службы INPAS DualConnector ({})",
+                            self.url
+                        ),
+                    }
+                } else {
+                    OpenKkmError::Transport {
+                        endpoint: self.url.clone(),
+                        message: format!(
+                            "Ошибка HTTP-связи с INPAS DualConnector ({}): {e}",
+                            self.url
+                        ),
+                    }
+                }
+            })?;
+
+        let status = resp.status();
+        let raw_bytes = resp.bytes().await.map_err(|e| OpenKkmError::Transport {
+            endpoint: self.url.clone(),
+            message: format!("Ошибка чтения HTTP-ответа INPAS DualConnector: {e}"),
+        })?;
+
+        if !status.is_success() && raw_bytes.is_empty() {
+            return Err(OpenKkmError::Transport {
+                endpoint: self.url.clone(),
+                message: format!("INPAS DualConnector вернул HTTP {status}"),
+            });
+        }
+
+        parse_xml_response(&raw_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{ops, tags};
+
+    #[test]
+    fn builds_valid_dualconnector_xml_request() {
+        let mut msg = SmartSaleMessage::new();
+        msg.set_str(tags::AMOUNT, "15050");
+        msg.set_str(tags::CURRENCY_CODE, "643");
+        msg.set_str(tags::OPERATION_CODE, ops::SALE);
+        msg.set_str(tags::TERMINAL_ID, "95039854");
+
+        let xml = build_xml_request(&msg, 60, "OPENKKM_TEST_1");
+        assert!(xml.contains("<field id=\"00\">15050</field>"));
+        assert!(xml.contains("<field id=\"04\">643</field>"));
+        assert!(xml.contains("<field id=\"25\">1</field>"));
+        assert!(xml.contains("<field id=\"27\">95039854</field>"));
+        assert!(xml.contains("<timeout>60</timeout>"));
+        assert!(xml.contains("<sessionID>OPENKKM_TEST_1</sessionID>"));
+    }
+
+    #[test]
+    fn parses_cp1251_xml_response_with_entities_and_slip() {
+        let utf8_xml = r#"<?xml version="1.0" encoding="windows-1251"?>
+<response>
+  <field id="00">15050</field>
+  <field id="10">4276****1234</field>
+  <field id="13">A12345</field>
+  <field id="14">000123456789</field>
+  <field id="15">00</field>
+  <field id="19">ОДОБРЕНО &amp; ПРОВЕРЕНО</field>
+  <field id="25">1</field>
+  <field id="27">95039854</field>
+  <field id="39">1</field>
+  <field id="90">~0xDF^^ОДОБРЕНО~0xDD^^/~&#10;RRN: 000123456789</field>
+</response>"#;
+        let (cp1251_bytes, _, _) = WINDOWS_1251.encode(utf8_xml);
+        let parsed = parse_xml_response(&cp1251_bytes).unwrap_or_default();
+        assert_eq!(parsed.get_str(tags::AMOUNT).as_deref(), Some("15050"));
+        assert_eq!(parsed.get_str(tags::STATUS).as_deref(), Some("1"));
+        assert_eq!(parsed.get_str(tags::RESPONSE_CODE_HOST).as_deref(), Some("00"));
+        assert_eq!(
+            parsed.get_str(tags::TEXT_RESPONSE).as_deref(),
+            Some("ОДОБРЕНО & ПРОВЕРЕНО")
+        );
+        assert_eq!(parsed.get_str(tags::TERMINAL_ID).as_deref(), Some("95039854"));
+        assert!(parsed
+            .get_str(tags::RECEIPT_DATA_90)
+            .unwrap_or_default()
+            .contains("RRN: 000123456789"));
+    }
+
+    #[test]
+    fn parses_dualconnector_errorcode_as_device_error() {
+        let xml = b"<response><errorcode>13</errorcode></response>";
+        let err = parse_xml_response(xml)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("errorcode=13"), "got: {err}");
+        assert!(err.contains("ERROR_CONNECT"), "got: {err}");
+    }
+
+    #[test]
+    fn parses_connector_xml_serverport() {
+        let sample = "<CONFIG><SERVERPORT>9017</SERVERPORT><PORT>COM6</PORT></CONFIG>";
+        assert_eq!(parse_connector_xml_port(sample), Some(9017));
+        assert_eq!(parse_connector_xml_port("<CONFIG></CONFIG>"), None);
+    }
+}

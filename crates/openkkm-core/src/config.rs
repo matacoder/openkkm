@@ -328,6 +328,12 @@ pub enum TransportConfig {
         #[serde(default = "default_io_timeout")]
         timeout_ms: u64,
     },
+    /// HTTP/XML local or LAN gateway (e.g. INPAS DualConnector 2.0 DC Service on `http://127.0.0.1:9015`).
+    Http {
+        url: String,
+        #[serde(default = "default_http_timeout")]
+        timeout_ms: u64,
+    },
     Virtual,
 }
 
@@ -337,6 +343,10 @@ fn default_baud() -> u32 {
 
 fn default_io_timeout() -> u64 {
     5_000
+}
+
+fn default_http_timeout() -> u64 {
+    60_000
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -395,7 +405,7 @@ impl Default for InpasDeviceSettings {
         Self {
             terminal_id: "00000001".to_string(),
             currency_code: "643".to_string(),
-            command_timeout_ms: 45_000,
+            command_timeout_ms: 60_000,
             print_slip_on_terminal: false,
             auto_print_slip_on_kkt: true,
             model_no: "EFT:SW:OpenKKM;0.1;;SA:;2;".to_string(),

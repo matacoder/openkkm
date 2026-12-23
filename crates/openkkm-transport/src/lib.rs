@@ -121,6 +121,9 @@ pub fn build_transport(cfg: &TransportConfig) -> Result<Box<dyn ByteTransport>> 
             "UsbAuto transport requires ATOL DTO10 (fptr10.dll / libfptr10.so) installed on host"
                 .to_string(),
         )),
+        TransportConfig::Http { url, .. } => Err(OpenKkmError::InvalidRequest(format!(
+            "HTTP transport ({url}) is handled directly by HTTP-capable drivers (e.g. INPAS DualConnector 2.0)"
+        ))),
         TransportConfig::Virtual => Err(OpenKkmError::InvalidRequest(
             "Virtual transport is only valid for emulator devices".to_string(),
         )),

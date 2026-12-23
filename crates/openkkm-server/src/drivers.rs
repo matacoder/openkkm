@@ -131,14 +131,20 @@ pub fn diagnose_drivers() -> DriversDiagnosticReport {
     };
 
     let (inpas_vendor_path, inpas_vendor_ver) = probe_inpas_vendor_files();
-    let inpas_summary = if let Some(ref vp) = inpas_vendor_path {
+    let dc_port = openkkm_driver_inpas::dualconnector::detect_local_dualconnector_port();
+    let dc_running = openkkm_driver_inpas::dualconnector::is_local_dualconnector_listening(dc_port);
+    let inpas_summary = if dc_running {
         format!(
-            "Встроенный Rust-драйвер INPAS SmartSale v{} активен (внешние DLL не требуются). Также обнаружены компоненты INPAS ({vp}).",
+            "Служба INPAS DualConnector 2.0 (DC Service / хост-прокси) активна на http://127.0.0.1:{dc_port} — OpenKKM автоматически работает через неё (проксирование в банк через ПК включено)."
+        )
+    } else if let Some(ref vp) = inpas_vendor_path {
+        format!(
+            "Встроенный Rust-драйвер INPAS SmartSale v{} активен. Найдены файлы INPAS ({vp}), но служба DC Service на 127.0.0.1:{dc_port} сейчас не запущена.",
             env!("CARGO_PKG_VERSION")
         )
     } else if pax_usb_count > 0 {
         format!(
-            "Встроенный Rust-драйвер INPAS SmartSale v{} активен + обнаружен USB-COM порт терминала PAX/Verifone ({pax_usb_count} шт.).",
+            "Встроенный Rust-драйвер INPAS SmartSale v{} активен + обнаружен USB-COM порт терминала PAX/Verifone ({pax_usb_count} шт.). Служба DualConnector 2.0 (127.0.0.1:{dc_port}) не запущена.",
             env!("CARGO_PKG_VERSION")
         )
     } else {
@@ -151,16 +157,28 @@ pub fn diagnose_drivers() -> DriversDiagnosticReport {
     let inpas_item = DriverCheckItem {
         id: "inpas_smartsale".to_string(),
         vendor: "INPAS / PAX".to_string(),
-        name: "INPAS SmartSale (PAX S300 / PAX Q25 / Verifone)".to_string(),
+        name: "INPAS SmartSale и хост-прокси DualConnector 2.0 (PAX S300 / Q25)".to_string(),
         installed: true,
         status: "ok".to_string(),
-        version: Some(match inpas_vendor_ver {
-            Some(v) => format!("Встроенный Rust {} + ПО INPAS {}", env!("CARGO_PKG_VERSION"), v),
-            None => format!("Встроенный Rust {} (внешний драйвер не нужен для LAN)", env!("CARGO_PKG_VERSION")),
+        version: Some(if dc_running {
+            format!("Rust {} + DC Service (127.0.0.1:{dc_port})", env!("CARGO_PKG_VERSION"))
+        } else {
+            match inpas_vendor_ver {
+                Some(v) => format!("Встроенный Rust {} + ПО INPAS {}", env!("CARGO_PKG_VERSION"), v),
+                None => format!("Встроенный Rust {} (LAN без доп. ПО)", env!("CARGO_PKG_VERSION")),
+            }
         }),
-        path: inpas_vendor_path.or_else(|| Some("Встроен в openkkm-server".to_string())),
+        path: if dc_running {
+            Some(format!("http://127.0.0.1:{dc_port}"))
+        } else {
+            inpas_vendor_path.or_else(|| Some("Встроен в openkkm-server".to_string()))
+        },
         summary: inpas_summary,
-        recommendation: "Для подключения PAX по Ethernet (LAN) ничего дополнительно ставить не нужно — переведите терминал в режим «Интеграция с ККМ». По USB: если в Диспетчере устройств нет COM-порта, откройте inpas.ru → Поддержка / Дополнительное ПО → Облако → USB драйвера → PAX и установите PaxUSBDriver от администратора.".to_string(),
+        recommendation: if dc_running {
+            format!("DualConnector 2.0 (DC Service) уже слушает http://127.0.0.1:{dc_port}. Нажмите «Найти оборудование» на вкладке «Устройства» — OpenKKM подключится к терминалу через хост-прокси автоматически.")
+        } else {
+            "Если PAX подключён по Ethernet (LAN) — работает напрямую без доп. ПО. Если PAX подключён ТОЛЬКО по USB и отвечает «НЕТ ОТВЕТА ОТ ХОСТА» (нет своего интернета): установите INPAS DualConnector 2.0 (с компонентом DC Service + USB-драйверы PAX с inpas.ru → Поддержка), укажите COM-порт в DC Control и запустите службу DC Service (порт 9015) — OpenKKM автоматически переключится на http://127.0.0.1:9015.".to_string()
+        },
         links: vec![
             DriverLink {
                 label: "Поддержка и ПО INPAS (inpas.ru)".to_string(),

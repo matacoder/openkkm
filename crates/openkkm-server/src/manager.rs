@@ -104,10 +104,18 @@ impl DeviceManager {
                 let transport = build_transport(&cfg.transport)?;
                 Ok(Box::new(ShtrihDriver::new(cfg, transport)))
             }
-            DeviceKind::InpasSmartSale => {
-                let transport = build_transport(&cfg.transport)?;
-                Ok(Box::new(InpasDriver::new(cfg, transport)))
-            }
+            DeviceKind::InpasSmartSale => match &cfg.transport {
+                TransportConfig::Http { url, .. } => {
+                    let url_clone = url.clone();
+                    Ok(Box::new(InpasDriver::new_dualconnector_http(
+                        cfg, url_clone,
+                    )?))
+                }
+                _ => {
+                    let transport = build_transport(&cfg.transport)?;
+                    Ok(Box::new(InpasDriver::new(cfg, transport)))
+                }
+            },
             DeviceKind::SberbankPilot => Ok(Box::new(SberbankDriver::new(cfg))),
             DeviceKind::Scale => {
                 let transport = build_transport(&cfg.transport)?;
@@ -739,6 +747,9 @@ impl DeviceManager {
                     TransportConfig::Tcp { host, port, .. } => {
                         set.insert(format!("tcp://{host}:{port}"));
                     }
+                    TransportConfig::Http { url, .. } => {
+                        set.insert(url.clone());
+                    }
                     TransportConfig::Virtual => {}
                 }
             }
@@ -803,6 +814,42 @@ impl DeviceManager {
                     updated_slots.push(rebound.num_device);
                 }
                 continue;
+            }
+
+            // Case 1b: DualConnector 2.0 HTTP proxy discovered while an existing Serial INPAS slot is Offline
+            // (e.g. DC Service owns COM6 now) -> seamlessly switch that slot to DualConnector HTTP!
+            if dev.kind == DeviceKind::InpasSmartSale
+                && matches!(dev.transport, TransportConfig::Http { .. })
+            {
+                if let Some(existing_serial) = current_devices.iter().find(|d| {
+                    d.kind == DeviceKind::InpasSmartSale
+                        && matches!(d.transport, TransportConfig::Serial { .. })
+                        && self
+                            .actors
+                            .get(&d.num_device)
+                            .map(|h| h.status_rx.borrow().health != DeviceHealth::Online)
+                            .unwrap_or(true)
+                }) {
+                    let mut rebound = dev.to_device_config(
+                        existing_serial.num_device,
+                        Some(existing_serial.id_device.clone()),
+                    );
+                    if !existing_serial.name.trim().is_empty() {
+                        rebound.name = existing_serial.name.clone();
+                    }
+                    if existing_serial.inpas.is_some() {
+                        rebound.inpas = existing_serial.inpas.clone();
+                    }
+                    tracing::info!(
+                        num_device = rebound.num_device,
+                        transport = ?rebound.transport,
+                        "Plug-and-Play switched offline Serial INPAS slot to local DualConnector 2.0 HTTP proxy"
+                    );
+                    if self.upsert_device(rebound.clone()).await.is_ok() {
+                        updated_slots.push(rebound.num_device);
+                    }
+                    continue;
+                }
             }
 
             // Case 2: Brand-new physical device — pick preferred default slot
@@ -2070,6 +2117,7 @@ impl WizardDeviceCandidate {
                 (false, format!("{port} @ {baud_rate}"))
             }
             TransportConfig::Tcp { host, port, .. } => (true, format!("TCP {host}:{port}")),
+            TransportConfig::Http { url, .. } => (false, format!("DualConnector HTTP ({url})")),
             TransportConfig::Virtual => (false, "Виртуальный драйвер".to_string()),
         };
         let mut details_parts = Vec::new();

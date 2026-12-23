@@ -510,6 +510,7 @@ impl DeviceDriver for ShtrihDriver {
                 (String::new(), format!("{port}@{baud_rate}"))
             }
             openkkm_core::TransportConfig::UsbAuto => (String::new(), "USB (auto)".to_string()),
+            openkkm_core::TransportConfig::Http { url, .. } => (url.clone(), "HTTP".to_string()),
             openkkm_core::TransportConfig::Virtual => (String::new(), "virtual".to_string()),
         };
         UnitListItem {
