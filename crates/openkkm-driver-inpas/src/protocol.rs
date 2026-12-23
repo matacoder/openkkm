@@ -12,7 +12,7 @@ pub const ENQ: u8 = 0x05;
 pub const ACK: u8 = 0x06;
 pub const NAK: u8 = 0x15;
 
-/// SmartSale SA TLV tag numbers (matching INPAS DualConnector / SmartSale SA v2.2).
+/// SmartSale SA TLV tag numbers (matching official INPAS DualConnector ISAPacket specification).
 pub mod tags {
     pub const AMOUNT: u8 = 0;
     pub const ADDITIONAL_AMOUNT: u8 = 1;
@@ -25,24 +25,44 @@ pub mod tags {
     pub const RESPONSE_CODE_HOST: u8 = 15;
     pub const TEXT_RESPONSE: u8 = 19;
     pub const TERMINAL_DATE_TIME: u8 = 21;
-    pub const CARD_ENTRY_MODE_2: u8 = 23;
+    pub const TRX_ID: u8 = 23;
     pub const OPERATION_CODE: u8 = 25;
     pub const TERMINAL_TRX_ID: u8 = 26;
     pub const TERMINAL_ID: u8 = 27;
     pub const MERCHANT_ID: u8 = 28;
+    pub const DEBIT_AMOUNT: u8 = 29;
+    pub const DEBIT_COUNT: u8 = 30;
+    pub const CREDIT_AMOUNT: u8 = 31;
+    pub const CREDIT_COUNT: u8 = 32;
     pub const STATUS: u8 = 39;
-    pub const KKT_RESULT: u8 = 51;
-    pub const SLIP_NUMBER: u8 = 52;
+    pub const VOID_CREDIT_AMOUNT: u8 = 51;
+    pub const VOID_CREDIT_COUNT: u8 = 52;
+    pub const DEVICE_SER_NUMBER: u8 = 63;
     pub const COMMAND_MODE: u8 = 64;
     pub const COMMAND_MODE_2: u8 = 65;
     pub const COMMAND_RESULT: u8 = 67;
     pub const FILE_DATA: u8 = 70;
-    pub const RECEIPT_DATA_76: u8 = 76;
+    pub const CASHIER_REQUEST: u8 = 76;
+    pub const CASHIER_RESPONSE: u8 = 77;
     pub const COMMODITY_CODE: u8 = 80;
     pub const ADDITIONAL_DATA: u8 = 86;
     pub const MODEL_NO: u8 = 89;
     pub const RECEIPT_DATA_90: u8 = 90;
     pub const SLIP_NUMBER_108: u8 = 108;
+}
+
+/// Maximum valid INPAS SA frame payload size (protects against random `0x02` noise bytes).
+pub const MAX_PAYLOAD_LEN: usize = 16_384;
+
+/// Result of `send_frame` on the serial/TCP link layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendOutcome {
+    /// Terminal acknowledged frame with `ACK (0x06)`.
+    Acked,
+    /// Terminal sent `ENQ (0x05)` (wants to transmit); host replied `ACK (0x06)` without re-sending!
+    TerminalEnq,
+    /// Terminal immediately started an incoming frame with `STX (0x02)` (caller must parse without waiting for STX).
+    IncomingStx,
 }
 
 /// SmartSale SA Operation Codes (Tag 25).
@@ -182,35 +202,73 @@ impl SmartSaleMessage {
     }
 }
 
-/// Send an INPAS SmartSale frame with ACK/NAK retry loop (up to 3 attempts).
+/// Send an INPAS SmartSale frame with strict ACK/NAK handling:
+/// - `ACK (0x06)` -> accepted.
+/// - `ENQ (0x05)` -> terminal initiates transmission; reply `ACK (0x06)` and NEVER resend financial frame!
+/// - `STX (0x02)` -> terminal immediately started response frame; hand over to `receive_frame_ex(already_saw_stx = true)`.
+/// - `EOT (0x04)` -> ignore trailing end-of-transmission from previous session and keep reading.
+/// - `NAK (0x15)` -> retry frame up to 3 attempts.
 pub async fn send_frame(
     transport: &mut dyn ByteTransport,
     msg: &SmartSaleMessage,
     io_timeout: Duration,
-) -> Result<()> {
+) -> Result<SendOutcome> {
     let frame = msg.encode_frame()?;
     for attempt in 1..=3 {
         transport.write_all(&frame, io_timeout).await?;
-        let ack = transport.read_byte(io_timeout).await?;
-        match ack {
-            ACK => return Ok(()),
-            NAK => {
-                tracing::warn!(attempt, "INPAS terminal replied NAK (0x15), retrying frame");
-                continue;
-            }
-            other => {
-                tracing::warn!(
-                    attempt,
-                    byte = format!("0x{other:02X}"),
-                    "Unexpected byte waiting for INPAS ACK"
-                );
+        let deadline = tokio::time::Instant::now() + io_timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
                 if attempt == 3 {
-                    return Err(OpenKkmError::Protocol {
-                        protocol: "INPAS-SA".to_string(),
-                        message: format!(
-                            "Ожидался ACK (0x06) от терминала INPAS, получен 0x{other:02X}"
-                        ),
+                    return Err(OpenKkmError::Timeout {
+                        timeout_ms: io_timeout.as_millis() as u64,
+                        context: "Ожидание ACK (0x06) от терминала INPAS".to_string(),
                     });
+                }
+                break;
+            }
+            let ack = transport.read_byte(rem).await?;
+            match ack {
+                ACK => return Ok(SendOutcome::Acked),
+                ENQ => {
+                    tracing::info!(
+                        attempt,
+                        "INPAS terminal sent ENQ (0x05) instead of ACK; replying ACK without resending frame"
+                    );
+                    let _ = transport.write_all(&[ACK], Duration::from_secs(2)).await;
+                    return Ok(SendOutcome::TerminalEnq);
+                }
+                STX => {
+                    tracing::info!(
+                        attempt,
+                        "INPAS terminal immediately started STX (0x02) frame; handing off to receiver"
+                    );
+                    return Ok(SendOutcome::IncomingStx);
+                }
+                EOT => {
+                    tracing::debug!(attempt, "Ignoring trailing EOT (0x04) while awaiting INPAS ACK");
+                    continue;
+                }
+                NAK => {
+                    tracing::warn!(attempt, "INPAS terminal replied NAK (0x15), retrying frame");
+                    break;
+                }
+                other => {
+                    tracing::warn!(
+                        attempt,
+                        byte = format!("0x{other:02X}"),
+                        "Unexpected byte waiting for INPAS ACK"
+                    );
+                    if attempt == 3 {
+                        return Err(OpenKkmError::Protocol {
+                            protocol: "INPAS-SA".to_string(),
+                            message: format!(
+                                "Ожидался ACK (0x06) от терминала INPAS, получен 0x{other:02X}"
+                            ),
+                        });
+                    }
+                    break;
                 }
             }
         }
@@ -226,35 +284,74 @@ pub async fn receive_frame(
     transport: &mut dyn ByteTransport,
     timeout: Duration,
 ) -> Result<SmartSaleMessage> {
+    receive_frame_ex(transport, Duration::from_secs(5), timeout, false).await
+}
+
+/// Receive an INPAS SmartSale response frame with bounded `io_timeout` for header/body reads
+/// and optional `already_saw_stx` (when `send_frame` saw `STX` directly).
+pub async fn receive_frame_ex(
+    transport: &mut dyn ByteTransport,
+    io_timeout: Duration,
+    timeout: Duration,
+    mut already_saw_stx: bool,
+) -> Result<SmartSaleMessage> {
     let deadline = tokio::time::Instant::now() + timeout;
 
     for attempt in 1..=3 {
-        // Wait for STX (0x02) — terminal may send ENQ or stay silent while user enters PIN
-        loop {
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if rem.is_zero() {
-                return Err(OpenKkmError::Timeout {
-                    timeout_ms: timeout.as_millis() as u64,
-                    context: "Ожидание ответа (STX) от терминала INPAS".to_string(),
-                });
-            }
-            let b = transport.read_byte(rem).await?;
-            if b == STX {
-                break;
-            }
-            if b == ENQ {
-                let _ = transport.write_all(&[ACK], Duration::from_secs(2)).await;
+        if !already_saw_stx {
+            // Wait for STX (0x02) — terminal may send ENQ or stay silent while user enters PIN
+            loop {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return Err(OpenKkmError::Timeout {
+                        timeout_ms: timeout.as_millis() as u64,
+                        context: "Ожидание ответа (STX) от терминала INPAS".to_string(),
+                    });
+                }
+                let b = transport.read_byte(rem).await?;
+                if b == STX {
+                    break;
+                }
+                if b == ENQ {
+                    let _ = transport.write_all(&[ACK], Duration::from_secs(2)).await;
+                }
             }
         }
+        already_saw_stx = false;
 
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let rem = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(io_timeout);
+        if rem.is_zero() {
+            return Err(OpenKkmError::Timeout {
+                timeout_ms: timeout.as_millis() as u64,
+                context: "Тайм-аут чтения длины кадра INPAS".to_string(),
+            });
+        }
         let mut len_buf = [0u8; 2];
-        transport.read_exact(&mut len_buf, rem).await?;
+        if transport.read_exact(&mut len_buf, rem).await.is_err() {
+            let _ = transport.write_all(&[NAK], Duration::from_secs(2)).await;
+            continue;
+        }
         let payload_len = usize::from(u16::from_le_bytes(len_buf));
+        if payload_len > MAX_PAYLOAD_LEN {
+            tracing::warn!(
+                attempt,
+                payload_len,
+                "INPAS frame length exceeds limit ({MAX_PAYLOAD_LEN}); resynchronizing"
+            );
+            let _ = transport.write_all(&[NAK], Duration::from_secs(2)).await;
+            continue;
+        }
 
-        let rem2 = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let rem2 = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(io_timeout.max(Duration::from_secs(10)));
         let mut body_and_crc = vec![0u8; payload_len + 2];
-        transport.read_exact(&mut body_and_crc, rem2).await?;
+        if transport.read_exact(&mut body_and_crc, rem2).await.is_err() {
+            let _ = transport.write_all(&[NAK], Duration::from_secs(2)).await;
+            continue;
+        }
 
         let mut header_and_body = Vec::with_capacity(3 + payload_len);
         header_and_body.push(STX);
@@ -296,8 +393,14 @@ pub async fn run_command(
     command_timeout: Duration,
 ) -> Result<SmartSaleMessage> {
     transport.purge_rx().await;
-    send_frame(transport, request, io_timeout).await?;
-    receive_frame(transport, command_timeout).await
+    let outcome = send_frame(transport, request, io_timeout).await?;
+    receive_frame_ex(
+        transport,
+        io_timeout,
+        command_timeout,
+        outcome == SendOutcome::IncomingStx,
+    )
+    .await
 }
 
 #[cfg(test)]

@@ -437,6 +437,8 @@ pub struct CommandResponse {
 
     // Server / List / Marking
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_prog: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub list_unit: Option<Vec<UnitListItem>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server_data: Option<ServerData>,
@@ -550,6 +552,12 @@ pub struct KktInfo {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct ProcessingResult {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command: String,
+    #[serde(default)]
+    pub status: ExecuteStatus,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
     #[serde(rename = "UniversalID")]
     pub universal_id: String,
     pub amount: f64,
@@ -635,6 +643,8 @@ pub struct UnitListItem {
     pub kkt_number: String,
     #[serde(rename = "INN")]
     pub inn: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub inn_kkm: String,
     pub reg_number: String,
     pub fn_number: String,
     pub inn_ofd: String,

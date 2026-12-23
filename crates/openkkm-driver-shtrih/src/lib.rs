@@ -620,4 +620,94 @@ mod tests {
         assert_eq!(resp.status, ExecuteStatus::Ok);
         assert_eq!(resp.check_number, Some(77));
     }
+
+    #[tokio::test]
+    async fn shtrih_driver_auto_opens_shift_and_sends_correction_tlv_tags() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let shift_open = Arc::new(AtomicBool::new(false));
+        let shift_c = Arc::clone(&shift_open);
+        let tlv_tags_seen: Arc<StdMutex<Vec<u16>>> = Arc::new(StdMutex::new(Vec::new()));
+        let tags_c = Arc::clone(&tlv_tags_seen);
+
+        let mock = MockTransport::with_responder("shtrih-corr", move |written| {
+            if written == [protocol::ENQ] {
+                return vec![MockAction::Bytes(vec![protocol::NAK])];
+            }
+            if written.first() == Some(&protocol::STX) && written.len() >= 3 {
+                let cmd = written[2];
+                let payload = if cmd == 0x8D && !shift_c.load(Ordering::SeqCst) {
+                    // Return 0x73 (shift closed) so driver auto-opens shift via 0xE0
+                    vec![0x8D, 0x73, 30]
+                } else if cmd == 0xE0 {
+                    shift_c.store(true, Ordering::SeqCst);
+                    vec![0xE0, 0x00, 30]
+                } else if cmd == 0xFF && written.len() >= 4 {
+                    let sub = written[3];
+                    if sub == 0x0C && written.len() >= 10 {
+                        let tag_id = u16::from_le_bytes([written[8], written[9]]);
+                        if let Ok(mut g) = tags_c.lock() {
+                            g.push(tag_id);
+                        }
+                    }
+                    if sub == 0x45 {
+                        let mut p = vec![0xFF, 0x45, 0x00, 30, 0, 0, 0, 0];
+                        p.extend_from_slice(&88u32.to_le_bytes());
+                        p
+                    } else {
+                        vec![0xFF, sub, 0x00, 30, 0, 0, 0]
+                    }
+                } else {
+                    vec![cmd, 0x00, 30]
+                };
+                let mut out = vec![protocol::ACK];
+                out.extend_from_slice(&protocol::encode_frame(&payload).unwrap_or_default());
+                return vec![MockAction::Bytes(out)];
+            }
+            vec![]
+        });
+
+        let cfg = DeviceConfig {
+            num_device: 1,
+            id_device: "shtrih-corr".to_string(),
+            name: "Ритейл-01Ф".to_string(),
+            kind: DeviceKind::ShtrihM,
+            enabled: true,
+            hardware_id: None,
+            auto_managed: false,
+            transport: TransportConfig::Virtual,
+            atol: None,
+            shtrih: Some(ShtrihDeviceSettings::default()),
+            inpas: None,
+            sberbank: None,
+            scale: None,
+        };
+        let mut drv = ShtrihDriver::new(cfg, Box::new(mock));
+        let corr_req = CommandRequest {
+            command: "RegisterCheck".to_string(),
+            num_device: 1,
+            is_fiscal_check: Some(true),
+            type_check: Some(2), // sellCorrection
+            time_zone: Some(2),
+            internet_mode: Some(true),
+            fiscal_doc_number_ref: Some(500),
+            correction_type: Some(0),
+            correction_description: Some("Акт коррекции".to_string()),
+            correction_base_date: Some("2026-12-22".to_string()),
+            correction_base_number: Some("АКТ-9".to_string()),
+            sum_tax22: Some(122.0),
+            cash_less_type1: Some(122.0),
+            ..Default::default()
+        };
+        let resp = drv.execute(&corr_req).await.unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(resp.status, ExecuteStatus::Ok);
+        assert_eq!(resp.check_number, Some(88));
+        assert!(shift_open.load(Ordering::SeqCst));
+
+        let tags = tlv_tags_seen.lock().map(|g| g.clone()).unwrap_or_default();
+        for expected in [1125u16, 1011, 2040, 1173, 1177, 1178, 1179] {
+            assert!(tags.contains(&expected), "expected TLV tag {expected} in {tags:?}");
+        }
+    }
 }

@@ -882,4 +882,166 @@ mod tests {
         );
         assert_eq!(format_tag_1265(None, Some(123)), None);
     }
+
+    #[test]
+    fn parses_fur_egais_tobacco_ean8_itf14_and_invalid_codes() {
+        let fur = parse_marking_code("RU-430302-AAA1234567");
+        assert!(fur.is_parsed);
+        assert_eq!(fur.product_code_type, "Fur");
+
+        let eg2 = parse_marking_code(&"A".repeat(68));
+        assert!(eg2.is_parsed);
+        assert_eq!(eg2.product_code_type, "EGAIS2");
+
+        let eg3 = parse_marking_code(&"B".repeat(150));
+        assert!(eg3.is_parsed);
+        assert_eq!(eg3.product_code_type, "EGAIS3");
+
+        let tob = parse_marking_code("00000046200314abc1234ABCD9999");
+        assert!(tob.is_parsed);
+        assert_eq!(tob.product_code_type, "GS1");
+        assert_eq!(tob.gtin, "00000046200314");
+        assert_eq!(tob.serial_number, "abc1234");
+
+        let ean8 = parse_marking_code("96385074");
+        assert!(ean8.is_parsed);
+        assert_eq!(ean8.product_code_type, "EAN8");
+
+        let empty = parse_marking_code("   ");
+        assert!(!empty.is_parsed);
+        assert_eq!(empty.product_code_type, "NotParse");
+    }
+
+    async fn spawn_mock_http_server(
+        responder: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        let addr = listener.local_addr().unwrap_or_else(|_| unreachable!());
+        let responder = std::sync::Arc::new(responder);
+        let handle = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let resp_fn = std::sync::Arc::clone(&responder);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req_text = String::from_utf8_lossy(&buf[..n]);
+                    let (code, body) = resp_fn(&req_text);
+                    let reason = if code == 200 { "OK" } else { "ERR" };
+                    let http = format!(
+                        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(http.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn permit_regim_cascades_to_lm_chz_and_inits_with_basic_auth() {
+        let (lm_url, handle) = spawn_mock_http_server(|req_text| {
+            // Verify Basic Auth header `admin:secret` -> base64 `YWRtaW46c2VjcmV0`
+            let has_basic = req_text
+                .to_ascii_lowercase()
+                .contains("authorization: basic ywrtaw46c2vjcmv0");
+            if !has_basic {
+                return (401, r#"{"error":"unauthorized"}"#.to_string());
+            }
+            if req_text.starts_with("POST /api/v1/init ") {
+                if req_text.contains("test-x-api-key") {
+                    return (200, r#"{"status":"initialized"}"#.to_string());
+                }
+                return (400, r#"{"error":"missing token"}"#.to_string());
+            }
+            if req_text.starts_with("POST /api/v1/cis/outCheck ") {
+                if req_text.contains("BLOCKED") {
+                    return (
+                        200,
+                        r#"{"reqId":"lm-req-blk","reqTimestamp":1712345000,"inst":"inst-99","version":"1.5.0","results":[{"cis":"010463010678999621BLOCKED","isBlocked":true,"sold":false,"valid":true}]}"#
+                            .to_string(),
+                    );
+                }
+                return (
+                    200,
+                    r#"{"reqId":"lm-req-ok","reqTimestamp":1712345678,"inst":"inst-99","version":"1.5.0","results":[{"cis":"010463010678999621OKCODE1","isBlocked":false,"sold":false,"valid":true}]}"#
+                        .to_string(),
+                );
+            }
+            (404, "{}".to_string())
+        })
+        .await;
+
+        let cfg = PermitRegimConfig {
+            enabled: true,
+            sandbox: false,
+            api_key: Some("test-x-api-key".to_string()),
+            // Point TS PIoT to closed port so cascade falls through to LM CHZ
+            local_module_url: Some("http://127.0.0.1:1".to_string()),
+            lm_chz_enabled: true,
+            lm_chz_url: lm_url.clone(),
+            lm_chz_user: "admin".to_string(),
+            lm_chz_password: "secret".to_string(),
+            timeout_ms: 800,
+        };
+        let client = PermitRegimClient::new(cfg.clone());
+
+        // 1. Test /api/v1/init with Basic Auth
+        let init_res = client.init_lm_chz().await;
+        assert!(init_res.is_ok(), "init_lm_chz failed: {init_res:?}");
+
+        // 2. Test direct LM CHZ check (approved) -> tag 1265 includes Inst & Ver
+        let ok_res = client
+            .try_check_lm_chz(&cfg, "010463010678999621OKCODE1", "010463010678999621OKCODE1")
+            .await;
+        assert!(ok_res.is_some());
+        if let Some(r) = ok_res {
+            assert!(r.validation_result);
+            assert!(r.decryption_result.contains("ЛМ ЧЗ"));
+            assert_eq!(
+                r.industry_props.as_deref(),
+                Some("UUID=lm-req-ok&Time=1712345678&Inst=inst-99&Ver=1.5.0")
+            );
+        }
+
+        // 3. Test direct LM CHZ check (blocked) -> validation_result = false
+        let blk_res = client
+            .try_check_lm_chz(&cfg, "010463010678999621BLOCKED", "010463010678999621BLOCKED")
+            .await;
+        assert!(blk_res.is_some());
+        if let Some(r) = blk_res {
+            assert!(!r.validation_result);
+            assert!(r.decryption_result.contains("blocked=true"));
+        }
+
+        handle.abort();
+    }
+
+    #[test]
+    fn backward_compatible_app_config_loads_legacy_toml() {
+        let legacy_toml = r#"
+[server]
+port = 5893
+bind_addr = "127.0.0.1"
+
+[permit_regim]
+enabled = true
+sandbox = false
+"#;
+        let parsed: crate::config::AppConfig =
+            toml::from_str(legacy_toml).unwrap_or_else(|e| unreachable!("legacy toml failed: {e}"));
+        assert_eq!(parsed.server.port, 5893);
+        assert!(parsed.permit_regim.enabled);
+        assert!(parsed.permit_regim.lm_chz_enabled);
+        assert_eq!(parsed.permit_regim.lm_chz_url, "http://127.0.0.1:5995");
+        assert!(parsed.updater.auto_apply_only_when_shift_closed);
+    }
 }

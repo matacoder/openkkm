@@ -160,17 +160,17 @@ pub fn diagnose_drivers() -> DriversDiagnosticReport {
         }),
         path: inpas_vendor_path.or_else(|| Some("Встроен в openkkm-server".to_string())),
         summary: inpas_summary,
-        recommendation: "Для подключения PAX по Ethernet (LAN) ничего дополнительно ставить не нужно — главное перевести терминал в режим «Интеграция с ККМ». Если подключаете PAX по USB-кабелю и в Диспетчере устройств нет COM-порта — поставьте USB VCP драйвер PAX с сайта INPAS.".to_string(),
+        recommendation: "Для подключения PAX по Ethernet (LAN) ничего дополнительно ставить не нужно — переведите терминал в режим «Интеграция с ККМ». По USB: если в Диспетчере устройств нет COM-порта, откройте inpas.ru → Поддержка / Дополнительное ПО → Облако → USB драйвера → PAX и установите PaxUSBDriver от администратора.".to_string(),
         links: vec![
             DriverLink {
-                label: "Поддержка и драйверы INPAS (inpas.ru)".to_string(),
+                label: "Поддержка и ПО INPAS (inpas.ru)".to_string(),
                 url: "https://www.inpas.ru/support/".to_string(),
-                note: "USB-драйверы PAX (USB VCP) и документация SmartSale".to_string(),
+                note: "Облако ПО INPAS: USB-драйверы PAX (PaxUSBDriver), DualConnector и документация SmartSale".to_string(),
             },
             DriverLink {
-                label: "USB-драйверы PAX (paxtechnology.com)".to_string(),
+                label: "Официальный сайт PAX (paxtechnology.com)".to_string(),
                 url: "https://www.paxtechnology.com/".to_string(),
-                note: "Официальный сайт PAX для S300 / Q25 / D230".to_string(),
+                note: "Технические спецификации терминалов PAX S300 / Q25 / D230".to_string(),
             },
         ],
     };
@@ -204,7 +204,18 @@ pub fn diagnose_drivers() -> DriversDiagnosticReport {
         },
         summary: atol_usb_note,
         recommendation: "На Windows 10/11 базовые USB CDC драйверы встроены в систему. Если устройство в Диспетчере устройств отображается с жёлтым восклицательным знаком — установите ДТО 10 (для АТОЛ) или PAX USB VCP драйвер (для INPAS).".to_string(),
-        links: vec![],
+        links: vec![
+            DriverLink {
+                label: "ДТО 10.x (USB-драйверы АТОЛ)".to_string(),
+                url: "https://fs.atol.ru/SitePages/%D0%A6%D0%B5%D0%BD%D1%82%D1%80%20%D0%B7%D0%B0%D0%B3%D1%80%D1%83%D0%B7%D0%BA%D0%B8.aspx?raz1=%D0%9F%D1%80%D0%BE%D0%B3%D1%80%D0%B0%D0%BC%D0%BC%D0%BD%D0%BE%D0%B5%20%D0%BE%D0%B1%D0%B5%D1%81%D0%BF%D0%B5%D1%87%D0%B5%D0%BD%D0%B8%D0%B5&raz2=%D0%94%D0%A2%D0%9E&raz3=10.x".to_string(),
+                note: "Ставит USB-COM драйверы для всех ККТ АТОЛ".to_string(),
+            },
+            DriverLink {
+                label: "USB-драйверы FTDI VCP".to_string(),
+                url: "https://ftdichip.com/drivers/vcp-drivers/".to_string(),
+                note: "Для переходников USB-COM, весов и сканеров на чипе FTDI".to_string(),
+            },
+        ],
     };
 
     let sber = openkkm_driver_sberbank::probe_driver_info(None);
@@ -226,9 +237,25 @@ pub fn diagnose_drivers() -> DriversDiagnosticReport {
         recommendation: if sber.installed {
             "Библиотека pilot_nt.dll готова к работе. Добавьте терминал Сбербанка на вкладке «Устройства».".to_string()
         } else {
-            "Нужен только если на кассе стоит терминал Сбербанка (UPOS / C:\\sc552\\pilot_nt.dll). Для терминалов INPAS не требуется.".to_string()
+            "Нужен только для терминалов Сбербанка (для INPAS не требуется). Как установить: 1) запросите дистрибутив UPOS / WinCLI (x64) в личном кабинете СберБизнес или у менеджера эквайринга; 2) распакуйте в C:\\sc552\\ (чтобы появился C:\\sc552\\pilot_nt.dll); 3) пропишите COM-порт в pinpad.ini (COMPORT=N).".to_string()
         },
-        links: vec![],
+        links: vec![
+            DriverLink {
+                label: "Торговый эквайринг СберБизнес".to_string(),
+                url: "https://www.sberbank.ru/ru/s_m_business/bankingservice/acquiring_total".to_string(),
+                note: "Подключение терминалов Сбербанка и поддержка UPOS".to_string(),
+            },
+            DriverLink {
+                label: "Личный кабинет СберБизнес".to_string(),
+                url: "https://sbi.sberbank.ru:9443/".to_string(),
+                note: "Запрос дистрибутива UPOS / pilot_nt.dll у поддержки эквайринга".to_string(),
+            },
+            DriverLink {
+                label: "Портал разработчиков Сбера".to_string(),
+                url: "https://developers.sber.ru/".to_string(),
+                note: "Официальная документация по интеграции эквайринга".to_string(),
+            },
+        ],
     };
 
     let shtrih_item = DriverCheckItem {
@@ -240,8 +267,19 @@ pub fn diagnose_drivers() -> DriversDiagnosticReport {
         version: Some(format!("Встроенный Rust {}", env!("CARGO_PKG_VERSION"))),
         path: Some("Встроен в openkkm-server".to_string()),
         summary: "Бинарный протокол Штрих-М (COM / USB-COM / TCP) полностью встроен в OpenKKM без сторонних DLL.".to_string(),
-        recommendation: "Подключите кассу Штрих-М / Ритейл по USB-COM или Ethernet и добавьте её на вкладке «Устройства».".to_string(),
-        links: vec![],
+        recommendation: "Подключите кассу Штрих-М / Ритейл по USB-COM или Ethernet и добавьте её на вкладке «Устройства». Если нужен драйвер USB-COM или тест-драйвера — скачайте на сайте Штрих-М.".to_string(),
+        links: vec![
+            DriverLink {
+                label: "Центр загрузок Штрих-М".to_string(),
+                url: "https://www.shtrih-m.ru/support/download/".to_string(),
+                note: "USB-драйверы и утилиты настройки ККТ Штрих-М / Ритейл".to_string(),
+            },
+            DriverLink {
+                label: "Открытый драйвер fr_drv_ng (GitHub)".to_string(),
+                url: "https://github.com/shtrih-m/fr_drv_ng".to_string(),
+                note: "Официальный открытый репозиторий протокола Штрих-М".to_string(),
+            },
+        ],
     };
 
     let lm_chz_running = std::net::TcpStream::connect_timeout(
@@ -269,13 +307,25 @@ pub fn diagnose_drivers() -> DriversDiagnosticReport {
         recommendation: if lm_chz_running {
             "Перейдите на вкладку «Честный ЗНАК», укажите X-API-KEY и при необходимости нажмите «Инициализировать ЛМ ЧЗ».".to_string()
         } else {
-            "Если продаёте маркировку (вода, молочка, одежда, обувь, табак) — установите бесплатный Локальный модуль ЧЗ с сайта честныйзнак.рф для бесперебойной работы при обрыве интернета.".to_string()
+            "Если продаёте маркировку (вода, молочка, одежда, обувь, табак): 1) скачайте One Click Installer (Windows x64) на честныйзнак.рф/local-module/; 2) запустите установщик от имени администратора, отметьте «Автозапуск» и задайте логин/пароль администратора ЛМ; 3) в OpenKKM на вкладке «Честный ЗНАК» введите X-API-KEY + логин/пароль ЛМ и нажмите «Инициализировать ЛМ ЧЗ».".to_string()
         },
-        links: vec![DriverLink {
-            label: "Локальный модуль на честныйзнак.рф".to_string(),
-            url: "https://xn--80ajghhoc2aj1c8b.xn--p1ai/".to_string(),
-            note: "Официальный портал ЦРПТ: Локальный модуль ЧЗ и ТС ПИоТ".to_string(),
-        }],
+        links: vec![
+            DriverLink {
+                label: "Скачать ЛМ ЧЗ (честныйзнак.рф/local-module)".to_string(),
+                url: "https://xn--80ajghhoc2aj1c8b.xn--p1ai/local-module/".to_string(),
+                note: "Официальный One Click Installer для Windows x64, Linux и Docker".to_string(),
+            },
+            DriverLink {
+                label: "Инструкция по установке ЛМ ЧЗ (markirovka.ru)".to_string(),
+                url: "https://markirovka.ru/community/rezhim-proverok-na-kassakh/lokalnyy-modul-chestnogo-znaka".to_string(),
+                note: "Пошаговое руководство, AutoUpdateLM и частые вопросы ЦРПТ".to_string(),
+            },
+            DriverLink {
+                label: "Разрешительный режим и ТС ПИоТ".to_string(),
+                url: "https://xn--80ajghhoc2aj1c8b.xn--p1ai/business/projects/kassa/".to_string(),
+                note: "Требования ПП РФ № 1944 и список совместимых решений".to_string(),
+            },
+        ],
     };
 
     DriversDiagnosticReport {

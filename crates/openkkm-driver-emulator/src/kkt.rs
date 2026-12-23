@@ -425,6 +425,7 @@ impl DeviceDriver for KktEmulatorDriver {
             unit_name: self.config.name.clone(),
             kkt_number: self.info.kkt_number.clone(),
             inn: self.info.inn_organization.clone(),
+            inn_kkm: self.info.inn_organization.clone(),
             reg_number: self.info.reg_number.clone(),
             fn_number: self.info.fn_number.clone(),
             inn_ofd: self.info.inn_ofd.clone(),

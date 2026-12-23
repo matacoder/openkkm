@@ -111,21 +111,35 @@ async fn full_fiscal_bridge_http_lifecycle_and_idempotency() {
     assert!(r1.check_number.is_some());
     assert!(r1.qr_code.is_some());
     assert!(r1.rezult_processing.is_some());
+    assert_eq!(
+        r1.rezult_processing.as_ref().map(|p| p.status),
+        Some(ExecuteStatus::Ok)
+    );
+    assert_eq!(
+        r1.rezult_processing.as_ref().map(|p| p.command.as_str()),
+        Some("PayByPaymentCard")
+    );
+    assert!(r1.universal_id.is_some());
+    assert!(r1.rrn_code.is_some());
     assert_eq!(r1.marking_code_validation.as_ref().map(Vec::len), Some(1));
 
-    // 5. Idempotency: re-submitting the SAME IdCommand MUST return AlreadyDone (5) and SAME check_number!
+    // 5. Idempotency: re-submitting the SAME IdCommand returns the exact stored Status (Ok) and SAME check_number!
     let r2 = post_execute(&app, check_payload).await;
-    assert_eq!(r2.status, ExecuteStatus::AlreadyDone);
+    assert_eq!(r2.status, ExecuteStatus::Ok);
     assert_eq!(r2.check_number, r1.check_number);
 
-    // 6. GetRezult(IdCommand) returns the stored result
+    // 6. GetRezult(IdCommand) returns canonical envelope: Command="GetRezult", Status=0, Rezult={...}
     let gr = post_execute(
         &app,
         json!({ "Command": "GetRezult", "IdCommand": id_cmd }),
     )
     .await;
+    assert_eq!(gr.command, "GetRezult");
     assert_eq!(gr.status, ExecuteStatus::Ok);
-    assert_eq!(gr.check_number, r1.check_number);
+    let inner = gr.rezult.as_deref();
+    assert!(inner.is_some(), "GetRezult must carry inner Rezult object");
+    assert_eq!(inner.and_then(|r| r.check_number), r1.check_number);
+    assert_eq!(inner.map(|r| r.command.as_str()), Some("RegisterCheck"));
 
     // 7. Concurrent burst: 25 parallel RegisterCheck calls hit the same KKT actor cleanly with zero lost checks
     let mut handles = Vec::new();
@@ -178,6 +192,276 @@ async fn full_fiscal_bridge_http_lifecycle_and_idempotency() {
     .await;
     assert_eq!(eod.status, ExecuteStatus::Ok);
     assert!(eod.slip.as_deref().unwrap_or("").contains("СВЕРКА ИТОГОВ"));
+
+    mgr.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn cors_preflight_mirrors_origin_credentials_custom_headers_and_private_network() {
+    let mut cfg = AppConfig::default();
+    cfg.server.data_dir = String::new();
+    let mgr = DeviceManager::new(cfg, None).unwrap_or_else(|_| unreachable!());
+    let app = build_router(AppState {
+        manager: mgr.clone(),
+        updater: openkkm_server::updater::AutoUpdater::new(Default::default()),
+        auth_user: String::new(),
+        auth_password: String::new(),
+        shutdown_tx: None,
+    });
+
+    let req = Request::builder()
+        .method("OPTIONS")
+        .uri("/Execute")
+        .header("Origin", "https://crm.example.ru")
+        .header("Access-Control-Request-Method", "POST")
+        .header("Access-Control-Request-Headers", "content-type, authorization, x-requested-with")
+        .header("Access-Control-Request-Private-Network", "true")
+        .body(Body::empty())
+        .unwrap_or_else(|_| unreachable!());
+
+    let resp = app.oneshot(req).await.unwrap_or_else(|_| unreachable!());
+    assert!(resp.status().is_success());
+    let h = resp.headers();
+    assert_eq!(
+        h.get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+        Some("https://crm.example.ru")
+    );
+    assert_eq!(
+        h.get("access-control-allow-credentials").and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(
+        h.get("access-control-allow-private-network").and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    let allow_hdrs = h
+        .get("access-control-allow-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(allow_hdrs.contains("x-requested-with"));
+
+    mgr.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn basic_auth_and_allowed_origins_protect_execute_endpoint() {
+    let mut cfg = AppConfig::default();
+    cfg.server.data_dir = String::new();
+    cfg.server.auth_user = "cashier".to_string();
+    cfg.server.auth_password = "secret".to_string();
+    cfg.server.allowed_origins = vec!["https://allowed.example.ru".to_string()];
+    let mgr = DeviceManager::new(cfg, None).unwrap_or_else(|_| unreachable!());
+    let app = build_router(AppState {
+        manager: mgr.clone(),
+        updater: openkkm_server::updater::AutoUpdater::new(Default::default()),
+        auth_user: "cashier".to_string(),
+        auth_password: "secret".to_string(),
+        shutdown_tx: None,
+    });
+
+    // 1. Missing Authorization -> 401
+    let r_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/Execute")
+                .header("Content-Type", "application/json")
+                .body(Body::from(r#"{"Command":"List"}"#))
+                .unwrap_or_else(|_| unreachable!()),
+        )
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Valid Basic Auth (`cashier:secret` = `Y2FzaGllcg==` -> `Y2FzaGllcjtzZWNyZXQ`? compute exact via base64!)
+    let auth_header = format!(
+        "Basic {}",
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "cashier:secret")
+    );
+
+    // Disallowed Origin even with valid password -> 401
+    let r_bad_origin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/Execute")
+                .header("Authorization", &auth_header)
+                .header("Origin", "https://evil.example.net")
+                .body(Body::from(r#"{"Command":"List"}"#))
+                .unwrap_or_else(|_| unreachable!()),
+        )
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(r_bad_origin.status(), StatusCode::UNAUTHORIZED);
+
+    // Allowed Origin + valid Basic Auth -> 200 OK
+    let r_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/Execute")
+                .header("Authorization", &auth_header)
+                .header("Origin", "https://allowed.example.ru")
+                .body(Body::from(r#"{"Command":"List"}"#))
+                .unwrap_or_else(|_| unreachable!()),
+        )
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(r_ok.status(), StatusCode::OK);
+
+    mgr.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn forgiving_crm_json_internet_validation_not_found_and_sbp_qr() {
+    let mut cfg = AppConfig::default();
+    cfg.server.data_dir = String::new();
+    let mgr = DeviceManager::new(cfg, None).unwrap_or_else(|_| unreachable!());
+    let app = build_router(AppState {
+        manager: mgr.clone(),
+        updater: openkkm_server::updater::AutoUpdater::new(Default::default()),
+        auth_user: String::new(),
+        auth_password: String::new(),
+        shutdown_tx: None,
+    });
+
+    // 1. Real-world messy CRM payload (BOM + nulls + string numbers + comma decimals + negative timeout)
+    let raw_messy = "\u{feff}{\
+        \"Command\":\"RegisterCheck\",\
+        \"NumDevice\":null,\
+        \"IdCommand\":\"crm-messy-001\",\
+        \"IsFiscalCheck\":\"true\",\
+        \"TypeCheck\":\"0\",\
+        \"Timeout\":-1,\
+        \"InternetMode\":\"true\",\
+        \"CashLessType1\":\"450,00\",\
+        \"CheckStrings\":[{\"Register\":{\"Name\":\"Аренда\",\"Quantity\":\"1,5\",\"Price\":\"300\",\"Amount\":null,\"Tax\":\"22\"}}]\
+    }";
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/Execute")
+                .header("Content-Type", "text/plain")
+                .body(Body::from(raw_messy))
+                .unwrap_or_else(|_| unreachable!()),
+        )
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let parsed: CommandResponse = serde_json::from_slice(&body).unwrap_or_else(|_| unreachable!());
+    assert_eq!(parsed.status, ExecuteStatus::Ok);
+    // InternetMode=true without PlaceMarket/ClientAddress MUST produce FNS ЕД-7-20/236@ warning!
+    assert!(parsed.warning.contains("1187"));
+    assert!(parsed.warning.contains("1008"));
+
+    // 2. Missing device returns NotFound (Status = 3)
+    let nf = post_execute(&app, json!({ "Command": "XReport", "NumDevice": 99 })).await;
+    assert_eq!(nf.status, ExecuteStatus::NotFound);
+
+    // 3. PrintSbpQr works and echoes QR link
+    let qr = post_execute(
+        &app,
+        json!({
+            "Command": "PrintSbpQr",
+            "NumDevice": 1,
+            "Amount": 750.0,
+            "CodeQR": "https://qr.nspk.ru/AD100004TEST"
+        }),
+    )
+    .await;
+    assert_eq!(qr.status, ExecuteStatus::Ok);
+    assert_eq!(qr.qr_code.as_deref(), Some("https://qr.nspk.ru/AD100004TEST"));
+
+    // 4. Disabled acquiring terminal blocks PayByProcessing before printing fiscal receipt!
+    let _ = post_execute(
+        &app,
+        json!({ "Command": "OnOffUnut", "NumDevice": 2, "OnOff": false }),
+    )
+    .await;
+    let declined = post_execute(
+        &app,
+        json!({
+            "Command": "RegisterCheck",
+            "NumDevice": 1,
+            "IdCommand": "acq-disabled-check",
+            "IsFiscalCheck": true,
+            "ElectronicPayment": 100.0,
+            "PayByProcessing": true,
+            "NumDeviceByProcessing": 2,
+            "CheckStrings": [{ "Register": { "Name": "Вода", "Quantity": 1, "Price": 100, "Amount": 100 } }]
+        }),
+    )
+    .await;
+    assert_eq!(declined.status, ExecuteStatus::Error);
+    assert!(declined.check_number.is_none());
+    assert!(declined.error.contains("Отказ эквайринга"));
+
+    mgr.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn updater_config_toggles_and_health_endpoint_work() {
+    let mut cfg = AppConfig::default();
+    cfg.server.data_dir = String::new();
+    let mgr = DeviceManager::new(cfg, None).unwrap_or_else(|_| unreachable!());
+    let updater = openkkm_server::updater::AutoUpdater::new(Default::default());
+    let app = build_router(AppState {
+        manager: mgr.clone(),
+        updater: updater.clone(),
+        auth_user: String::new(),
+        auth_password: String::new(),
+        shutdown_tx: None,
+    });
+
+    // Update shift-safe auto-updater settings via HTTP API
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/update/config")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    r#"{"auto_apply":true,"auto_apply_only_when_shift_closed":true,"check_interval_hours":4}"#,
+                ))
+                .unwrap_or_else(|_| unreachable!()),
+        )
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(r.status(), StatusCode::OK);
+    let st = updater.status().await;
+    assert!(st.auto_apply);
+    assert!(st.auto_apply_only_when_shift_closed);
+
+    // Health endpoint returns server version and alerts array
+    let h = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap_or_else(|_| unreachable!()),
+        )
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(h.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(h.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| unreachable!());
+    assert_eq!(val["server"], "OpenKKM");
+    assert_eq!(val["status"], "ok");
+    assert!(val["devices"].is_array());
+    assert!(val["alerts"].is_array());
 
     mgr.shutdown_all().await;
 }
@@ -386,6 +670,101 @@ async fn plug_and_play_auto_provisions_and_rebinds_com_and_ip_drift() {
         &snap2.devices[1].transport,
         TransportConfig::Tcp { host, .. } if host == "192.168.1.89"
     ));
+
+    mgr.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn blocks_localhost_origin_spoofing_and_handles_async_and_correction_safely() {
+    let mut cfg = AppConfig::default();
+    cfg.server.data_dir = String::new();
+    cfg.server.allowed_origins = vec!["https://crm.example.com".to_string()];
+    let mgr = DeviceManager::new(cfg, None).unwrap_or_else(|_| unreachable!());
+    let updater = openkkm_server::updater::AutoUpdater::new(Default::default());
+    let app = build_router(AppState {
+        manager: Arc::clone(&mgr),
+        updater,
+        auth_user: "admin".to_string(),
+        auth_password: "secret".to_string(),
+        shutdown_tx: None,
+    });
+
+    // 1. Spoofed origin "http://localhost.evil.com" MUST be rejected with 401!
+    let spoofed = Request::builder()
+        .method("POST")
+        .uri("/Execute")
+        .header("content-type", "application/json")
+        .header("origin", "http://localhost.evil.com")
+        .header("authorization", "Basic YWRtaW46c2VjcmV0")
+        .body(Body::from(r#"{"Command":"List"}"#))
+        .unwrap_or_else(|_| unreachable!());
+    let resp_spoof = app.clone().oneshot(spoofed).await.unwrap_or_else(|_| unreachable!());
+    assert_eq!(resp_spoof.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Empty password with CLI/env auth_user+auth_password MUST be rejected (no shadowing by empty config)!
+    let empty_pw = Request::builder()
+        .method("POST")
+        .uri("/Execute")
+        .header("content-type", "application/json")
+        .header("origin", "https://crm.example.com")
+        .header("authorization", "Basic YWRtaW46") // "admin:"
+        .body(Body::from(r#"{"Command":"List"}"#))
+        .unwrap_or_else(|_| unreachable!());
+    let resp_empty_pw = app.clone().oneshot(empty_pw).await.unwrap_or_else(|_| unreachable!());
+    assert_eq!(resp_empty_pw.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Valid credentials + allowed origin -> List includes VersionProg and InnKkm!
+    let valid_req = Request::builder()
+        .method("POST")
+        .uri("/Execute")
+        .header("content-type", "application/json")
+        .header("origin", "https://crm.example.com")
+        .header("authorization", "basic YWRtaW46c2VjcmV0") // lowercase scheme per RFC 7235
+        .body(Body::from(r#"{"Command":"List"}"#))
+        .unwrap_or_else(|_| unreachable!());
+    let resp_ok = app.clone().oneshot(valid_req).await.unwrap_or_else(|_| unreachable!());
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp_ok.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let list_res: CommandResponse = serde_json::from_slice(&body).unwrap_or_else(|_| unreachable!());
+    assert!(list_res.version_prog.as_deref().unwrap_or("").starts_with("OpenKKM "));
+
+    // 4. WaitTimeout=0 without IdCommand generates a UUID so GetRezult can fetch final result!
+    let async_resp = mgr
+        .execute_command(serde_json::from_value(json!({
+            "Command": "OpenShift",
+            "NumDevice": 1,
+            "WaitTimeout": 0
+        })).unwrap_or_else(|_| unreachable!()))
+        .await;
+    assert!(!async_resp.id_command.is_empty(), "WaitTimeout=0 without IdCommand must generate UUID");
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let gr = mgr
+        .execute_command(serde_json::from_value(json!({
+            "Command": "GetRezult",
+            "IdCommand": async_resp.id_command
+        })).unwrap_or_else(|_| unreachable!()))
+        .await;
+    assert_eq!(gr.command, "GetRezult");
+    assert_eq!(gr.status, ExecuteStatus::Ok);
+    assert_eq!(gr.rezult.as_deref().map(|r| r.status), Some(ExecuteStatus::Ok));
+
+    // 5. Correction receipt (TypeCheck=2) with PayByProcessing=true MUST NOT invoke acquiring terminal!
+    let corr = mgr
+        .execute_command(serde_json::from_value(json!({
+            "Command": "RegisterCheck",
+            "NumDevice": 1,
+            "IdCommand": "corr-no-acq-1",
+            "IsFiscalCheck": true,
+            "TypeCheck": 2,
+            "PayByProcessing": true,
+            "ElectronicPayment": 100.0,
+            "CheckStrings": [{ "Register": { "Name": "Коррекция", "Quantity": 1, "Price": 100.0, "Amount": 100.0, "Tax": -1 } }]
+        })).unwrap_or_else(|_| unreachable!()))
+        .await;
+    assert_eq!(corr.status, ExecuteStatus::Ok);
+    assert!(corr.rezult_processing.is_none(), "Correction receipt must NEVER trigger card terminal charge!");
 
     mgr.shutdown_all().await;
 }

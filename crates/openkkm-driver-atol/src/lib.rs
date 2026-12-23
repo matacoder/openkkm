@@ -798,7 +798,17 @@ impl Atol5Driver {
         task
     }
 
-    fn apply_fiscal_params(resp: &mut CommandResponse, atol_json: &Value) {
+    fn format_qr_datetime(raw: &str) -> String {
+        // Convert ISO "2026-12-23T22:58:00+03:00" or "2026.12.23 22:58:00" -> FNS QR "20261223T2258"
+        let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+        if digits.len() >= 12 {
+            format!("{}T{}", &digits[..8], &digits[8..12])
+        } else {
+            raw.to_string()
+        }
+    }
+
+    fn apply_fiscal_params(resp: &mut CommandResponse, atol_json: &Value, type_check: Option<i32>) {
         let fp = atol_json.get("fiscalParams").unwrap_or(atol_json);
         if let Some(n) = fp.get("fiscalDocumentNumber").and_then(Value::as_u64) {
             resp.check_number = Some(n);
@@ -809,7 +819,7 @@ impl Atol5Driver {
         if let Some(n) = fp.get("fiscalReceiptNumber").and_then(Value::as_u64) {
             resp.session_check_number = Some(n);
         }
-        if let Some(qr) = fp.get("qr").and_then(Value::as_str) {
+        if let Some(qr) = fp.get("qr").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             resp.qr_code = Some(qr.to_string());
         } else if let (Some(dt), Some(fn_num), Some(fd), Some(fpd)) = (
             fp.get("fiscalDocumentDateTime").and_then(Value::as_str),
@@ -818,8 +828,16 @@ impl Atol5Driver {
             fp.get("fiscalDocumentSign").and_then(Value::as_str),
         ) {
             let sum = fp.get("total").and_then(Value::as_f64).unwrap_or(0.0);
+            let qr_dt = Self::format_qr_datetime(dt);
+            let n_op = match type_check.unwrap_or(0) {
+                0 | 2 => 1,
+                1 | 3 => 2,
+                10 | 12 => 3,
+                11 | 13 => 4,
+                _ => 1,
+            };
             resp.qr_code = Some(format!(
-                "t={dt}&s={sum:.2}&fn={fn_num}&i={fd}&fp={fpd}&n=1"
+                "t={qr_dt}&s={sum:.2}&fn={fn_num}&i={fd}&fp={fpd}&n={n_op}"
             ));
         }
     }
@@ -836,7 +854,12 @@ impl DeviceDriver for Atol5Driver {
             .run_json_task(&json!({ "type": "getDeviceStatus" }), Duration::from_secs(10))
             .await?;
         let root = status.get("deviceInfo").unwrap_or(&status);
-        if let Some(sn) = root.get("serialNumber").and_then(Value::as_str) {
+        if let Some(sn) = root
+            .get("serial")
+            .or_else(|| root.get("serialNumber"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             self.cached_info.kkt_number = sn.to_string();
         }
         if let Some(fn_num) = root
@@ -860,16 +883,20 @@ impl DeviceDriver for Atol5Driver {
         {
             self.cached_info.firmware_version = fw.to_string();
         }
-        if let Some(paper) = status
+        let status_obj = status
+            .get("deviceStatus")
+            .or_else(|| status.get("status"))
+            .unwrap_or(&status);
+        if let Some(paper) = status_obj
             .get("paperPresent")
-            .or_else(|| status.get("status").and_then(|s| s.get("paperPresent")))
+            .or_else(|| status.get("paperPresent"))
             .and_then(Value::as_bool)
         {
             self.cached_info.paper_over = !paper;
         }
-        if let Some(shift) = status
+        if let Some(shift) = status_obj
             .get("shiftState")
-            .or_else(|| status.get("status").and_then(|s| s.get("shiftState")))
+            .or_else(|| status.get("shiftState"))
             .and_then(Value::as_str)
         {
             self.cached_info.session_state = match shift {
@@ -879,67 +906,124 @@ impl DeviceDriver for Atol5Driver {
             };
         }
 
-        // In DTO10 mode, also fetch getDeviceInfo + getRegistrationInfo + getFnInfo + getShiftStatus
-        // so List/GetDataKKT always contain INN, RegNumber, Organization Name, FN and OFD status.
-        if matches!(self.backend, AtolBackend::Dto10(_))
-            && (self.cached_info.kkt_number.is_empty() || self.cached_info.inn_organization.is_empty())
-        {
-            if let Ok(info) = self
-                .run_json_task(&json!({ "type": "getDeviceInfo" }), Duration::from_secs(5))
-                .await
+        // In DTO10 mode:
+        // 1) Populate static registration/device/FN requisites once until filled (serial, INN, RegNumber, FN).
+        // 2) Always refresh dynamic shift & OFD state so GetDataKKT/List reflect live changes.
+        if matches!(self.backend, AtolBackend::Dto10(_)) {
+            if self.cached_info.kkt_number.is_empty()
+                || self.cached_info.inn_organization.is_empty()
+                || self.cached_info.reg_number.is_empty()
+                || self.cached_info.fn_number.is_empty()
             {
-                let d = info.get("deviceInfo").unwrap_or(&info);
-                if let Some(sn) = d.get("serialNumber").and_then(Value::as_str) {
-                    self.cached_info.kkt_number = sn.to_string();
+                if let Ok(info) = self
+                    .run_json_task(&json!({ "type": "getDeviceInfo" }), Duration::from_secs(5))
+                    .await
+                {
+                    let d = info.get("deviceInfo").unwrap_or(&info);
+                    if let Some(sn) = d
+                        .get("serial")
+                        .or_else(|| d.get("serialNumber"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        self.cached_info.kkt_number = sn.trim().to_string();
+                    }
+                    if let Some(fw) = d
+                        .get("configurationVersion")
+                        .or_else(|| d.get("firmwareVersion"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        self.cached_info.firmware_version = fw.trim().to_string();
+                    }
                 }
-                if let Some(fw) = d.get("configurationVersion").and_then(Value::as_str) {
-                    self.cached_info.firmware_version = fw.to_string();
-                }
-            }
-            if let Ok(reg) = self
-                .run_json_task(&json!({ "type": "getRegistrationInfo" }), Duration::from_secs(5))
-                .await
-            {
-                let root = reg.get("payload").unwrap_or(&reg);
-                if let Some(org) = root.get("organization") {
-                    if let Some(v) = org.get("vatin").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                if let Ok(reg) = self
+                    .run_json_task(&json!({ "type": "getRegistrationInfo" }), Duration::from_secs(5))
+                    .await
+                {
+                    let root = reg
+                        .get("registrationInfo")
+                        .or_else(|| reg.get("payload"))
+                        .unwrap_or(&reg);
+                    if let Some(org) = root.get("organization") {
+                        if let Some(v) = org
+                            .get("vatin")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            self.cached_info.inn_organization = v.trim().to_string();
+                        }
+                        if let Some(n) = org
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            self.cached_info.name_organization = n.trim().to_string();
+                        }
+                        if let Some(a) = org
+                            .get("address")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            self.cached_info.address_settle = a.trim().to_string();
+                        }
+                    } else if let Some(v) = root
+                        .get("vatin")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
                         self.cached_info.inn_organization = v.trim().to_string();
                     }
-                    if let Some(n) = org.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                        self.cached_info.name_organization = n.trim().to_string();
-                    }
-                    if let Some(a) = org.get("address").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                        self.cached_info.address_settle = a.trim().to_string();
-                    }
-                }
-                if let Some(dev) = root.get("device") {
-                    if let Some(rn) = dev.get("registrationNumber").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    if let Some(dev) = root.get("device") {
+                        if let Some(rn) = dev
+                            .get("registrationNumber")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            self.cached_info.reg_number = rn.trim().to_string();
+                        }
+                        if let Some(ffd) = dev
+                            .get("ffdVersion")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            self.cached_info.ffd_version = ffd.trim().to_string();
+                            self.cached_info.ffd_version_kkt = ffd.trim().to_string();
+                        }
+                    } else if let Some(rn) = root
+                        .get("registrationNumber")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
                         self.cached_info.reg_number = rn.trim().to_string();
                     }
-                    if let Some(ffd) = dev.get("ffdVersion").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                        self.cached_info.ffd_version = ffd.trim().to_string();
-                        self.cached_info.ffd_version_kkt = ffd.trim().to_string();
-                    }
-                } else if let Some(rn) = root.get("registrationNumber").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    self.cached_info.reg_number = rn.trim().to_string();
-                }
-                if let Some(ofd) = root.get("ofd") {
-                    if let Some(v) = ofd.get("vatin").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                        self.cached_info.inn_ofd = v.trim().to_string();
+                    if let Some(ofd) = root.get("ofd") {
+                        if let Some(v) = ofd
+                            .get("vatin")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            self.cached_info.inn_ofd = v.trim().to_string();
+                        }
                     }
                 }
-            }
-            if let Ok(fn_info) = self
-                .run_json_task(&json!({ "type": "getFnInfo" }), Duration::from_secs(5))
-                .await
-            {
-                let f = fn_info.get("fnInfo").unwrap_or(&fn_info);
-                if let Some(fn_num) = f.get("serial").and_then(Value::as_str) {
-                    self.cached_info.fn_number = fn_num.to_string();
-                    self.cached_info.fn_is_fiscal = !fn_num.is_empty();
-                }
-                if let Some(end) = f.get("validityDate").and_then(Value::as_str) {
-                    self.cached_info.fn_date_end = end.to_string();
+                if let Ok(fn_info) = self
+                    .run_json_task(&json!({ "type": "getFnInfo" }), Duration::from_secs(5))
+                    .await
+                {
+                    let f = fn_info.get("fnInfo").unwrap_or(&fn_info);
+                    if let Some(fn_num) = f
+                        .get("serial")
+                        .or_else(|| f.get("fnNumber"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        self.cached_info.fn_number = fn_num.trim().to_string();
+                        self.cached_info.fn_is_fiscal = true;
+                    }
+                    if let Some(end) = f.get("validityDate").and_then(Value::as_str) {
+                        self.cached_info.fn_date_end = end.to_string();
+                    }
                 }
             }
             if let Ok(sh) = self
@@ -1008,7 +1092,7 @@ impl DeviceDriver for Atol5Driver {
                 let out = self.run_json_task(&task, timeout).await?;
                 self.cached_info.session_state = 2;
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
-                Self::apply_fiscal_params(&mut resp, &out);
+                Self::apply_fiscal_params(&mut resp, &out, request.type_check);
                 Ok(resp)
             }
             "CloseShift" => {
@@ -1020,7 +1104,7 @@ impl DeviceDriver for Atol5Driver {
                 let out = self.run_json_task(&task, timeout).await?;
                 self.cached_info.session_state = 1;
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
-                Self::apply_fiscal_params(&mut resp, &out);
+                Self::apply_fiscal_params(&mut resp, &out, request.type_check);
                 Ok(resp)
             }
             "XReport" | "ReportX" => {
@@ -1028,7 +1112,7 @@ impl DeviceDriver for Atol5Driver {
                     .run_json_task(&json!({ "type": "reportX" }), timeout)
                     .await?;
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
-                Self::apply_fiscal_params(&mut resp, &out);
+                Self::apply_fiscal_params(&mut resp, &out, request.type_check);
                 Ok(resp)
             }
             "OfdReport" => {
@@ -1048,7 +1132,7 @@ impl DeviceDriver for Atol5Driver {
                     }
                 }
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
-                Self::apply_fiscal_params(&mut resp, &out);
+                Self::apply_fiscal_params(&mut resp, &out, request.type_check);
                 resp.info = Some(self.cached_info.clone());
                 Ok(resp)
             }
@@ -1067,7 +1151,7 @@ impl DeviceDriver for Atol5Driver {
                 });
                 let out = self.run_json_task(&task, timeout).await?;
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
-                Self::apply_fiscal_params(&mut resp, &out);
+                Self::apply_fiscal_params(&mut resp, &out, request.type_check);
                 Ok(resp)
             }
             "PaymentCash" => {
@@ -1079,7 +1163,7 @@ impl DeviceDriver for Atol5Driver {
                 });
                 let out = self.run_json_task(&task, timeout).await?;
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
-                Self::apply_fiscal_params(&mut resp, &out);
+                Self::apply_fiscal_params(&mut resp, &out, request.type_check);
                 Ok(resp)
             }
             "RegisterCheck" | "PrintDocument" => {
@@ -1123,7 +1207,7 @@ impl DeviceDriver for Atol5Driver {
                     }
                 }
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
-                Self::apply_fiscal_params(&mut resp, &out);
+                Self::apply_fiscal_params(&mut resp, &out, request.type_check);
                 resp.cash = request.cash;
                 resp.electronic_payment = request.electronic_payment;
                 resp.advance_payment = request.advance_payment;
@@ -1135,11 +1219,16 @@ impl DeviceDriver for Atol5Driver {
                     let mut list = Vec::with_capacity(arr.len());
                     for item in arr {
                         let code = item.get("code").and_then(Value::as_str).unwrap_or("");
-                        let res_val = item
+                        let raw_opt = item
                             .get("itemInfoCheckResult")
                             .and_then(|v| v.get("raw"))
                             .and_then(Value::as_u64)
-                            .unwrap_or(15) as u8;
+                            .and_then(|v| u8::try_from(v).ok());
+                        let (res_val, desc) = match raw_opt {
+                            Some(15) => (15, "Проверка КМ в ФН пройдена [M+]".to_string()),
+                            Some(v) => (v, format!("Код результата проверки ФН: {v}")),
+                            None => (0, "Результат проверки КМ в ФН не получен".to_string()),
+                        };
                         list.push(MarkingCodeValidationItem {
                             name: String::new(),
                             bar_code: code.to_string(),
@@ -1149,11 +1238,7 @@ impl DeviceDriver for Atol5Driver {
                             validation_pr: None,
                             validation_kkt: Some(ValidationKktResult {
                                 validation_result: res_val,
-                                decryption_result: if res_val == 15 {
-                                    "Проверка КМ в ФН пройдена [M+]".to_string()
-                                } else {
-                                    format!("Код результата проверки ФН: {res_val}")
-                                },
+                                decryption_result: desc,
                             }),
                         });
                     }
@@ -1192,7 +1277,7 @@ impl DeviceDriver for Atol5Driver {
                     )
                     .await?;
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
-                Self::apply_fiscal_params(&mut resp, &out);
+                Self::apply_fiscal_params(&mut resp, &out, request.type_check);
                 resp.slip = out.get("text").and_then(Value::as_str).map(String::from);
                 Ok(resp)
             }
@@ -1239,7 +1324,7 @@ impl DeviceDriver for Atol5Driver {
                 });
                 let out = self.run_json_task(&task, timeout).await?;
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
-                Self::apply_fiscal_params(&mut resp, &out);
+                Self::apply_fiscal_params(&mut resp, &out, request.type_check);
                 Ok(resp)
             }
             "DoAdditionalAction" => {
@@ -1298,6 +1383,7 @@ impl DeviceDriver for Atol5Driver {
             unit_name: self.config.name.clone(),
             kkt_number: self.cached_info.kkt_number.clone(),
             inn: self.cached_info.inn_organization.clone(),
+            inn_kkm: self.cached_info.inn_organization.clone(),
             reg_number: self.cached_info.reg_number.clone(),
             fn_number: self.cached_info.fn_number.clone(),
             inn_ofd: self.cached_info.inn_ofd.clone(),
@@ -1498,5 +1584,192 @@ mod tests {
         let qr_task = drv.build_register_check_task(&qr_doc);
         assert_eq!(qr_task["items"][0]["barcodeType"], "qr");
         assert_eq!(qr_task["items"][0]["scale"], 5);
+    }
+
+    #[test]
+    fn maps_all_vat_rates_and_measurement_units() {
+        let vat_cases = [
+            (None, "none"),
+            (Some(-1), "none"),
+            (Some(0), "vat0"),
+            (Some(5), "vat5"),
+            (Some(7), "vat7"),
+            (Some(10), "vat10"),
+            (Some(18), "vat20"),
+            (Some(20), "vat20"),
+            (Some(22), "vat22"),
+            (Some(105), "vat105"),
+            (Some(107), "vat107"),
+            (Some(110), "vat110"),
+            (Some(120), "vat120"),
+            (Some(122), "vat122"),
+        ];
+        for (code, expected) in vat_cases {
+            assert_eq!(Atol5Driver::build_tax_type(code), expected);
+        }
+
+        let unit_cases = [
+            (Some(0), None, "piece"),
+            (Some(10), None, "gram"),
+            (Some(11), None, "kilogram"),
+            (Some(41), None, "liter"),
+            (Some(71), None, "hour"),
+            (Some(255), None, "other"),
+            (None, Some("кг"), "kilogram"),
+            (None, Some("л"), "liter"),
+            (None, Some("час"), "hour"),
+            (None, None, "piece"),
+        ];
+        for (code, text, expected) in unit_cases {
+            assert_eq!(Atol5Driver::build_measurement_unit(code, text), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_opens_closed_shift_and_executes_atol_cash_and_ofd_commands() {
+        use crate::protocol::{encode_frame, unescape_bytes, CMD_ACK, CMD_ADD, CMD_REQ, STATE_RESULT};
+        use openkkm_transport::mock::MockAction;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let shift_open = Arc::new(AtomicBool::new(false));
+        let shift_open_c = Arc::clone(&shift_open);
+        let seen_types: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen_types);
+
+        let mock = MockTransport::with_responder("atol-auto-shift", move |written| {
+            let unesc = unescape_bytes(&written[3..]).unwrap_or_default();
+            let tid = unesc[0];
+            let cmd = unesc[1];
+            if cmd == CMD_ACK {
+                return vec![];
+            }
+            if cmd == CMD_ADD || cmd == CMD_REQ {
+                let payload_json = if cmd == CMD_ADD && unesc.len() > 4 {
+                    serde_json::from_slice::<Value>(&unesc[3..unesc.len() - 1]).ok()
+                } else {
+                    None
+                };
+                let task_type = payload_json
+                    .as_ref()
+                    .and_then(|v| v.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !task_type.is_empty() {
+                    if let Ok(mut guard) = seen_c.lock() {
+                        guard.push(task_type.clone());
+                    }
+                }
+                let reply_json = match task_type.as_str() {
+                    "cancelDocument" => json!({ "errorCode": 0 }),
+                    "openShift" => {
+                        shift_open_c.store(true, Ordering::SeqCst);
+                        json!({ "errorCode": 0, "fiscalParams": { "shiftNumber": 12, "fiscalDocumentNumber": 100 } })
+                    }
+                    "sell" => {
+                        if !shift_open_c.load(Ordering::SeqCst) {
+                            json!({ "errorCode": 68, "errorDescription": "Смена закрыта" })
+                        } else {
+                            json!({
+                                "errorCode": 0,
+                                "fiscalParams": {
+                                    "fiscalDocumentNumber": 101,
+                                    "shiftNumber": 12,
+                                    "fiscalReceiptNumber": 1,
+                                    "qr": "t=20261223T2200&s=500.00&fn=999&i=101&fp=12345&n=1"
+                                }
+                            })
+                        }
+                    }
+                    "reportOfdExchangeStatus" => json!({ "errorCode": 0 }),
+                    "ofdExchangeStatus" => {
+                        json!({ "errorCode": 0, "status": { "notSentCount": 2, "notSentFirstDocDateTime": "2026-12-23T21:55:00" } })
+                    }
+                    "openCashDrawer" | "cashIn" | "cashOut" => {
+                        json!({ "errorCode": 0, "fiscalParams": { "fiscalDocumentNumber": 102 } })
+                    }
+                    _ => json!({ "errorCode": 0 }),
+                };
+                let mut body = vec![STATE_RESULT];
+                body.extend_from_slice(reply_json.to_string().as_bytes());
+                return vec![MockAction::Bytes(encode_frame(tid, &body).unwrap_or_default())];
+            }
+            vec![]
+        });
+
+        let cfg = DeviceConfig {
+            num_device: 1,
+            id_device: "atol-auto-1".to_string(),
+            name: "АТОЛ 55Ф".to_string(),
+            kind: DeviceKind::Atol5,
+            enabled: true,
+            hardware_id: None,
+            auto_managed: false,
+            transport: TransportConfig::Virtual,
+            atol: Some(AtolDeviceSettings::default()),
+            shtrih: None,
+            inpas: None,
+            sberbank: None,
+            scale: None,
+        };
+        let mut drv = Atol5Driver::new(cfg, Box::new(mock));
+
+        // 1. RegisterCheck while shift is closed -> auto-opens shift and succeeds!
+        let check_req = CommandRequest {
+            command: "RegisterCheck".to_string(),
+            num_device: 1,
+            is_fiscal_check: Some(true),
+            type_check: Some(0),
+            cash: Some(500.0),
+            check_strings: Some(vec![CheckString {
+                register: Some(RegisterItem {
+                    name: "Мячи падел".to_string(),
+                    quantity: 1.0,
+                    price: 500.0,
+                    amount: 500.0,
+                    tax: Some(22),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let resp = drv.execute(&check_req).await.unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(resp.status, ExecuteStatus::Ok);
+        assert_eq!(resp.check_number, Some(101));
+        assert!(shift_open.load(Ordering::SeqCst));
+
+        // 2. OfdReport reads notSentCount = 2
+        let ofd_resp = drv
+            .execute(&CommandRequest {
+                command: "OfdReport".to_string(),
+                num_device: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(ofd_resp.status, ExecuteStatus::Ok);
+        assert_eq!(ofd_resp.info.as_ref().map(|i| i.ofd_num_error_doc), Some(2));
+
+        // 3. Cash drawer + cashIn + cashOut
+        for cmd in ["OpenCashDrawer", "DepositingCash", "PaymentCash"] {
+            let r = drv
+                .execute(&CommandRequest {
+                    command: cmd.to_string(),
+                    num_device: 1,
+                    amount: Some(100.0),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(r.status, ExecuteStatus::Ok);
+        }
+
+        let types = seen_types.lock().map(|g| g.clone()).unwrap_or_default();
+        assert!(types.contains(&"openShift".to_string()));
+        assert!(types.contains(&"sell".to_string()));
+        assert!(types.contains(&"cashIn".to_string()));
+        assert!(types.contains(&"cashOut".to_string()));
     }
 }

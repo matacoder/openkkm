@@ -30,28 +30,37 @@ pub struct AppState {
     pub shutdown_tx: Option<watch::Sender<bool>>,
 }
 
+fn is_local_origin(origin: &str) -> bool {
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
 impl AppState {
     async fn check_basic_auth(&self, headers: &HeaderMap) -> bool {
         let cfg = self.manager.config_snapshot().await;
-        let user = if !cfg.server.auth_user.is_empty() || !cfg.server.auth_password.is_empty() {
-            cfg.server.auth_user
+        // Always take (user, pass) pair from the same source so a CLI/env password is never
+        // shadowed by an empty config password.
+        let (user, pass) = if !cfg.server.auth_user.is_empty() || !cfg.server.auth_password.is_empty() {
+            (cfg.server.auth_user, cfg.server.auth_password)
         } else {
-            self.auth_user.clone()
-        };
-        let pass = if !cfg.server.auth_password.is_empty() || !user.is_empty() {
-            cfg.server.auth_password
-        } else {
-            self.auth_password.clone()
+            (self.auth_user.clone(), self.auth_password.clone())
         };
 
-        // Also enforce optional CORS origin allowlist when configured (always allowing localhost UI)
+        // Also enforce optional CORS origin allowlist when configured (always allowing exact localhost UI)
         if !cfg.server.allowed_origins.is_empty() {
             if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-                let is_local = origin.starts_with("http://127.0.0.1")
-                    || origin.starts_with("http://localhost")
-                    || origin.starts_with("https://127.0.0.1")
-                    || origin.starts_with("https://localhost");
-                let allowed = is_local
+                let allowed = is_local_origin(origin)
                     || cfg
                         .server
                         .allowed_origins
@@ -69,9 +78,13 @@ impl AppState {
         let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
             return false;
         };
-        let Some(b64) = auth.strip_prefix("Basic ") else {
-            return false;
+        let (scheme, b64) = match auth.split_once(' ') {
+            Some(parts) => parts,
+            None => return false,
         };
+        if !scheme.eq_ignore_ascii_case("Basic") {
+            return false;
+        }
         let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
             return false;
         };
@@ -97,6 +110,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/openapi.json", get(swagger_json))
         .route("/Execute", post(execute_handler))
         .route("/execute", post(execute_handler))
+        .route("/Execute/sync", post(execute_handler))
+        .route("/Execute/async", post(execute_async_handler))
         .route("/health", get(health_handler))
         .route("/api/devices", get(list_devices).post(upsert_device))
         .route("/api/devices/{num}", delete(delete_device))
@@ -520,6 +535,41 @@ async fn execute_handler(
         }
     };
 
+    let resp = state.manager.execute_command(req).await;
+    (StatusCode::OK, Json(resp)).into_response()
+}
+
+async fn execute_async_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if !state.check_basic_auth(&headers).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut req: CommandRequest = match parse_execute_request(&body) {
+        Ok(r) => r,
+        Err((cmd_hint, err_msg)) => {
+            return (
+                StatusCode::OK,
+                Json(CommandResponse::error(
+                    cmd_hint,
+                    "",
+                    0,
+                    ExecuteStatus::Error,
+                    err_msg,
+                )),
+            )
+                .into_response();
+        }
+    };
+    if req
+        .id_command
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+    {
+        req.wait_timeout = Some(0);
+    }
     let resp = state.manager.execute_command(req).await;
     (StatusCode::OK, Json(resp)).into_response()
 }

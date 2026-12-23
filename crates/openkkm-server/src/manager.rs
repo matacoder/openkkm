@@ -953,15 +953,30 @@ impl DeviceManager {
     }
 
     /// Main entry point for `POST /Execute` and Native Messaging AddIn commands.
-    pub async fn execute_command(self: &Arc<Self>, req: CommandRequest) -> CommandResponse {
+    pub async fn execute_command(self: &Arc<Self>, mut req: CommandRequest) -> CommandResponse {
         let cmd_name = req.command.clone();
+        // If caller requested immediate async execution (`WaitTimeout == 0`) without providing an
+        // `IdCommand`, generate a UUID so the client can poll `GetRezult(IdCommand)`.
+        if req.wait_timeout == Some(0)
+            && req
+                .id_command
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && !matches!(cmd_name.as_str(), "List" | "GetServerData" | "GetRezult")
+        {
+            req.id_command = Some(uuid::Uuid::new_v4().to_string());
+        }
         let id_cmd = req.id_command.clone().unwrap_or_default();
 
         // 1. Server-level commands (do not target a single hardware actor)
         match cmd_name.as_str() {
             "List" => return self.handle_list(&req),
             "GetServerData" => return self.handle_server_data(&id_cmd),
-            "GetRezult" => return self.handle_get_rezult(&id_cmd),
+            "GetRezult" => {
+                let resp = self.handle_get_rezult(&id_cmd);
+                self.audit.log_command("Сервер", &req, &resp, 0);
+                return resp;
+            }
             "GetGoodCodeData" => return self.handle_get_good_code_data(&req).await,
             "ValidationMarkingCode" => return self.handle_validation_marking_code(&req).await,
             "OnOffUnut" => return self.handle_on_off_unit(&req).await,
@@ -990,23 +1005,47 @@ impl DeviceManager {
             return resp;
         };
 
-        // 3. Idempotency check via crash-safe CommandStore
+        // 3. Idempotency check via crash-safe CommandStore:
+        //    return the exact stored response (preserving Status 0/1/2/4) so clients never mistake
+        //    an idempotent retry for an error.
         if !id_cmd.is_empty() {
             match self.store.try_begin(&id_cmd, &cmd_name, target_num).await {
                 Ok(Some(existing)) => {
-                    let mut cached = existing.response;
-                    if cached.status == ExecuteStatus::Ok {
-                        cached.status = ExecuteStatus::AlreadyDone;
-                        if cached.warning.is_empty() {
-                            cached.warning =
-                                "Команда с данным IdCommand уже была выполнена ранее (возвращён кэшированный результат)".to_string();
-                        }
+                    if !existing.response.command.is_empty()
+                        && existing.response.command != cmd_name
+                    {
+                        return CommandResponse::error(
+                            cmd_name,
+                            id_cmd,
+                            target_num,
+                            ExecuteStatus::Error,
+                            format!(
+                                "Конфликт IdCommand: идентификатор уже использован для команды '{}'",
+                                existing.response.command
+                            ),
+                        );
                     }
-                    return cached;
+                    return existing.response;
                 }
                 Ok(None) => {}
                 Err(e) => {
                     tracing::error!(id_command = %id_cmd, error = %e, "CommandStore WAL error");
+                    // Fail closed for financial operations if WAL cannot persist idempotency record
+                    if matches!(
+                        cmd_name.as_str(),
+                        "RegisterCheck"
+                            | "PayByPaymentCard"
+                            | "ReturnPaymentByPaymentCard"
+                            | "CancelPaymentByPaymentCard"
+                    ) {
+                        return CommandResponse::error(
+                            cmd_name,
+                            id_cmd,
+                            target_num,
+                            ExecuteStatus::Error,
+                            format!("Ошибка журнала идемпотентности (WAL): {e}"),
+                        );
+                    }
                 }
             }
         }
@@ -1044,17 +1083,12 @@ impl DeviceManager {
             let _ = done_tx.send(resp);
         });
 
-        // WaitTimeout = 0 (or legacy Timeout = 0 with IdCommand) means immediate async return (`Status = 1 / Run`)
+        // Only explicit `WaitTimeout = 0` (or `/Execute/async`) triggers immediate async return (`Status = 1 / Run`).
+        // `Timeout = 0` (including coerced `-1 -> 0`) keeps the standard synchronous 60s wait.
         let effective_wait = match req.wait_timeout {
             Some(0) => Duration::from_millis(10),
             Some(w) => Duration::from_secs(w),
-            None => {
-                if req.timeout == Some(0) && !id_cmd.is_empty() {
-                    Duration::from_millis(10)
-                } else {
-                    Duration::from_secs(if wait_secs == 0 { 60 } else { wait_secs })
-                }
-            }
+            None => Duration::from_secs(if wait_secs == 0 { 60 } else { wait_secs }),
         };
 
         match tokio::time::timeout(effective_wait, done_rx).await {
@@ -1092,9 +1126,22 @@ impl DeviceManager {
                             let raw = gc
                                 .try_bar_code
                                 .as_deref()
-                                .or(gc.bar_code.as_deref())
-                                .unwrap_or("")
-                                .to_string();
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| gc.bar_code.as_deref().filter(|s| !s.trim().is_empty()))
+                                .map(ToString::to_string)
+                                .or_else(|| {
+                                    gc.marking_code_base64
+                                        .as_deref()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .and_then(|b64| {
+                                            use base64::Engine;
+                                            base64::engine::general_purpose::STANDARD
+                                                .decode(b64.trim())
+                                                .ok()
+                                                .and_then(|bytes| String::from_utf8(bytes).ok())
+                                        })
+                                })
+                                .unwrap_or_default();
                             if !raw.is_empty() {
                                 let parsed = parse_marking_code(&raw);
                                 let pr = self.permit_client.validate_code(&parsed).await;
@@ -1134,13 +1181,23 @@ impl DeviceManager {
             }
         }
 
-        // Optional coordinated acquiring (`PayByProcessing = true` + `ElectronicPayment > 0`)
+        // Optional coordinated acquiring (`PayByProcessing = true` + `ElectronicPayment > 0`).
+        // Only run terminal payment/refund for Sale (0), SaleReturn (1), or BuyReturn (11) —
+        // NEVER trigger a bank charge for correction receipts (2/3/12/13) or Buy (10).
         let mut processing_result: Option<ProcessingResult> = None;
+        let check_type = req.type_check.unwrap_or(0);
+        let acq_cmd_for_type = match check_type {
+            0 | 11 => Some("PayByPaymentCard"),
+            1 => Some("ReturnPaymentByPaymentCard"),
+            _ => None,
+        };
         if req.command == "RegisterCheck"
             && req.is_fiscal_check.unwrap_or(true)
             && req.pay_by_processing.unwrap_or(false)
             && req.electronic_payment.unwrap_or(0.0) > 0.0
+            && acq_cmd_for_type.is_some()
         {
+            let acq_cmd = acq_cmd_for_type.unwrap_or("PayByPaymentCard");
             let acq_num = req
                 .num_device_by_processing
                 .filter(|&n| n > 0)
@@ -1157,16 +1214,15 @@ impl DeviceManager {
                     err_msg,
                 );
             };
-            let acq_cmd = match req.type_check.unwrap_or(0) {
-                1 | 3 => "ReturnPaymentByPaymentCard",
-                _ => "PayByPaymentCard",
-            };
             let acq_req = CommandRequest {
                 command: acq_cmd.to_string(),
                 num_device: acq_num,
                 amount: req.electronic_payment,
+                on_sbp: req.on_sbp,
                 receipt_number: req.receipt_number.clone(),
                 universal_id: req.universal_id.clone(),
+                rrn_code: req.rrn_code.clone(),
+                authorization_code: req.authorization_code.clone(),
                 id_command: Some(format!("{id_cmd}-acq")),
                 timeout: req.timeout,
                 ..Default::default()
@@ -1184,8 +1240,11 @@ impl DeviceManager {
                     err_msg,
                 );
                 err.rezult_processing = Some(Box::new(ProcessingResult {
+                    command: acq_cmd.to_string(),
+                    status: acq_resp.status,
+                    error: acq_resp.error.clone(),
                     universal_id: acq_resp.universal_id.unwrap_or_default(),
-                    amount: acq_resp.amount.unwrap_or(0.0),
+                    amount: acq_resp.amount.unwrap_or_default(),
                     card_number: acq_resp.card_number.unwrap_or_default(),
                     receipt_number: acq_resp.receipt_number.unwrap_or_default(),
                     rrn_code: acq_resp.rrn_code.unwrap_or_default(),
@@ -1199,6 +1258,9 @@ impl DeviceManager {
                 return err;
             }
             let proc_res = ProcessingResult {
+                command: acq_cmd.to_string(),
+                status: ExecuteStatus::Ok,
+                error: String::new(),
                 universal_id: acq_resp.universal_id.unwrap_or_default(),
                 amount: acq_resp.amount.unwrap_or(0.0),
                 card_number: acq_resp.card_number.unwrap_or_default(),
@@ -1324,6 +1386,28 @@ impl DeviceManager {
         }
 
         if let Some(proc_res) = processing_result {
+            // Mirror acquiring details to top-level fields for both success and charged-no-check recovery
+            if !proc_res.universal_id.is_empty() {
+                resp.universal_id = Some(proc_res.universal_id.clone());
+            }
+            if !proc_res.rrn_code.is_empty() {
+                resp.rrn_code = Some(proc_res.rrn_code.clone());
+            }
+            if !proc_res.authorization_code.is_empty() {
+                resp.authorization_code = Some(proc_res.authorization_code.clone());
+            }
+            if !proc_res.card_number.is_empty() {
+                resp.card_number = Some(proc_res.card_number.clone());
+            }
+            if !proc_res.receipt_number.is_empty() {
+                resp.receipt_number = Some(proc_res.receipt_number.clone());
+            }
+            if !proc_res.terminal_id.is_empty() {
+                resp.terminal_id = Some(proc_res.terminal_id.clone());
+            }
+            if !proc_res.slip.is_empty() {
+                resp.slip = Some(proc_res.slip.clone());
+            }
             if resp.status != ExecuteStatus::Ok {
                 resp.warning = format!(
                     "ВНИМАНИЕ: Оплата по карте прошла (RRN: {}, UniversalID: {}), но фискализация чека не удалась!",
@@ -1750,6 +1834,13 @@ impl DeviceManager {
             }
         } else {
             let warn = format!("Ошибка сверки итогов на терминале: {}", set_resp.error);
+            self.telemetry.report_error(
+                Some("Acquiring".to_string()),
+                "Settlement",
+                "settlement_error",
+                &warn,
+                t1.elapsed().as_millis() as u64,
+            );
             if kkt_resp.status == ExecuteStatus::Ok {
                 kkt_resp.warning = warn;
                 kkt_resp.message =
@@ -1779,6 +1870,11 @@ impl DeviceManager {
             .filter(|u| req.fn_is_fiscal.is_none_or(|f| u.fn_is_fiscal == f))
             .filter(|u| req.fn_mem_overflowl.is_none_or(|f| u.fn_mem_overflowl == f))
             .collect();
+        for u in &mut units {
+            if u.inn_kkm.is_empty() && !u.inn.is_empty() {
+                u.inn_kkm = u.inn.clone();
+            }
+        }
         units.sort_by_key(|u| u.num_device);
 
         let mut resp = CommandResponse::ok(
@@ -1786,6 +1882,7 @@ impl DeviceManager {
             req.id_command.clone().unwrap_or_default(),
             req.num_device,
         );
+        resp.version_prog = Some(format!("OpenKKM {}", env!("CARGO_PKG_VERSION")));
         resp.list_unit = Some(units);
         resp
     }
@@ -1830,9 +1927,11 @@ impl DeviceManager {
         }
         match self.store.get(id_cmd) {
             Some(rec) => {
-                let mut resp = rec.response.clone();
-                resp.rezult = Some(Box::new(rec.response));
-                resp
+                // Canonical GetRezult envelope: outer Status=0 / Command="GetRezult",
+                // inner Rezult carries the actual command's Command, Status (0/1/2/4), and payload.
+                let mut env = CommandResponse::ok("GetRezult", id_cmd, rec.response.num_device);
+                env.rezult = Some(Box::new(rec.response));
+                env
             }
             None => CommandResponse::error(
                 "GetRezult",

@@ -82,7 +82,7 @@ impl CommandStore {
         self.entries.get(id_command).map(|r| r.clone())
     }
 
-    /// Atomically claim an `IdCommand` before execution.
+    /// Atomically claim an `IdCommand` before execution using `DashMap::entry`.
     /// Returns `Some(existing)` if this `IdCommand` was already submitted or completed.
     pub async fn try_begin(
         &self,
@@ -93,9 +93,6 @@ impl CommandStore {
         if id_command.is_empty() {
             return Ok(None);
         }
-        if let Some(existing) = self.entries.get(id_command) {
-            return Ok(Some(existing.clone()));
-        }
         let mut placeholder = CommandResponse::ok(command, id_command, num_device);
         placeholder.status = ExecuteStatus::NotRun;
         let rec = CommandRecord {
@@ -104,10 +101,13 @@ impl CommandStore {
             updated_at: Utc::now(),
             response: placeholder,
         };
-        if let Some(prev) = self.entries.insert(id_command.to_string(), rec.clone()) {
-            // Race: another task beat us; restore and return existing
-            self.entries.insert(id_command.to_string(), prev.clone());
-            return Ok(Some(prev));
+        match self.entries.entry(id_command.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(existing) => {
+                return Ok(Some(existing.get().clone()));
+            }
+            dashmap::mapref::entry::Entry::Vacant(slot) => {
+                slot.insert(rec.clone());
+            }
         }
         self.append_wal(&rec).await?;
         Ok(None)

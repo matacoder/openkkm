@@ -47,8 +47,8 @@ impl InpasDriver {
     fn format_diagnostic_tags(reply: &SmartSaleMessage) -> String {
         let mut parts = Vec::new();
         for (&tag, val) in &reply.fields {
-            // Never log card PAN (tag 10) or full slip (tags 76/90)
-            if matches!(tag, tags::PAN | tags::RECEIPT_DATA_76 | tags::RECEIPT_DATA_90) {
+            // Never log card PAN (tag 10) or full slip (tag 90)
+            if matches!(tag, tags::PAN | tags::RECEIPT_DATA_90) {
                 continue;
             }
             if let Some(s) = reply.get_str(tag) {
@@ -65,6 +65,93 @@ impl InpasDriver {
         parts.join(", ")
     }
 
+    /// Strip INPAS SmartSale printable-tag wrappers (`~0xDF^^...~0xDD^^/~`, `~0xDE^^`, etc.)
+    /// from Tag 90 ReceiptData before printing on KKT.
+    pub fn sanitize_receipt_slip(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        for line in raw.lines() {
+            let trimmed = line.trim_start();
+            let cleaned = if let Some(rest) = trimmed
+                .strip_prefix("~0xDF^^")
+                .or_else(|| trimmed.strip_prefix("0xDF^^"))
+                .or_else(|| trimmed.strip_prefix("~0xDE^^"))
+                .or_else(|| trimmed.strip_prefix("0xDE^^"))
+                .or_else(|| trimmed.strip_prefix("~0xDA^^"))
+                .or_else(|| trimmed.strip_prefix("0xDA^^"))
+            {
+                if let Some(idx) = rest.find("~0xDD^^") {
+                    rest[..idx].trim_end()
+                } else {
+                    rest.trim_end()
+                }
+            } else {
+                line.trim_end()
+            };
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(cleaned);
+        }
+        out.trim().to_string()
+    }
+
+    /// Official DualConnector / INPAS SA Status (Tag 39) & Host Response (Tag 15) evaluation:
+    /// - If Tag 39 is present: must be `"1"` (Approved) or `"17"` (Approved Offline).
+    ///   Additionally, if Tag 15 (ResponseCodeHost) is also present and non-empty on a financial
+    ///   operation, it must be an approval code (`"00"`, `"000"`, `"R00"`), preventing conflicting
+    ///   Tag 39=1 + Tag 15=51 from being treated as approved.
+    /// - Only when Tag 39 is absent: check Tag 15 (`"00"`) or (for non-financial Op 26/63) Tag 67 (`"0"`) / TID.
+    fn is_reply_approved(op_code: &str, reply: &SmartSaleMessage) -> bool {
+        let host = reply
+            .get_str(tags::RESPONSE_CODE_HOST)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let host_is_ok = |h: &str| matches!(h, "00" | "000" | "R00" | "r00");
+
+        if let Some(st) = reply
+            .get_str(tags::STATUS)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            if !matches!(st.as_str(), "1" | "17") {
+                return false;
+            }
+            if let Some(ref h) = host {
+                return host_is_ok(h);
+            }
+            return true;
+        }
+        if let Some(ref h) = host {
+            return host_is_ok(h);
+        }
+        let is_service = matches!(op_code, ops::TEST_LINK | ops::SERVICE);
+        if is_service {
+            if let Some(cr) = reply.get_str(tags::COMMAND_RESULT) {
+                return cr.trim() == "0";
+            }
+            if op_code == ops::TEST_LINK
+                && reply
+                    .get_str(tags::TERMINAL_ID)
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn status_description(code: &str) -> &'static str {
+        match code.trim() {
+            "1" => "Одобрено",
+            "16" => "Отказано",
+            "17" => "Выполнено в OFFLINE",
+            "34" => "Нет соединения с хостом банка",
+            "53" => "Операция прервана",
+            "0" => "Неопределённый статус",
+            _ => "",
+        }
+    }
+
     fn format_kopecks(amount_rub: f64) -> String {
         let kop = (amount_rub.abs() * 100.0).round() as u64;
         kop.to_string()
@@ -79,31 +166,57 @@ impl InpasDriver {
         let io_timeout = Duration::from_secs(5);
         self.transport.purge_rx().await;
 
-        if let Err(e) = protocol::send_frame(self.transport.as_mut(), msg, io_timeout).await {
-            if e.is_retryable_transport() {
-                self.transport.disconnect().await;
+        let req_op = msg.get_str(tags::OPERATION_CODE).unwrap_or_default();
+        let is_financial = matches!(
+            req_op.as_str(),
+            ops::SALE | ops::RETURN | ops::CANCEL | ops::PRE_AUTH | ops::EMERGENCY_REVERSAL
+        );
+
+        let send_outcome = match protocol::send_frame(self.transport.as_mut(), msg, io_timeout).await {
+            Ok(o) => o,
+            Err(e) => {
+                if e.is_retryable_transport() {
+                    self.transport.disconnect().await;
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
+        };
 
         let deadline = tokio::time::Instant::now() + cmd_timeout;
         let mut accumulated_slip = String::new();
         let mut final_reply: Option<SmartSaleMessage> = None;
+        let mut first_inter_diag: Option<String> = None;
+        let mut last_inter_diag = String::new();
+        let mut saw_initial_stx = send_outcome == protocol::SendOutcome::IncomingStx;
 
-        // INPAS SmartSale SA terminals without a built-in printer (PAX S300 / Q25)
-        // emit intermediate service frames (display prompts, host-wait, print-slip callbacks)
-        // WITHOUT Tag 39 (STATUS) and WITHOUT Tag 15 (RESPONSE_CODE_HOST) before the final frame.
-        for _step in 0..32 {
+        // Receive frames until the terminal sends the final response frame or deadline expires.
+        // Link-level ACK (0x06) is sent by `receive_frame_ex`; we NEVER send unsolicited Op=63
+        // frames back during intermediate display/slip frames (which causes ENQ/ACK collisions).
+        for _step in 0..64 {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
                 return Err(OpenKkmError::Timeout {
                     timeout_ms: cmd_timeout.as_millis() as u64,
-                    context: "Тайм-аут ожидания финального ответа терминала INPAS".to_string(),
+                    context: format!(
+                        "Тайм-аут ожидания финального ответа терминала INPAS (кадр1=[{}], посл=[{}])",
+                        first_inter_diag.as_deref().unwrap_or("нет"),
+                        last_inter_diag
+                    ),
                 });
             }
 
-            let reply = match protocol::receive_frame(self.transport.as_mut(), rem).await {
-                Ok(r) => r,
+            let reply = match protocol::receive_frame_ex(
+                self.transport.as_mut(),
+                io_timeout,
+                rem,
+                saw_initial_stx,
+            )
+            .await
+            {
+                Ok(r) => {
+                    saw_initial_stx = false;
+                    r
+                }
                 Err(e) => {
                     if e.is_retryable_transport() {
                         self.transport.disconnect().await;
@@ -112,16 +225,14 @@ impl InpasDriver {
                 }
             };
 
-            // Accumulate any receipt slip chunk sent in intermediate or final frames
-            if let Some(s) = reply
-                .get_str(tags::RECEIPT_DATA_90)
-                .or_else(|| reply.get_str(tags::RECEIPT_DATA_76))
-            {
-                if !s.trim().is_empty() {
+            // Accumulate any receipt slip chunk (Tag 90)
+            if let Some(s) = reply.get_str(tags::RECEIPT_DATA_90) {
+                let clean = Self::sanitize_receipt_slip(&s);
+                if !clean.is_empty() {
                     if !accumulated_slip.is_empty() {
                         accumulated_slip.push('\n');
                     }
-                    accumulated_slip.push_str(&s);
+                    accumulated_slip.push_str(&clean);
                 }
             }
 
@@ -131,83 +242,81 @@ impl InpasDriver {
             let has_host = reply
                 .get_str(tags::RESPONSE_CODE_HOST)
                 .is_some_and(|s| !s.trim().is_empty());
+            let has_cmd_result = reply
+                .get_str(tags::COMMAND_RESULT)
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_totals = reply.fields.contains_key(&tags::DEBIT_AMOUNT)
+                || reply.fields.contains_key(&tags::DEBIT_COUNT)
+                || reply.fields.contains_key(&tags::CREDIT_AMOUNT);
+            let reply_op = reply.get_str(tags::OPERATION_CODE).unwrap_or_default();
 
-            if has_status || has_host {
+            let is_final = if is_financial {
+                has_status || has_host
+            } else if req_op == ops::SETTLEMENT {
+                has_status || has_host || has_totals || (has_cmd_result && reply_op == ops::SETTLEMENT)
+            } else {
+                // Non-financial service / link test (Op=26, Op=63)
+                has_status
+                    || has_host
+                    || has_cmd_result
+                    || (reply_op == req_op
+                        && (reply.fields.contains_key(&tags::TERMINAL_ID)
+                            || reply.fields.contains_key(&tags::DEVICE_SER_NUMBER)
+                            || reply.fields.contains_key(&tags::RECEIPT_DATA_90)))
+            };
+
+            if is_final {
                 final_reply = Some(reply);
                 break;
             }
 
-            // Intermediate frame (no Tag 39 and no Tag 15): log and acknowledge service callback
-            tracing::info!(
-                tags = %Self::format_diagnostic_tags(&reply),
-                "INPAS intermediate frame received; continuing to wait for final response"
-            );
-
-            let is_service_callback = reply.get_str(tags::OPERATION_CODE).as_deref()
-                == Some(ops::SERVICE)
-                || reply.fields.contains_key(&tags::COMMAND_MODE)
-                || reply.fields.contains_key(&tags::COMMAND_MODE_2)
-                || reply.fields.contains_key(&tags::RECEIPT_DATA_90)
-                || reply.fields.contains_key(&tags::RECEIPT_DATA_76);
-
-            if is_service_callback {
-                let mut cb_ack = SmartSaleMessage::new();
-                cb_ack.set_str(tags::OPERATION_CODE, ops::SERVICE);
-                if let Some(m1) = reply.get_str(tags::COMMAND_MODE) {
-                    cb_ack.set_str(tags::COMMAND_MODE, &m1);
-                }
-                if let Some(m2) = reply.get_str(tags::COMMAND_MODE_2) {
-                    cb_ack.set_str(tags::COMMAND_MODE_2, &m2);
-                }
-                if let Some(tid) = reply.get_str(tags::TERMINAL_ID) {
-                    cb_ack.set_str(tags::TERMINAL_ID, &tid);
-                }
-                cb_ack.set_str(tags::COMMAND_RESULT, "0");
-                if let Err(e) =
-                    protocol::send_frame(self.transport.as_mut(), &cb_ack, io_timeout).await
-                {
-                    tracing::warn!(error = %e, "Failed to send INPAS intermediate callback ACK");
-                }
+            // Intermediate frame (display prompt / waiting for card / slip chunk): log diagnostic tags
+            let diag = Self::format_diagnostic_tags(&reply);
+            if first_inter_diag.is_none() {
+                first_inter_diag = Some(diag.clone());
             }
+            last_inter_diag = diag.clone();
+            tracing::info!(
+                tags = %diag,
+                "INPAS intermediate frame received (ACKed on link layer); waiting for final response"
+            );
         }
 
         let mut reply = final_reply.ok_or_else(|| OpenKkmError::Protocol {
             protocol: "INPAS-SA".to_string(),
-            message: "Терминал INPAS прислал слишком много промежуточных кадров без финального статуса".to_string(),
+            message: format!(
+                "Терминал INPAS не вернул финальный статус (кадр1=[{}], посл=[{}])",
+                first_inter_diag.as_deref().unwrap_or("пусто"),
+                last_inter_diag
+            ),
         })?;
 
-        if !accumulated_slip.is_empty()
-            && reply.get_str(tags::RECEIPT_DATA_90).is_none()
-            && reply.get_str(tags::RECEIPT_DATA_76).is_none()
-        {
+        if !accumulated_slip.is_empty() && reply.get_str(tags::RECEIPT_DATA_90).is_none() {
             reply.set_str(tags::RECEIPT_DATA_90, &accumulated_slip);
         }
 
-        // For financial ops, if approved and still no slip was received, try requesting slip (Op 63 Mode2=16)
-        let is_financial = matches!(
-            msg.get_str(tags::OPERATION_CODE).as_deref(),
-            Some(ops::SALE | ops::RETURN | ops::CANCEL | ops::PRE_AUTH | ops::EMERGENCY_REVERSAL)
-        );
-        let approved = matches!(reply.get_str(tags::STATUS).as_deref(), Some("1" | "00"))
-            || reply.get_str(tags::RESPONSE_CODE_HOST).as_deref() == Some("00");
-
-        if is_financial
-            && approved
-            && reply.get_str(tags::RECEIPT_DATA_90).is_none()
-            && reply.get_str(tags::RECEIPT_DATA_76).is_none()
-        {
+        // For approved financial ops without a slip in Tag 90, request slip (Op 63 Mode2=16) without purge_rx
+        let approved = Self::is_reply_approved(&req_op, &reply);
+        if is_financial && approved && reply.get_str(tags::RECEIPT_DATA_90).is_none() {
             let mut slip_req = self.base_message(ops::SERVICE);
             slip_req.set_str(tags::COMMAND_MODE_2, "16");
-            if let Ok(slip_reply) = protocol::run_command(
-                self.transport.as_mut(),
-                &slip_req,
-                io_timeout,
-                Duration::from_secs(5),
-            )
-            .await
+            if let Ok(outcome) =
+                protocol::send_frame(self.transport.as_mut(), &slip_req, io_timeout).await
             {
-                if let Some(s) = slip_reply.fields.get(&tags::RECEIPT_DATA_90) {
-                    reply.set_bytes(tags::RECEIPT_DATA_90, s.clone());
+                if let Ok(slip_reply) = protocol::receive_frame_ex(
+                    self.transport.as_mut(),
+                    io_timeout,
+                    Duration::from_secs(5),
+                    outcome == protocol::SendOutcome::IncomingStx,
+                )
+                .await
+                {
+                    if let Some(s) = slip_reply.get_str(tags::RECEIPT_DATA_90) {
+                        let clean = Self::sanitize_receipt_slip(&s);
+                        if !clean.is_empty() {
+                            reply.set_str(tags::RECEIPT_DATA_90, &clean);
+                        }
+                    }
                 }
             }
         }
@@ -223,12 +332,17 @@ impl InpasDriver {
         let id_cmd = request.id_command.clone().unwrap_or_default();
         let num = self.config.num_device;
 
+        let req_op = match request.command.as_str() {
+            "DeviceTest" => ops::TEST_LINK,
+            "TerminalReport" => ops::SERVICE,
+            "Settlement" => ops::SETTLEMENT,
+            _ => ops::SALE,
+        };
         let status_code = reply.get_str(tags::STATUS).unwrap_or_default();
         let host_code = reply.get_str(tags::RESPONSE_CODE_HOST).unwrap_or_default();
         let text_resp = reply.get_str(tags::TEXT_RESPONSE).unwrap_or_default();
 
-        // In INPAS SmartSale: Tag 39 ("1" = approved) or Tag 15 ("00" = approved)
-        let approved = status_code == "1" || host_code == "00" || status_code == "00";
+        let approved = Self::is_reply_approved(req_op, reply);
 
         let rrn = reply.get_str(tags::REFERENCE_NUMBER).unwrap_or_default();
         let auth = reply.get_str(tags::AUTHORIZATION_CODE).unwrap_or_default();
@@ -239,31 +353,47 @@ impl InpasDriver {
             .unwrap_or_else(|| self.settings.terminal_id.clone());
         let slip = reply
             .get_str(tags::RECEIPT_DATA_90)
-            .or_else(|| reply.get_str(tags::RECEIPT_DATA_76))
+            .map(|s| Self::sanitize_receipt_slip(&s))
             .unwrap_or_default();
         let receipt_num = reply
-            .get_str(tags::SLIP_NUMBER)
-            .or_else(|| reply.get_str(tags::SLIP_NUMBER_108))
+            .get_str(tags::SLIP_NUMBER_108)
             .unwrap_or_else(|| request.receipt_number.clone().unwrap_or_default());
         let trans_date = reply
             .get_str(tags::DATE_TIME_HOST)
             .or_else(|| reply.get_str(tags::TERMINAL_DATE_TIME))
             .unwrap_or_else(|| Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string());
 
-        let universal_id = if !rrn.is_empty() && !auth.is_empty() {
-            format!("{rrn};{auth};{trx_id}")
-        } else if !rrn.is_empty() {
-            rrn.clone()
+        let mut uid_parts = Vec::with_capacity(5);
+        if !pan.is_empty() {
+            uid_parts.push(format!("CN:{pan}"));
+        }
+        if !receipt_num.is_empty() {
+            uid_parts.push(format!("RN:{receipt_num}"));
+        }
+        if !rrn.is_empty() {
+            uid_parts.push(format!("RRN:{rrn}"));
+        }
+        if !auth.is_empty() {
+            uid_parts.push(format!("AC:{auth}"));
+        }
+        if !trx_id.is_empty() {
+            uid_parts.push(format!("TRX:{trx_id}"));
+        }
+        let universal_id = if !uid_parts.is_empty() {
+            Some(uid_parts.join(";"))
         } else {
-            trx_id
+            None
         };
 
         let mut resp = if approved {
             CommandResponse::ok(&request.command, id_cmd, num)
         } else {
             let diag = Self::format_diagnostic_tags(reply);
+            let status_desc = Self::status_description(&status_code);
             let err_text = if !text_resp.is_empty() {
                 format!("INPAS отказ (код {host_code}/{status_code}): {text_resp} [{diag}]")
+            } else if !status_desc.is_empty() {
+                format!("Ошибка проведения транзакции: {status_code} - {status_desc} (host={host_code}) [{diag}]")
             } else {
                 format!(
                     "INPAS операция отклонена (status={status_code}, host={host_code}) [{diag}]"
@@ -272,7 +402,7 @@ impl InpasDriver {
             CommandResponse::error(&request.command, id_cmd, num, ExecuteStatus::Error, err_text)
         };
 
-        resp.universal_id = Some(universal_id);
+        resp.universal_id = universal_id;
         resp.amount = request.amount;
         resp.card_number = Some(pan);
         resp.receipt_number = Some(receipt_num);
@@ -288,15 +418,35 @@ impl InpasDriver {
 
     fn apply_universal_id(msg: &mut SmartSaleMessage, req: &CommandRequest) {
         if let Some(ref uid) = req.universal_id {
-            let parts: Vec<&str> = uid.split(';').collect();
-            if let Some(rrn) = parts.first().filter(|s| !s.is_empty()) {
-                msg.set_str(tags::REFERENCE_NUMBER, rrn);
-            }
-            if let Some(auth) = parts.get(1).filter(|s| !s.is_empty()) {
-                msg.set_str(tags::AUTHORIZATION_CODE, auth);
-            }
-            if let Some(trx) = parts.get(2).filter(|s| !s.is_empty()) {
-                msg.set_str(tags::TERMINAL_TRX_ID, trx);
+            if uid.contains(':') {
+                // Canonical KEY:VALUE format: "CN:...;RN:...;RRN:...;AC:..."
+                for chunk in uid.split(';') {
+                    if let Some((k, v)) = chunk.split_once(':') {
+                        let val = v.trim();
+                        if val.is_empty() {
+                            continue;
+                        }
+                        match k.trim().to_ascii_uppercase().as_str() {
+                            "RRN" => msg.set_str(tags::REFERENCE_NUMBER, val),
+                            "AC" => msg.set_str(tags::AUTHORIZATION_CODE, val),
+                            "RN" => msg.set_str(tags::SLIP_NUMBER_108, val),
+                            "TRX" => msg.set_str(tags::TERMINAL_TRX_ID, val),
+                            _ => {}
+                        }
+                    }
+                }
+            } else {
+                // Legacy positional format: "RRN;AUTH;TRX"
+                let parts: Vec<&str> = uid.split(';').collect();
+                if let Some(rrn) = parts.first().filter(|s| !s.is_empty()) {
+                    msg.set_str(tags::REFERENCE_NUMBER, rrn);
+                }
+                if let Some(auth) = parts.get(1).filter(|s| !s.is_empty()) {
+                    msg.set_str(tags::AUTHORIZATION_CODE, auth);
+                }
+                if let Some(trx) = parts.get(2).filter(|s| !s.is_empty()) {
+                    msg.set_str(tags::TERMINAL_TRX_ID, trx);
+                }
             }
         }
         if let Some(ref rrn) = req.rrn_code {
@@ -325,7 +475,8 @@ impl DeviceDriver for InpasDriver {
     async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
         let timeout_ms = request
             .timeout
-            .map(|s| s * 1000)
+            .filter(|&s| s > 0)
+            .map(|s| s.saturating_mul(1000))
             .unwrap_or(self.settings.command_timeout_ms)
             .max(5_000);
         let cmd_timeout = Duration::from_millis(timeout_ms);
@@ -333,7 +484,14 @@ impl DeviceDriver for InpasDriver {
         let num = self.config.num_device;
 
         match request.command.as_str() {
-            "DeviceTest" | "GetDataKKT" => {
+            "GetDataKKT" => {
+                // Return terminal metadata locally without hitting the banking host on every status poll
+                let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
+                resp.terminal_id = Some(self.settings.terminal_id.clone());
+                resp.print_slip_on_terminal = Some(self.settings.print_slip_on_terminal);
+                Ok(resp)
+            }
+            "DeviceTest" => {
                 // Standard INPAS SmartSale SA link test (OperationCode = 26)
                 let mut msg = SmartSaleMessage::new();
                 msg.set_str(tags::OPERATION_CODE, ops::TEST_LINK);
@@ -342,7 +500,7 @@ impl DeviceDriver for InpasDriver {
                     msg.set_str(tags::TERMINAL_ID, tid);
                 }
                 msg.set_str(tags::MODEL_NO, &self.settings.model_no);
-                let reply = self.exchange(&msg, Duration::from_secs(10)).await?;
+                let reply = self.exchange(&msg, cmd_timeout.min(Duration::from_secs(30))).await?;
                 Ok(self.map_response(request, &reply))
             }
             "PrintSlipOnTerminal" => {
@@ -363,7 +521,7 @@ impl DeviceDriver for InpasDriver {
                     msg.set_str(tags::COMMAND_MODE_2, "10");
                 }
                 if let Some(ref rn) = request.receipt_number {
-                    msg.set_str(tags::SLIP_NUMBER, rn);
+                    msg.set_str(tags::SLIP_NUMBER_108, rn);
                 }
                 let reply = self.exchange(&msg, cmd_timeout).await?;
                 Ok(self.map_response(request, &reply))
@@ -493,60 +651,70 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    #[tokio::test]
-    async fn handles_intermediate_display_and_slip_frames_before_final_approval() {
-        let step = Arc::new(AtomicUsize::new(0));
-        let step_c = Arc::clone(&step);
-
-        let mock = MockTransport::with_responder("inpas-intermediate", move |written| {
-            // Host ACK for a received frame -> no reply needed
-            if written.len() == 1 && written[0] == protocol::ACK {
-                return vec![];
-            }
-            let n = step_c.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                // Step 1: terminal sends intermediate slip/service frame WITHOUT tag 39 / tag 15
-                let mut inter = SmartSaleMessage::new();
-                inter.set_str(tags::OPERATION_CODE, ops::SERVICE);
-                inter.set_str(tags::COMMAND_MODE_2, "16");
-                inter.set_str(tags::TERMINAL_ID, "95039854");
-                inter.set_str(tags::RECEIPT_DATA_90, "=== БАНКОВСКИЙ СЛИП ===\nОДОБРЕНО");
-                let mut bytes = vec![protocol::ACK];
-                bytes.extend_from_slice(&inter.encode_frame().unwrap_or_default());
-                return vec![MockAction::Bytes(bytes)];
-            }
-            // Step 2: after host acknowledges callback (Op=63, Tag 67=0), terminal sends final approval
-            let mut fin = SmartSaleMessage::new();
-            fin.set_str(tags::STATUS, "1");
-            fin.set_str(tags::RESPONSE_CODE_HOST, "00");
-            fin.set_str(tags::REFERENCE_NUMBER, "987654321012");
-            fin.set_str(tags::AUTHORIZATION_CODE, "A55555");
-            fin.set_str(tags::TERMINAL_ID, "95039854");
-            let mut bytes = vec![protocol::ACK];
-            bytes.extend_from_slice(&fin.encode_frame().unwrap_or_default());
-            vec![MockAction::Bytes(bytes)]
-        });
-
-        let cfg = DeviceConfig {
+    fn test_inpas_cfg(tid: &str) -> DeviceConfig {
+        DeviceConfig {
             num_device: 2,
             id_device: "inpas-test".to_string(),
             name: "PAX S300".to_string(),
             kind: DeviceKind::InpasSmartSale,
             enabled: true,
-            hardware_id: Some("inpas:95039854".to_string()),
+            hardware_id: Some(format!("inpas:{tid}")),
             auto_managed: true,
             transport: TransportConfig::Virtual,
             atol: None,
             shtrih: None,
             inpas: Some(InpasDeviceSettings {
-                terminal_id: "95039854".to_string(),
+                terminal_id: tid.to_string(),
                 ..Default::default()
             }),
             sberbank: None,
             scale: None,
-        };
+        }
+    }
 
-        let mut drv = InpasDriver::new(cfg, Box::new(mock));
+    #[tokio::test]
+    async fn handles_intermediate_display_and_slip_frames_before_final_approval() {
+        let acks_seen = Arc::new(AtomicUsize::new(0));
+        let acks_c = Arc::clone(&acks_seen);
+        let frames_from_host = Arc::new(AtomicUsize::new(0));
+        let frames_c = Arc::clone(&frames_from_host);
+
+        let mock = MockTransport::with_responder("inpas-intermediate", move |written| {
+            // Host sends link-level ACK (0x06) after each received frame; NEVER sends Op=63!
+            if written.len() == 1 && written[0] == protocol::ACK {
+                let n = acks_c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // After host ACKs slip chunk 1, send slip chunk 2
+                    let mut inter2 = SmartSaleMessage::new();
+                    inter2.set_str(tags::OPERATION_CODE, ops::SERVICE);
+                    inter2.set_str(tags::RECEIPT_DATA_90, "~0xDF^^ОДОБРЕНО~0xDD^^/~");
+                    return vec![MockAction::Bytes(inter2.encode_frame().unwrap_or_default())];
+                }
+                if n == 1 {
+                    // After host ACKs slip chunk 2, send final approval frame
+                    let mut fin = SmartSaleMessage::new();
+                    fin.set_str(tags::STATUS, "1");
+                    fin.set_str(tags::RESPONSE_CODE_HOST, "00");
+                    fin.set_str(tags::REFERENCE_NUMBER, "987654321012");
+                    fin.set_str(tags::AUTHORIZATION_CODE, "A55555");
+                    fin.set_str(tags::TERMINAL_TRX_ID, "77");
+                    fin.set_str(tags::TERMINAL_ID, "95039854");
+                    return vec![MockAction::Bytes(fin.encode_frame().unwrap_or_default())];
+                }
+                return vec![];
+            }
+            frames_c.fetch_add(1, Ordering::SeqCst);
+            // Step 1: terminal ACKs SALE and sends intermediate slip chunk 1 WITHOUT tag 39 / 15
+            let mut inter = SmartSaleMessage::new();
+            inter.set_str(tags::OPERATION_CODE, ops::SERVICE);
+            inter.set_str(tags::TERMINAL_ID, "95039854");
+            inter.set_str(tags::RECEIPT_DATA_90, "~0xDF^^=== БАНКОВСКИЙ СЛИП ===~0xDD^^/~");
+            let mut bytes = vec![protocol::ACK];
+            bytes.extend_from_slice(&inter.encode_frame().unwrap_or_default());
+            vec![MockAction::Bytes(bytes)]
+        });
+
+        let mut drv = InpasDriver::new(test_inpas_cfg("95039854"), Box::new(mock));
         let req = CommandRequest {
             command: "PayByPaymentCard".to_string(),
             num_device: 2,
@@ -555,13 +723,319 @@ mod tests {
             ..Default::default()
         };
 
-        let resp = drv.execute(&req).await;
-        assert!(resp.is_ok(), "unexpected error: {:?}", resp.err());
-        if let Ok(r) = resp {
-            assert_eq!(r.status, ExecuteStatus::Ok);
-            assert_eq!(r.rrn_code.as_deref(), Some("987654321012"));
-            assert_eq!(r.authorization_code.as_deref(), Some("A55555"));
-            assert!(r.slip.as_deref().unwrap_or("").contains("БАНКОВСКИЙ СЛИП"));
+        let resp = drv.execute(&req).await.unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(resp.status, ExecuteStatus::Ok);
+        assert_eq!(frames_from_host.load(Ordering::SeqCst), 1, "must NOT send unsolicited Op=63 frames");
+        assert_eq!(resp.rrn_code.as_deref(), Some("987654321012"));
+        assert_eq!(resp.authorization_code.as_deref(), Some("A55555"));
+        assert_eq!(
+            resp.universal_id.as_deref(),
+            Some("RRN:987654321012;AC:A55555;TRX:77")
+        );
+        let slip = resp.slip.as_deref().unwrap_or("");
+        assert!(slip.contains("БАНКОВСКИЙ СЛИП"));
+        assert!(slip.contains("ОДОБРЕНО"));
+        assert!(!slip.contains("0xDF"), "must sanitize ~0xDF^^ markers from slip: {slip}");
+    }
+
+    #[tokio::test]
+    async fn handles_enq_instead_of_ack_without_resending_sale() {
+        let sale_frames = Arc::new(AtomicUsize::new(0));
+        let sale_c = Arc::clone(&sale_frames);
+        let acks_seen = Arc::new(AtomicUsize::new(0));
+        let acks_c = Arc::clone(&acks_seen);
+
+        let mock = MockTransport::with_responder("inpas-enq", move |written| {
+            if written.len() == 1 && written[0] == protocol::ACK {
+                let n = acks_c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Host replied ACK to terminal's ENQ -> terminal sends final approved frame
+                    let mut fin = SmartSaleMessage::new();
+                    fin.set_str(tags::STATUS, "1");
+                    fin.set_str(tags::RESPONSE_CODE_HOST, "00");
+                    fin.set_str(tags::REFERENCE_NUMBER, "111222333444");
+                    fin.set_str(tags::AUTHORIZATION_CODE, "A12345");
+                    fin.set_str(tags::RECEIPT_DATA_90, "APPROVED SLIP");
+                    return vec![MockAction::Bytes(fin.encode_frame().unwrap_or_default())];
+                }
+                return vec![];
+            }
+            sale_c.fetch_add(1, Ordering::SeqCst);
+            // Terminal replies ENQ (0x05) instead of ACK (0x06) to SALE!
+            vec![MockAction::Bytes(vec![protocol::ENQ])]
+        });
+
+        let mut drv = InpasDriver::new(test_inpas_cfg("95039854"), Box::new(mock));
+        let resp = drv
+            .execute(&CommandRequest {
+                command: "PayByPaymentCard".to_string(),
+                num_device: 2,
+                amount: Some(250.0),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+
+        assert_eq!(resp.status, ExecuteStatus::Ok);
+        assert_eq!(
+            sale_frames.load(Ordering::SeqCst),
+            1,
+            "SALE must NEVER be retransmitted when terminal sends ENQ (0x05)"
+        );
+        assert_eq!(resp.rrn_code.as_deref(), Some("111222333444"));
+    }
+
+    #[tokio::test]
+    async fn handles_immediate_stx_without_ack_and_nak_single_retry() {
+        // Case A: terminal starts response frame with STX immediately without leading ACK
+        let mock_stx = MockTransport::with_responder("inpas-stx", move |written| {
+            if written.len() == 1 && written[0] == protocol::ACK {
+                return vec![];
+            }
+            let mut fin = SmartSaleMessage::new();
+            fin.set_str(tags::STATUS, "17"); // Approved OFFLINE
+            fin.set_str(tags::REFERENCE_NUMBER, "555666777888");
+            fin.set_str(tags::RECEIPT_DATA_90, "OFFLINE OK");
+            vec![MockAction::Bytes(fin.encode_frame().unwrap_or_default())]
+        });
+        let mut drv_stx = InpasDriver::new(test_inpas_cfg("95039854"), Box::new(mock_stx));
+        let r_stx = drv_stx
+            .execute(&CommandRequest {
+                command: "PayByPaymentCard".to_string(),
+                num_device: 2,
+                amount: Some(100.0),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(r_stx.status, ExecuteStatus::Ok, "Status=17 (OFFLINE) must be approved");
+
+        // Case B: terminal replies NAK once, then ACK + final frame
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let att_c = Arc::clone(&attempts);
+        let mock_nak = MockTransport::with_responder("inpas-nak", move |written| {
+            if written.len() == 1 && written[0] == protocol::ACK {
+                return vec![];
+            }
+            let n = att_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return vec![MockAction::Bytes(vec![protocol::NAK])];
+            }
+            let mut fin = SmartSaleMessage::new();
+            fin.set_str(tags::STATUS, "1");
+            fin.set_str(tags::RESPONSE_CODE_HOST, "00");
+            fin.set_str(tags::RECEIPT_DATA_90, "OK AFTER NAK");
+            let mut bytes = vec![protocol::ACK];
+            bytes.extend_from_slice(&fin.encode_frame().unwrap_or_default());
+            vec![MockAction::Bytes(bytes)]
+        });
+        let mut drv_nak = InpasDriver::new(test_inpas_cfg("95039854"), Box::new(mock_nak));
+        let r_nak = drv_nak
+            .execute(&CommandRequest {
+                command: "PayByPaymentCard".to_string(),
+                num_device: 2,
+                amount: Some(100.0),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(r_nak.status, ExecuteStatus::Ok);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "must perform exactly one retry on NAK");
+    }
+
+    #[tokio::test]
+    async fn never_fabricates_approval_on_timeout_after_intermediate_slip() {
+        let mock = MockTransport::with_responder("inpas-slip-timeout", move |written| {
+            if written.len() == 1 && written[0] == protocol::ACK {
+                // Terminal goes silent after intermediate slip!
+                return vec![];
+            }
+            let mut inter = SmartSaleMessage::new();
+            inter.set_str(tags::OPERATION_CODE, ops::SERVICE);
+            inter.set_str(tags::RECEIPT_DATA_90, "ОТКАЗАНО НЕДОСТАТОЧНО СРЕДСТВ");
+            let mut bytes = vec![protocol::ACK];
+            bytes.extend_from_slice(&inter.encode_frame().unwrap_or_default());
+            vec![MockAction::Bytes(bytes)]
+        });
+
+        let mut cfg = test_inpas_cfg("95039854");
+        if let Some(ref mut s) = cfg.inpas {
+            s.command_timeout_ms = 500;
         }
+        let mut drv = InpasDriver::new(cfg, Box::new(mock));
+        let res = drv
+            .execute(&CommandRequest {
+                command: "PayByPaymentCard".to_string(),
+                num_device: 2,
+                amount: Some(300.0),
+                ..Default::default()
+            })
+            .await;
+        assert!(res.is_err(), "timeout after intermediate slip must NEVER fabricate approval!");
+    }
+
+    #[tokio::test]
+    async fn evaluates_conflicting_status_aborted_and_device_test_without_tag39() {
+        // 1. Conflicting Tag 39=1 + Tag 15=51 MUST be declined!
+        let mut conflict = SmartSaleMessage::new();
+        conflict.set_str(tags::STATUS, "1");
+        conflict.set_str(tags::RESPONSE_CODE_HOST, "51");
+        assert!(!InpasDriver::is_reply_approved(ops::SALE, &conflict));
+
+        // 2. Tag 39=53 (aborted) even with Tag 15=00 MUST be declined!
+        let mut aborted = SmartSaleMessage::new();
+        aborted.set_str(tags::STATUS, "53");
+        aborted.set_str(tags::RESPONSE_CODE_HOST, "00");
+        assert!(!InpasDriver::is_reply_approved(ops::SALE, &aborted));
+
+        // 3. DeviceTest (Op=26) returning Tag 67=0 + Tag 27=95039854 WITHOUT Tag 39/15 succeeds!
+        let mock = MockTransport::with_responder("inpas-devtest", move |written| {
+            if written.len() == 1 && written[0] == protocol::ACK {
+                return vec![];
+            }
+            let mut reply = SmartSaleMessage::new();
+            reply.set_str(tags::OPERATION_CODE, ops::TEST_LINK);
+            reply.set_str(tags::TERMINAL_ID, "95039854");
+            reply.set_str(tags::COMMAND_RESULT, "0");
+            let mut bytes = vec![protocol::ACK];
+            bytes.extend_from_slice(&reply.encode_frame().unwrap_or_default());
+            vec![MockAction::Bytes(bytes)]
+        });
+        let mut drv = InpasDriver::new(test_inpas_cfg("95039854"), Box::new(mock));
+        let r = drv
+            .execute(&CommandRequest {
+                command: "DeviceTest".to_string(),
+                num_device: 2,
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(r.status, ExecuteStatus::Ok);
+        assert_eq!(r.terminal_id.as_deref(), Some("95039854"));
+    }
+
+    #[tokio::test]
+    async fn decline_includes_diagnostic_tags_and_never_leaks_pan() {
+        let mock = MockTransport::with_responder("inpas-decline", move |written| {
+            if written.len() == 1 && written[0] == protocol::ACK {
+                return vec![];
+            }
+            let mut reply = SmartSaleMessage::new();
+            reply.set_str(tags::STATUS, "0");
+            reply.set_str(tags::RESPONSE_CODE_HOST, "51");
+            reply.set_str(tags::TEXT_RESPONSE, "НЕДОСТАТОЧНО СРЕДСТВ");
+            reply.set_str(tags::PAN, "4276111122223333");
+            reply.set_str(tags::TERMINAL_ID, "95039854");
+            let mut bytes = vec![protocol::ACK];
+            bytes.extend_from_slice(&reply.encode_frame().unwrap_or_default());
+            vec![MockAction::Bytes(bytes)]
+        });
+        let mut drv = InpasDriver::new(test_inpas_cfg("00000001"), Box::new(mock));
+        let resp = drv
+            .execute(&CommandRequest {
+                command: "PayByPaymentCard".to_string(),
+                num_device: 2,
+                amount: Some(150.0),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(resp.status, ExecuteStatus::Error);
+        assert!(resp.error.contains("51"));
+        assert!(resp.error.contains("НЕДОСТАТОЧНО СРЕДСТВ"));
+        assert!(resp.error.contains("39=0"));
+        assert!(!resp.error.contains("4276111122223333"), "PAN must never leak into error text");
+    }
+
+    #[tokio::test]
+    async fn sends_expected_sa_tags_for_device_test_sbp_return_and_settlement() {
+        use std::sync::Mutex as StdMutex;
+        let captured: Arc<StdMutex<Vec<SmartSaleMessage>>> = Arc::new(StdMutex::new(Vec::new()));
+        let cap_c = Arc::clone(&captured);
+
+        let mock = MockTransport::with_responder("inpas-ops", move |written| {
+            if written.len() == 1 && written[0] == protocol::ACK {
+                return vec![];
+            }
+            if written.len() >= 5 && written[0] == protocol::STX {
+                let len = usize::from(u16::from_le_bytes([written[1], written[2]]));
+                if written.len() >= 3 + len {
+                    if let Ok(parsed) = SmartSaleMessage::decode_tlv(&written[3..3 + len]) {
+                        if let Ok(mut g) = cap_c.lock() {
+                            g.push(parsed);
+                        }
+                    }
+                }
+            }
+            let mut reply = SmartSaleMessage::new();
+            reply.set_str(tags::STATUS, "1");
+            reply.set_str(tags::RESPONSE_CODE_HOST, "00");
+            reply.set_str(tags::TERMINAL_ID, "95039854");
+            reply.set_str(tags::RECEIPT_DATA_90, "OK SLIP");
+            let mut bytes = vec![protocol::ACK];
+            bytes.extend_from_slice(&reply.encode_frame().unwrap_or_default());
+            vec![MockAction::Bytes(bytes)]
+        });
+
+        let mut drv = InpasDriver::new(test_inpas_cfg("00000001"), Box::new(mock));
+
+        // 1. DeviceTest -> Op 26, no currency tag, no placeholder TID
+        let r1 = drv
+            .execute(&CommandRequest { command: "DeviceTest".to_string(), num_device: 2, ..Default::default() })
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(r1.status, ExecuteStatus::Ok);
+
+        // 2. SBP payment -> Op 1, Mode=1, Mode2=10, Amount in kopecks
+        let r2 = drv
+            .execute(&CommandRequest {
+                command: "PayByPaymentCard".to_string(),
+                num_device: 2,
+                amount: Some(123.45),
+                on_sbp: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(r2.status, ExecuteStatus::Ok);
+
+        // 3. Return with canonical UniversalID ("CN:...;RN:...;RRN:...;AC:...;TRX:...") -> Op 29
+        let r3 = drv
+            .execute(&CommandRequest {
+                command: "ReturnPaymentByPaymentCard".to_string(),
+                num_device: 2,
+                amount: Some(50.0),
+                universal_id: Some("CN:4276****1234;RN:26;RRN:111222333444;AC:A77777;TRX:99".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(r3.status, ExecuteStatus::Ok);
+
+        // 4. Settlement -> Op 59
+        let r4 = drv
+            .execute(&CommandRequest { command: "Settlement".to_string(), num_device: 2, ..Default::default() })
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(r4.status, ExecuteStatus::Ok);
+
+        let msgs = captured.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0].get_str(tags::OPERATION_CODE).as_deref(), Some("26"));
+        assert!(msgs[0].get_str(tags::CURRENCY_CODE).is_none());
+        assert!(msgs[0].get_str(tags::TERMINAL_ID).is_none());
+
+        assert_eq!(msgs[1].get_str(tags::OPERATION_CODE).as_deref(), Some("1"));
+        assert_eq!(msgs[1].get_str(tags::AMOUNT).as_deref(), Some("12345"));
+        assert_eq!(msgs[1].get_str(tags::COMMAND_MODE).as_deref(), Some("1"));
+        assert_eq!(msgs[1].get_str(tags::COMMAND_MODE_2).as_deref(), Some("10"));
+        assert!(msgs[1].get_str(tags::TERMINAL_DATE_TIME).is_some());
+
+        assert_eq!(msgs[2].get_str(tags::OPERATION_CODE).as_deref(), Some("29"));
+        assert_eq!(msgs[2].get_str(tags::REFERENCE_NUMBER).as_deref(), Some("111222333444"));
+        assert_eq!(msgs[2].get_str(tags::AUTHORIZATION_CODE).as_deref(), Some("A77777"));
+        assert_eq!(msgs[2].get_str(tags::TERMINAL_TRX_ID).as_deref(), Some("99"));
+
+        assert_eq!(msgs[3].get_str(tags::OPERATION_CODE).as_deref(), Some("59"));
     }
 }

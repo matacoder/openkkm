@@ -456,10 +456,12 @@ impl AtolDto10Session {
         let needed = unsafe {
             (self.lib.error_description)(self.handle, buf.as_mut_ptr(), buf.len() as i32)
         };
-        if needed as usize > buf.len() {
-            buf.resize(needed as usize + 1, 0 as WChar);
-            unsafe {
-                (self.lib.error_description)(self.handle, buf.as_mut_ptr(), buf.len() as i32);
+        if let Ok(req_len) = usize::try_from(needed) {
+            if req_len > buf.len() && req_len <= 16 * 1024 * 1024 {
+                buf.resize(req_len + 1, 0 as WChar);
+                unsafe {
+                    (self.lib.error_description)(self.handle, buf.as_mut_ptr(), buf.len() as i32);
+                }
             }
         }
         (code, from_wide_slice(&buf))
@@ -507,15 +509,17 @@ impl AtolDto10Session {
                 buf.len() as i32,
             )
         };
-        if needed as usize > buf.len() {
-            buf.resize(needed as usize + 1, 0 as WChar);
-            unsafe {
-                (self.lib.get_param_str)(
-                    self.handle,
-                    LIBFPTR_PARAM_JSON_DATA,
-                    buf.as_mut_ptr(),
-                    buf.len() as i32,
-                );
+        if let Ok(req_len) = usize::try_from(needed) {
+            if req_len > buf.len() && req_len <= 16 * 1024 * 1024 {
+                buf.resize(req_len + 1, 0 as WChar);
+                unsafe {
+                    (self.lib.get_param_str)(
+                        self.handle,
+                        LIBFPTR_PARAM_JSON_DATA,
+                        buf.as_mut_ptr(),
+                        buf.len() as i32,
+                    );
+                }
             }
         }
         let resp_str = from_wide_slice(&buf);
