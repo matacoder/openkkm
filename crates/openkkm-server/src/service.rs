@@ -55,6 +55,13 @@ pub async fn run_server_with_desktop(
 
     let listener = bind_or_replace_previous_instance(http_addr).await?;
     tracing::info!("OpenKKM HTTP server listening on http://{http_addr}");
+    manager.audit().log_system(
+        "INFO",
+        &format!(
+            "OpenKKM v{} запущен (http://{http_addr})",
+            env!("CARGO_PKG_VERSION")
+        ),
+    );
 
     // Spawn native OS tray icon (Windows taskbar) and optionally open the Settings/Wizard window
     if let Some(stx) = tray_shutdown_tx {
@@ -117,6 +124,7 @@ pub async fn run_server_with_desktop(
     }
 
     tracing::info!("Shutting down device actors and releasing COM/TCP ports...");
+    manager.audit().log_system("INFO", "OpenKKM завершает работу");
     manager.shutdown_all().await;
 
     http_res.map_err(|e| OpenKkmError::Internal(format!("HTTP server error: {e}")))

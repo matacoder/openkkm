@@ -308,7 +308,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <div class="brand">
     <div class="mark">KKM</div>
     <div>
-      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.3.2</span></div>
+      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.3.3</span></div>
       <div class="brand-sub">АТОЛ ФФД 1.2 · Честный ЗНАК · INPAS SmartSale</div>
     </div>
   </div>
@@ -465,6 +465,10 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     <button class="nav-item" data-tab="system" onclick="switchTab('system', this)">
       <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3H9a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8V9a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z"/></svg>
       Система
+    </button>
+    <button class="nav-item" data-tab="logs" onclick="switchTab('logs', this)">
+      <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
+      Логи
     </button>
     <button class="nav-item" data-tab="tips" onclick="switchTab('tips', this)">
       <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>
@@ -710,6 +714,36 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
       </div>
     </div>
 
+    <!-- TAB: LOGS -->
+    <div id="tab-logs" class="tab-pane">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Журнал чеков, смен, оплат и ошибок</h2>
+            <p class="sub">Текстовые файлы с авторотацией по дням и по 10 МБ (хранится до 30 последних файлов)</p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn sm" onclick="loadLogsPanel()">Обновить</button>
+            <button class="btn sm primary" id="btn-log-download" onclick="downloadActiveLog()">Скачать .log</button>
+            <button class="btn sm" onclick="openLogsFolder()">Папка логов</button>
+          </div>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">
+          <select id="log-file-select" onchange="loadLogsPanel()" style="min-width:240px;"></select>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;" id="log-filter-pills">
+            <button class="btn sm primary" data-flt="all" onclick="setLogFilter('all', this)">Все</button>
+            <button class="btn sm" data-flt="check" onclick="setLogFilter('check', this)">Чеки</button>
+            <button class="btn sm" data-flt="shift" onclick="setLogFilter('shift', this)">Смены и отчёты</button>
+            <button class="btn sm" data-flt="card" onclick="setLogFilter('card', this)">Оплаты</button>
+            <button class="btn sm" data-flt="error" onclick="setLogFilter('error', this)">Ошибки</button>
+            <button class="btn sm" data-flt="system" onclick="setLogFilter('system', this)">Система</button>
+          </div>
+        </div>
+        <div id="log-dir-meta" class="meta" style="margin-bottom:8px;"></div>
+        <pre id="log-lines-box" class="out" style="max-height:460px;margin-top:0;">Загрузка журнала…</pre>
+      </div>
+    </div>
+
     <!-- TAB: TIPS -->
     <div id="tab-tips" class="tab-pane">
       <div class="card">
@@ -753,6 +787,11 @@ let scanTimerId = null;
 let driverPollTimerId = null;
 
 function initTheme() {
+  const qp = new URLSearchParams(location.search).get("theme");
+  if (qp === "light" || qp === "dark") {
+    document.documentElement.setAttribute("data-theme", qp);
+    return;
+  }
   const saved = localStorage.getItem("openkkm_theme");
   const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
   document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
@@ -783,6 +822,7 @@ function switchTab(id, btn) {
   if (id === "browsers") loadBrowsersPanel();
   if (id === "security") loadSecurityPanel();
   if (id === "system") loadSystemPanel();
+  if (id === "logs") loadLogsPanel();
 }
 
 /* ==================== WIZARD ==================== */
@@ -796,6 +836,7 @@ function closeWizard() {
   document.getElementById("wizard-view").classList.add("hidden");
   document.getElementById("settings-view").classList.remove("hidden");
   refreshAll();
+  startDevicesAutoPoll();
 }
 function goStep(step) {
   if (step !== 1) stopDriverAutoPoll();
@@ -1266,11 +1307,36 @@ async function finishWizard() {
   closeWizard();
 }
 
+let lastDevicesSig = "";
+let devicesPollId = null;
+
+function startDevicesAutoPoll() {
+  if (devicesPollId) return;
+  devicesPollId = setInterval(() => {
+    const settingsOpen = !document.getElementById("settings-view").classList.contains("hidden");
+    const tabActive = document.getElementById("tab-devices").classList.contains("active");
+    if (!settingsOpen || !tabActive) return;
+    // Never interrupt while user is editing a device label input
+    const active = document.activeElement;
+    if (active && active.tagName === "INPUT" && active.id && active.id.startsWith("dev-name-")) return;
+    refreshAll(true);
+  }, 3000);
+}
+
 /* ==================== MAIN SETTINGS ==================== */
-async function refreshAll() {
-  const [devRes, alRes] = await Promise.all([fetch("/api/devices"), fetch("/api/alerts")]);
-  const data = await devRes.json();
-  const alData = await alRes.json();
+async function refreshAll(quiet = false) {
+  let data, alData;
+  try {
+    const [devRes, alRes] = await Promise.all([fetch("/api/devices", { cache: "no-store" }), fetch("/api/alerts", { cache: "no-store" })]);
+    if (!devRes.ok) return;
+    data = await devRes.json();
+    alData = alRes.ok ? await alRes.json() : { alerts: [] };
+  } catch (_) {
+    return;
+  }
+  const sig = JSON.stringify({ c: data.configs || [], s: data.snapshots || [], a: alData.alerts || [] });
+  if (quiet && sig === lastDevicesSig) return;
+  lastDevicesSig = sig;
   const alerts = alData.alerts || [];
   document.getElementById("alerts-box").innerHTML = alerts.map(a =>
     `<div class="alert-bar ${a.severity === "error" ? "error" : ""}"><b>Внимание — №${a.num_device} ${esc(a.device_name)}</b>${esc(a.message)}</div>`
@@ -1603,6 +1669,58 @@ async function execJson() {
   out.textContent = JSON.stringify(await r.json(), null, 2);
 }
 
+let activeLogFilter = "all";
+let activeLogFile = "";
+
+function setLogFilter(flt, btn) {
+  activeLogFilter = flt;
+  document.querySelectorAll("#log-filter-pills button").forEach(b => b.classList.remove("primary"));
+  if (btn) btn.classList.add("primary");
+  loadLogsPanel();
+}
+
+function fmtSize(bytes) {
+  if (bytes < 1024) return bytes + " Б";
+  if (bytes < 1048576) return (bytes / 1024).toFixed(1).replace(".", ",") + " КБ";
+  return (bytes / 1048576).toFixed(2).replace(".", ",") + " МБ";
+}
+
+async function loadLogsPanel() {
+  const sel = document.getElementById("log-file-select");
+  const box = document.getElementById("log-lines-box");
+  const meta = document.getElementById("log-dir-meta");
+  const chosen = sel && sel.value ? sel.value : activeLogFile;
+  const qs = new URLSearchParams({ filter: activeLogFilter, limit: "300" });
+  if (chosen) qs.set("file", chosen);
+  try {
+    const d = await (await fetch("/api/logs?" + qs.toString())).json();
+    const files = d.files || [];
+    activeLogFile = d.active_file || "";
+    sel.innerHTML = files.length
+      ? files.map(f => `<option value="${esc(f.name)}" ${f.name === activeLogFile ? "selected" : ""}>${esc(f.name)} (${fmtSize(f.size_bytes)} · ${esc(f.modified)})</option>`).join("")
+      : `<option value="">Файлов логов пока нет</option>`;
+    document.getElementById("btn-log-download").disabled = !activeLogFile;
+    meta.innerHTML = d.log_dir
+      ? `Папка логов: <code>${esc(d.log_dir)}</code> · Показано строк: ${(d.lines || []).length} (новые сверху)`
+      : "Логи в памяти (data_dir не задан)";
+    box.textContent = (d.lines && d.lines.length)
+      ? d.lines.join("\n")
+      : "Записей по выбранному фильтру пока нет.";
+  } catch (e) {
+    box.textContent = "Не удалось загрузить логи: " + e;
+  }
+}
+
+function downloadActiveLog() {
+  if (!activeLogFile) { toast("Нет файла для скачивания"); return; }
+  location.href = "/api/logs/download/" + encodeURIComponent(activeLogFile);
+}
+
+async function openLogsFolder() {
+  const d = await (await fetch("/api/logs/open-folder", { method: "POST" })).json();
+  if (!d.ok) toast("Ошибка: " + (d.error || ""));
+}
+
 async function bootstrap() {
   initTheme();
   try {
@@ -1614,9 +1732,16 @@ async function bootstrap() {
     } else {
       document.getElementById("settings-view").classList.remove("hidden");
       refreshAll();
+      startDevicesAutoPoll();
       if (location.hash === "#drivers") {
         const b = document.querySelector('[data-tab="drivers"]');
         if (b) switchTab("drivers", b);
+      } else if (location.hash === "#logs") {
+        const b = document.querySelector('[data-tab="logs"]');
+        if (b) switchTab("logs", b);
+      } else if (location.hash === "#security") {
+        const b = document.querySelector('[data-tab="security"]');
+        if (b) switchTab("security", b);
       }
     }
   } catch {

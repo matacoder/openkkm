@@ -2,7 +2,7 @@ use crate::manager::{DeviceManager, WizardDeviceCandidate};
 use crate::swagger::{openapi_spec, SWAGGER_HTML};
 use crate::ui::INDEX_HTML;
 use crate::updater::AutoUpdater;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -82,6 +82,7 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
+        .allow_private_network(true)
         .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
         .allow_headers([
             header::CONTENT_TYPE,
@@ -112,6 +113,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/wizard/complete", post(wizard_complete))
         .route("/api/ports", get(list_ports))
         .route("/api/history", get(list_history))
+        .route("/api/logs", get(get_logs))
+        .route("/api/logs/download/{file}", get(download_log_file))
+        .route("/api/logs/open-folder", post(open_logs_folder))
         .route("/api/alerts", get(list_alerts))
         .route("/api/permit-regim", get(get_permit_regim).post(set_permit_regim))
         .route("/api/security", get(get_security).post(set_security))
@@ -407,6 +411,71 @@ async fn list_history(State(state): State<AppState>, headers: HeaderMap) -> Resp
     }
     let records = state.manager.recent_commands(50);
     Json(json!({ "records": records })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct LogsQuery {
+    file: Option<String>,
+    filter: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn get_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<LogsQuery>,
+) -> Response {
+    if !state.check_basic_auth(&headers).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let snap = state.manager.audit().read_snapshot(
+        q.file.as_deref(),
+        q.filter.as_deref().unwrap_or("all"),
+        q.limit.unwrap_or(300),
+    );
+    Json(snap).into_response()
+}
+
+async fn download_log_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(file): Path<String>,
+) -> Response {
+    if !state.check_basic_auth(&headers).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match state.manager.audit().read_file_bytes(&file) {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{file}\""),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn open_logs_folder(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !state.check_basic_auth(&headers).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match state.manager.audit().open_folder() {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(serde::Deserialize)]

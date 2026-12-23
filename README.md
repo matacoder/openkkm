@@ -37,8 +37,8 @@
 ### Интерактивный Swagger API (`/swagger`)
 ![Swagger OpenKKM](docs/screenshots/swagger.png)
 
-### Выполнение чека ФФД 1.2 + Маркировка + Эквайринг
-![Консоль OpenKKM](docs/screenshots/console_check.png)
+### Журнал логов чеков, смен, оплат и ошибок (с авторотацией)
+![Журнал логов OpenKKM](docs/screenshots/console_check.png)
 
 ### Сервер анонимной наблюдаемости (`openkkm-telemetry-collector`)
 ![Дашборд телеметрии](docs/screenshots/telemetry_collector.png)

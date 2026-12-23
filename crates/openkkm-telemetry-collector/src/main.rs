@@ -493,18 +493,23 @@ async fn home(State(st): State<Arc<CollectorState>>, Query(q): Query<DashQuery>)
 fn dashboard() -> Response {
     Html(r##"<!DOCTYPE html>
 <html lang="ru"><head><meta charset="UTF-8"><title>OpenKKM — Мониторинг ошибок</title>
-<style>body{font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif;background:#0d0e11;color:#f2f3f5;margin:0;padding:24px 28px}
+<style>
+:root{--bg:#fafaf8;--surface:#ffffff;--subtle:#f3f2ee;--ink:#141518;--muted:#5c606b;--line:#e5e4df;--accent:#1d4ed8;--err:#b91c1c;--ok:#15803d}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0d0e11;--surface:#14161b;--subtle:#1a1d24;--ink:#f2f3f5;--muted:#9aa0ad;--line:#252832;--accent:#2563eb;--err:#f87171;--ok:#4ade80}}
+body{font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif;background:var(--bg);color:var(--ink);margin:0;padding:24px 28px}
 h1{font-size:18px;letter-spacing:-.01em;margin:0 0 12px}
-.bar{display:flex;gap:16px;flex-wrap:wrap;align-items:center;margin-bottom:16px;font-size:13px;color:#9aa0ad}
-a.btn{background:#2563eb;color:#fff;padding:6px 12px;border-radius:7px;text-decoration:none;font-size:12.5px;font-weight:600}
-table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px;background:#14161b;border:1px solid #252832;border-radius:10px;overflow:hidden}
-th,td{padding:9px 12px;border-bottom:1px solid #252832;text-align:left}th{color:#9aa0ad;background:#1a1d24;font-weight:600}
-.err{color:#f87171;font-weight:600}.ok{color:#4ade80}</style></head>
+.bar{display:flex;gap:16px;flex-wrap:wrap;align-items:center;margin-bottom:16px;font-size:13px;color:var(--muted)}
+a.btn{background:var(--accent);color:#fff;padding:6px 12px;border-radius:7px;text-decoration:none;font-size:12.5px;font-weight:600}
+table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px;background:var(--surface);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+th,td{padding:9px 12px;border-bottom:1px solid var(--line);text-align:left}th{color:var(--muted);background:var(--subtle);font-weight:600}
+.err{color:var(--err);font-weight:600}.ok{color:var(--ok);font-weight:600}</style></head>
 <body><h1>OpenKKM — Анонимная наблюдаемость (openkkm.mtkv.ru)</h1>
 <div class="bar"><span id="sum">Загрузка...</span><a class="btn" id="exp" href="#">Скачать JSONL</a></div>
 <table><thead><tr><th>Время (UTC)</th><th>Тип</th><th>Версия</th><th>Устройство</th><th>Команда</th><th>Сообщение (без ПДн)</th></tr></thead><tbody id="tb"></tbody></table>
 <script>
-const tok = new URLSearchParams(location.search).get('token');
+const sp = new URLSearchParams(location.search);
+if (sp.get('theme') === 'light') document.documentElement.setAttribute('data-theme', 'light');
+const tok = sp.get('token');
 const qs = tok ? '?token=' + encodeURIComponent(tok) : '';
 document.getElementById('exp').href = '/api/v1/export' + qs;
 async function load(){

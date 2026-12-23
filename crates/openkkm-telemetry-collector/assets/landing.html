@@ -181,7 +181,7 @@ h1{
 }
 .shot-tab:hover{color:var(--ink)}
 .shot-tab.active{background:var(--surface);color:var(--ink);border-color:var(--line)}
-.stage-img-wrap{position:relative;background:#0b1120;cursor:zoom-in}
+.stage-img-wrap{position:relative;background:var(--subtle);cursor:zoom-in}
 .stage-img-wrap img{display:block;width:100%;height:auto;aspect-ratio:1280/920;object-fit:cover;object-position:top}
 .stage-cap{
   padding:11px 16px;border-top:1px solid var(--line);font-size:13px;color:var(--muted);
@@ -367,6 +367,11 @@ footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between;
     </div>
     <div class="hero-meta">
       <span>Без прав администратора · Расширение Chrome / Яндекс внутри · ФФД 1.2 и Честный ЗНАК</span>
+    </div>
+    <div id="local-status" style="display:none;margin-top:16px;padding:10px 14px;border-radius:10px;border:1px solid var(--line);background:var(--ok-tint);color:var(--ink);font-size:13.5px;align-items:center;gap:10px;flex-wrap:wrap;">
+      <span class="ver-dot"></span>
+      <span id="local-status-text"></span>
+      <a id="local-status-link" href="http://127.0.0.1:5893/" target="_blank" rel="noopener" style="font-weight:600;margin-left:auto;">Открыть настройки ↗</a>
     </div>
   </div>
 
@@ -703,7 +708,48 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') closeLightbo
         document.getElementById('rel-notes').classList.add('show');
       }
     }
+    window.__openkkmLatestTag = rel.tag_name;
+    if (window.__renderLocalStatus) window.__renderLocalStatus();
   } catch (_) {}
+})();
+
+// Detect locally running OpenKKM instance on this PC (zero error if not installed)
+(async () => {
+  let detected = null;
+  function renderLocal() {
+    if (!detected) return;
+    const box = document.getElementById('local-status');
+    const txt = document.getElementById('local-status-text');
+    const lnk = document.getElementById('local-status-link');
+    const clean = v => String(v || '').trim().replace(/^v+/i, '');
+    const cur = clean(detected.version);
+    const lat = clean(window.__openkkmLatestTag);
+    const devs = Array.isArray(detected.devices) ? detected.devices : [];
+    const online = devs.filter(d => d.health === 'Online').length;
+    const devPart = devs.length ? ` · устройств онлайн: ${online}/${devs.length}` : '';
+    const updPart = (lat && cur && lat !== cur) ? ` (доступна v${lat})` : ' · актуальная версия';
+    txt.textContent = `На этом ПК работает OpenKKM v${cur}${updPart}${devPart}`;
+    lnk.href = detected.baseUrl + '/';
+    box.style.display = 'inline-flex';
+  }
+  window.__renderLocalStatus = renderLocal;
+
+  for (const baseUrl of ['http://127.0.0.1:5893', 'https://localhost:5894']) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 1400);
+      const r = await fetch(baseUrl + '/health', { signal: ctrl.signal, cache: 'no-store' });
+      clearTimeout(timer);
+      if (r.ok) {
+        const d = await r.json();
+        if (d && d.server === 'OpenKKM' && d.version) {
+          detected = { baseUrl, version: d.version, devices: d.devices || [] };
+          renderLocal();
+          break;
+        }
+      }
+    } catch (_) {}
+  }
 })();
 </script>
 <script>

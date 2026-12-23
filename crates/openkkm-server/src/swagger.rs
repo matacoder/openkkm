@@ -95,7 +95,7 @@ pub const SWAGGER_HTML: &str = r##"<!DOCTYPE html>
     --code-fg: #e6e8ee;
   }
   @media (prefers-color-scheme: dark) {
-    :root {
+    :root:not([data-theme="light"]) {
       --bg: #0d0e11;
       --surface: #14161b;
       --subtle: #1a1d24;
@@ -265,6 +265,8 @@ pub const SWAGGER_HTML: &str = r##"<!DOCTYPE html>
 </main>
 
 <script>
+const _tp = new URLSearchParams(location.search).get("theme");
+if (_tp === "light" || _tp === "dark") document.documentElement.setAttribute("data-theme", _tp);
 const OPS = [
   {
     id: "list", cat: "kkt", method: "POST", path: "/Execute", cmd: "List",

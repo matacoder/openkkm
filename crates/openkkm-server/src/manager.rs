@@ -1,3 +1,4 @@
+use crate::audit_log::AuditLogger;
 use crate::telemetry::TelemetryReporter;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
@@ -47,6 +48,7 @@ pub struct DeviceManager {
     store: Arc<CommandStore>,
     permit_client: PermitRegimClient,
     telemetry: TelemetryReporter,
+    audit: Arc<AuditLogger>,
     started_at: DateTime<Utc>,
 }
 
@@ -60,6 +62,7 @@ impl DeviceManager {
         let store = Arc::new(CommandStore::open(wal_path, config.server.max_command_history)?);
         let permit_client = PermitRegimClient::new(config.permit_regim.clone());
         let telemetry = TelemetryReporter::start(&config.telemetry);
+        let audit = Arc::new(AuditLogger::open(&config.server.data_dir));
 
         let mgr = Arc::new(Self {
             config_path,
@@ -68,6 +71,7 @@ impl DeviceManager {
             store,
             permit_client,
             telemetry,
+            audit,
             started_at: Utc::now(),
         });
 
@@ -774,6 +778,7 @@ impl DeviceManager {
             let _ = self.apply_discovered_devices(&found).await;
             let summary: Vec<String> = found.iter().map(|d| format!("{:?}", d.kind)).collect();
             let msg = format!("Plug & Play found {}: {}", found.len(), summary.join(", "));
+            self.audit.log_system("INFO", &msg);
             self.telemetry.report_event(
                 "discovery",
                 None,
@@ -841,6 +846,10 @@ impl DeviceManager {
                 }
             }
         });
+    }
+
+    pub fn audit(&self) -> &Arc<AuditLogger> {
+        &self.audit
     }
 
     /// Main entry point for `POST /Execute` and Native Messaging AddIn commands.
@@ -911,7 +920,15 @@ impl DeviceManager {
                 let _ = mgr.store.update(&id_for_task, running).await;
             }
 
-            let resp = mgr.execute_on_device(target_num, req_clone).await;
+            let t0 = std::time::Instant::now();
+            let dev_name = mgr
+                .actors
+                .get(&target_num)
+                .map(|h| h.config.name.clone())
+                .unwrap_or_else(|| format!("Устройство №{target_num}"));
+            let resp = mgr.execute_on_device(target_num, req_clone.clone()).await;
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
+            mgr.audit.log_command(&dev_name, &req_clone, &resp, elapsed_ms);
 
             if !id_for_task.is_empty() {
                 let _ = mgr.store.update(&id_for_task, resp.clone()).await;
