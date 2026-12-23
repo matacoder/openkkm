@@ -937,12 +937,12 @@ function renderWizardDriversHtml(report) {
           : "Без 64-битного драйвера ДТО 10 касса АТОЛ по USB не найдётся автоматически."
         }</p>
         <ol class="wiz-steps">
-          <li>Откройте <b>fs.atol.ru</b> → <b>Программное обеспечение → ДТО → 10.x</b></li>
-          <li>Скачайте <code>KKT10-…-windows64-setup</code> <span class="hint">(Инсталлер x64, ~240 МБ — полный архив 1,21 ГБ качать не нужно)</span> и установите его</li>
+          <li>Нажмите кнопку ниже — откроется сразу раздел <b>ДТО 10.x</b> на <b>fs.atol.ru</b></li>
+          <li>Скачайте <code>KKT10-…-windows64-setup</code> <span class="hint">(Инсталлер x64, ~240 МБ)</span> и установите его</li>
           <li>Окно обновится само сразу после установки <span class="hint">(проверяем каждые 3 сек)</span></li>
         </ol>
         <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
-          <a class="btn primary" href="${esc(dtoUrl)}" target="_blank" rel="noopener">Открыть Центр загрузок АТОЛ ↗</a>
+          <a class="btn primary" href="${esc(dtoUrl)}" target="_blank" rel="noopener">Открыть ДТО 10.x на fs.atol.ru ↗</a>
           <button class="btn" onclick="loadWizardDrivers(false)">Проверить сейчас</button>
           <span class="meta" style="display:inline-flex;align-items:center;gap:6px;"><span class="spinner" style="width:13px;height:13px;border-width:1.8px;"></span>Ждём установку…</span>
         </div>

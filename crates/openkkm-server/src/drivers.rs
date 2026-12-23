@@ -118,9 +118,9 @@ pub fn diagnose_drivers() -> DriversDiagnosticReport {
         recommendation: atol_rec,
         links: vec![
             DriverLink {
-                label: "Открыть Центр загрузок АТОЛ (fs.atol.ru)".to_string(),
-                url: "https://fs.atol.ru/SitePages/%D0%A6%D0%B5%D0%BD%D1%82%D1%80%20%D0%B7%D0%B0%D0%B3%D1%80%D1%83%D0%B7%D0%BA%D0%B8.aspx?raz1=%D0%9F%D1%80%D0%BE%D0%B3%D1%80%D0%B0%D0%BC%D0%BC%D0%BD%D0%BE%D0%B5%20%D0%BE%D0%B1%D0%B5%D1%81%D0%BF%D0%B5%D1%87%D0%B5%D0%BD%D0%B8%D0%B5&raz2=%D0%94%D0%A2%D0%9E".to_string(),
-                note: "Программное обеспечение → ДТО → 10.x → KKT10-…-windows64-setup (Инсталлер x64)".to_string(),
+                label: "Скачать ДТО 10.x на fs.atol.ru".to_string(),
+                url: "https://fs.atol.ru/SitePages/%D0%A6%D0%B5%D0%BD%D1%82%D1%80%20%D0%B7%D0%B0%D0%B3%D1%80%D1%83%D0%B7%D0%BA%D0%B8.aspx?raz1=%D0%9F%D1%80%D0%BE%D0%B3%D1%80%D0%B0%D0%BC%D0%BC%D0%BD%D0%BE%D0%B5%20%D0%BE%D0%B1%D0%B5%D1%81%D0%BF%D0%B5%D1%87%D0%B5%D0%BD%D0%B8%D0%B5&raz2=%D0%94%D0%A2%D0%9E&raz3=10.x".to_string(),
+                note: "Откроется сразу раздел ДТО 10.x → скачайте KKT10-…-windows64-setup (Инсталлер x64)".to_string(),
             },
             DriverLink {
                 label: "Документация ДТО 10 (integration.atol.ru)".to_string(),
