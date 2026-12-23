@@ -1,9 +1,24 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use clap::{Parser, Subcommand};
 use openkkm_core::AppConfig;
 use openkkm_server::service::run_server_with_desktop;
 use std::path::PathBuf;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn attach_parent_console_if_present() {
+    // Release builds use the Windows GUI subsystem so double-clicking openkkm-server.exe
+    // never flashes a black console / Windows Terminal window. When launched from an
+    // existing PowerShell or CMD session, attach silently to that parent console so
+    // CLI subcommands (--help, autostart, init-config) print normally.
+    unsafe {
+        use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -47,6 +62,9 @@ enum Commands {
 
 #[tokio::main]
 async fn main() {
+    #[cfg(windows)]
+    attach_parent_console_if_present();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()

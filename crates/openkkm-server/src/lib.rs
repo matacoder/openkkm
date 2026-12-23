@@ -6,6 +6,7 @@ pub mod manager;
 pub mod service;
 pub mod swagger;
 pub mod telemetry;
+pub mod tls;
 pub mod tray;
 pub mod ui;
 pub mod updater;

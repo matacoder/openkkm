@@ -208,7 +208,7 @@ impl DeviceDriver for InpasDriver {
         let num = self.config.num_device;
 
         match request.command.as_str() {
-            "DeviceTest" => {
+            "DeviceTest" | "GetDataKKT" => {
                 let mut msg = self.base_message(ops::SERVICE);
                 msg.set_str(tags::COMMAND_MODE, "1");
                 let reply = self.exchange(&msg, Duration::from_secs(10)).await?;

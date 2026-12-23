@@ -170,11 +170,13 @@ impl Atol5Driver {
             5 => "vat5",
             7 => "vat7",
             10 => "vat10",
-            18 | 20 | 22 => "vat20",
+            18 | 20 => "vat20",
+            22 => "vat22",
             105 => "vat105",
             107 => "vat107",
             110 => "vat110",
-            118 | 120 | 122 => "vat120",
+            118 | 120 => "vat120",
+            122 => "vat122",
             _ => "none",
         }
     }
@@ -267,6 +269,15 @@ impl Atol5Driver {
                     "imcModeProcessing": 0,
                 });
             }
+            // FFD 1.2 Permit Mode sectoral attributes (tag 1260: 1262/1263/1264/1265)
+            if let Some(ref ind_attr) = gc.industry_props.as_deref().filter(|s| !s.trim().is_empty()) {
+                pos["industryInfo"] = json!([{
+                    "foivId": gc.props1262.as_deref().filter(|s| !s.is_empty()).unwrap_or("030"),
+                    "date": gc.props1263.as_deref().filter(|s| !s.is_empty()).unwrap_or("21.11.2023"),
+                    "number": gc.props1264.as_deref().filter(|s| !s.is_empty()).unwrap_or("1944"),
+                    "industryAttribute": ind_attr,
+                }]);
+            }
         }
 
         if let Some(pkg) = reg.package_quantity {
@@ -301,11 +312,15 @@ impl Atol5Driver {
             if let Some(ref lines) = req.check_strings {
                 for line in lines {
                     if let Some(ref pt) = line.print_text {
-                        items.push(json!({
+                        let mut t = json!({
                             "type": "text",
                             "text": pt.text,
                             "font": pt.font.unwrap_or(0),
-                        }));
+                        });
+                        if let Some(inten) = pt.intensity {
+                            t["doubleWidth"] = json!(inten > 10);
+                        }
+                        items.push(t);
                     }
                     if let Some(ref bc) = line.bar_code {
                         items.push(json!({
@@ -316,9 +331,12 @@ impl Atol5Driver {
                     }
                     if let Some(ref img) = line.print_image {
                         items.push(json!({
-                            "type": "pictureFromMemory",
-                            "image": img.image,
+                            "type": "pixels",
+                            "pixels": img.image,
                         }));
+                    }
+                    if line.end_page.unwrap_or(false) {
+                        items.push(json!({ "type": "cut" }));
                     }
                 }
             }
@@ -347,6 +365,12 @@ impl Atol5Driver {
                         "type": "barcode",
                         "barcodeType": bc.barcode_type.to_lowercase(),
                         "barcode": bc.barcode,
+                    }));
+                }
+                if let Some(ref img) = line.print_image {
+                    items.push(json!({
+                        "type": "pixels",
+                        "pixels": img.image,
                     }));
                 }
             }
@@ -531,6 +555,28 @@ impl DeviceDriver for Atol5Driver {
                     };
                 }
             }
+            if let Ok(ofd) = self
+                .run_json_task(&json!({ "type": "ofdExchangeStatus" }), Duration::from_secs(5))
+                .await
+            {
+                let st = ofd.get("status").unwrap_or(&ofd);
+                if let Some(cnt) = st.get("notSentCount").and_then(Value::as_u64) {
+                    self.cached_info.ofd_num_error_doc = cnt;
+                }
+                if let Some(dt) = st.get("notSentFirstDocDateTime").and_then(Value::as_str) {
+                    self.cached_info.ofd_date_error_doc = dt.to_string();
+                }
+                if let Some(err) = ofd
+                    .get("errors")
+                    .and_then(|e| e.get("ofd"))
+                    .and_then(|o| o.get("description"))
+                    .and_then(Value::as_str)
+                {
+                    if !err.is_empty() && err != "Ошибок нет" {
+                        self.cached_info.ofd_error = err.to_string();
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -595,8 +641,21 @@ impl DeviceDriver for Atol5Driver {
                 let out = self
                     .run_json_task(&json!({ "type": "reportOfdExchangeStatus" }), timeout)
                     .await?;
+                if let Ok(ofd) = self
+                    .run_json_task(&json!({ "type": "ofdExchangeStatus" }), Duration::from_secs(5))
+                    .await
+                {
+                    let st = ofd.get("status").unwrap_or(&ofd);
+                    if let Some(cnt) = st.get("notSentCount").and_then(Value::as_u64) {
+                        self.cached_info.ofd_num_error_doc = cnt;
+                    }
+                    if let Some(dt) = st.get("notSentFirstDocDateTime").and_then(Value::as_str) {
+                        self.cached_info.ofd_date_error_doc = dt.to_string();
+                    }
+                }
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
                 Self::apply_fiscal_params(&mut resp, &out);
+                resp.info = Some(self.cached_info.clone());
                 Ok(resp)
             }
             "OpenCashDrawer" | "PrintOpenCashDrawer" => {
@@ -647,6 +706,13 @@ impl DeviceDriver for Atol5Driver {
                 }
                 let task = self.build_register_check_task(request);
                 let out = self.run_json_task(&task, timeout).await?;
+                // Print extra non-fiscal copies if NumberCopies > 1
+                let copies = request.number_copies.unwrap_or(1);
+                if copies > 1 && !request.is_fiscal_check.unwrap_or(true) {
+                    for _ in 1..copies.min(5) {
+                        let _ = self.run_json_task(&task, timeout).await;
+                    }
+                }
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
                 Self::apply_fiscal_params(&mut resp, &out);
                 resp.cash = request.cash;
@@ -719,6 +785,52 @@ impl DeviceDriver for Atol5Driver {
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
                 Self::apply_fiscal_params(&mut resp, &out);
                 resp.slip = out.get("text").and_then(Value::as_str).map(String::from);
+                Ok(resp)
+            }
+            "RestartKKT" => {
+                let _ = self
+                    .run_json_task(&json!({ "type": "reboot" }), timeout)
+                    .await?;
+                self.reset_connection().await;
+                Ok(CommandResponse::ok(&request.command, id_cmd, num))
+            }
+            "KkmRegOfd" => {
+                let Some(ref reg) = request.reg_kkm_ofd else {
+                    return Ok(CommandResponse::error(
+                        &request.command,
+                        id_cmd,
+                        num,
+                        ExecuteStatus::Error,
+                        "Не передан объект RegKkmOfd",
+                    ));
+                };
+                let task = json!({
+                    "type": if reg.command.eq_ignore_ascii_case("ChangeFn") { "fnChange" } else { "registration" },
+                    "organization": {
+                        "name": reg.name_organization.as_deref().unwrap_or(""),
+                        "vatin": reg.inn_organization.as_deref().unwrap_or(""),
+                        "address": reg.address_settle.as_deref().unwrap_or(""),
+                        "email": reg.sender_email.as_deref().unwrap_or(""),
+                    },
+                    "ofd": {
+                        "name": reg.name_ofd.as_deref().unwrap_or(""),
+                        "vatin": reg.inn_ofd.as_deref().unwrap_or(""),
+                        "host": reg.url_server_ofd.as_deref().unwrap_or(""),
+                        "port": reg.port_server_ofd.as_deref().and_then(|p| p.parse::<u16>().ok()).unwrap_or(7777),
+                    },
+                    "device": {
+                        "registrationNumber": reg.reg_number.as_deref().unwrap_or(""),
+                        "ofdChannel": "auto",
+                        "offlineMode": reg.offline_mode.unwrap_or(false),
+                        "internet": reg.internet_mode.unwrap_or(false),
+                        "bso": reg.bso_mode.unwrap_or(false),
+                        "service": reg.service_mode.unwrap_or(false),
+                        "excise": reg.sale_excisable_goods.unwrap_or(false),
+                    }
+                });
+                let out = self.run_json_task(&task, timeout).await?;
+                let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
+                Self::apply_fiscal_params(&mut resp, &out);
                 Ok(resp)
             }
             "DoAdditionalAction" => {

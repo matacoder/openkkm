@@ -714,6 +714,12 @@ pub struct ValidationPrResult {
     pub validation_disabled: bool,
     pub decryption_result: String,
     pub cis: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub req_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub req_timestamp: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub industry_props: Option<String>,
     pub log: Option<String>,
 }
 

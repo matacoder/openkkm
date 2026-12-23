@@ -93,7 +93,7 @@ impl DeviceDriver for GateEmulatorDriver {
         let num = self.config.num_device;
 
         match request.command.as_str() {
-            "DeviceTest" => {
+            "DeviceTest" | "GetDataKKT" => {
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
                 resp.terminal_id = Some(self.terminal_id.clone());
                 resp.message = "Терминал (эмулятор) готов".to_string();

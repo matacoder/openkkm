@@ -99,11 +99,11 @@ pub fn diagnose_drivers() -> DriversDiagnosticReport {
     };
 
     let atol_rec = if atol.installed {
-        "Отлично! ДТО 10 установлен и готов к работе. Для АТОЛ 55Ф/22Ф/30Ф подключите USB-кабель — OpenKKM найдёт кассу автоматически без поиска COM-портов.".to_string()
+        "ДТО 10 (x64) установлен и готов к работе. Подключите кассу АТОЛ по USB — OpenKKM найдёт её автоматически без поиска COM-портов.".to_string()
     } else if atol.wrong_arch_detected {
-        "Установите 64-битную сборку ДТО 10 (x64) из Центра загрузок АТОЛ (fs.atol.ru → Драйвер ККТ 10 → Windows x64), затем нажмите «Проверить снова».".to_string()
+        "Сейчас стоит 32-битная версия ДТО 10. Для OpenKKM нужна 64-битная (x64): на fs.atol.ru откройте Программное обеспечение → ДТО → 10.x и скачайте KKT10-…-windows64-setup (Инсталлер x64, ~240 МБ; полный архив 1,21 ГБ качать не нужно).".to_string()
     } else {
-        "Скачайте «Драйвер ККТ АТОЛ 10.x (x64)» с официального Центра загрузок fs.atol.ru. Если касса подключена по COM или TCP — встроенный Rust-драйвер OpenKKM сможет работать и без ДТО 10.".to_string()
+        "Для кассы АТОЛ по USB откройте на fs.atol.ru: Программное обеспечение → ДТО → 10.x и скачайте KKT10-…-windows64-setup (Инсталлер x64, ~240 МБ).".to_string()
     };
 
     let atol_item = DriverCheckItem {
@@ -118,12 +118,12 @@ pub fn diagnose_drivers() -> DriversDiagnosticReport {
         recommendation: atol_rec,
         links: vec![
             DriverLink {
-                label: "Скачать ДТО 10 (Центр загрузок АТОЛ fs.atol.ru)".to_string(),
-                url: "https://fs.atol.ru/".to_string(),
-                note: "Выберите: Программное обеспечение → ДТО → Драйвер ККТ v.10 → Windows x64 (или Linux DEB/RPM)".to_string(),
+                label: "Открыть Центр загрузок АТОЛ (fs.atol.ru)".to_string(),
+                url: "https://fs.atol.ru/SitePages/%D0%A6%D0%B5%D0%BD%D1%82%D1%80%20%D0%B7%D0%B0%D0%B3%D1%80%D1%83%D0%B7%D0%BA%D0%B8.aspx?raz1=%D0%9F%D1%80%D0%BE%D0%B3%D1%80%D0%B0%D0%BC%D0%BC%D0%BD%D0%BE%D0%B5%20%D0%BE%D0%B1%D0%B5%D1%81%D0%BF%D0%B5%D1%87%D0%B5%D0%BD%D0%B8%D0%B5&raz2=%D0%94%D0%A2%D0%9E".to_string(),
+                note: "Программное обеспечение → ДТО → 10.x → KKT10-…-windows64-setup (Инсталлер x64)".to_string(),
             },
             DriverLink {
-                label: "Документация по установке ДТО 10 (integration.atol.ru)".to_string(),
+                label: "Документация ДТО 10 (integration.atol.ru)".to_string(),
                 url: "https://integration.atol.ru/".to_string(),
                 note: "Официальное руководство по настройке USB/COM и ОФД".to_string(),
             },

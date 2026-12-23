@@ -493,12 +493,12 @@ async fn home(State(st): State<Arc<CollectorState>>, Query(q): Query<DashQuery>)
 fn dashboard() -> Response {
     Html(r##"<!DOCTYPE html>
 <html lang="ru"><head><meta charset="UTF-8"><title>OpenKKM — Мониторинг ошибок</title>
-<style>body{font-family:system-ui,sans-serif;background:#0b1120;color:#e2e8f0;margin:0;padding:24px}
-h1{font-size:20px;color:#38bdf8;margin:0 0 12px}
-.bar{display:flex;gap:16px;flex-wrap:wrap;align-items:center;margin-bottom:14px;font-size:13px;color:#94a3b8}
-a.btn{background:#0284c7;color:#fff;padding:6px 12px;border-radius:6px;text-decoration:none;font-size:12px}
-table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}
-th,td{padding:8px;border-bottom:1px solid #25324b;text-align:left}th{color:#94a3b8}
+<style>body{font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif;background:#0d0e11;color:#f2f3f5;margin:0;padding:24px 28px}
+h1{font-size:18px;letter-spacing:-.01em;margin:0 0 12px}
+.bar{display:flex;gap:16px;flex-wrap:wrap;align-items:center;margin-bottom:16px;font-size:13px;color:#9aa0ad}
+a.btn{background:#2563eb;color:#fff;padding:6px 12px;border-radius:7px;text-decoration:none;font-size:12.5px;font-weight:600}
+table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px;background:#14161b;border:1px solid #252832;border-radius:10px;overflow:hidden}
+th,td{padding:9px 12px;border-bottom:1px solid #252832;text-align:left}th{color:#9aa0ad;background:#1a1d24;font-weight:600}
 .err{color:#f87171;font-weight:600}.ok{color:#4ade80}</style></head>
 <body><h1>OpenKKM — Анонимная наблюдаемость (openkkm.mtkv.ru)</h1>
 <div class="bar"><span id="sum">Загрузка...</span><a class="btn" id="exp" href="#">Скачать JSONL</a></div>

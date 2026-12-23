@@ -263,7 +263,7 @@ pub async fn execute_task_buffer(
                 break;
             }
             Ok(other) => {
-                tracing::warn!(
+                tracing::debug!(
                     expected_tid = task_id,
                     got_tid = other.tid,
                     attempt,
@@ -275,7 +275,7 @@ pub async fn execute_task_buffer(
                 });
             }
             Err(e) => {
-                tracing::warn!(attempt, error = %e, "Atol5 ADD read failed");
+                tracing::debug!(attempt, error = %e, "Atol5 ADD read failed");
                 last_err = Some(e);
             }
         }

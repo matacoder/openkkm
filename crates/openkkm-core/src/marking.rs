@@ -372,8 +372,10 @@ fn build_tag_1162_gs1(prefix: u16, gtin: &str, serial: &str) -> Vec<u8> {
 }
 
 /// Client for Честный ЗНАК Permit Mode (Разрешительный режим — CDN + Local Module / ТС ПИоТ).
+/// Supports live runtime reconfiguration, parallel CDN latency sorting (6h cache), automatic
+/// failover to the Local Module, and FFD 1.2 tag 1265 (`UUID=...&Time=...`) generation.
 pub struct PermitRegimClient {
-    config: PermitRegimConfig,
+    config: RwLock<PermitRegimConfig>,
     http: reqwest::Client,
     cached_cdn_hosts: RwLock<Option<(Instant, Vec<String>)>>,
 }
@@ -395,13 +397,27 @@ struct CodesCheckRequest<'a> {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CodesCheckResponse {
     #[serde(default)]
     code: i32,
     #[serde(default)]
     description: String,
     #[serde(default)]
+    req_id: Option<String>,
+    #[serde(default)]
+    req_timestamp: Option<u64>,
+    #[serde(default)]
     codes: Vec<CheckedCodeItem>,
+}
+
+/// Format FFD 1.2 tag 1265 (`industryAttribute`) from Честный ЗНАК Permit Mode response fields.
+pub fn format_tag_1265(req_id: Option<&str>, req_timestamp: Option<u64>) -> Option<String> {
+    let id = req_id.map(str::trim).filter(|s| !s.is_empty())?;
+    match req_timestamp {
+        Some(ts) if ts > 0 => Some(format!("UUID={id}&Time={ts}")),
+        _ => Some(format!("UUID={id}")),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -434,21 +450,35 @@ impl PermitRegimClient {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            config,
+            config: RwLock::new(config),
             http,
             cached_cdn_hosts: RwLock::new(None),
         }
     }
 
+    pub async fn config_snapshot(&self) -> PermitRegimConfig {
+        self.config.read().await.clone()
+    }
+
+    pub async fn update_config(&self, next: PermitRegimConfig) {
+        *self.config.write().await = next;
+        // Clear cached CDN list when settings change (e.g. sandbox <-> prod or API key updated)
+        *self.cached_cdn_hosts.write().await = None;
+    }
+
     /// Validate a marking code via Permit Mode (CDN or Local Module ТС ПИоТ).
-    /// Never blocks indefinitely: enforces strict timeout and returns clear diagnostics.
+    /// Never blocks indefinitely: enforces strict timeout and returns clear diagnostics + tag 1265.
     pub async fn validate_code(&self, code: &DataProductCode) -> ValidationPrResult {
-        if !self.config.enabled {
+        let cfg = self.config.read().await.clone();
+        if !cfg.enabled {
             return ValidationPrResult {
                 validation_result: true,
                 validation_disabled: true,
                 decryption_result: "Разрешительный режим отключен в настройках".to_string(),
                 cis: code.cis.clone(),
+                req_id: None,
+                req_timestamp: None,
+                industry_props: None,
                 log: None,
             };
         }
@@ -459,17 +489,23 @@ impl PermitRegimClient {
             code.cis.clone()
         };
 
-        // 1. Try Local Module (ТС ПИоТ) if configured
-        if let Some(lm_url) = &self.config.local_module_url {
-            if let Some(res) = self.try_check_host(lm_url, &check_str, &code.cis).await {
+        // 1. Try CDN hosts sorted by lowest latency first (online verification preferred by CRPT)
+        let hosts = self.get_cdn_hosts(&cfg).await;
+        for host in &hosts {
+            if let Some(res) = self
+                .try_check_host(&cfg, host, &check_str, &code.cis)
+                .await
+            {
                 return res;
             }
         }
 
-        // 2. Try CDN hosts
-        let hosts = self.get_cdn_hosts().await;
-        for host in &hosts {
-            if let Some(res) = self.try_check_host(host, &check_str, &code.cis).await {
+        // 2. Automatic offline failover to Local Module (ТС ПИоТ) if configured
+        if let Some(lm_url) = cfg.local_module_url.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Some(res) = self
+                .try_check_host(&cfg, lm_url, &check_str, &code.cis)
+                .await
+            {
                 return res;
             }
         }
@@ -480,11 +516,14 @@ impl PermitRegimClient {
             decryption_result: "Не удалось связаться с серверами ЧЗ CDN / Локальным модулем"
                 .to_string(),
             cis: code.cis.clone(),
+            req_id: None,
+            req_timestamp: None,
+            industry_props: None,
             log: Some(format!("Tried hosts: {hosts:?}")),
         }
     }
 
-    async fn get_cdn_hosts(&self) -> Vec<String> {
+    async fn get_cdn_hosts(&self, cfg: &PermitRegimConfig) -> Vec<String> {
         {
             let guard = self.cached_cdn_hosts.read().await;
             if let Some((ts, hosts)) = guard.as_ref() {
@@ -494,24 +533,25 @@ impl PermitRegimClient {
             }
         }
 
-        let base = if self.config.sandbox {
+        let base = if cfg.sandbox {
             "https://markirovka.sandbox.crptech.ru"
         } else {
             "https://cdn.crpt.ru"
         };
         let url = format!("{base}/api/v4/true-api/cdn/info");
         let mut req = self.http.get(&url);
-        if let Some(token) = &self.config.api_key {
+        if let Some(token) = &cfg.api_key {
             req = req.header("X-API-KEY", token);
         }
 
         if let Ok(resp) = req.send().await {
             if let Ok(info) = resp.json::<CdnInfoResponse>().await {
-                let hosts: Vec<String> = info.hosts.into_iter().map(|h| h.host).collect();
-                if !hosts.is_empty() {
+                let raw_hosts: Vec<String> = info.hosts.into_iter().map(|h| h.host).collect();
+                if !raw_hosts.is_empty() {
+                    let sorted = self.ping_and_sort_cdn_hosts(cfg, raw_hosts).await;
                     let mut guard = self.cached_cdn_hosts.write().await;
-                    *guard = Some((Instant::now(), hosts.clone()));
-                    return hosts;
+                    *guard = Some((Instant::now(), sorted.clone()));
+                    return sorted;
                 }
             }
         }
@@ -519,8 +559,52 @@ impl PermitRegimClient {
         vec![base.to_string()]
     }
 
+    /// Concurrently ping CDN nodes (`/api/v4/true-api/cdn/health/check`) and sort fastest-first.
+    async fn ping_and_sort_cdn_hosts(
+        &self,
+        cfg: &PermitRegimConfig,
+        hosts: Vec<String>,
+    ) -> Vec<String> {
+        let mut set = tokio::task::JoinSet::new();
+        for host in hosts {
+            let http = self.http.clone();
+            let key = cfg.api_key.clone();
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let url = format!(
+                    "{}/api/v4/true-api/cdn/health/check",
+                    host.trim_end_matches('/')
+                );
+                let mut req = http.get(&url);
+                if let Some(k) = key {
+                    req = req.header("X-API-KEY", k);
+                }
+                let ok = req
+                    .send()
+                    .await
+                    .map(|r| r.status().is_success())
+                    .unwrap_or(false);
+                let ms = if ok {
+                    t0.elapsed().as_millis() as u64
+                } else {
+                    u64::MAX
+                };
+                (ms, host)
+            });
+        }
+        let mut ranked = Vec::new();
+        while let Some(res) = set.join_next().await {
+            if let Ok(pair) = res {
+                ranked.push(pair);
+            }
+        }
+        ranked.sort_by_key(|(ms, _)| *ms);
+        ranked.into_iter().map(|(_, h)| h).collect()
+    }
+
     async fn try_check_host(
         &self,
+        cfg: &PermitRegimConfig,
         host: &str,
         code_to_check: &str,
         cis: &str,
@@ -530,7 +614,7 @@ impl PermitRegimClient {
             codes: &[code_to_check.to_string()],
         };
         let mut req = self.http.post(&url).json(&body);
-        if let Some(token) = &self.config.api_key {
+        if let Some(token) = &cfg.api_key {
             req = req.header("X-API-KEY", token);
         }
         let resp = req.send().await.ok()?;
@@ -538,6 +622,7 @@ impl PermitRegimClient {
             return None;
         }
         let parsed: CodesCheckResponse = resp.json().await.ok()?;
+        let industry_props = format_tag_1265(parsed.req_id.as_deref(), parsed.req_timestamp);
         if let Some(item) = parsed.codes.first() {
             let ok = item.found
                 && item.valid
@@ -568,6 +653,9 @@ impl PermitRegimClient {
                 } else {
                     item.cis.clone()
                 },
+                req_id: parsed.req_id,
+                req_timestamp: parsed.req_timestamp,
+                industry_props,
                 log: Some(format!("CDN {host}: code={} {}", parsed.code, parsed.description)),
             });
         }
@@ -613,5 +701,14 @@ mod tests {
         assert!(!ok.contains_serial_number);
 
         assert!(!validate_gtin_check_digit("4607009520103"));
+    }
+
+    #[test]
+    fn formats_ffd12_tag_1265_industry_props() {
+        assert_eq!(
+            format_tag_1265(Some("abc-123"), Some(1700000000000)).as_deref(),
+            Some("UUID=abc-123&Time=1700000000000")
+        );
+        assert_eq!(format_tag_1265(None, Some(123)), None);
     }
 }

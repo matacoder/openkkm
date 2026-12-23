@@ -1,5 +1,5 @@
 //! Built-in OpenAPI 3.1 specification (`/openapi.json`) and 100% offline interactive Swagger UI (`/swagger`)
-//! explaining every OpenKKM capability, why it exists, practical tips, and live Try-It-Out execution.
+//! in a clean, restraint-focused design without visual clutter.
 
 use serde_json::{json, Value};
 
@@ -10,9 +10,9 @@ pub fn openapi_spec(port: u16) -> Value {
         "info": {
             "title": "OpenKKM API — Кассовый и эквайринговый сервер на Rust",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Полный интерактивный справочник всех возможностей OpenKKM: фискальные чеки ФФД 1.2 (АТОЛ Платформа 5.0), маркировка Честный ЗНАК (Разрешительный режим + ТС ПИоТ), банковский эквайринг INPAS SmartSale (PAX S300 / PAX Q25 / Verifone), Plug & Play автопоиск, драйверы, браузерный мост и автообновление. Разработчик: Денис Матаков (https://mtkv.ru, d@mtkv.ru).",
+            "description": "Полный справочник API OpenKKM: фискальные чеки ФФД 1.2 (АТОЛ Платформа 5.0, НДС 5/7/10/20/22%), маркировка Честный ЗНАК (Разрешительный режим CDN + ТС ПИоТ + теги 1260/1265), банковский эквайринг INPAS SmartSale (PAX S300 / PAX Q25 / Verifone), асинхронное выполнение (Status=1 + GetRezult), мониторинг ОФД/ФН и локальный доверенный HTTPS. Разработчик: Денис Матаков (https://mtkv.ru, d@mtkv.ru).",
             "contact": {
-                "name": "Денис Матаков",
+                "name": "Денис Матаков (МТКВ)",
                 "url": "https://mtkv.ru",
                 "email": "d@mtkv.ru"
             }
@@ -20,18 +20,11 @@ pub fn openapi_spec(port: u16) -> Value {
         "servers": [
             { "url": format!("http://127.0.0.1:{port}"), "description": "Локальный сервер OpenKKM" }
         ],
-        "tags": [
-            { "name": "Фискальные операции (ККТ)", "description": "Чеки ФФД 1.2, смены, X/Z-отчёты, внесение/выплата наличных, печать слипов." },
-            { "name": "Маркировка (Честный ЗНАК)", "description": "Разбор GS1 DataMatrix и проверка кодов маркировки по Разрешительному режиму." },
-            { "name": "Банковский эквайринг (INPAS)", "description": "Оплата картой, возврат, отмена, сверка итогов на терминалах PAX S300 / Q25 / Verifone." },
-            { "name": "Управление и диагностика", "description": "Plug & Play поиск, проверка версий драйверов, мастер настройки, браузеры, автозапуск и обновления." }
-        ],
         "paths": {
             "/Execute": {
                 "post": {
-                    "tags": ["Фискальные операции (ККТ)", "Банковский эквайринг (INPAS)", "Маркировка (Честный ЗНАК)"],
-                    "summary": "Универсальная точка выполнения команд ККТ и эквайринга",
-                    "description": "Принимает JSON с полем `Command` (например: `List`, `XReport`, `OpenShift`, `CloseShift`, `RegisterCheck`, `PayByPaymentCard`, `ReturnPaymentByPaymentCard`, `Settlement`, `GetGoodCodeData`, `GetDataKKT`). Поддерживает идемпотентность по `IdCommand` — повторный запрос с тем же UUID вернёт кэшированный результат из WAL без двойного пробития!",
+                    "summary": "Выполнение команд ККТ, маркировки и эквайринга",
+                    "description": "Команды: List, XReport, OfdReport, OpenCashDrawer, OpenShift, CloseShift, RegisterCheck, DepositingCash, PaymentCash, GetCounters, GetDataCheck, GetDataKKT, ValidationMarkingCode, GetGoodCodeData, PayByPaymentCard, ReturnPaymentByPaymentCard, CancelPaymentByPaymentCard, Settlement, GetRezult, KkmRegOfd, RestartKKT.",
                     "requestBody": {
                         "required": true,
                         "content": {
@@ -40,318 +33,234 @@ pub fn openapi_spec(port: u16) -> Value {
                                     "type": "object",
                                     "required": ["Command"],
                                     "properties": {
-                                        "Command": { "type": "string", "description": "Имя команды (List, XReport, RegisterCheck, PayByPaymentCard, Settlement и др.)" },
-                                        "NumDevice": { "type": "integer", "description": "Номер слота устройства (0 = выбрать автоматически первое подходящее)" },
-                                        "IdCommand": { "type": "string", "description": "Уникальный UUID операции для защиты от двойного пробития чека/списания" }
+                                        "Command": { "type": "string" },
+                                        "NumDevice": { "type": "integer" },
+                                        "IdCommand": { "type": "string" },
+                                        "Timeout": { "type": "integer", "description": "0 с IdCommand = асинхронный запуск (Status=1) + опрос GetRezult" }
                                     }
                                 }
                             }
                         }
                     },
-                    "responses": {
-                        "200": {
-                            "description": "Результат выполнения команды (`Status: 0` = Ок, `Status: 5` = AlreadyDone из WAL, `Status: 2` = Ошибка)"
-                        }
-                    }
+                    "responses": { "200": { "description": "0 = Ок, 1 = Выполняется (Run), 5 = AlreadyDone из WAL, 2 = Ошибка" } }
                 }
             },
-            "/health": {
-                "get": {
-                    "tags": ["Управление и диагностика"],
-                    "summary": "Проверка работоспособности сервера (Health Check)",
-                    "description": "Возвращает версию OpenKKM и живой статус всех подключённых устройств (`Online` / `Degraded` / `Offline`).",
-                    "responses": { "200": { "description": "Сервер работает" } }
-                }
+            "/health": { "get": { "summary": "Статус сервера, устройств и алерты ОФД/ФН", "responses": { "200": { "description": "OK" } } } },
+            "/api/alerts": { "get": { "summary": "Предупреждения по ОФД, сроку/памяти ФН и ленте", "responses": { "200": { "description": "Список алертов" } } } },
+            "/api/drivers": { "get": { "summary": "Проверка драйверов АТОЛ ДТО 10 (точная версия) и INPAS", "responses": { "200": { "description": "Отчёт диагностики" } } } },
+            "/api/devices": { "get": { "summary": "Список настроенных устройств", "responses": { "200": { "description": "OK" } } } },
+            "/api/discover": { "post": { "summary": "Plug & Play поиск касс и терминалов (USB + LAN)", "responses": { "200": { "description": "OK" } } } },
+            "/api/permit-regim": {
+                "get": { "summary": "Текущие настройки Разрешительного режима ЧЗ", "responses": { "200": { "description": "OK" } } },
+                "post": { "summary": "Обновить X-API-KEY и URL Локального модуля ТС ПИоТ без перезапуска", "responses": { "200": { "description": "OK" } } }
             },
-            "/api/drivers": {
-                "get": {
-                    "tags": ["Управление и диагностика"],
-                    "summary": "Проверка драйверов АТОЛ ДТО 10 и INPAS SmartSale",
-                    "description": "Проверяет наличие `fptr10.dll`/`libfptr10.so`, читает точную версию ДТО 10, проверяет встроенный Rust-драйвер INPAS и список USB-COM портов, отдаёт официальные ссылки на скачивание.",
-                    "responses": { "200": { "description": "Диагностический отчёт драйверов" } }
-                }
+            "/api/security": {
+                "get": { "summary": "Настройки Basic Auth, CORS allowlist и HTTPS", "responses": { "200": { "description": "OK" } } },
+                "post": { "summary": "Применить пароль, белый список доменов CORS и HTTPS-порт", "responses": { "200": { "description": "OK" } } }
             },
-            "/api/devices": {
-                "get": {
-                    "tags": ["Управление и диагностика"],
-                    "summary": "Список настроенных устройств и их метрик",
-                    "responses": { "200": { "description": "Конфигурации и живые снимки устройств" } }
-                },
-                "post": {
-                    "tags": ["Управление и диагностика"],
-                    "summary": "Добавить или обновить устройство (включая свой лейбл)",
-                    "responses": { "200": { "description": "Устройство сохранено" } }
-                }
-            },
-            "/api/discover": {
-                "post": {
-                    "tags": ["Управление и диагностика"],
-                    "summary": "Запустить Plug & Play поиск касс и терминалов (USB + LAN)",
-                    "responses": { "200": { "description": "Список найденного оборудования" } }
-                }
-            },
-            "/api/wizard/scan": {
-                "post": {
-                    "tags": ["Управление и диагностика"],
-                    "summary": "Предпросмотр найденного оборудования (без изменения настроек)",
-                    "description": "Используется в Мастере настройки, чтобы пользователь сам отметил галочками нужные кассы/терминалы и дал им понятные лейблы.",
-                    "responses": { "200": { "description": "Кандидаты на подключение" } }
-                }
-            },
-            "/api/browsers": {
-                "get": {
-                    "tags": ["Управление и диагностика"],
-                    "summary": "Статус установленных браузеров (Chrome, Яндекс, Edge, Firefox) и расширения",
-                    "responses": { "200": { "description": "Список браузеров и статус Native Host" } }
-                }
-            },
-            "/api/browsers/install": {
-                "post": {
-                    "tags": ["Управление и диагностика"],
-                    "summary": "Подготовить расширение Manifest V3 и прописать Native Host в HKCU (без прав админа)",
-                    "responses": { "200": { "description": "Интеграция с браузерами настроена" } }
-                }
-            },
-            "/api/autostart": {
-                "get": {
-                    "tags": ["Управление и диагностика"],
-                    "summary": "Статус автозапуска (Windows HKCU Run / Linux XDG Autostart)",
-                    "responses": { "200": { "description": "Статус автозапуска" } }
-                },
-                "post": {
-                    "tags": ["Управление и диагностика"],
-                    "summary": "Включить или отключить автозапуск без прав администратора",
-                    "responses": { "200": { "description": "Статус обновлён" } }
-                }
-            },
-            "/api/telemetry": {
-                "get": {
-                    "tags": ["Управление и диагностика"],
-                    "summary": "Статус анонимной отправки ошибок (Opt-Out)",
-                    "responses": { "200": { "description": "Настройки телеметрии" } }
-                },
-                "post": {
-                    "tags": ["Управление и диагностика"],
-                    "summary": "Включить или отключить анонимную телеметрию",
-                    "responses": { "200": { "description": "Настройки сохранены" } }
-                }
-            },
-            "/api/update/status": {
-                "get": {
-                    "tags": ["Управление и диагностика"],
-                    "summary": "Текущий статус автообновления OpenKKM (GitHub Releases + SHA-256)",
-                    "responses": { "200": { "description": "Статус обновлений" } }
-                }
-            },
-            "/api/update/check": {
-                "post": {
-                    "tags": ["Управление и диагностика"],
-                    "summary": "Проверить наличие новой версии на GitHub",
-                    "responses": { "200": { "description": "Результат проверки" } }
-                }
-            },
-            "/api/update/apply": {
-                "post": {
-                    "tags": ["Управление и диагностика"],
-                    "summary": "Скачать и атомарно установить новую версию с проверкой SHA-256",
-                    "responses": { "200": { "description": "Результат установки" } }
-                }
-            }
+            "/api/tls/install-cert": { "post": { "summary": "Создать и установить доверенный localhost HTTPS-сертификат без прав админа", "responses": { "200": { "description": "OK" } } } },
+            "/api/browsers": { "get": { "summary": "Статус Chrome / Яндекс / Edge / Firefox и расширения", "responses": { "200": { "description": "OK" } } } },
+            "/api/browsers/install": { "post": { "summary": "Подготовить расширение Manifest V3 и Native Host в HKCU", "responses": { "200": { "description": "OK" } } } },
+            "/api/autostart": { "get": { "summary": "Статус автозапуска (без прав админа)", "responses": { "200": { "description": "OK" } } } },
+            "/api/telemetry": { "get": { "summary": "Статус анонимной отправки ошибок (Opt-Out)", "responses": { "200": { "description": "OK" } } } },
+            "/api/update/status": { "get": { "summary": "Статус автообновления (GitHub Releases + SHA-256)", "responses": { "200": { "description": "OK" } } } }
         }
     })
 }
 
-/// Self-contained offline-ready interactive Swagger UI page (`/swagger`).
+/// Self-contained offline interactive Swagger UI (`/swagger`), matching the clean editorial palette.
 pub const SWAGGER_HTML: &str = r##"<!DOCTYPE html>
 <html lang="ru">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>OpenKKM — Swagger & Справочник API</title>
+<title>OpenKKM — Swagger &amp; Справочник API</title>
 <style>
   :root {
-    --bg: #f8fafc;
+    --bg: #fafaf8;
     --surface: #ffffff;
-    --surface2: #f1f5f9;
-    --border: #e2e8f0;
-    --text: #0f172a;
-    --muted: #475569;
-    --accent: #0284c7;
-    --accent-soft: rgba(2,132,199,.10);
-    --ok: #16a34a;
-    --ok-soft: rgba(22,163,74,.12);
-    --warn: #d97706;
-    --warn-soft: rgba(217,119,6,.12);
-    --err: #dc2626;
-    --code-bg: #0f172a;
-    --code-text: #e2e8f0;
-    --shadow: 0 4px 18px rgba(15,23,42,.06);
+    --subtle: #f3f2ee;
+    --ink: #141518;
+    --muted: #5c606b;
+    --line: #e5e4df;
+    --line-strong: #d3d1c9;
+    --accent: #1d4ed8;
+    --accent-hover: #1e40af;
+    --link: #1d4ed8;
+    --accent-tint: rgba(29,78,216,.08);
+    --ok: #15803d;
+    --ok-tint: rgba(21,128,61,.10);
+    --warn: #b45309;
+    --code-bg: #111318;
+    --code-fg: #e6e8ee;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #0b1120;
-      --surface: #131c31;
-      --surface2: #0f172a;
-      --border: #25324b;
-      --text: #e2e8f0;
-      --muted: #94a3b8;
-      --accent: #38bdf8;
-      --accent-soft: rgba(56,189,248,.14);
-      --ok: #22c55e;
-      --ok-soft: rgba(34,197,94,.14);
-      --warn: #f59e0b;
-      --warn-soft: rgba(245,158,11,.14);
-      --err: #ef4444;
-      --code-bg: #070c18;
-      --code-text: #e2e8f0;
-      --shadow: 0 8px 28px rgba(0,0,0,.35);
+      --bg: #0d0e11;
+      --surface: #14161b;
+      --subtle: #1a1d24;
+      --ink: #f2f3f5;
+      --muted: #9aa0ad;
+      --line: #252832;
+      --line-strong: #353947;
+      --accent: #2563eb;
+      --accent-hover: #3b82f6;
+      --link: #60a5fa;
+      --accent-tint: rgba(37,99,235,.16);
+      --ok: #4ade80;
+      --ok-tint: rgba(74,222,128,.12);
+      --warn: #fbbf24;
+      --code-bg: #090a0d;
+      --code-fg: #e6e8ee;
     }
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, Roboto, sans-serif;
+    font: 14.5px/1.55 "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, Inter, system-ui, sans-serif;
     background: var(--bg);
-    color: var(--text);
-    line-height: 1.55;
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
   }
+  a { color: var(--link); text-decoration: none; }
+  a:hover { text-decoration: underline; }
   header {
     position: sticky; top: 0; z-index: 20;
-    background: var(--surface);
-    border-bottom: 1px solid var(--border);
-    padding: 14px 24px;
-    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
-    box-shadow: var(--shadow);
+    background: color-mix(in srgb, var(--surface) 92%, transparent);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--line);
+    padding: 0 24px; height: 58px;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
   }
-  .brand { display: flex; align-items: center; gap: 12px; }
-  .logo {
-    width: 36px; height: 36px; border-radius: 10px;
-    background: linear-gradient(135deg, #0ea5e9, #0d9488);
-    display: grid; place-items: center; color: #fff; font-weight: 800; font-size: 15px;
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .mark {
+    width: 28px; height: 28px; border-radius: 7px; background: var(--ink); color: var(--bg);
+    display: grid; place-items: center; font-weight: 700; font-size: 11px;
   }
-  .brand h1 { margin: 0; font-size: 18px; }
+  .brand h1 { margin: 0; font-size: 15.5px; letter-spacing: -.01em; }
   .brand small { display: block; color: var(--muted); font-size: 12px; }
   .nav-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .btn {
     display: inline-flex; align-items: center; gap: 6px;
-    padding: 8px 14px; border-radius: 8px; border: 1px solid var(--border);
-    background: var(--surface2); color: var(--text);
-    text-decoration: none; font-size: 13px; font-weight: 600; cursor: pointer;
-    transition: .15s ease;
+    padding: 7px 13px; border-radius: 8px; border: 1px solid var(--line-strong);
+    background: var(--surface); color: var(--ink);
+    font: 600 13px/1.2 inherit; cursor: pointer; text-decoration: none;
   }
-  .btn:hover { border-color: var(--accent); color: var(--accent); }
+  .btn:hover { border-color: var(--ink); text-decoration: none; }
   .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .btn.primary:hover { filter: brightness(1.08); color: #fff; }
-  .btn.ok { background: var(--ok); border-color: var(--ok); color: #fff; }
+  .btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: #fff; }
 
-  main { max-width: 1200px; margin: 22px auto 60px; padding: 0 20px; }
+  main { max-width: 1100px; margin: 24px auto 60px; padding: 0 20px; }
   .hero-tip {
-    background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--accent);
-    border-radius: 12px; padding: 16px 20px; margin-bottom: 18px; box-shadow: var(--shadow);
+    background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--accent);
+    border-radius: 10px; padding: 16px 20px; margin-bottom: 18px;
   }
   .hero-tip h2 { margin: 0 0 6px; font-size: 16px; }
   .hero-tip p { margin: 0; color: var(--muted); font-size: 13.5px; }
-
-  .toolbar {
-    display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 18px;
+  code {
+    font: 12.5px/1.4 ui-monospace, Consolas, monospace;
+    background: var(--subtle); border: 1px solid var(--line); padding: 1px 6px; border-radius: 5px; color: var(--ink);
   }
+
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 16px; }
   .search {
-    flex: 1; min-width: 240px; padding: 10px 14px; border-radius: 10px;
-    border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 14px;
+    flex: 1; min-width: 240px; padding: 9px 13px; border-radius: 8px;
+    border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink); font: 14px inherit;
   }
   .pill {
-    padding: 7px 13px; border-radius: 999px; border: 1px solid var(--border);
-    background: var(--surface); color: var(--muted); font-size: 12.5px; font-weight: 600; cursor: pointer;
+    padding: 7px 13px; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--surface); color: var(--muted); font: 600 12.5px inherit; cursor: pointer;
   }
-  .pill.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+  .pill.active { background: var(--accent-tint); color: var(--link); border-color: var(--accent); }
 
   .op-card {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
-    margin-bottom: 12px; overflow: hidden; box-shadow: var(--shadow);
+    background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+    margin-bottom: 10px; overflow: hidden;
   }
   .op-head {
-    padding: 13px 18px; display: flex; align-items: center; gap: 12px; cursor: pointer;
-    user-select: none;
+    padding: 12px 16px; display: flex; align-items: center; gap: 12px; cursor: pointer; user-select: none;
   }
-  .op-head:hover { background: var(--surface2); }
+  .op-head:hover { background: var(--subtle); }
   .method {
-    font-size: 11px; font-weight: 800; padding: 4px 9px; border-radius: 6px;
-    min-width: 54px; text-align: center; letter-spacing: .04em;
+    font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 6px;
+    min-width: 50px; text-align: center; letter-spacing: .04em;
   }
-  .method.POST { background: var(--ok-soft); color: var(--ok); }
-  .method.GET { background: var(--accent-soft); color: var(--accent); }
-  .op-path { font-family: ui-monospace, Consolas, monospace; font-size: 13.5px; font-weight: 700; }
+  .method.POST { background: var(--ok-tint); color: var(--ok); }
+  .method.GET { background: var(--accent-tint); color: var(--link); }
+  .op-path { font: 700 13px ui-monospace, Consolas, monospace; }
   .op-title { font-weight: 600; font-size: 14px; }
-  .op-cat { margin-left: auto; font-size: 11.5px; color: var(--muted); background: var(--surface2); padding: 3px 9px; border-radius: 999px; }
+  .op-cat { margin-left: auto; font-size: 11.5px; color: var(--muted); background: var(--subtle); border: 1px solid var(--line); padding: 2px 9px; border-radius: 999px; }
 
-  .op-body {
-    display: none; border-top: 1px solid var(--border); padding: 16px 18px; background: var(--surface2);
-  }
+  .op-body { display: none; border-top: 1px solid var(--line); padding: 16px; background: var(--bg); }
   .op-card.open .op-body { display: block; }
-  .explain-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 14px; }
+  .explain-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
   @media (max-width: 780px) { .explain-grid { grid-template-columns: 1fr; } }
   .info-box {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; font-size: 13px;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; font-size: 13px; color: var(--muted);
   }
-  .info-box b { display: block; margin-bottom: 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--accent); }
+  .info-box b { display: block; margin-bottom: 4px; font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--ink); }
   .info-box.tip b { color: var(--warn); }
 
   textarea {
-    width: 100%; min-height: 150px; border-radius: 10px; border: 1px solid var(--border);
-    background: var(--code-bg); color: var(--code-text);
-    font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; padding: 12px;
-    resize: vertical;
+    width: 100%; min-height: 145px; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--code-bg); color: var(--code-fg);
+    font: 12.5px/1.5 ui-monospace, Consolas, monospace; padding: 12px; resize: vertical;
   }
   .exec-row { display: flex; gap: 8px; margin-top: 10px; align-items: center; flex-wrap: wrap; }
   .resp-box {
-    margin-top: 12px; background: var(--code-bg); color: var(--code-text);
-    border-radius: 10px; padding: 12px; font-family: ui-monospace, Consolas, monospace;
-    font-size: 12.5px; white-space: pre-wrap; max-height: 360px; overflow: auto;
-    border: 1px solid var(--border); display: none;
+    margin-top: 10px; background: var(--code-bg); color: var(--code-fg);
+    border-radius: 8px; padding: 12px; font: 12.5px/1.45 ui-monospace, Consolas, monospace;
+    white-space: pre-wrap; max-height: 360px; overflow: auto;
+    border: 1px solid var(--line); display: none;
   }
   .resp-box.show { display: block; }
+  footer {
+    text-align: center; color: var(--muted); font-size: 12.5px;
+    margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--line);
+  }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <div class="logo">API</div>
+    <div class="mark">API</div>
     <div>
-      <h1>OpenKKM Swagger — Что умеет сервер и как этим пользоваться</h1>
-      <small>Автономный интерактивный справочник OpenAPI 3.1 • Работает без интернета • Все команды можно проверить в 1 клик</small>
+      <h1>OpenKKM Swagger — Справочник команд</h1>
+      <small>OpenAPI 3.1 · Работает автономно без интернета · Живая проверка в 1 клик</small>
     </div>
   </div>
   <div class="nav-actions">
-    <a class="btn" href="/">← Настройки OpenKKM</a>
-    <a class="btn" href="/setup">Мастер настройки</a>
-    <a class="btn" href="/openapi.json" target="_blank">Скачать openapi.json</a>
+    <a class="btn" href="/">← Настройки</a>
+    <a class="btn" href="/setup">Мастер</a>
+    <a class="btn" href="/openapi.json" target="_blank">openapi.json</a>
   </div>
 </header>
 
 <main>
   <div class="hero-tip">
-    <h2>Как устроен API OpenKKM?</h2>
+    <h2>Как устроен API OpenKKM</h2>
     <p>
-      Все кассовые и эквайринговые операции выполняются через единый эндпоинт <code>POST /Execute</code> с JSON-полем <code>Command</code>.
-      Передавайте уникальный UUID в <code>IdCommand</code> — OpenKKM сохранит результат в отказоустойчивом журнале (WAL) и гарантированно защитит от двойного чека или повторного списания с карты.
-      Нажмите на любую карточку ниже, чтобы узнать <b>зачем нужна команда</b>, прочитать <b>рекомендации</b> и сразу выполнить её на вашем оборудовании.
+      Кассовые, маркировочные и эквайринговые операции вызываются через <code>POST /Execute</code> с полем <code>Command</code>.
+      Передавайте уникальный UUID в <code>IdCommand</code> — журнал WAL гарантирует отсутствие двойных чеков (<code>Status = 5</code>).
+      Для длинных оплат по карте передавайте <code>Timeout: 0</code> — сервер сразу вернёт <code>Status = 1 (Run)</code>, а итог можно забрать через <code>GetRezult</code>.
     </p>
   </div>
 
   <div class="toolbar">
-    <input id="search" class="search" placeholder="Поиск по командам (например: чек, маркировка, X-отчёт, карта, драйвер)..." oninput="renderList()" />
+    <input id="search" class="search" placeholder="Поиск по командам (чек, НДС 22, маркировка, ОФД, X-отчёт, карта, HTTPS)..." oninput="renderList()" />
     <button class="pill active" data-cat="all" onclick="setCat('all', this)">Все</button>
     <button class="pill" data-cat="kkt" onclick="setCat('kkt', this)">Касса (ФФД 1.2)</button>
     <button class="pill" data-cat="marking" onclick="setCat('marking', this)">Честный ЗНАК</button>
     <button class="pill" data-cat="inpas" onclick="setCat('inpas', this)">Эквайринг INPAS</button>
-    <button class="pill" data-cat="sys" onclick="setCat('sys', this)">Система и драйверы</button>
+    <button class="pill" data-cat="sys" onclick="setCat('sys', this)">Система и HTTPS</button>
   </div>
 
   <div id="ops"></div>
-  <footer style="text-align:center;color:var(--muted);font-size:12.5px;margin-top:26px;padding-top:16px;border-top:1px solid var(--border);">
-    OpenKKM • Разработчик: <b>Денис Матаков</b> •
-    <a href="https://mtkv.ru" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;">mtkv.ru</a> •
-    <a href="mailto:d@mtkv.ru" style="color:var(--accent);text-decoration:none;">d@mtkv.ru</a>
+
+  <footer>
+    OpenKKM · Разработчик: <b>Денис Матаков</b> ·
+    <a href="https://mtkv.ru" target="_blank" rel="noopener">mtkv.ru</a> ·
+    <a href="mailto:d@mtkv.ru">d@mtkv.ru</a>
   </footer>
 </main>
 
@@ -360,36 +269,43 @@ const OPS = [
   {
     id: "list", cat: "kkt", method: "POST", path: "/Execute", cmd: "List",
     title: "List — Список всех подключённых касс и терминалов",
-    why: "Показывает все зарегистрированные ККТ и эквайринговые терминалы, их номера слотов (NumDevice), ИНН, заводские номера, статус связи и готовность ФН.",
-    tip: "Вызывайте при старте вашей кассовой программы или сайта, чтобы узнать актуальные NumDevice (обычно №1 — АТОЛ, №2 — INPAS).",
+    why: "Возвращает слоты (NumDevice), ИНН, серийники, статус связи, ФН и ошибки ОФД по каждому устройству.",
+    tip: "Вызывайте при старте учётной системы, чтобы узнать актуальные номера устройств.",
     body: { Command: "List" }
   },
   {
     id: "xreport", cat: "kkt", method: "POST", path: "/Execute", cmd: "XReport",
     title: "XReport — Печать X-отчёта (без гашения смены)",
-    why: "Печатает контрольный X-отчёт за текущую смену и проверяет, что касса включена, бумага заправлена и связь по USB/COM стабильна.",
-    tip: "Абсолютно безопасная команда для проверки кассы после установки — она НЕ закрывает смену и НЕ отправляет лишних чеков в ОФД.",
+    why: "Безопасная проверка связи, бумаги и итогов смены без закрытия смены.",
+    tip: "Рекомендуется после подключения новой кассы; алиас ReportX также поддерживается.",
     body: { Command: "XReport", NumDevice: 1, IdCommand: "test-x-001" }
+  },
+  {
+    id: "ofd", cat: "kkt", method: "POST", path: "/Execute", cmd: "OfdReport",
+    title: "OfdReport — Статус обмена с ОФД и неотправленные документы",
+    why: "Показывает количество неотправленных документов в ОФД и дату первого застрявшего документа.",
+    tip: "Также проверяется автоматически в /api/alerts (предупредит заранее до 30-дневной блокировки ФН).",
+    body: { Command: "OfdReport", NumDevice: 1, IdCommand: "ofd-001" }
   },
   {
     id: "getdata", cat: "kkt", method: "POST", path: "/Execute", cmd: "GetDataKKT",
     title: "GetDataKKT — Подробное состояние кассы, ФН и смены",
-    why: "Возвращает статус смены (открыта/закрыта/истекли 24 часа), количество неотправленных документов в ОФД, дату окончания ФН, наличие бумаги и заводской номер.",
-    tip: "Проверяйте поле SessionState перед открытием рабочего дня. Если SessionState = 3 (смена > 24 ч), выполните CloseShift.",
+    why: "Состояние смены (SessionState: 1=закрыта, 2=открыта, 3=истекли 24ч), срок ФН, бумага и прошивка.",
+    tip: "Если SessionState = 3, сначала выполните CloseShift.",
     body: { Command: "GetDataKKT", NumDevice: 1 }
   },
   {
     id: "openshift", cat: "kkt", method: "POST", path: "/Execute", cmd: "OpenShift",
     title: "OpenShift — Открытие кассовой смены",
-    why: "Фискально открывает новую смену на ККТ и печатает отчёт об открытии смены с указанием ФИО и ИНН кассира.",
-    tip: "Указывайте CashierName и CashierVATIN (12 цифр ИНН кассира) — это обязательное требование ФФД 1.2.",
+    why: "Открывает новую смену на ККТ с указанием ФИО и ИНН кассира.",
+    tip: "Для ФФД 1.2 передавайте CashierName и CashierVATIN (12 цифр).",
     body: { Command: "OpenShift", NumDevice: 1, IdCommand: "shift-open-001", CashierName: "Иванова А.С.", CashierVATIN: "770708389300" }
   },
   {
     id: "check", cat: "kkt", method: "POST", path: "/Execute", cmd: "RegisterCheck",
-    title: "RegisterCheck — Пробитие фискального чека (ФФД 1.2 + Маркировка + Карта)",
-    why: "Главная рабочая команда: регистрирует чек продажи/возврата (TypeCheck: 0 = приход, 1 = возврат прихода), при необходимости автоматически проводит оплату по терминалу INPAS (PayByProcessing: true) и проверяет коды маркировки Честный ЗНАК.",
-    tip: "ВСЕГДА передавайте новый UUID в IdCommand для каждого нового чека! Если сеть моргнёт и клиент отправит запрос повторно с тем же IdCommand, OpenKKM вернёт сохранённый ответ (Status = 5) без двойного чека.",
+    title: "RegisterCheck — Фискальный чек (ФФД 1.2, НДС 5/7/10/20/22%, ЧЗ, карта)",
+    why: "Пробивает приход/возврат/коррекцию, при PayByProcessing=true проводит оплату по INPAS, проверяет КМ в ЧЗ и автоматически подставляет теги 1260/1265.",
+    tip: "Поддерживаются ставки Tax: -1 (без НДС), 0, 5, 7, 10, 20, 22, 105, 107, 110, 120, 122. Всегда передавайте уникальный IdCommand.",
     body: {
       Command: "RegisterCheck",
       NumDevice: 1,
@@ -421,91 +337,108 @@ const OPS = [
   {
     id: "closeshift", cat: "kkt", method: "POST", path: "/Execute", cmd: "CloseShift",
     title: "CloseShift — Закрытие смены (Z-отчёт)",
-    why: "Закрывает текущую кассовую смену, формирует Z-отчёт и выгружает итоги в ОФД.",
-    tip: "В конце рабочего дня сначала выполните сверку итогов на банковском терминале (Settlement), а затем CloseShift на ККТ.",
+    why: "Закрывает смену, формирует Z-отчёт и отправляет итоги в ОФД.",
+    tip: "Перед CloseShift выполните сверку итогов на терминале (Settlement).",
     body: { Command: "CloseShift", NumDevice: 1, IdCommand: "shift-close-001", CashierName: "Иванова А.С." }
   },
   {
-    id: "deposit", cat: "kkt", method: "POST", path: "/Execute", cmd: "DepositingCash",
-    title: "DepositingCash / PaymentCash — Внесение и выплата наличных",
-    why: "Учитывает размен (внесение в денежный ящик) или инкассацию (выплату наличных из кассы).",
-    tip: "Для выплаты (инкассации) замените Command на PaymentCash.",
-    body: { Command: "DepositingCash", NumDevice: 1, IdCommand: "cash-in-001", Amount: 5000.00 }
+    id: "drawer", cat: "kkt", method: "POST", path: "/Execute", cmd: "OpenCashDrawer",
+    title: "OpenCashDrawer / DepositingCash / PaymentCash",
+    why: "Открывает денежный ящик либо фиксирует внесение/выплату наличных.",
+    tip: "Для внесения используйте Command: DepositingCash с полем Amount, для инкассации — PaymentCash.",
+    body: { Command: "OpenCashDrawer", NumDevice: 1, IdCommand: "drawer-001" }
+  },
+  {
+    id: "counters", cat: "kkt", method: "POST", path: "/Execute", cmd: "GetCounters",
+    title: "GetCounters / GetDataCheck — Счётчики смены и чтение чека из ФН",
+    why: "GetCounters возвращает итоги выручки за смену; GetDataCheck (с FiscalNumber) читает сохранённый документ из ФН.",
+    tip: "Удобно для сверки итогов с 1С/CRM без печати бумажного отчёта.",
+    body: { Command: "GetCounters", NumDevice: 1 }
   },
   {
     id: "marking", cat: "marking", method: "POST", path: "/Execute", cmd: "GetGoodCodeData",
-    title: "GetGoodCodeData — Разбор GS1 DataMatrix и проверка Честный ЗНАК",
-    why: "Разбирает отсканированный код маркировки (GTIN, серийный номер, криптохвост 91/92) и при включённом Разрешительном режиме проверяет его через ЧЗ CDN или Локальный модуль (ТС ПИоТ).",
-    tip: "Если сканер штрихкода настроен с заменой GS (0x1D) на пробел — OpenKKM умеет корректно распознавать оба формата.",
+    title: "GetGoodCodeData — Разбор GS1 DataMatrix и проверка ЧЗ",
+    why: "Парсит GTIN, серийник, криптохвост 91/92 и проверяет код в ЧЗ CDN (с автопингом узлов) или Локальном модуле ТС ПИоТ, возвращая тег 1265.",
+    tip: "Понимает как стандартный разделитель GS (0x1D), так и пробелы от сканеров.",
     body: {
       Command: "GetGoodCodeData",
       BarCode: "010463010678999621VI3)2oZSN_nXf\u001d91EE06\u001d92qb+DR9KnvMyxLaK+lTQweY+e2rWD85W+QrauD1pVzTk="
     }
   },
   {
+    id: "valmarks", cat: "marking", method: "POST", path: "/Execute", cmd: "ValidationMarkingCode",
+    title: "ValidationMarkingCode — Предпроверка списка кодов маркировки",
+    why: "Позволяет проверить сразу несколько кодов в Разрешительном режиме до открытия чека и получить IndustryProps (тег 1265).",
+    tip: "Настройте X-API-KEY и URL ТС ПИоТ на вкладке «Честный ЗНАК» в окне настроек.",
+    body: {
+      Command: "ValidationMarkingCode",
+      GoodCodeDatas: [{
+        Name: "Молоко 3.2%",
+        BarCode: "010463010678999621VI3)2oZSN_nXf\u001d91EE06\u001d92qb+DR9KnvMyxLaK+lTQweY+e2rWD85W+QrauD1pVzTk="
+      }]
+    }
+  },
+  {
     id: "paycard", cat: "inpas", method: "POST", path: "/Execute", cmd: "PayByPaymentCard",
-    title: "PayByPaymentCard — Оплата банковской картой на терминале INPAS (PAX)",
-    why: "Отправляет сумму на терминал PAX S300 / PAX Q25 / Verifone по бинарному протоколу SmartSale, ждёт прикладывания карты и возвращает RRN, код авторизации и готовый банковский слип.",
-    tip: "На экране терминала PAX должно быть написано «ОЖИДАНИЕ КОМАНДЫ ОТ ККМ». OpenKKM сам дозапрашивает банковский слип (Op 63), если терминал не прислал его сразу.",
+    title: "PayByPaymentCard — Оплата картой на INPAS (PAX S300 / Q25)",
+    why: "Отправляет сумму на терминал по встроенному протоколу SmartSale, возвращает RRN, код авторизации и слип.",
+    tip: "Передайте Timeout: 0 для немедленного асинхронного ответа (Status=1) и опроса результата через GetRezult.",
     body: { Command: "PayByPaymentCard", NumDevice: 2, IdCommand: "pay-card-001", Amount: 250.00 }
   },
   {
-    id: "returncard", cat: "inpas", method: "POST", path: "/Execute", cmd: "ReturnPaymentByPaymentCard",
-    title: "ReturnPaymentByPaymentCard — Возврат средств на банковскую карту",
-    why: "Оформляет возврат по банковскому терминалу INPAS (по RRN / номеру ссылки).",
-    tip: "Передайте RRN из исходного чека оплаты для быстрого возврата без ввода вручную.",
-    body: { Command: "ReturnPaymentByPaymentCard", NumDevice: 2, IdCommand: "ret-card-001", Amount: 250.00, RRNCode: "123456789012" }
+    id: "getrezult", cat: "inpas", method: "POST", path: "/Execute", cmd: "GetRezult",
+    title: "GetRezult — Получение результата асинхронной команды по IdCommand",
+    why: "Возвращает Status=1 пока команда выполняется, и финальный результат из WAL после завершения.",
+    tip: "Идеально для долгих банковских оплат в веб-приложениях и 1С.",
+    body: { Command: "GetRezult", IdCommand: "pay-card-001" }
   },
   {
-    id: "settlement", cat: "inpas", method: "POST", path: "/Execute", cmd: "Settlement",
-    title: "Settlement — Сверка итогов на банковском терминале INPAS",
-    why: "Закрывает банковский день на терминале PAX и печатает/возвращает итоговый слип по безналичным операциям.",
-    tip: "Выполняйте в конце смены до закрытия кассовой смены (CloseShift).",
+    id: "returncard", cat: "inpas", method: "POST", path: "/Execute", cmd: "ReturnPaymentByPaymentCard",
+    title: "ReturnPaymentByPaymentCard / Settlement — Возврат и сверка итогов",
+    why: "Возврат средств на карту (по RRN) или закрытие банковского дня (Settlement) на терминале INPAS.",
+    tip: "Для сверки итогов укажите Command: Settlement.",
     body: { Command: "Settlement", NumDevice: 2, IdCommand: "settle-001" }
   },
   {
+    id: "alerts", cat: "sys", method: "GET", path: "/api/alerts", cmd: "",
+    title: "GET /api/alerts — Предупреждения ОФД, ФН и чековой ленты",
+    why: "Мгновенно сообщает о застрявших документах ОФД, скором окончании ФН (<= 14 дней) и конце бумаги.",
+    tip: "Можно опрашивать из внешнего мониторинга (Uptime Kuma / Zabbix).",
+    body: null
+  },
+  {
     id: "drivers", cat: "sys", method: "GET", path: "/api/drivers", cmd: "",
-    title: "GET /api/drivers — Проверка драйверов АТОЛ ДТО 10 и INPAS",
-    why: "Автоматически определяет, установлен ли fptr10.dll / libfptr10.so, читает его точную версию, проверяет встроенный драйвер INPAS и список USB-COM портов.",
-    tip: "Используйте для быстрой диагностики новой кассы перед началом работы.",
+    title: "GET /api/drivers — Диагностика драйверов АТОЛ ДТО 10 и INPAS",
+    why: "Читает точную версию fptr10.dll / libfptr10.so, проверяет встроенный драйвер INPAS и список USB-COM портов.",
+    tip: "Показывает предупреждение, если установлена 32-битная версия ДТО 10 вместо x64.",
     body: null
   },
   {
     id: "health", cat: "sys", method: "GET", path: "/health", cmd: "",
-    title: "GET /health — Живой статус сервера и всех устройств",
-    why: "Мгновенная проверка, что OpenKKM запущен и все кассы/терминалы в статусе Online.",
-    tip: "Подходит для систем мониторинга и проверки связи с кассой из вашей учётной системы.",
+    title: "GET /health — Живой статус сервера, устройств и алертов",
+    why: "Проверка доступности OpenKKM, статуса каждого устройства и активных предупреждений.",
+    tip: "Подходит для healthcheck вашей кассовой программы.",
     body: null
   },
   {
-    id: "discover", cat: "sys", method: "POST", path: "/api/discover", cmd: "",
-    title: "POST /api/discover — Принудительный Plug & Play поиск (USB + LAN)",
-    why: "Запускает внеочередное сканирование USB-портов и локальной сети (ARP) для поиска подключённых АТОЛ и PAX терминалов.",
-    tip: "Полезно, если вы только что подключили новый терминал по Ethernet и не хотите ждать 3 секунды.",
-    body: {}
-  },
-  {
-    id: "browsers", cat: "sys", method: "GET", path: "/api/browsers", cmd: "",
-    title: "GET /api/browsers — Статус Chrome / Яндекс Браузера / Edge и расширения",
-    why: "Показывает обнаруженные на ПК браузеры, статус регистрации Native Messaging Host и готовность расширения OpenKKM.",
-    tip: "Установить интеграцию в 1 клик без прав админа можно через POST /api/browsers/install или Мастер настройки.",
-    body: null
+    id: "tls", cat: "sys", method: "POST", path: "/api/tls/install-cert", cmd: "",
+    title: "POST /api/tls/install-cert — Локальный доверенный HTTPS без админа",
+    why: "Генерирует сертификат localhost и устанавливает его в хранилище текущего пользователя Windows (certutil -user).",
+    tip: "Убирает ошибки браузера при обращении HTTPS-сайтов на https://localhost:5894/Execute.",
+    body: { https_port: 5894 }
   }
 ];
 
 let activeCat = "all";
-
 function setCat(cat, el) {
   activeCat = cat;
   document.querySelectorAll(".pill").forEach(p => p.classList.remove("active"));
   el.classList.add("active");
   renderList();
 }
-
 function escapeHtml(s) {
   return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
 }
-
 function renderList() {
   const q = document.getElementById("search").value.trim().toLowerCase();
   const container = document.getElementById("ops");
@@ -514,7 +447,6 @@ function renderList() {
     if (!q) return true;
     return (op.title + " " + op.why + " " + op.tip + " " + op.path + " " + op.cmd).toLowerCase().includes(q);
   });
-
   container.innerHTML = filtered.map((op, idx) => {
     const bodyText = op.body ? JSON.stringify(op.body, null, 2) : "";
     const catName = { kkt: "Касса (ФФД 1.2)", marking: "Честный ЗНАК", inpas: "Эквайринг INPAS", sys: "Система" }[op.cat] || "";
@@ -529,11 +461,11 @@ function renderList() {
         <div class="op-body">
           <div class="explain-grid">
             <div class="info-box"><b>Зачем это нужно</b>${escapeHtml(op.why)}</div>
-            <div class="info-box tip"><b>Рекомендация / Подсказка</b>${escapeHtml(op.tip)}</div>
+            <div class="info-box tip"><b>Рекомендация</b>${escapeHtml(op.tip)}</div>
           </div>
           ${op.body !== null ? `<textarea id="body-${op.id}">${escapeHtml(bodyText)}</textarea>` : ""}
           <div class="exec-row">
-            <button class="btn primary" onclick="runOp('${op.id}')">▶ Выполнить сейчас (Try it out)</button>
+            <button class="btn primary" onclick="runOp('${op.id}')">Выполнить</button>
             <button class="btn" onclick="copyCurl('${op.id}')">Скопировать cURL</button>
             ${op.body && op.body.IdCommand ? `<button class="btn" onclick="freshUuid('${op.id}')">Новый IdCommand</button>` : ""}
             <span id="meta-${op.id}" style="font-size:12px;color:var(--muted)"></span>
@@ -543,7 +475,6 @@ function renderList() {
       </div>`;
   }).join("");
 }
-
 function freshUuid(id) {
   const ta = document.getElementById("body-" + id);
   if (!ta) return;
@@ -553,7 +484,6 @@ function freshUuid(id) {
     ta.value = JSON.stringify(obj, null, 2);
   } catch {}
 }
-
 function copyCurl(id) {
   const op = OPS.find(x => x.id === id);
   if (!op) return;
@@ -566,16 +496,15 @@ function copyCurl(id) {
   }
   navigator.clipboard?.writeText(cmd);
   const meta = document.getElementById("meta-" + id);
-  if (meta) { meta.textContent = "Команда cURL скопирована в буфер!"; setTimeout(() => meta.textContent = "", 2500); }
+  if (meta) { meta.textContent = "cURL скопирован"; setTimeout(() => meta.textContent = "", 2500); }
 }
-
 async function runOp(id) {
   const op = OPS.find(x => x.id === id);
   if (!op) return;
   const respEl = document.getElementById("resp-" + id);
   const metaEl = document.getElementById("meta-" + id);
   respEl.classList.add("show");
-  respEl.textContent = "Выполнение запроса...";
+  respEl.textContent = "Выполнение...";
   const t0 = performance.now();
   try {
     const opts = { method: op.method, headers: {} };
@@ -589,14 +518,13 @@ async function runOp(id) {
     const text = await r.text();
     let pretty = text;
     try { pretty = JSON.stringify(JSON.parse(text), null, 2); } catch {}
-    metaEl.textContent = `HTTP ${r.status} • ${ms} мс`;
+    metaEl.textContent = `HTTP ${r.status} · ${ms} мс`;
     respEl.textContent = pretty;
   } catch (e) {
     metaEl.textContent = "Ошибка сети";
     respEl.textContent = String(e);
   }
 }
-
 renderList();
 </script>
 </body>

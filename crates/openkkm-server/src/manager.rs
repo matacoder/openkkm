@@ -120,6 +120,11 @@ impl DeviceManager {
 
         let num = cfg.num_device;
         let kind_label = format!("{:?}", cfg.kind);
+        let idle_close_secs = cfg
+            .atol
+            .as_ref()
+            .map(|a| a.idle_close_secs)
+            .unwrap_or(0);
         let mut enabled = cfg.enabled;
         let telemetry = self.telemetry.clone();
 
@@ -167,7 +172,23 @@ impl DeviceManager {
                 });
             }
 
-            while let Some(msg) = rx.recv().await {
+            loop {
+                let maybe_msg = if idle_close_secs > 0 {
+                    match tokio::time::timeout(Duration::from_secs(idle_close_secs), rx.recv())
+                        .await
+                    {
+                        Ok(m) => m,
+                        Err(_) => {
+                            driver.reset_connection().await;
+                            continue;
+                        }
+                    }
+                } else {
+                    rx.recv().await
+                };
+                let Some(msg) = maybe_msg else {
+                    break;
+                };
                 match msg {
                     ActorMsg::Shutdown => {
                         driver.reset_connection().await;
@@ -455,6 +476,125 @@ impl DeviceManager {
         Ok(())
     }
 
+    pub async fn permit_regim_config(&self) -> openkkm_core::config::PermitRegimConfig {
+        self.permit_client.config_snapshot().await
+    }
+
+    pub async fn update_permit_regim(
+        &self,
+        next: openkkm_core::config::PermitRegimConfig,
+    ) -> Result<()> {
+        self.permit_client.update_config(next.clone()).await;
+        let mut app_cfg = self.config.write().await;
+        app_cfg.permit_regim = next;
+        if let Some(ref path) = self.config_path {
+            app_cfg.save(path)?;
+        }
+        Ok(())
+    }
+
+    pub async fn update_security(
+        &self,
+        auth_user: String,
+        auth_password: String,
+        allowed_origins: Vec<String>,
+        https_port: Option<u16>,
+    ) -> Result<()> {
+        let mut app_cfg = self.config.write().await;
+        app_cfg.server.auth_user = auth_user;
+        app_cfg.server.auth_password = auth_password;
+        app_cfg.server.allowed_origins = allowed_origins;
+        app_cfg.server.https_port = https_port;
+        if let Some(ref path) = self.config_path {
+            app_cfg.save(path)?;
+        }
+        Ok(())
+    }
+
+    pub async fn install_trusted_https_cert(
+        &self,
+        https_port: u16,
+    ) -> Result<crate::tls::TlsInstallResult> {
+        let data_dir = {
+            let cfg = self.config.read().await;
+            if cfg.server.data_dir.is_empty() {
+                PathBuf::from("data")
+            } else {
+                PathBuf::from(&cfg.server.data_dir)
+            }
+        };
+        let res = crate::tls::install_trusted_localhost_cert(&data_dir, https_port)?;
+        let mut app_cfg = self.config.write().await;
+        app_cfg.server.https_port = Some(https_port);
+        app_cfg.server.tls_cert_path = Some(res.cert_path.clone());
+        app_cfg.server.tls_key_path = Some(res.key_path.clone());
+        if let Some(ref path) = self.config_path {
+            app_cfg.save(path)?;
+        }
+        Ok(res)
+    }
+
+    /// Inspect live device snapshots for operational warnings (OFD queue stuck, FN expiring/full, paper out).
+    pub fn ofd_fn_alerts(&self) -> Vec<DeviceAlert> {
+        let mut alerts = Vec::new();
+        let now = Utc::now().date_naive();
+        for snap in self.snapshots() {
+            let u = &snap.unit_info;
+            if u.ofd_num_error_doc > 0 || !u.ofd_error.trim().is_empty() {
+                alerts.push(DeviceAlert {
+                    num_device: snap.num_device,
+                    device_name: snap.name.clone(),
+                    severity: "error".to_string(),
+                    kind: "ofd".to_string(),
+                    message: format!(
+                        "Неотправленных документов в ОФД: {}. {}",
+                        u.ofd_num_error_doc,
+                        if u.ofd_error.is_empty() {
+                            "Проверьте связь с ОФД."
+                        } else {
+                            u.ofd_error.as_str()
+                        }
+                    ),
+                });
+            }
+            if u.fn_mem_overflowl {
+                alerts.push(DeviceAlert {
+                    num_device: snap.num_device,
+                    device_name: snap.name.clone(),
+                    severity: "error".to_string(),
+                    kind: "fn_memory".to_string(),
+                    message: "Память фискального накопителя (ФН) почти заполнена (>95%). Требуется замена ФН.".to_string(),
+                });
+            }
+            if u.paper_over {
+                alerts.push(DeviceAlert {
+                    num_device: snap.num_device,
+                    device_name: snap.name.clone(),
+                    severity: "warn".to_string(),
+                    kind: "paper".to_string(),
+                    message: "Закончилась чековая лента.".to_string(),
+                });
+            }
+            if let Some(date_str) = u.fn_date_end.get(..10) {
+                if let Ok(end_date) = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
+                    let days = (end_date - now).num_days();
+                    if days <= 14 {
+                        alerts.push(DeviceAlert {
+                            num_device: snap.num_device,
+                            device_name: snap.name.clone(),
+                            severity: if days <= 3 { "error" } else { "warn" }.to_string(),
+                            kind: "fn_expiry".to_string(),
+                            message: format!(
+                                "Срок действия ФН истекает через {days} дн. ({date_str}). Запланируйте замену ФН."
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        alerts
+    }
+
     pub async fn config_snapshot(&self) -> AppConfig {
         self.config.read().await.clone()
     }
@@ -714,6 +854,7 @@ impl DeviceManager {
             "GetServerData" => return self.handle_server_data(&id_cmd),
             "GetRezult" => return self.handle_get_rezult(&id_cmd),
             "GetGoodCodeData" => return self.handle_get_good_code_data(&req).await,
+            "ValidationMarkingCode" => return self.handle_validation_marking_code(&req).await,
             "OnOffUnut" => return self.handle_on_off_unit(&req).await,
             _ => {}
         }
@@ -778,11 +919,17 @@ impl DeviceManager {
             let _ = done_tx.send(resp);
         });
 
-        // WaitTimeout = 0 means immediate async return; Timeout = 0 uses default 60s
+        // WaitTimeout = 0 (or legacy Timeout = 0 with IdCommand) means immediate async return (`Status = 1 / Run`)
         let effective_wait = match req.wait_timeout {
             Some(0) => Duration::from_millis(10),
             Some(w) => Duration::from_secs(w),
-            None => Duration::from_secs(if wait_secs == 0 { 60 } else { wait_secs }),
+            None => {
+                if req.timeout == Some(0) && !id_cmd.is_empty() {
+                    Duration::from_millis(10)
+                } else {
+                    Duration::from_secs(if wait_secs == 0 { 60 } else { wait_secs })
+                }
+            }
         };
 
         match tokio::time::timeout(effective_wait, done_rx).await {
@@ -810,24 +957,31 @@ impl DeviceManager {
         let id_cmd = req.id_command.clone().unwrap_or_default();
 
         // Optional Permit Mode (Разрешительный режим ЧЗ) pre-validation for RegisterCheck
+        // Automatically injects FFD 1.2 tag 1265 (`UUID=...&Time=...`) into each marked item!
         let mut pr_results = Vec::new();
         if req.command == "RegisterCheck" && req.is_fiscal_check.unwrap_or(true) {
-            if let Some(ref lines) = req.check_strings {
-                for line in lines {
-                    if let Some(ref reg) = line.register {
-                        if let Some(ref gc) = reg.good_code_data {
+            if let Some(ref mut lines) = req.check_strings {
+                for line in lines.iter_mut() {
+                    if let Some(ref mut reg) = line.register {
+                        if let Some(ref mut gc) = reg.good_code_data {
                             let raw = gc
                                 .try_bar_code
                                 .as_deref()
                                 .or(gc.bar_code.as_deref())
-                                .unwrap_or("");
+                                .unwrap_or("")
+                                .to_string();
                             if !raw.is_empty() {
-                                let parsed = parse_marking_code(raw);
+                                let parsed = parse_marking_code(&raw);
                                 let pr = self.permit_client.validate_code(&parsed).await;
+                                if gc.industry_props.as_deref().unwrap_or("").is_empty() {
+                                    if let Some(ref ind) = pr.industry_props {
+                                        gc.industry_props = Some(ind.clone());
+                                    }
+                                }
                                 let blocked = !pr.validation_disabled
                                     && !pr.validation_result
                                     && !gc.accept_on_bad.unwrap_or(false);
-                                pr_results.push((reg.name.clone(), raw.to_string(), pr.clone()));
+                                pr_results.push((reg.name.clone(), raw, pr.clone()));
                                 if blocked {
                                     return CommandResponse::error(
                                         &req.command,
@@ -1173,6 +1327,34 @@ impl DeviceManager {
         resp
     }
 
+    async fn handle_validation_marking_code(&self, req: &CommandRequest) -> CommandResponse {
+        let id_cmd = req.id_command.clone().unwrap_or_default();
+        let mut results = Vec::new();
+        if let Some(ref list) = req.good_code_datas {
+            for item in list {
+                let raw = item
+                    .try_bar_code
+                    .as_deref()
+                    .or(item.bar_code.as_deref())
+                    .unwrap_or("");
+                let parsed = parse_marking_code(raw);
+                let pr = self.permit_client.validate_code(&parsed).await;
+                results.push(openkkm_core::api::MarkingCodeValidationItem {
+                    name: item.name.clone().unwrap_or_default(),
+                    bar_code: raw.to_string(),
+                    try_bar_code: parsed.try_bar_code.clone(),
+                    cis: parsed.cis.clone(),
+                    industry_props: pr.industry_props.clone().or_else(|| item.industry_props.clone()),
+                    validation_pr: Some(pr),
+                    validation_kkt: None,
+                });
+            }
+        }
+        let mut resp = CommandResponse::ok("ValidationMarkingCode", id_cmd, req.num_device);
+        resp.marking_code_validation = Some(results);
+        resp
+    }
+
     async fn handle_on_off_unit(&self, req: &CommandRequest) -> CommandResponse {
         let id_cmd = req.id_command.clone().unwrap_or_default();
         let num = req.num_device;
@@ -1213,6 +1395,16 @@ impl DeviceManager {
 trait StatusExt {
     #[allow(non_snake_case)]
     fn InvalidRequest_or_NotFound() -> Self;
+}
+
+/// Live operational warning for OFD queue, FN expiry/memory, or paper out.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DeviceAlert {
+    pub num_device: u32,
+    pub device_name: String,
+    pub severity: String, // "warn" | "error"
+    pub kind: String,     // "ofd" | "fn_expiry" | "fn_memory" | "paper"
+    pub message: String,
 }
 
 /// Device candidate shown in Step 2 of the interactive onboarding wizard.

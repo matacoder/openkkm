@@ -154,6 +154,8 @@ pub struct ServerConfig {
     pub onboarding_completed: bool,
     /// Automatically open the Settings / Setup UI window on interactive launch.
     pub open_ui_on_start: bool,
+    /// Optional CORS origin allowlist (empty = allow any origin for local ease of use).
+    pub allowed_origins: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -172,6 +174,7 @@ impl Default for ServerConfig {
             auto_start: true,
             onboarding_completed: false,
             open_ui_on_start: true,
+            allowed_origins: Vec::new(),
         }
     }
 }
@@ -298,6 +301,8 @@ pub struct AtolDeviceSettings {
     pub default_tax_variant: String,
     pub auto_cancel_opened_check: bool,
     pub close_port_after_command: bool,
+    /// Automatically release the COM/USB handle after this many idle seconds (0 = keep open).
+    pub idle_close_secs: u64,
     /// Optional explicit path to `fptr10.dll` / `libfptr10.so`. Auto-detected if omitted.
     pub dto10_library_path: Option<String>,
 }
@@ -312,6 +317,7 @@ impl Default for AtolDeviceSettings {
             default_tax_variant: "0".to_string(),
             auto_cancel_opened_check: true,
             close_port_after_command: false,
+            idle_close_secs: 0,
             dto10_library_path: None,
         }
     }

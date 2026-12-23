@@ -4,149 +4,157 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>OpenKKM — Swagger &amp; Справочник API</title>
-<meta name="description" content="Интерактивный Swagger OpenKKM: все команды для касс АТОЛ ФФД 1.2, маркировки Честный ЗНАК и эквайринга INPAS SmartSale с примерами и рекомендациями." />
+<meta name="description" content="Интерактивный Swagger OpenKKM: команды ФФД 1.2 (АТОЛ, НДС 5/7/10/20/22%), маркировка Честный ЗНАК (теги 1260/1265), эквайринг INPAS SmartSale и асинхронный GetRezult." />
 <link rel="icon" type="image/png" href="/icon-192.png" />
 <style>
   :root {
-    --bg: #f8fafc;
+    --bg: #fafaf8;
     --surface: #ffffff;
-    --surface2: #f1f5f9;
-    --border: #e2e8f0;
-    --text: #0f172a;
-    --muted: #475569;
-    --accent: #2f6bff;
-    --accent-soft: rgba(47,107,255,.10);
-    --ok: #16a34a;
-    --ok-soft: rgba(22,163,74,.12);
-    --warn: #d97706;
-    --code-bg: #0f172a;
-    --code-text: #e2e8f0;
-    --shadow: 0 4px 18px rgba(15,23,42,.06);
+    --subtle: #f3f2ee;
+    --ink: #141518;
+    --muted: #5c606b;
+    --line: #e5e4df;
+    --line-strong: #d3d1c9;
+    --accent: #1d4ed8;
+    --accent-hover: #1e40af;
+    --link: #1d4ed8;
+    --accent-tint: rgba(29,78,216,.08);
+    --ok: #15803d;
+    --ok-tint: rgba(21,128,61,.10);
+    --warn: #b45309;
+    --code-bg: #111318;
+    --code-fg: #e6e8ee;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #0b0d12;
-      --surface: #13161d;
-      --surface2: #171a22;
-      --border: #23262f;
-      --text: #f5f5f7;
-      --muted: #9a9aa3;
-      --accent: #4f85ff;
-      --accent-soft: rgba(79,133,255,.15);
-      --ok: #22c55e;
-      --ok-soft: rgba(34,197,94,.14);
-      --warn: #f59e0b;
-      --code-bg: #070a10;
-      --code-text: #e6edf3;
-      --shadow: 0 8px 28px rgba(0,0,0,.35);
+      --bg: #0d0e11;
+      --surface: #14161b;
+      --subtle: #1a1d24;
+      --ink: #f2f3f5;
+      --muted: #9aa0ad;
+      --line: #252832;
+      --line-strong: #353947;
+      --accent: #2563eb;
+      --accent-hover: #3b82f6;
+      --link: #60a5fa;
+      --accent-tint: rgba(37,99,235,.16);
+      --ok: #4ade80;
+      --ok-tint: rgba(74,222,128,.12);
+      --warn: #fbbf24;
+      --code-bg: #090a0d;
+      --code-fg: #e6e8ee;
     }
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Inter, Roboto, system-ui, sans-serif;
+    font: 14.5px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, system-ui, sans-serif;
     background: var(--bg);
-    color: var(--text);
-    line-height: 1.55;
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
   }
+  a { color: var(--link); text-decoration: none; }
+  a:hover { text-decoration: underline; }
   header {
     position: sticky; top: 0; z-index: 20;
-    background: var(--surface);
-    border-bottom: 1px solid var(--border);
-    padding: 14px 24px;
-    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
-    box-shadow: var(--shadow);
+    background: color-mix(in srgb, var(--surface) 92%, transparent);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--line);
+    padding: 0 24px; height: 60px;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
   }
-  .brand { display: flex; align-items: center; gap: 12px; }
-  .brand img { width: 34px; height: 34px; border-radius: 9px; }
-  .brand h1 { margin: 0; font-size: 18px; }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand img { width: 28px; height: 28px; border-radius: 7px; }
+  .brand h1 { margin: 0; font-size: 16px; letter-spacing: -.01em; }
   .brand small { display: block; color: var(--muted); font-size: 12px; }
   .nav-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .btn {
     display: inline-flex; align-items: center; gap: 6px;
-    padding: 8px 14px; border-radius: 999px; border: 1px solid var(--border);
-    background: var(--surface2); color: var(--text);
-    text-decoration: none; font-size: 13px; font-weight: 600; cursor: pointer;
-    transition: .15s ease;
+    padding: 7px 13px; border-radius: 8px; border: 1px solid var(--line-strong);
+    background: var(--surface); color: var(--ink);
+    font: 600 13px/1.2 inherit; cursor: pointer; text-decoration: none;
   }
-  .btn:hover { border-color: var(--accent); color: var(--accent); }
+  .btn:hover { border-color: var(--ink); text-decoration: none; }
   .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .btn.primary:hover { filter: brightness(1.08); color: #fff; }
+  .btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: #fff; }
 
-  main { max-width: 1120px; margin: 24px auto 60px; padding: 0 20px; }
+  main { max-width: 1100px; margin: 24px auto 60px; padding: 0 20px; }
   .hero-tip {
-    background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--accent);
-    border-radius: 14px; padding: 18px 22px; margin-bottom: 18px; box-shadow: var(--shadow);
+    background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--accent);
+    border-radius: 10px; padding: 16px 20px; margin-bottom: 18px;
   }
-  .hero-tip h2 { margin: 0 0 6px; font-size: 17px; }
-  .hero-tip p { margin: 0 0 12px; color: var(--muted); font-size: 14px; }
+  .hero-tip h2 { margin: 0 0 6px; font-size: 16px; }
+  .hero-tip p { margin: 0 0 12px; color: var(--muted); font-size: 13.5px; }
+  code {
+    font: 12.5px/1.4 ui-monospace, Consolas, monospace;
+    background: var(--subtle); border: 1px solid var(--line); padding: 1px 6px; border-radius: 5px; color: var(--ink);
+  }
   .target-bar {
     display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
-    background: var(--surface2); padding: 10px 14px; border-radius: 10px; font-size: 13px;
+    background: var(--subtle); padding: 9px 13px; border-radius: 8px; font-size: 13px; border: 1px solid var(--line);
   }
   .target-bar input {
-    flex: 1; min-width: 220px; padding: 7px 11px; border-radius: 8px;
-    border: 1px solid var(--border); background: var(--surface); color: var(--text);
-    font-family: ui-monospace, Consolas, monospace; font-size: 13px;
+    flex: 1; min-width: 210px; padding: 6px 10px; border-radius: 7px;
+    border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink);
+    font: 13px ui-monospace, Consolas, monospace;
   }
 
-  .toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 18px; }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 16px; }
   .search {
-    flex: 1; min-width: 240px; padding: 10px 14px; border-radius: 12px;
-    border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 14px;
+    flex: 1; min-width: 240px; padding: 9px 13px; border-radius: 8px;
+    border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink); font: 14px inherit;
   }
   .pill {
-    padding: 7px 14px; border-radius: 999px; border: 1px solid var(--border);
-    background: var(--surface); color: var(--muted); font-size: 12.5px; font-weight: 600; cursor: pointer;
+    padding: 7px 13px; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--surface); color: var(--muted); font: 600 12.5px inherit; cursor: pointer;
   }
-  .pill.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+  .pill.active { background: var(--accent-tint); color: var(--link); border-color: var(--accent); }
 
   .op-card {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
-    margin-bottom: 12px; overflow: hidden; box-shadow: var(--shadow);
+    background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+    margin-bottom: 10px; overflow: hidden;
   }
   .op-head {
-    padding: 14px 18px; display: flex; align-items: center; gap: 12px; cursor: pointer; user-select: none;
+    padding: 12px 16px; display: flex; align-items: center; gap: 12px; cursor: pointer; user-select: none;
   }
-  .op-head:hover { background: var(--surface2); }
+  .op-head:hover { background: var(--subtle); }
   .method {
-    font-size: 11px; font-weight: 800; padding: 4px 9px; border-radius: 6px;
-    min-width: 54px; text-align: center; letter-spacing: .04em;
+    font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 6px;
+    min-width: 50px; text-align: center; letter-spacing: .04em;
   }
-  .method.POST { background: var(--ok-soft); color: var(--ok); }
-  .method.GET { background: var(--accent-soft); color: var(--accent); }
-  .op-path { font-family: ui-monospace, Consolas, monospace; font-size: 13.5px; font-weight: 700; }
+  .method.POST { background: var(--ok-tint); color: var(--ok); }
+  .method.GET { background: var(--accent-tint); color: var(--link); }
+  .op-path { font: 700 13px ui-monospace, Consolas, monospace; }
   .op-title { font-weight: 600; font-size: 14px; }
-  .op-cat { margin-left: auto; font-size: 11.5px; color: var(--muted); background: var(--surface2); padding: 3px 10px; border-radius: 999px; }
+  .op-cat { margin-left: auto; font-size: 11.5px; color: var(--muted); background: var(--subtle); border: 1px solid var(--line); padding: 2px 9px; border-radius: 999px; }
 
-  .op-body { display: none; border-top: 1px solid var(--border); padding: 16px 18px; background: var(--surface2); }
+  .op-body { display: none; border-top: 1px solid var(--line); padding: 16px; background: var(--bg); }
   .op-card.open .op-body { display: block; }
-  .explain-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 14px; }
+  .explain-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
   @media (max-width: 780px) { .explain-grid { grid-template-columns: 1fr; } }
   .info-box {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; font-size: 13.5px;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; font-size: 13px; color: var(--muted);
   }
-  .info-box b { display: block; margin-bottom: 4px; font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--accent); }
+  .info-box b { display: block; margin-bottom: 4px; font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--ink); }
   .info-box.tip b { color: var(--warn); }
 
   textarea {
-    width: 100%; min-height: 150px; border-radius: 10px; border: 1px solid var(--border);
-    background: var(--code-bg); color: var(--code-text);
-    font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; padding: 12px; resize: vertical;
+    width: 100%; min-height: 145px; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--code-bg); color: var(--code-fg);
+    font: 12.5px/1.5 ui-monospace, Consolas, monospace; padding: 12px; resize: vertical;
   }
   .exec-row { display: flex; gap: 8px; margin-top: 10px; align-items: center; flex-wrap: wrap; }
   .resp-box {
-    margin-top: 12px; background: var(--code-bg); color: var(--code-text);
-    border-radius: 10px; padding: 12px; font-family: ui-monospace, Consolas, monospace;
-    font-size: 12.5px; white-space: pre-wrap; max-height: 360px; overflow: auto;
-    border: 1px solid var(--border); display: none;
+    margin-top: 10px; background: var(--code-bg); color: var(--code-fg);
+    border-radius: 8px; padding: 12px; font: 12.5px/1.45 ui-monospace, Consolas, monospace;
+    white-space: pre-wrap; max-height: 360px; overflow: auto;
+    border: 1px solid var(--line); display: none;
   }
   .resp-box.show { display: block; }
   footer {
     text-align: center; color: var(--muted); font-size: 13px;
-    margin-top: 28px; padding-top: 18px; border-top: 1px solid var(--border);
+    margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--line);
   }
-  footer a { color: var(--accent); text-decoration: none; }
 </style>
 </head>
 <body>
@@ -155,12 +163,12 @@
     <img src="/icon-192.png" alt="OpenKKM" />
     <div>
       <h1>OpenKKM Swagger — Полный справочник API</h1>
-      <small>OpenAPI 3.1 • Что умеет OpenKKM, зачем нужна каждая команда, рекомендации и живая проверка</small>
+      <small>OpenAPI 3.1 · ФФД 1.2 (НДС 5/7/10/20/22%) · Честный ЗНАК · INPAS SmartSale</small>
     </div>
   </div>
   <div class="nav-actions">
-    <a class="btn" href="/">← На главную openkkm.mtkv.ru</a>
-    <a class="btn" href="/openapi.json" target="_blank">Скачать openapi.json</a>
+    <a class="btn" href="/">← На главную</a>
+    <a class="btn" href="/openapi.json" target="_blank">openapi.json</a>
     <a class="btn primary" href="https://github.com/matacoder/openkkm/releases/latest">Скачать OpenKKM</a>
   </div>
 </header>
@@ -169,186 +177,62 @@
   <div class="hero-tip">
     <h2>Как подключить свою систему к OpenKKM</h2>
     <p>
-      Все кассовые и эквайринговые операции выполняются через единый локальный эндпоинт <code>POST /Execute</code> с JSON-полем <code>Command</code>.
-      Передавайте уникальный UUID в <code>IdCommand</code> — OpenKKM сохранит результат в журнале (WAL) и защитит от двойного пробития чека или повторного списания.
-      Если OpenKKM запущен на этом компьютере, вы можете нажать <b>«Выполнить»</b> прямо отсюда (поддерживается CORS) или скопировать готовую команду <code>cURL</code>.
+      Все кассовые, маркировочные и эквайринговые операции выполняются через <code>POST /Execute</code> с полем <code>Command</code>.
+      Передавайте уникальный UUID в <code>IdCommand</code> — журнал WAL защищает от двойных чеков (<code>Status = 5</code>).
+      Для длинных банковских оплат передавайте <code>Timeout: 0</code> — сервер вернёт <code>Status = 1 (Run)</code>, а результат забирается через <code>GetRezult</code>.
     </p>
     <div class="target-bar">
-      <b>Адрес локального OpenKKM:</b>
+      <b>Локальный адрес OpenKKM:</b>
       <input id="base-url" value="http://127.0.0.1:5893" />
-      <span style="color:var(--muted)">Локальный Swagger также встроен в сам сервер по адресу <code>http://127.0.0.1:5893/swagger</code></span>
+      <span style="color:var(--muted)">Также встроен локально в сервер: <code>http://127.0.0.1:5893/swagger</code></span>
     </div>
   </div>
 
   <div class="toolbar">
-    <input id="search" class="search" placeholder="Поиск по командам (например: чек, маркировка, X-отчёт, карта, драйвер)..." oninput="renderList()" />
+    <input id="search" class="search" placeholder="Поиск по командам (чек, НДС 22, маркировка, ОФД, X-отчёт, карта, HTTPS)..." oninput="renderList()" />
     <button class="pill active" data-cat="all" onclick="setCat('all', this)">Все</button>
     <button class="pill" data-cat="kkt" onclick="setCat('kkt', this)">Касса (ФФД 1.2)</button>
     <button class="pill" data-cat="marking" onclick="setCat('marking', this)">Честный ЗНАК</button>
     <button class="pill" data-cat="inpas" onclick="setCat('inpas', this)">Эквайринг INPAS</button>
-    <button class="pill" data-cat="sys" onclick="setCat('sys', this)">Система и драйверы</button>
+    <button class="pill" data-cat="sys" onclick="setCat('sys', this)">Система и HTTPS</button>
   </div>
 
   <div id="ops"></div>
 
   <footer>
-    OpenKKM • Поддержка и развитие: <a href="https://mtkv.ru/?utm_source=openkkm&amp;utm_medium=swagger">МТКВ</a> •
-    Денис Матаков (<a href="mailto:d@mtkv.ru">d@mtkv.ru</a>) •
+    OpenKKM · Поддержка и развитие: <a href="https://mtkv.ru/?utm_source=openkkm&amp;utm_medium=swagger">МТКВ</a> ·
+    Денис Матаков (<a href="mailto:d@mtkv.ru">d@mtkv.ru</a>) ·
     <a href="https://github.com/matacoder/openkkm">GitHub</a>
   </footer>
 </main>
 
 <script>
 const OPS = [
-  {
-    id: "list", cat: "kkt", method: "POST", path: "/Execute", cmd: "List",
-    title: "List — Список всех подключённых касс и терминалов",
-    why: "Показывает все зарегистрированные ККТ и эквайринговые терминалы, их номера слотов (NumDevice), ИНН, заводские номера, статус связи и готовность ФН.",
-    tip: "Вызывайте при старте вашей кассовой программы или сайта, чтобы узнать актуальные NumDevice (обычно №1 — АТОЛ, №2 — INPAS).",
-    body: { Command: "List" }
-  },
-  {
-    id: "xreport", cat: "kkt", method: "POST", path: "/Execute", cmd: "XReport",
-    title: "XReport — Печать X-отчёта (без гашения смены)",
-    why: "Печатает контрольный X-отчёт за текущую смену и проверяет, что касса включена, бумага заправлена и связь по USB/COM стабильна.",
-    tip: "Абсолютно безопасная команда для проверки кассы после установки — она НЕ закрывает смену и НЕ отправляет лишних чеков в ОФД.",
-    body: { Command: "XReport", NumDevice: 1, IdCommand: "test-x-001" }
-  },
-  {
-    id: "getdata", cat: "kkt", method: "POST", path: "/Execute", cmd: "GetDataKKT",
-    title: "GetDataKKT — Подробное состояние кассы, ФН и смены",
-    why: "Возвращает статус смены (открыта/закрыта/истекли 24 часа), количество неотправленных документов в ОФД, дату окончания ФН, наличие бумаги и заводской номер.",
-    tip: "Проверяйте поле SessionState перед открытием рабочего дня. Если SessionState = 3 (смена > 24 ч), выполните CloseShift.",
-    body: { Command: "GetDataKKT", NumDevice: 1 }
-  },
-  {
-    id: "openshift", cat: "kkt", method: "POST", path: "/Execute", cmd: "OpenShift",
-    title: "OpenShift — Открытие кассовой смены",
-    why: "Фискально открывает новую смену на ККТ и печатает отчёт об открытии смены с указанием ФИО и ИНН кассира.",
-    tip: "Указывайте CashierName и CashierVATIN (12 цифр ИНН кассира) — это обязательное требование ФФД 1.2.",
-    body: { Command: "OpenShift", NumDevice: 1, IdCommand: "shift-open-001", CashierName: "Иванова А.С.", CashierVATIN: "770708389300" }
-  },
-  {
-    id: "check", cat: "kkt", method: "POST", path: "/Execute", cmd: "RegisterCheck",
-    title: "RegisterCheck — Пробитие фискального чека (ФФД 1.2 + Маркировка + Карта)",
-    why: "Главная рабочая команда: регистрирует чек продажи/возврата (TypeCheck: 0 = приход, 1 = возврат прихода), при необходимости автоматически проводит оплату по терминалу INPAS (PayByProcessing: true) и проверяет коды маркировки Честный ЗНАК.",
-    tip: "ВСЕГДА передавайте новый UUID в IdCommand для каждого нового чека! При повторном запросе с тем же IdCommand OpenKKM вернёт кэшированный ответ (Status = 5) без двойного чека.",
-    body: {
-      Command: "RegisterCheck",
-      NumDevice: 1,
-      IdCommand: "check-demo-001",
-      IsFiscalCheck: true,
-      TypeCheck: 0,
-      CashierName: "Иванова А.С.",
-      CashierVATIN: "770708389300",
-      ElectronicPayment: 189.90,
-      PayByProcessing: true,
-      NumDeviceByProcessing: 2,
-      CheckStrings: [{
-        Register: {
-          Name: "Молоко 3.2% 1л",
-          Quantity: 1,
-          Price: 189.90,
-          Amount: 189.90,
-          Tax: 10,
-          SignMethodCalculation: 4,
-          SignCalculationObject: 33,
-          MeasureOfQuantity: 0,
-          GoodCodeData: {
-            BarCode: "010463010678999621VI3)2oZSN_nXf\u001d91EE06\u001d92qb+DR9KnvMyxLaK+lTQweY+e2rWD85W+QrauD1pVzTk="
-          }
-        }
-      }]
-    }
-  },
-  {
-    id: "closeshift", cat: "kkt", method: "POST", path: "/Execute", cmd: "CloseShift",
-    title: "CloseShift — Закрытие смены (Z-отчёт)",
-    why: "Закрывает текущую кассовую смену, формирует Z-отчёт и выгружает итоги в ОФД.",
-    tip: "В конце рабочего дня сначала выполните сверку итогов на банковском терминале (Settlement), а затем CloseShift на ККТ.",
-    body: { Command: "CloseShift", NumDevice: 1, IdCommand: "shift-close-001", CashierName: "Иванова А.С." }
-  },
-  {
-    id: "deposit", cat: "kkt", method: "POST", path: "/Execute", cmd: "DepositingCash",
-    title: "DepositingCash / PaymentCash — Внесение и выплата наличных",
-    why: "Учитывает размен (внесение в денежный ящик) или инкассацию (выплату наличных из кассы).",
-    tip: "Для выплаты (инкассации) замените Command на PaymentCash.",
-    body: { Command: "DepositingCash", NumDevice: 1, IdCommand: "cash-in-001", Amount: 5000.00 }
-  },
-  {
-    id: "marking", cat: "marking", method: "POST", path: "/Execute", cmd: "GetGoodCodeData",
-    title: "GetGoodCodeData — Разбор GS1 DataMatrix и проверка Честный ЗНАК",
-    why: "Разбирает отсканированный код маркировки (GTIN, серийный номер, криптохвост 91/92) и при включённом Разрешительном режиме проверяет его через ЧЗ CDN или Локальный модуль (ТС ПИоТ).",
-    tip: "OpenKKM корректно понимает как стандартный разделитель GS (0x1D), так и пробелы от сканеров штрихкода.",
-    body: {
-      Command: "GetGoodCodeData",
-      BarCode: "010463010678999621VI3)2oZSN_nXf\u001d91EE06\u001d92qb+DR9KnvMyxLaK+lTQweY+e2rWD85W+QrauD1pVzTk="
-    }
-  },
-  {
-    id: "paycard", cat: "inpas", method: "POST", path: "/Execute", cmd: "PayByPaymentCard",
-    title: "PayByPaymentCard — Оплата банковской картой на терминале INPAS (PAX)",
-    why: "Отправляет сумму на терминал PAX S300 / PAX Q25 / Verifone по встроенному бинарному протоколу SmartSale, ждёт прикладывания карты и возвращает RRN, код авторизации и банковский слип.",
-    tip: "На экране терминала PAX должно быть написано «ОЖИДАНИЕ КОМАНДЫ ОТ ККМ». OpenKKM сам дозапрашивает банковский слип (Op 63), если терминал не прислал его сразу.",
-    body: { Command: "PayByPaymentCard", NumDevice: 2, IdCommand: "pay-card-001", Amount: 250.00 }
-  },
-  {
-    id: "returncard", cat: "inpas", method: "POST", path: "/Execute", cmd: "ReturnPaymentByPaymentCard",
-    title: "ReturnPaymentByPaymentCard — Возврат средств на банковскую карту",
-    why: "Оформляет возврат по банковскому терминалу INPAS (по RRN / номеру ссылки).",
-    tip: "Передайте RRN из исходного чека оплаты для быстрого возврата без ручного ввода на терминале.",
-    body: { Command: "ReturnPaymentByPaymentCard", NumDevice: 2, IdCommand: "ret-card-001", Amount: 250.00, RRNCode: "123456789012" }
-  },
-  {
-    id: "settlement", cat: "inpas", method: "POST", path: "/Execute", cmd: "Settlement",
-    title: "Settlement — Сверка итогов на банковском терминале INPAS",
-    why: "Закрывает банковский день на терминале PAX и печатает/возвращает итоговый слип по безналичным операциям.",
-    tip: "Выполняйте в конце смены до закрытия кассовой смены (CloseShift).",
-    body: { Command: "Settlement", NumDevice: 2, IdCommand: "settle-001" }
-  },
-  {
-    id: "drivers", cat: "sys", method: "GET", path: "/api/drivers", cmd: "",
-    title: "GET /api/drivers — Проверка драйверов АТОЛ ДТО 10 и INPAS",
-    why: "Автоматически определяет наличие fptr10.dll / libfptr10.so, читает его точную версию, проверяет встроенный драйвер INPAS и список USB-COM портов.",
-    tip: "Удобно для диагностики новой кассы перед запуском в работу.",
-    body: null
-  },
-  {
-    id: "health", cat: "sys", method: "GET", path: "/health", cmd: "",
-    title: "GET /health — Живой статус сервера и всех устройств",
-    why: "Мгновенная проверка, что OpenKKM запущен и все кассы/терминалы в статусе Online.",
-    tip: "Подходит для мониторинга и проверки связи из вашей учётной системы.",
-    body: null
-  },
-  {
-    id: "discover", cat: "sys", method: "POST", path: "/api/discover", cmd: "",
-    title: "POST /api/discover — Принудительный Plug & Play поиск (USB + LAN)",
-    why: "Запускает внеочередное сканирование USB-портов и локальной сети (ARP) для поиска подключённых АТОЛ и PAX терминалов.",
-    tip: "Полезно, если вы только что воткнули сетевой терминал PAX и не хотите ждать 3 секунды.",
-    body: {}
-  },
-  {
-    id: "browsers", cat: "sys", method: "GET", path: "/api/browsers", cmd: "",
-    title: "GET /api/browsers — Статус Chrome / Яндекс Браузера / Edge и расширения",
-    why: "Показывает обнаруженные на ПК браузеры, статус регистрации Native Messaging Host и готовность расширения Manifest V3.",
-    tip: "Настроить расширение в 1 клик без прав админа можно в Мастере или через POST /api/browsers/install.",
-    body: null
-  }
+  { id: "list", cat: "kkt", method: "POST", path: "/Execute", cmd: "List", title: "List — Список всех подключённых касс и терминалов", why: "Возвращает слоты (NumDevice), ИНН, серийники, статус связи, ФН и ошибки ОФД.", tip: "Вызывайте при старте учётной системы.", body: { Command: "List" } },
+  { id: "xreport", cat: "kkt", method: "POST", path: "/Execute", cmd: "XReport", title: "XReport — Печать X-отчёта (без гашения смены)", why: "Безопасная проверка связи, бумаги и итогов смены без закрытия смены.", tip: "Поддерживаются оба имени: XReport и ReportX.", body: { Command: "XReport", NumDevice: 1, IdCommand: "test-x-001" } },
+  { id: "ofd", cat: "kkt", method: "POST", path: "/Execute", cmd: "OfdReport", title: "OfdReport — Статус обмена с ОФД", why: "Возвращает число неотправленных документов в ОФД и дату первого застрявшего чека.", tip: "Также доступно в /api/alerts для мониторинга.", body: { Command: "OfdReport", NumDevice: 1, IdCommand: "ofd-001" } },
+  { id: "check", cat: "kkt", method: "POST", path: "/Execute", cmd: "RegisterCheck", title: "RegisterCheck — Чек ФФД 1.2 (НДС 5/7/10/20/22%, ЧЗ 1260/1265, карта)", why: "Регистрирует приход/возврат/коррекцию, проводит оплату по INPAS (PayByProcessing=true), проверяет КМ в ЧЗ и подставляет теги 1260/1265.", tip: "Ставки Tax: -1, 0, 5, 7, 10, 20, 22, 105, 107, 110, 120, 122.", body: { Command: "RegisterCheck", NumDevice: 1, IdCommand: "check-demo-001", IsFiscalCheck: true, TypeCheck: 0, CashierName: "Иванова А.С.", CashierVATIN: "770708389300", ElectronicPayment: 189.90, PayByProcessing: true, NumDeviceByProcessing: 2, CheckStrings: [{ Register: { Name: "Молоко 3.2% 1л", Quantity: 1, Price: 189.90, Amount: 189.90, Tax: 10, SignMethodCalculation: 4, SignCalculationObject: 33, MeasureOfQuantity: 0, GoodCodeData: { BarCode: "010463010678999621VI3)2oZSN_nXf\u001d91EE06\u001d92qb+DR9KnvMyxLaK+lTQweY+e2rWD85W+QrauD1pVzTk=" } } }] } },
+  { id: "openshift", cat: "kkt", method: "POST", path: "/Execute", cmd: "OpenShift", title: "OpenShift / CloseShift — Открытие и закрытие смены (Z-отчёт)", why: "Фискально открывает смену или закрывает её с выгрузкой Z-отчёта в ОФД.", tip: "Передавайте CashierName и CashierVATIN (12 цифр).", body: { Command: "OpenShift", NumDevice: 1, IdCommand: "shift-open-001", CashierName: "Иванова А.С.", CashierVATIN: "770708389300" } },
+  { id: "drawer", cat: "kkt", method: "POST", path: "/Execute", cmd: "OpenCashDrawer", title: "OpenCashDrawer / DepositingCash / PaymentCash / GetCounters", why: "Открытие денежного ящика, внесение/выплата наличных и чтение счётчиков смены.", tip: "GetDataCheck с FiscalNumber читает пробитый документ из ФН.", body: { Command: "OpenCashDrawer", NumDevice: 1, IdCommand: "drawer-001" } },
+  { id: "marking", cat: "marking", method: "POST", path: "/Execute", cmd: "GetGoodCodeData", title: "GetGoodCodeData — Разбор GS1 DataMatrix и проверка ЧЗ", why: "Разбирает GTIN/серийник/криптохвост и проверяет код в ЧЗ CDN (с автопингом) или ТС ПИоТ, возвращая тег 1265.", tip: "Понимает разделитель GS (0x1D) и пробелы от сканеров.", body: { Command: "GetGoodCodeData", BarCode: "010463010678999621VI3)2oZSN_nXf\u001d91EE06\u001d92qb+DR9KnvMyxLaK+lTQweY+e2rWD85W+QrauD1pVzTk=" } },
+  { id: "valmarks", cat: "marking", method: "POST", path: "/Execute", cmd: "ValidationMarkingCode", title: "ValidationMarkingCode — Пакетная предпроверка кодов маркировки", why: "Проверяет список GoodCodeDatas в Разрешительном режиме до открытия чека и возвращает IndustryProps (тег 1265).", tip: "Настраивается на вкладке «Честный ЗНАК» в окне настроек.", body: { Command: "ValidationMarkingCode", GoodCodeDatas: [{ Name: "Молоко 3.2%", BarCode: "010463010678999621VI3)2oZSN_nXf\u001d91EE06\u001d92qb+DR9KnvMyxLaK+lTQweY+e2rWD85W+QrauD1pVzTk=" }] } },
+  { id: "paycard", cat: "inpas", method: "POST", path: "/Execute", cmd: "PayByPaymentCard", title: "PayByPaymentCard — Оплата картой INPAS (PAX S300 / Q25)", why: "Прямой бинарный протокол SmartSale без сторонних DLL: RRN, код авторизации и готовый слип.", tip: "Передайте Timeout: 0 для неблокирующего запуска (Status=1) + опрос GetRezult.", body: { Command: "PayByPaymentCard", NumDevice: 2, IdCommand: "pay-card-001", Amount: 250.00 } },
+  { id: "getrezult", cat: "inpas", method: "POST", path: "/Execute", cmd: "GetRezult", title: "GetRezult — Получение результата асинхронной команды", why: "Отдаёт Status=1 пока команда в работе, и сохранённый ответ из WAL после завершения.", tip: "Убирает HTTP-таймауты на долгих оплатах по терминалу.", body: { Command: "GetRezult", IdCommand: "pay-card-001" } },
+  { id: "settlement", cat: "inpas", method: "POST", path: "/Execute", cmd: "Settlement", title: "Settlement / ReturnPaymentByPaymentCard — Сверка итогов и возврат", why: "Закрывает банковский день на PAX или оформляет возврат на карту по RRN.", tip: "Выполняйте Settlement перед CloseShift.", body: { Command: "Settlement", NumDevice: 2, IdCommand: "settle-001" } },
+  { id: "alerts", cat: "sys", method: "GET", path: "/api/alerts", cmd: "", title: "GET /api/alerts — Алерты ОФД, срока ФН и чековой ленты", why: "Предупреждает о застрявших чеках ОФД, скором окончании ФН (<= 14 дней) и конце бумаги.", tip: "Подключается к любому внешнему мониторингу.", body: null },
+  { id: "drivers", cat: "sys", method: "GET", path: "/api/drivers", cmd: "", title: "GET /api/drivers — Проверка версий драйверов АТОЛ и INPAS", why: "Определяет наличие и точную версию fptr10.dll, встроенный Rust INPAS и USB-COM порты.", tip: "Подскажет, если установлена 32-битная версия ДТО 10 вместо x64.", body: null },
+  { id: "tls", cat: "sys", method: "POST", path: "/api/tls/install-cert", cmd: "", title: "POST /api/tls/install-cert — Доверенный localhost HTTPS без админа", why: "Создаёт сертификат localhost и устанавливает его в хранилище текущего пользователя Windows.", tip: "Позволяет HTTPS-сайтам обращаться на https://localhost:5894/Execute без предупреждений.", body: { https_port: 5894 } }
 ];
 
 let activeCat = "all";
-function baseUrl() {
-  return (document.getElementById("base-url").value || "http://127.0.0.1:5893").replace(/\/+$/, "");
-}
+function baseUrl() { return (document.getElementById("base-url").value || "http://127.0.0.1:5893").replace(/\/+$/, ""); }
 function setCat(cat, el) {
   activeCat = cat;
   document.querySelectorAll(".pill").forEach(p => p.classList.remove("active"));
   el.classList.add("active");
   renderList();
 }
-function esc(s) {
-  return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
-}
+function esc(s) { return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
 function renderList() {
   const q = document.getElementById("search").value.trim().toLowerCase();
   const container = document.getElementById("ops");
@@ -371,11 +255,11 @@ function renderList() {
         <div class="op-body">
           <div class="explain-grid">
             <div class="info-box"><b>Зачем это нужно</b>${esc(op.why)}</div>
-            <div class="info-box tip"><b>Рекомендация / Подсказка</b>${esc(op.tip)}</div>
+            <div class="info-box tip"><b>Рекомендация</b>${esc(op.tip)}</div>
           </div>
           ${op.body !== null ? `<textarea id="body-${op.id}">${esc(bodyText)}</textarea>` : ""}
           <div class="exec-row">
-            <button class="btn primary" onclick="runOp('${op.id}')">▶ Выполнить на локальном OpenKKM</button>
+            <button class="btn primary" onclick="runOp('${op.id}')">Выполнить на локальном OpenKKM</button>
             <button class="btn" onclick="copyCurl('${op.id}')">Скопировать cURL</button>
             ${op.body && op.body.IdCommand ? `<button class="btn" onclick="freshUuid('${op.id}')">Новый IdCommand</button>` : ""}
             <span id="meta-${op.id}" style="font-size:12px;color:var(--muted)"></span>
@@ -406,7 +290,7 @@ function copyCurl(id) {
   }
   navigator.clipboard?.writeText(cmd);
   const meta = document.getElementById("meta-" + id);
-  if (meta) { meta.textContent = "Команда cURL скопирована!"; setTimeout(() => meta.textContent = "", 2500); }
+  if (meta) { meta.textContent = "cURL скопирован"; setTimeout(() => meta.textContent = "", 2500); }
 }
 async function runOp(id) {
   const op = OPS.find(x => x.id === id);
@@ -428,11 +312,11 @@ async function runOp(id) {
     const text = await r.text();
     let pretty = text;
     try { pretty = JSON.stringify(JSON.parse(text), null, 2); } catch {}
-    metaEl.textContent = `HTTP ${r.status} • ${ms} мс`;
+    metaEl.textContent = `HTTP ${r.status} · ${ms} мс`;
     respEl.textContent = pretty;
   } catch (e) {
     metaEl.textContent = "Локальный OpenKKM недоступен";
-    respEl.textContent = "Не удалось подключиться к " + baseUrl() + ".\nУбедитесь, что OpenKKM запущен на этом ПК, или откройте встроенный Swagger по адресу http://127.0.0.1:5893/swagger\n\nДетали: " + String(e);
+    respEl.textContent = "Не удалось подключиться к " + baseUrl() + ". Убедитесь, что OpenKKM запущен, или откройте http://127.0.0.1:5893/swagger\n\n" + String(e);
   }
 }
 renderList();

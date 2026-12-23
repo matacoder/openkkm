@@ -26,8 +26,39 @@ pub struct AppState {
 }
 
 impl AppState {
-    fn check_basic_auth(&self, headers: &HeaderMap) -> bool {
-        if self.auth_user.is_empty() && self.auth_password.is_empty() {
+    async fn check_basic_auth(&self, headers: &HeaderMap) -> bool {
+        let cfg = self.manager.config_snapshot().await;
+        let user = if !cfg.server.auth_user.is_empty() || !cfg.server.auth_password.is_empty() {
+            cfg.server.auth_user
+        } else {
+            self.auth_user.clone()
+        };
+        let pass = if !cfg.server.auth_password.is_empty() || !user.is_empty() {
+            cfg.server.auth_password
+        } else {
+            self.auth_password.clone()
+        };
+
+        // Also enforce optional CORS origin allowlist when configured (always allowing localhost UI)
+        if !cfg.server.allowed_origins.is_empty() {
+            if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+                let is_local = origin.starts_with("http://127.0.0.1")
+                    || origin.starts_with("http://localhost")
+                    || origin.starts_with("https://127.0.0.1")
+                    || origin.starts_with("https://localhost");
+                let allowed = is_local
+                    || cfg
+                        .server
+                        .allowed_origins
+                        .iter()
+                        .any(|o| o.trim().eq_ignore_ascii_case(origin));
+                if !allowed {
+                    return false;
+                }
+            }
+        }
+
+        if user.is_empty() && pass.is_empty() {
             return true;
         }
         let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
@@ -42,7 +73,7 @@ impl AppState {
         let Ok(pair) = String::from_utf8(decoded) else {
             return false;
         };
-        pair == format!("{}:{}", self.auth_user, self.auth_password)
+        pair == format!("{user}:{pass}")
     }
 }
 
@@ -79,6 +110,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/wizard/complete", post(wizard_complete))
         .route("/api/ports", get(list_ports))
         .route("/api/history", get(list_history))
+        .route("/api/alerts", get(list_alerts))
+        .route("/api/permit-regim", get(get_permit_regim).post(set_permit_regim))
+        .route("/api/security", get(get_security).post(set_security))
+        .route("/api/tls/install-cert", post(install_tls_cert))
         .route("/api/telemetry", get(get_telemetry).post(set_telemetry))
         .route("/api/autostart", get(get_autostart).post(set_autostart))
         .route("/api/update/status", get(update_status))
@@ -121,7 +156,7 @@ async fn get_browsers() -> impl IntoResponse {
 }
 
 async fn install_browsers(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers) {
+    if !state.check_basic_auth(&headers).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let port = state.manager.config_snapshot().await.server.port;
@@ -136,7 +171,7 @@ async fn install_browsers(State(state): State<AppState>, headers: HeaderMap) -> 
 }
 
 async fn open_browser_folder(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers) {
+    if !state.check_basic_auth(&headers).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match crate::browsers::open_extension_folder() {
@@ -154,7 +189,7 @@ async fn open_browser_page(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if !state.check_basic_auth(&headers) {
+    if !state.check_basic_auth(&headers).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match crate::browsers::open_browser_extensions_page(&id) {
@@ -180,7 +215,7 @@ async fn wizard_status(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn wizard_scan(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers) {
+    if !state.check_basic_auth(&headers).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let candidates = state.manager.scan_wizard_candidates().await;
@@ -197,7 +232,7 @@ async fn wizard_apply_devices(
     headers: HeaderMap,
     Json(body): Json<WizardApplyDevicesBody>,
 ) -> Response {
-    if !state.check_basic_auth(&headers) {
+    if !state.check_basic_auth(&headers).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match state.manager.apply_wizard_devices(body.devices).await {
@@ -222,7 +257,7 @@ async fn wizard_apply_system(
     headers: HeaderMap,
     Json(body): Json<WizardApplySystemBody>,
 ) -> Response {
-    if !state.check_basic_auth(&headers) {
+    if !state.check_basic_auth(&headers).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match state
@@ -240,7 +275,7 @@ async fn wizard_apply_system(
 }
 
 async fn wizard_complete(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers) {
+    if !state.check_basic_auth(&headers).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match state.manager.mark_onboarding_completed().await {
@@ -258,7 +293,7 @@ async fn execute_handler(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    if !state.check_basic_auth(&headers) {
+    if !state.check_basic_auth(&headers).await {
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Basic realm=\"OpenKKM\"")],
@@ -301,11 +336,12 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "server": "OpenKKM",
         "version": env!("CARGO_PKG_VERSION"),
         "devices": snapshots,
+        "alerts": state.manager.ofd_fn_alerts(),
     }))
 }
 
 async fn list_devices(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers) {
+    if !state.check_basic_auth(&headers).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let cfg = state.manager.config_snapshot().await;
@@ -318,7 +354,7 @@ async fn upsert_device(
     headers: HeaderMap,
     Json(cfg): Json<DeviceConfig>,
 ) -> Response {
-    if !state.check_basic_auth(&headers) {
+    if !state.check_basic_auth(&headers).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match state.manager.upsert_device(cfg).await {
@@ -336,7 +372,7 @@ async fn delete_device(
     headers: HeaderMap,
     Path(num): Path<u32>,
 ) -> Response {
-    if !state.check_basic_auth(&headers) {
+    if !state.check_basic_auth(&headers).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match state.manager.remove_device(num).await {
@@ -350,7 +386,7 @@ async fn delete_device(
 }
 
 async fn discover_now(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers) {
+    if !state.check_basic_auth(&headers).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let found = state.manager.run_discovery_once().await;
@@ -363,7 +399,7 @@ async fn list_ports() -> impl IntoResponse {
 }
 
 async fn list_history(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers) {
+    if !state.check_basic_auth(&headers).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let records = state.manager.recent_commands(50);
@@ -389,7 +425,7 @@ async fn set_telemetry(
     headers: HeaderMap,
     Json(body): Json<TelemetryToggleBody>,
 ) -> Response {
-    if !state.check_basic_auth(&headers) {
+    if !state.check_basic_auth(&headers).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match state.manager.set_telemetry_enabled(body.enabled).await {
@@ -411,7 +447,7 @@ async fn set_autostart(
     headers: HeaderMap,
     Json(body): Json<TelemetryToggleBody>,
 ) -> Response {
-    if !state.check_basic_auth(&headers) {
+    if !state.check_basic_auth(&headers).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match state.manager.set_autostart_enabled(body.enabled).await {
@@ -429,20 +465,154 @@ async fn update_status(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn update_check(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers) {
+    if !state.check_basic_auth(&headers).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     Json(state.updater.check_now().await).into_response()
 }
 
 async fn update_apply(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers) {
+    if !state.check_basic_auth(&headers).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match state.updater.apply_update().await {
         Ok(st) => Json(json!({ "ok": true, "status": st })).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_alerts(State(state): State<AppState>) -> impl IntoResponse {
+    Json(json!({ "alerts": state.manager.ofd_fn_alerts() }))
+}
+
+async fn get_permit_regim(State(state): State<AppState>) -> impl IntoResponse {
+    let mut cfg = state.manager.permit_regim_config().await;
+    // Mask stored API key partially in GET responses
+    let has_key = cfg.api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
+    if has_key {
+        cfg.api_key = Some("••••••••".to_string());
+    }
+    Json(json!({ "config": cfg, "has_api_key": has_key }))
+}
+
+#[derive(serde::Deserialize)]
+struct PermitRegimUpdateBody {
+    enabled: bool,
+    sandbox: bool,
+    api_key: Option<String>,
+    local_module_url: Option<String>,
+    timeout_ms: Option<u64>,
+}
+
+async fn set_permit_regim(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PermitRegimUpdateBody>,
+) -> Response {
+    if !state.check_basic_auth(&headers).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let current = state.manager.permit_regim_config().await;
+    let api_key = match body.api_key {
+        Some(ref k) if k == "••••••••" => current.api_key,
+        Some(k) if !k.trim().is_empty() => Some(k.trim().to_string()),
+        _ => None,
+    };
+    let next = openkkm_core::config::PermitRegimConfig {
+        enabled: body.enabled,
+        sandbox: body.sandbox,
+        api_key,
+        local_module_url: body
+            .local_module_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        timeout_ms: body.timeout_ms.unwrap_or(current.timeout_ms).clamp(500, 10000),
+    };
+    match state.manager.update_permit_regim(next).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_security(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.manager.config_snapshot().await;
+    Json(json!({
+        "auth_user": cfg.server.auth_user,
+        "has_password": !cfg.server.auth_password.is_empty(),
+        "allowed_origins": cfg.server.allowed_origins,
+        "https_port": cfg.server.https_port,
+        "tls_cert_path": cfg.server.tls_cert_path,
+    }))
+}
+
+#[derive(serde::Deserialize)]
+struct SecurityUpdateBody {
+    auth_user: String,
+    auth_password: Option<String>,
+    allowed_origins: Vec<String>,
+    https_port: Option<u16>,
+}
+
+async fn set_security(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<SecurityUpdateBody>,
+) -> Response {
+    if !state.check_basic_auth(&headers).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let current = state.manager.config_snapshot().await;
+    let pass = match body.auth_password {
+        Some(ref p) if p == "••••••••" => current.server.auth_password,
+        Some(p) => p,
+        None => current.server.auth_password,
+    };
+    let origins: Vec<String> = body
+        .allowed_origins
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    match state
+        .manager
+        .update_security(body.auth_user.trim().to_string(), pass, origins, body.https_port)
+        .await
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct TlsInstallBody {
+    https_port: Option<u16>,
+}
+
+async fn install_tls_cert(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<TlsInstallBody>,
+) -> Response {
+    if !state.check_basic_auth(&headers).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let port = body.https_port.unwrap_or(5894);
+    match state.manager.install_trusted_https_cert(port).await {
+        Ok(res) => Json(json!({ "ok": true, "result": res })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e.to_string() })),
         )
             .into_response(),

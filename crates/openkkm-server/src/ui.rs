@@ -1,268 +1,325 @@
-//! Native-styled Settings Window and Gentle 5-Step Onboarding Wizard (HTML/CSS/JS, 100% offline).
+//! Clean, native-styled Settings Window and Gentle 5-Step Onboarding Wizard (100% offline, zero external assets).
 
 pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 <html lang="ru">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>OpenKKM — Настройки и мастер подключения касс</title>
+<title>OpenKKM — Настройки кассового сервера</title>
 <style>
   :root {
-    --bg: #f3f6fb;
+    --bg: #fafaf8;
     --surface: #ffffff;
-    --surface2: #f8fafc;
-    --surface3: #eef2f7;
-    --border: #e2e8f0;
-    --text: #0f172a;
-    --muted: #475569;
-    --accent: #0284c7;
-    --accent-grad: linear-gradient(135deg, #0ea5e9 0%, #0d9488 100%);
-    --accent-soft: rgba(2,132,199,.10);
-    --ok: #16a34a;
-    --ok-soft: rgba(22,163,74,.12);
-    --warn: #d97706;
-    --warn-soft: rgba(217,119,6,.13);
-    --err: #dc2626;
-    --err-soft: rgba(220,38,38,.12);
-    --code-bg: #0f172a;
-    --code-text: #e2e8f0;
-    --shadow: 0 6px 24px rgba(15,23,42,.06);
-    --radius: 14px;
+    --subtle: #f3f2ee;
+    --ink: #141518;
+    --muted: #5c606b;
+    --line: #e5e4df;
+    --line-strong: #d3d1c9;
+    --accent: #1d4ed8;
+    --accent-hover: #1e40af;
+    --link: #1d4ed8;
+    --accent-tint: rgba(29,78,216,.08);
+    --ok: #15803d;
+    --ok-tint: rgba(21,128,61,.10);
+    --warn: #b45309;
+    --warn-tint: rgba(180,83,9,.10);
+    --err: #b91c1c;
+    --err-tint: rgba(185,28,28,.10);
+    --code-bg: #111318;
+    --code-fg: #e6e8ee;
+    --r: 12px;
   }
   :root[data-theme="dark"] {
-    --bg: #0b1120;
-    --surface: #131c31;
-    --surface2: #0f172a;
-    --surface3: #1b2740;
-    --border: #24324d;
-    --text: #e2e8f0;
-    --muted: #94a3b8;
-    --accent: #38bdf8;
-    --accent-soft: rgba(56,189,248,.14);
-    --ok: #22c55e;
-    --ok-soft: rgba(34,197,94,.14);
-    --warn: #f59e0b;
-    --warn-soft: rgba(245,158,11,.15);
-    --err: #ef4444;
-    --err-soft: rgba(239,68,68,.15);
-    --code-bg: #070c18;
-    --code-text: #e2e8f0;
-    --shadow: 0 10px 30px rgba(0,0,0,.35);
+    --bg: #0d0e11;
+    --surface: #14161b;
+    --subtle: #1a1d24;
+    --ink: #f2f3f5;
+    --muted: #9aa0ad;
+    --line: #252832;
+    --line-strong: #353947;
+    --accent: #2563eb;
+    --accent-hover: #3b82f6;
+    --link: #60a5fa;
+    --accent-tint: rgba(37,99,235,.16);
+    --ok: #4ade80;
+    --ok-tint: rgba(74,222,128,.12);
+    --warn: #fbbf24;
+    --warn-tint: rgba(251,191,36,.12);
+    --err: #f87171;
+    --err-tint: rgba(248,113,113,.12);
+    --code-bg: #090a0d;
+    --code-fg: #e6e8ee;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    font-family: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, Roboto, sans-serif;
+    font: 14.5px/1.55 "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, Inter, system-ui, sans-serif;
     background: var(--bg);
-    color: var(--text);
-    line-height: 1.5;
+    color: var(--ink);
     -webkit-font-smoothing: antialiased;
   }
-  /* Top App Bar */
+  a { color: var(--link); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  /* Top bar */
   .topbar {
     position: sticky; top: 0; z-index: 30;
-    background: var(--surface);
-    border-bottom: 1px solid var(--border);
-    padding: 12px 22px;
-    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
-    box-shadow: var(--shadow);
+    background: color-mix(in srgb, var(--surface) 92%, transparent);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--line);
+    padding: 0 22px; height: 56px;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
   }
-  .brand { display: flex; align-items: center; gap: 12px; }
-  .app-icon {
-    width: 38px; height: 38px; border-radius: 11px;
-    background: var(--accent-grad);
-    display: grid; place-items: center; color: #fff; font-weight: 800; font-size: 15px;
-    position: relative; box-shadow: 0 4px 12px rgba(14,165,233,.28);
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .mark {
+    width: 28px; height: 28px; border-radius: 7px;
+    background: var(--ink); color: var(--bg);
+    display: grid; place-items: center; font-weight: 700; font-size: 11px; letter-spacing: .02em;
+    position: relative;
   }
-  .app-icon::after {
+  .mark::after {
     content: ""; position: absolute; right: -2px; bottom: -2px;
-    width: 11px; height: 11px; border-radius: 50%; background: #22c55e;
+    width: 8px; height: 8px; border-radius: 50%; background: var(--ok);
     border: 2px solid var(--surface);
   }
-  .brand h1 { margin: 0; font-size: 17px; letter-spacing: -.01em; }
-  .brand small { display: block; color: var(--muted); font-size: 12px; }
-  .top-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .brand-title { font-weight: 700; font-size: 15px; letter-spacing: -.01em; display: flex; align-items: center; gap: 8px; }
+  .brand-sub { font-size: 12px; color: var(--muted); }
+  .top-actions { display: flex; gap: 8px; align-items: center; }
 
   .btn {
-    display: inline-flex; align-items: center; justify-content: center; gap: 7px;
-    padding: 8px 14px; border-radius: 9px; border: 1px solid var(--border);
-    background: var(--surface2); color: var(--text);
-    font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none;
-    transition: .15s ease;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    padding: 7px 13px; border-radius: 8px;
+    border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink);
+    font: 600 13px/1.2 inherit; cursor: pointer; text-decoration: none;
+    transition: border-color .14s ease, background .14s ease;
   }
-  .btn:hover { border-color: var(--accent); color: var(--accent); }
-  .btn:disabled { opacity: .55; cursor: not-allowed; }
+  .btn:hover { border-color: var(--ink); text-decoration: none; }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
   .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .btn.primary:hover { filter: brightness(1.07); color: #fff; }
+  .btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: #fff; }
   .btn.ok { background: var(--ok); border-color: var(--ok); color: #fff; }
-  .btn.ok:hover { filter: brightness(1.07); color: #fff; }
-  .btn.danger { color: var(--err); border-color: rgba(220,38,38,.35); }
-  .btn.danger:hover { background: var(--err-soft); }
-  .btn.sm { padding: 6px 11px; font-size: 12px; border-radius: 7px; }
+  .btn.danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 35%, transparent); }
+  .btn.danger:hover { background: var(--err-tint); border-color: var(--err); }
+  .btn.sm { padding: 5px 10px; font-size: 12px; border-radius: 7px; }
+  .btn svg, .nav-item svg { width: 15px; height: 15px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 
-  /* Main shell with sidebar navigation */
+  /* Main layout */
   .shell {
-    max-width: 1220px; margin: 22px auto 60px; padding: 0 18px;
-    display: grid; grid-template-columns: 230px 1fr; gap: 20px; align-items: start;
+    max-width: 1180px; margin: 22px auto 48px; padding: 0 20px;
+    display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 22px; align-items: start;
   }
-  @media (max-width: 860px) { .shell { grid-template-columns: 1fr; } }
+  @media (max-width: 860px) { .shell { grid-template-columns: 1fr; } .sidebar { position: static !important; } }
+
   .sidebar {
-    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-    padding: 10px; box-shadow: var(--shadow); position: sticky; top: 76px;
+    position: sticky; top: 74px;
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--r);
+    padding: 8px;
   }
   .nav-item {
-    width: 100%; display: flex; align-items: center; gap: 10px;
-    padding: 10px 12px; border-radius: 10px; border: none; background: transparent;
-    color: var(--text); font-size: 13.5px; font-weight: 600; cursor: pointer; text-align: left;
-    margin-bottom: 3px; transition: .12s ease;
+    width: 100%; display: flex; align-items: center; gap: 9px;
+    padding: 8px 11px; border-radius: 8px; border: 1px solid transparent; background: transparent;
+    color: var(--muted); font: 600 13.5px/1.3 inherit; cursor: pointer; text-align: left;
+    margin-bottom: 2px; text-decoration: none;
   }
-  .nav-item:hover { background: var(--surface3); }
-  .nav-item.active { background: var(--accent-soft); color: var(--accent); }
-  .nav-sep { height: 1px; background: var(--border); margin: 8px 6px; }
+  .nav-item:hover { background: var(--subtle); color: var(--ink); text-decoration: none; }
+  .nav-item.active { background: var(--subtle); color: var(--ink); border-color: var(--line); }
+  .nav-sep { height: 1px; background: var(--line); margin: 8px 6px; }
 
-  /* Cards & Badges */
+  /* Cards & alerts */
   .card {
-    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-    padding: 20px 22px; margin-bottom: 18px; box-shadow: var(--shadow);
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--r);
+    padding: 20px 22px; margin-bottom: 16px;
   }
   .card-head {
-    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-    margin-bottom: 14px;
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    margin-bottom: 16px;
   }
-  .card h2 { margin: 0; font-size: 17px; }
-  .card p.sub { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+  .card h2 { margin: 0; font-size: 16.5px; letter-spacing: -.015em; }
+  .card p.sub { margin: 3px 0 0; color: var(--muted); font-size: 13px; }
+
   .badge {
     display: inline-flex; align-items: center; gap: 5px;
-    padding: 3px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 700;
+    padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+    border: 1px solid var(--line); background: var(--subtle); color: var(--muted);
   }
-  .badge.ok { background: var(--ok-soft); color: var(--ok); }
-  .badge.warn { background: var(--warn-soft); color: var(--warn); }
-  .badge.err { background: var(--err-soft); color: var(--err); }
-  .badge.info { background: var(--accent-soft); color: var(--accent); }
+  .badge.ok { background: var(--ok-tint); color: var(--ok); border-color: transparent; }
+  .badge.warn { background: var(--warn-tint); color: var(--warn); border-color: transparent; }
+  .badge.err { background: var(--err-tint); color: var(--err); border-color: transparent; }
+  .badge.info { background: var(--accent-tint); color: var(--link); border-color: transparent; }
+
+  .alert-bar {
+    border: 1px solid var(--line); border-left: 3px solid var(--warn);
+    background: var(--warn-tint); border-radius: 10px; padding: 11px 14px;
+    margin-bottom: 14px; font-size: 13px;
+  }
+  .alert-bar.error { border-left-color: var(--err); background: var(--err-tint); }
+  .alert-bar b { display: block; margin-bottom: 2px; }
 
   .callout {
-    background: var(--surface2); border: 1px solid var(--border); border-left: 4px solid var(--accent);
-    border-radius: 10px; padding: 12px 15px; font-size: 13px; margin: 12px 0;
+    background: var(--subtle); border: 1px solid var(--line); border-left: 3px solid var(--line-strong);
+    border-radius: 8px; padding: 11px 14px; font-size: 13px; color: var(--muted); margin: 10px 0;
   }
+  .callout b { color: var(--ink); }
   .callout.ok { border-left-color: var(--ok); }
   .callout.warn { border-left-color: var(--warn); }
 
-  /* Device / Driver / Browser item cards */
-  .grid-list { display: grid; grid-template-columns: 1fr; gap: 12px; }
+  .grid-list { display: grid; grid-template-columns: 1fr; gap: 10px; }
   .item-card {
-    background: var(--surface2); border: 1px solid var(--border); border-radius: 12px;
-    padding: 15px 16px; display: flex; flex-direction: column; gap: 10px;
+    background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
+    padding: 14px 16px; display: flex; flex-direction: column; gap: 8px;
   }
   .item-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-  .item-title { font-weight: 700; font-size: 14.5px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .item-title { font-weight: 600; font-size: 14px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .meta { font-size: 12.5px; color: var(--muted); }
-  .meta code {
-    font-family: ui-monospace, Consolas, monospace; font-size: 12px;
-    background: var(--surface3); padding: 2px 6px; border-radius: 5px; color: var(--text);
+  code {
+    font: 12px/1.4 ui-monospace, "SF Mono", Consolas, monospace;
+    background: var(--subtle); border: 1px solid var(--line); padding: 1px 6px; border-radius: 5px; color: var(--ink);
   }
-  input[type="text"], textarea, select {
-    border: 1px solid var(--border); border-radius: 8px;
-    background: var(--surface); color: var(--text);
-    padding: 8px 11px; font-size: 13.5px; font-family: inherit;
+
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 720px) { .form-grid { grid-template-columns: 1fr; } }
+  .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; }
+  .field label { font-size: 12.5px; font-weight: 600; color: var(--muted); }
+  input[type="text"], input[type="password"], input[type="number"], textarea, select {
+    border: 1px solid var(--line-strong); border-radius: 8px;
+    background: var(--surface); color: var(--ink);
+    padding: 8px 10px; font: 13.5px/1.4 inherit;
   }
-  input[type="text"]:focus, textarea:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+  input:focus, textarea:focus, select:focus { outline: 2px solid var(--accent-tint); border-color: var(--accent); }
   textarea.code {
-    width: 100%; min-height: 150px; background: var(--code-bg); color: var(--code-text);
-    font-family: ui-monospace, Consolas, monospace; font-size: 12.5px;
+    width: 100%; min-height: 145px; background: var(--code-bg); color: var(--code-fg);
+    border-color: var(--line); font: 12.5px/1.5 ui-monospace, Consolas, monospace;
   }
   pre.out {
-    background: var(--code-bg); color: var(--code-text);
-    padding: 12px 14px; border-radius: 10px; font-size: 12.5px;
-    font-family: ui-monospace, Consolas, monospace; overflow: auto; max-height: 300px;
-    white-space: pre-wrap; margin: 10px 0 0;
+    background: var(--code-bg); color: var(--code-fg); border: 1px solid var(--line);
+    padding: 12px 14px; border-radius: 8px; font: 12.5px/1.45 ui-monospace, Consolas, monospace;
+    overflow: auto; max-height: 300px; white-space: pre-wrap; margin: 10px 0 0;
   }
 
-  /* Toggle switch */
-  .toggle-card {
+  /* Clean Toggle Switch */
+  .toggle-row {
     display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
-    background: var(--surface2); border: 1px solid var(--border); border-radius: 12px;
-    padding: 14px 16px; margin-bottom: 10px; cursor: pointer;
+    background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
+    padding: 13px 15px; margin-bottom: 10px; cursor: pointer;
   }
-  .toggle-card h4 { margin: 0 0 3px; font-size: 14px; }
-  .toggle-card p { margin: 0; font-size: 12.5px; color: var(--muted); }
-  .switch { position: relative; width: 44px; height: 24px; flex-shrink: 0; margin-top: 2px; }
+  .toggle-row h4 { margin: 0 0 2px; font-size: 14px; }
+  .toggle-row p { margin: 0; font-size: 12.5px; color: var(--muted); }
+  .switch { position: relative; width: 40px; height: 22px; flex-shrink: 0; margin-top: 2px; }
   .switch input { opacity: 0; width: 0; height: 0; }
-  .slider {
-    position: absolute; inset: 0; background: #94a3b8; border-radius: 999px; transition: .2s;
-  }
+  .slider { position: absolute; inset: 0; background: var(--line-strong); border-radius: 999px; transition: .18s; }
   .slider::before {
-    content: ""; position: absolute; left: 3px; top: 3px; width: 18px; height: 18px;
-    border-radius: 50%; background: #fff; transition: .2s;
+    content: ""; position: absolute; left: 3px; top: 3px; width: 16px; height: 16px;
+    border-radius: 50%; background: #fff; transition: .18s;
   }
   .switch input:checked + .slider { background: var(--ok); }
-  .switch input:checked + .slider::before { transform: translateX(20px); }
+  .switch input:checked + .slider::before { transform: translateX(18px); }
 
-  /* Onboarding Wizard (Gentle 5-Step Flow) */
-  .wizard-wrap {
-    max-width: 860px; margin: 28px auto 60px; padding: 0 18px;
-  }
+  /* Onboarding Wizard */
+  .wizard-wrap { max-width: 820px; margin: 26px auto 52px; padding: 0 20px; }
   .wizard-card {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 18px;
-    padding: 28px 30px; box-shadow: var(--shadow);
+    background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+    padding: 26px 28px;
   }
   .stepper {
-    display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-bottom: 24px;
+    display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-bottom: 22px;
   }
+  @media (max-width: 640px) { .stepper { grid-template-columns: repeat(2, 1fr); } }
   .step-pill {
-    text-align: center; padding: 8px 6px; border-radius: 10px; font-size: 12px; font-weight: 600;
-    background: var(--surface2); color: var(--muted); border: 1px solid var(--border);
-    cursor: pointer; transition: .15s;
+    text-align: center; padding: 7px 6px; border-radius: 8px; font-size: 12px; font-weight: 600;
+    background: var(--subtle); color: var(--muted); border: 1px solid var(--line); cursor: pointer;
   }
-  .step-pill.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
-  .step-pill.done { background: var(--ok-soft); color: var(--ok); border-color: rgba(22,163,74,.35); }
-  .wiz-title { margin: 0 0 6px; font-size: 22px; }
+  .step-pill.active { background: var(--accent-tint); color: var(--link); border-color: var(--accent); }
+  .step-pill.done { background: var(--ok-tint); color: var(--ok); border-color: transparent; }
+  .wiz-title { margin: 0 0 6px; font-size: 20px; letter-spacing: -.02em; }
   .wiz-lead { margin: 0 0 18px; color: var(--muted); font-size: 14px; }
   .wiz-footer {
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-    margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--border);
+    margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line);
   }
   .cand-card {
-    display: flex; align-items: flex-start; gap: 14px;
-    background: var(--surface2); border: 1.5px solid var(--border); border-radius: 12px;
-    padding: 14px 16px; margin-bottom: 10px; transition: .15s;
+    display: flex; align-items: flex-start; gap: 12px;
+    background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
+    padding: 13px 15px; margin-bottom: 10px;
   }
-  .cand-card.selected { border-color: var(--accent); background: var(--accent-soft); }
-  .cand-check { width: 20px; height: 20px; accent-color: var(--accent); margin-top: 3px; cursor: pointer; }
+  .cand-card.selected { border-color: var(--accent); background: var(--accent-tint); }
+  .cand-check { width: 18px; height: 18px; accent-color: var(--accent); margin-top: 2px; cursor: pointer; }
   .cand-body { flex: 1; }
   .label-row { display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
   .label-row input { flex: 1; min-width: 220px; }
 
+  /* Focused Step 1 & Step 2 scanning UI */
+  .wiz-ok-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
+    padding: 12px 15px;
+  }
+  .wiz-ok-left { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; }
+  .dot-ok { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
+  .wiz-action-card {
+    background: var(--bg); border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line));
+    border-left: 4px solid var(--warn); border-radius: 10px; padding: 16px 18px;
+  }
+  .wiz-action-card h3 { margin: 0 0 6px; font-size: 15.5px; letter-spacing: -.01em; }
+  .wiz-action-card p { margin: 0 0 12px; font-size: 13.5px; color: var(--muted); }
+  .wiz-steps { margin: 0 0 14px; padding-left: 18px; font-size: 13.5px; color: var(--ink); }
+  .wiz-steps li { margin: 5px 0; }
+  .wiz-steps .hint { color: var(--muted); }
+
+  .scan-box {
+    background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
+    padding: 18px 20px;
+  }
+  .scan-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+  .scan-title { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14.5px; }
+  .spinner {
+    width: 17px; height: 17px; border-radius: 50%;
+    border: 2px solid var(--line-strong); border-top-color: var(--accent);
+    animation: okkm-spin .75s linear infinite; flex: none;
+  }
+  @keyframes okkm-spin { to { transform: rotate(360deg); } }
+  .prog-track {
+    width: 100%; height: 6px; border-radius: 999px; background: var(--subtle);
+    overflow: hidden; margin-bottom: 10px;
+  }
+  .prog-fill {
+    height: 100%; width: 10%; border-radius: 999px; background: var(--accent);
+    transition: width .35s ease;
+  }
+
   .tab-pane { display: none; }
   .tab-pane.active { display: block; }
   .hidden { display: none !important; }
-  .link-list { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+  .link-list { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
   .toast {
     position: fixed; right: 20px; bottom: 20px; z-index: 99;
-    background: var(--code-bg); color: #fff; padding: 11px 16px; border-radius: 10px;
-    font-size: 13px; font-weight: 600; box-shadow: 0 10px 28px rgba(0,0,0,.35);
-    display: none;
+    background: var(--ink); color: var(--bg); padding: 10px 15px; border-radius: 8px;
+    font-size: 13px; font-weight: 600; display: none;
   }
   .toast.show { display: block; }
+  footer {
+    text-align: center; color: var(--muted); font-size: 12.5px;
+    padding: 12px 16px 26px; border-top: 1px solid var(--line); margin-top: 20px;
+  }
 </style>
 </head>
 <body>
 
 <header class="topbar">
   <div class="brand">
-    <div class="app-icon">KKM</div>
+    <div class="mark">KKM</div>
     <div>
-      <h1>OpenKKM <span id="ver-pill" class="badge info">v0.2.0</span></h1>
-      <small id="top-subtitle">Кассовый и эквайринговый сервер • АТОЛ ФФД 1.2 + INPAS SmartSale</small>
+      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.3.0</span></div>
+      <div class="brand-sub">АТОЛ ФФД 1.2 · Честный ЗНАК · INPAS SmartSale</div>
     </div>
   </div>
   <div class="top-actions">
-    <button class="btn" onclick="openWizard(1)">✨ Мастер настройки</button>
-    <a class="btn primary" href="/swagger" target="_blank">📘 Swagger API</a>
-    <button class="btn" id="theme-btn" onclick="toggleTheme()" title="Переключить тему">🌓 Тема</button>
+    <button class="btn" onclick="openWizard(1)">Мастер настройки</button>
+    <a class="btn primary" href="/swagger" target="_blank">Swagger API</a>
+    <button class="btn" id="theme-btn" onclick="toggleTheme()">Тема</button>
   </div>
 </header>
 
-<!-- ===================== ONBOARDING WIZARD (5 GENTLE STEPS) ===================== -->
+<!-- ===================== ONBOARDING WIZARD (5 STEPS) ===================== -->
 <div id="wizard-view" class="wizard-wrap hidden">
   <div class="wizard-card">
     <div class="stepper">
@@ -273,123 +330,110 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
       <div class="step-pill" id="sp-5" onclick="goStep(5)">5. Проверка</div>
     </div>
 
-    <!-- STEP 1: DRIVERS -->
     <div id="wstep-1">
-      <h2 class="wiz-title">Шаг 1. Проверка драйверов АТОЛ и INPAS</h2>
-      <p class="wiz-lead">OpenKKM сам проверил компьютер: какие драйверы уже установлены, какая версия и нужно ли что-то докачать.</p>
-      <div id="wiz-drivers-list" class="grid-list">Загрузка диагностики драйверов...</div>
-      <div style="margin-top:12px;">
-        <button class="btn" onclick="loadWizardDrivers()">🔄 Проверить драйверы снова</button>
+      <h2 class="wiz-title">Шаг 1. Проверка драйверов</h2>
+      <p class="wiz-lead" id="wiz-drv-lead">Проверяем, готово ли всё для подключения касс АТОЛ и терминалов INPAS.</p>
+      <div id="wiz-drivers-list" class="grid-list">Проверка драйверов...</div>
+      <div id="wiz-drv-recheck-row" class="hidden" style="margin-top:12px;">
+        <button class="btn sm" onclick="loadWizardDrivers()">Проверить снова</button>
       </div>
       <div class="wiz-footer">
-        <button class="btn" onclick="closeWizard()">Пропустить и открыть настройки</button>
-        <button class="btn primary" onclick="goStep(2)">Далее: поиск касс и терминалов →</button>
+        <button class="btn" onclick="closeWizard()">Пропустить мастер</button>
+        <button class="btn primary" id="wiz-next-1" onclick="goStep(2)">Далее: поиск касс →</button>
       </div>
     </div>
 
-    <!-- STEP 2: DISCOVER & SELECT DEVICES WITH LABELS -->
     <div id="wstep-2" class="hidden">
       <h2 class="wiz-title">Шаг 2. Найденные кассы и терминалы</h2>
-      <p class="wiz-lead">
-        Мы просканировали USB-порты и локальную сеть. Напротив найденного оборудования уже стоят галочки —
-        <b>снимите галочку с лишних сетевых устройств</b> (например, с соседней кассы) и задайте удобные названия (лейблы).
-      </p>
-      <div style="margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-        <button class="btn" id="wiz-scan-btn" onclick="scanWizardDevices()">🔍 Искать кассы и терминалы заново</button>
+      <p class="wiz-lead">Отметьте нужные устройства (снимите галочки с лишних сетевых терминалов) и задайте удобные названия.</p>
+      <div style="margin-bottom:12px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+        <button class="btn" id="wiz-scan-btn" onclick="scanWizardDevices()">Сканировать заново</button>
         <span id="wiz-scan-note" class="meta"></span>
       </div>
-      <div id="wiz-devices-list">Сканирование оборудования...</div>
-      <div class="callout">
-        <b>Подсказка:</b> Если не нашёлся банковский терминал INPAS (PAX S300 / Q25), убедитесь, что он подключён к той же сети и на его экране написано <i>«ОЖИДАНИЕ КОМАНДЫ ОТ ККМ»</i>.
+      <div id="wiz-devices-list"></div>
+      <div id="wiz-atol-missing-hint" class="callout warn hidden" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div><b>Касса АТОЛ не нашлась?</b> На этом ПК ещё не установлен 64-битный драйвер ДТО 10.</div>
+        <button class="btn sm" onclick="goStep(1)">← Установить на Шаге 1</button>
+      </div>
+      <div class="callout" style="margin-top:12px;">
+        <b>Подсказка для INPAS:</b> если сетевой терминал PAX не найден, проверьте, что он в той же сети и на экране написано <i>«ОЖИДАНИЕ КОМАНДЫ ОТ ККМ»</i>.
       </div>
       <div class="wiz-footer">
         <button class="btn" onclick="goStep(1)">← Назад</button>
-        <button class="btn primary" onclick="applyWizardDevicesAndNext()">Сохранить выбранные и продолжить →</button>
+        <button class="btn primary" id="wiz-next-2" onclick="applyWizardDevicesAndNext()">Сохранить выбранные →</button>
       </div>
     </div>
 
-    <!-- STEP 3: AUTOSTART + AUTOUPDATE + TELEMETRY -->
     <div id="wstep-3" class="hidden">
-      <h2 class="wiz-title">Шаг 3. Автозагрузка, обновления и диагностика</h2>
-      <p class="wiz-lead">Подтвердите комфортные настройки работы OpenKKM. Вы сможете изменить любой пункт позже в окне настроек.</p>
+      <h2 class="wiz-title">Шаг 3. Автозапуск, обновления и диагностика</h2>
+      <p class="wiz-lead">Подтвердите параметры фоновой работы. Любой пункт можно изменить позже в окне настроек.</p>
 
-      <label class="toggle-card">
+      <label class="toggle-row">
         <div>
-          <h4>🚀 Автозапуск при входе в систему (без прав администратора)</h4>
-          <p>OpenKKM тихо запустится в системном трее при включении ПК (через HKCU Run / XDG Autostart — пароль администратора не требуется).</p>
+          <h4>Автозапуск при входе в систему (без прав администратора)</h4>
+          <p>Тихий запуск в системный трей при старте Windows/Linux через пользовательскую ветку HKCU / XDG Autostart.</p>
         </div>
         <span class="switch"><input type="checkbox" id="wiz-autostart" checked /><span class="slider"></span></span>
       </label>
 
-      <label class="toggle-card">
+      <label class="toggle-row">
         <div>
-          <h4>🔄 Автоматическая проверка обновлений (с проверкой SHA-256)</h4>
-          <p>OpenKKM проверяет свежие релизы на GitHub и безопасно обновляется с проверкой контрольной суммы и откатом при ошибке.</p>
+          <h4>Проверка обновлений с контрольной суммой SHA-256</h4>
+          <p>Автоматическая проверка свежих релизов на GitHub и безопасная замена бинарника с откатом при ошибке.</p>
         </div>
         <span class="switch"><input type="checkbox" id="wiz-updater" checked /><span class="slider"></span></span>
       </label>
 
-      <label class="toggle-card">
+      <label class="toggle-row">
         <div>
-          <h4>📡 Анонимная отправка ошибок (помогает быстро чинить баги)</h4>
-          <p>Передаются только обезличенные коды ошибок оборудования. <b>Никаких ИНН, карт, ФИО, телефонов, сумм или товаров</b> — встроенный фильтр вырезает ПДн до отправки.</p>
+          <h4>Анонимная отправка ошибок оборудования</h4>
+          <p>Передаются только обезличенные коды ошибок. ИНН, карты, ФИО, суммы и товары вырезаются до отправки.</p>
         </div>
         <span class="switch"><input type="checkbox" id="wiz-telemetry" checked /><span class="slider"></span></span>
       </label>
 
       <div class="wiz-footer">
         <button class="btn" onclick="goStep(2)">← Назад</button>
-        <button class="btn primary" onclick="applyWizardSystemAndNext()">Подтвердить и продолжить →</button>
+        <button class="btn primary" onclick="applyWizardSystemAndNext()">Подтвердить →</button>
       </div>
     </div>
 
-    <!-- STEP 4: CHROME / YANDEX / EDGE EXTENSION -->
     <div id="wstep-4" class="hidden">
-      <h2 class="wiz-title">Шаг 4. Расширение для браузеров (Chrome, Яндекс, Edge)</h2>
-      <p class="wiz-lead">
-        Если ваша кассовая программа работает прямо в браузере, настройте расширение OpenKKM в 1 клик (работает без прав администратора).
-        Если интеграция идёт напрямую по <code>http://127.0.0.1:5893</code> — этот шаг можно просто пропустить.
-      </p>
-      <div id="wiz-browsers-box" class="grid-list">Поиск установленных браузеров...</div>
-      <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;">
-        <button class="btn primary" onclick="installBrowsersNow(true)">🧩 Подготовить расширение и прописать мост (1 клик)</button>
-        <button class="btn" onclick="openExtFolder()">📂 Открыть папку расширения</button>
+      <h2 class="wiz-title">Шаг 4. Расширение для браузера</h2>
+      <p class="wiz-lead">Если касса работает в браузере, нажмите кнопку ниже (права админа не нужны). При прямой интеграции по <code>127.0.0.1:5893</code> шаг можно пропустить.</p>
+      <div style="margin-bottom:14px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <button class="btn primary" id="wiz-browser-install-btn" onclick="installBrowsersNow(true)">Установить расширение и мост (1 клик)</button>
+        <button class="btn" onclick="openExtFolder()">Открыть папку расширения</button>
       </div>
-      <div id="wiz-browser-howto" class="callout ok hidden" style="margin-top:12px;">
-        <b>Расширение готово!</b> Нажмите ниже на ваш браузер (Chrome / Яндекс Браузер / Edge), включите «Режим разработчика» вверху справа и нажмите <b>«Загрузить распакованное расширение»</b>, выбрав открывшуюся папку <code>openkkm-extension</code>.
+      <div id="wiz-browser-howto" class="callout ok hidden" style="margin-bottom:12px;">
+        <b>Готово:</b> откройте страницу расширений вашего браузера, включите «Режим разработчика» и выберите «Загрузить распакованное расширение» → папку <code>openkkm-extension</code>.
       </div>
+      <div id="wiz-browsers-box" class="grid-list">Поиск установленных браузеров…</div>
       <div class="wiz-footer">
         <button class="btn" onclick="goStep(3)">← Назад</button>
-        <button class="btn primary" onclick="goStep(5)">Далее: тестовая печать →</button>
+        <button class="btn primary" onclick="goStep(5)">Далее: проверка печати →</button>
       </div>
     </div>
 
-    <!-- STEP 5: READY + PRINT X REPORT -->
     <div id="wstep-5" class="hidden">
-      <h2 class="wiz-title">🎉 Всё готово! Давайте напечатаем X-отчёт</h2>
-      <p class="wiz-lead">
-        OpenKKM настроен и работает в системном трее. Напечатайте контрольный X-отчёт (он <b>не закрывает смену</b> и абсолютно безопасен), чтобы убедиться, что касса отвечает идеально.
-      </p>
-
-      <div class="item-card" style="margin-bottom:14px;">
-        <div class="item-row">
-          <div>
-            <div class="item-title">Быстрая проверка кассы</div>
-            <div class="meta">Выберите устройство и нажмите «Напечатать X-отчёт»</div>
-          </div>
-          <select id="wiz-test-device"></select>
-        </div>
-        <div style="display:flex;gap:10px;flex-wrap:wrap;">
-          <button class="btn ok" onclick="runWizardXReport()">🖨 Напечатать X-отчёт</button>
-          <button class="btn" onclick="runWizardGetData()">📊 Проверить состояние ККТ (GetDataKKT)</button>
-          <a class="btn" href="/swagger" target="_blank">📘 Открыть Swagger (все команды API)</a>
-        </div>
-        <pre id="wiz-test-out" class="out hidden"></pre>
+      <h2 class="wiz-title">Шаг 5. Проверка оборудования</h2>
+      <p class="wiz-lead">Проверьте каждое подключённое устройство отдельно: для кассы АТОЛ печатается безопасный X-отчёт (смену не закрывает), а для терминала INPAS проверяется связь без списания денег.</p>
+      <div id="wiz-all-ok-banner" class="callout ok hidden" style="margin-bottom:14px;padding:14px 16px;">
+        <b style="font-size:15px;">Всё оборудование проверено и работает отлично</b>
+        <div style="margin-top:3px;">Касса и терминал на связи. Можно завершать мастер и начинать работу.</div>
       </div>
-
+      <div style="margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <button class="btn primary" id="wiz-check-all-btn" onclick="runWizardCheckAll()">Проверить всё оборудование сразу</button>
+        <a class="btn" href="/swagger" target="_blank">Открыть Swagger API</a>
+      </div>
+      <div id="wiz-test-devices-list" class="grid-list">Загрузка списка устройств…</div>
+      <details id="wiz-test-raw-wrap" class="hidden" style="margin-top:12px;">
+        <summary style="cursor:pointer;font-size:12.5px;color:var(--muted);font-weight:600;">Технический ответ последнего запроса (JSON)</summary>
+        <pre id="wiz-test-out" class="out"></pre>
+      </details>
       <div class="wiz-footer">
         <button class="btn" onclick="goStep(4)">← Назад</button>
-        <button class="btn primary" onclick="finishWizard()">Завершить и открыть настройки OpenKKM ✓</button>
+        <button class="btn primary" onclick="finishWizard()">Завершить и открыть настройки</button>
       </div>
     </div>
   </div>
@@ -398,42 +442,73 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 <!-- ===================== MAIN SETTINGS WINDOW ===================== -->
 <div id="settings-view" class="shell hidden">
   <aside class="sidebar">
-    <button class="nav-item active" data-tab="devices" onclick="switchTab('devices', this)">🖨 Устройства</button>
-    <button class="nav-item" data-tab="drivers" onclick="switchTab('drivers', this)">🔌 Драйверы АТОЛ / INPAS</button>
-    <button class="nav-item" data-tab="browsers" onclick="switchTab('browsers', this)">🌐 Браузер и расширение</button>
-    <button class="nav-item" data-tab="system" onclick="switchTab('system', this)">⚙️ Система и обновления</button>
-    <button class="nav-item" data-tab="tips" onclick="switchTab('tips', this)">💡 Подсказки и помощь</button>
+    <button class="nav-item active" data-tab="devices" onclick="switchTab('devices', this)">
+      <svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8M8 11h8M8 15h5"/></svg>
+      Устройства
+    </button>
+    <button class="nav-item" data-tab="drivers" onclick="switchTab('drivers', this)">
+      <svg viewBox="0 0 24 24"><path d="M12 2v6M8 4v4M16 4v4M6 8h12v5a6 6 0 0 1-12 0V8zM12 19v3"/></svg>
+      Драйверы
+    </button>
+    <button class="nav-item" data-tab="marking" onclick="switchTab('marking', this)">
+      <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM19 19h2v2h-2zM19 14h2M14 19h2"/></svg>
+      Честный ЗНАК
+    </button>
+    <button class="nav-item" data-tab="browsers" onclick="switchTab('browsers', this)">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+      Браузеры
+    </button>
+    <button class="nav-item" data-tab="security" onclick="switchTab('security', this)">
+      <svg viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 4.5 3.4 8.3 8 9 4.6-.7 8-4.5 8-9V6z"/></svg>
+      Безопасность и HTTPS
+    </button>
+    <button class="nav-item" data-tab="system" onclick="switchTab('system', this)">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3H9a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8V9a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z"/></svg>
+      Система
+    </button>
+    <button class="nav-item" data-tab="tips" onclick="switchTab('tips', this)">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>
+      Подсказки
+    </button>
     <div class="nav-sep"></div>
-    <a class="nav-item" href="/swagger" target="_blank" style="text-decoration:none;">📘 Swagger API ↗</a>
-    <button class="nav-item" onclick="openWizard(1)">✨ Запустить Мастер</button>
+    <a class="nav-item" href="/swagger" target="_blank">
+      <svg viewBox="0 0 24 24"><path d="M7 8l-4 4 4 4M17 8l4 4-4 4M14 4l-4 16"/></svg>
+      Swagger API ↗
+    </a>
+    <button class="nav-item" onclick="openWizard(1)">
+      <svg viewBox="0 0 24 24"><path d="M12 3v18M3 12h18"/></svg>
+      Запустить Мастер
+    </button>
   </aside>
 
   <section>
     <!-- TAB: DEVICES -->
     <div id="tab-devices" class="tab-pane active">
+      <div id="alerts-box"></div>
       <div class="card">
         <div class="card-head">
           <div>
             <h2>Подключённые кассы и терминалы</h2>
-            <p class="sub">Изолированные акторы + Plug &amp; Play самовосстановление при смене COM-порта или DHCP IP</p>
+            <p class="sub">Изолированные очереди устройств + Plug &amp; Play перепривязка COM и DHCP IP</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button class="btn primary" id="btn-discover" onclick="discoverNow()">🔍 Найти оборудование</button>
-            <button class="btn" onclick="refreshAll()">↻ Обновить</button>
+            <button class="btn primary" id="btn-discover" onclick="discoverNow()">Найти оборудование</button>
+            <button class="btn" onclick="refreshAll()">Обновить</button>
           </div>
         </div>
-        <div id="devices-list" class="grid-list">Загрузка устройств...</div>
+        <div id="devices-list" class="grid-list">Загрузка...</div>
       </div>
 
       <div class="card">
         <div class="card-head">
           <div>
-            <h2>Быстрая проверка команды (POST /Execute)</h2>
-            <p class="sub">Для подробного описания всех 15+ команд с подсказками откройте <a href="/swagger" target="_blank" style="color:var(--accent);font-weight:600;">Swagger API</a></p>
+            <h2>Проверка команды (POST /Execute)</h2>
+            <p class="sub">Полный список команд с пояснениями и рекомендациями — в <a href="/swagger" target="_blank">Swagger API</a></p>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <button class="btn sm" onclick="preset('List')">List</button>
             <button class="btn sm" onclick="preset('XReport')">X-отчёт</button>
+            <button class="btn sm" onclick="preset('OfdReport')">ОФД</button>
             <button class="btn sm" onclick="preset('GetDataKKT')">GetDataKKT</button>
             <button class="btn sm" onclick="preset('PayCard')">Оплата картой</button>
             <button class="btn sm" onclick="preset('Marking')">Код ЧЗ</button>
@@ -442,8 +517,8 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         <textarea id="cmd-json" class="code">{
   "Command": "List"
 }</textarea>
-        <div style="margin-top:10px;display:flex;gap:8px;align-items:center;">
-          <button class="btn primary" onclick="execJson()">▶ Выполнить</button>
+        <div style="margin-top:10px;display:flex;gap:10px;align-items:center;">
+          <button class="btn primary" onclick="execJson()">Выполнить</button>
           <span id="exec-meta" class="meta"></span>
         </div>
         <pre id="cmd-out" class="out hidden"></pre>
@@ -455,10 +530,10 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
       <div class="card">
         <div class="card-head">
           <div>
-            <h2>Драйверы АТОЛ и INPAS — проверка и ссылки</h2>
-            <p class="sub">Автоматическая проверка наличия библиотек, точной версии ДТО 10 и USB-COM портов</p>
+            <h2>Драйверы АТОЛ и INPAS</h2>
+            <p class="sub">Проверка наличия библиотек, точной версии ДТО 10 и официальные ссылки</p>
           </div>
-          <button class="btn" onclick="loadDriversPanel()">🔄 Проверить снова</button>
+          <button class="btn" onclick="loadDriversPanel()">Проверить снова</button>
         </div>
         <div id="drivers-panel" class="grid-list">Загрузка...</div>
       </div>
@@ -466,10 +541,50 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         <div class="card-head">
           <div>
             <h2>Обнаруженные USB / COM порты</h2>
-            <p class="sub">Автоматическая классификация по USB VID/PID</p>
+            <p class="sub">Классификация по USB VID/PID</p>
           </div>
         </div>
         <div id="usb-ports-panel" class="meta">Загрузка...</div>
+      </div>
+    </div>
+
+    <!-- TAB: MARKING / PERMIT REGIM -->
+    <div id="tab-marking" class="tab-pane">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Разрешительный режим Честного ЗНАКа и ТС ПИоТ</h2>
+            <p class="sub">Автоматический пинг CDN-площадок, откат на Локальный модуль и подстановка тегов 1260 / 1262–1265 в чек ФФД 1.2</p>
+          </div>
+        </div>
+        <label class="toggle-row">
+          <div>
+            <h4>Включить проверку кодов маркировки перед продажей</h4>
+            <p>При пробитии чека OpenKKM проверит КМ в ЧЗ CDN (или ТС ПИоТ) и сам заполнит отраслевые реквизиты 1265.</p>
+          </div>
+          <span class="switch"><input type="checkbox" id="pr-enabled" /><span class="slider"></span></span>
+        </label>
+        <label class="toggle-row">
+          <div>
+            <h4>Тестовый контур (Sandbox)</h4>
+            <p>Использовать <code>markirovka.sandbox.crptech.ru</code> вместо боевого <code>cdn.crpt.ru</code>.</p>
+          </div>
+          <span class="switch"><input type="checkbox" id="pr-sandbox" /><span class="slider"></span></span>
+        </label>
+        <div class="form-grid" style="margin-top:12px;">
+          <div class="field">
+            <label>Токен X-API-KEY (из ЛК Честного ЗНАКа)</label>
+            <input type="password" id="pr-key" placeholder="Вставьте X-API-KEY" />
+          </div>
+          <div class="field">
+            <label>Локальный модуль (ТС ПИоТ) URL (опционально)</label>
+            <input type="text" id="pr-lm" placeholder="https://localhost:51401" />
+          </div>
+        </div>
+        <div style="display:flex;gap:10px;align-items:center;margin-top:4px;">
+          <button class="btn primary" onclick="savePermitRegim()">Сохранить настройки ЧЗ</button>
+          <span class="meta">Применяется мгновенно без перезапуска сервера</span>
+        </div>
       </div>
     </div>
 
@@ -479,14 +594,65 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         <div class="card-head">
           <div>
             <h2>Расширение для Chrome, Яндекс Браузера, Edge и Firefox</h2>
-            <p class="sub">Регистрация Native Messaging в HKCU (без прав администратора) + готовое расширение Manifest V3</p>
+            <p class="sub">Генерация расширения Manifest V3 и регистрация Native Host в HKCU без прав администратора</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button class="btn primary" onclick="installBrowsersNow(false)">🧩 Настроить в 1 клик</button>
-            <button class="btn" onclick="openExtFolder()">📂 Папка расширения</button>
+            <button class="btn primary" onclick="installBrowsersNow(false)">Настроить в 1 клик</button>
+            <button class="btn" onclick="openExtFolder()">Папка расширения</button>
           </div>
         </div>
         <div id="browsers-panel" class="grid-list">Загрузка...</div>
+      </div>
+    </div>
+
+    <!-- TAB: SECURITY & HTTPS -->
+    <div id="tab-security" class="tab-pane">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Доверенный локальный HTTPS (без прав администратора)</h2>
+            <p class="sub">Для работы с HTTPS-сайтами без предупреждений браузера о самоподписанном сертификате</p>
+          </div>
+        </div>
+        <div class="item-card">
+          <div class="item-row">
+            <div>
+              <div class="item-title">Сертификат для https://localhost:<span id="tls-port-label">5894</span></div>
+              <div id="tls-status-text" class="meta">Нажмите кнопку, чтобы сгенерировать сертификат и установить его в хранилище текущего пользователя Windows.</div>
+            </div>
+            <button class="btn primary" onclick="installTrustedHttps()">Установить HTTPS-сертификат</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Доступ к API: Basic Auth и белый список CORS</h2>
+            <p class="sub">Применяется мгновенно к HTTP/HTTPS запросам без перезапуска</p>
+          </div>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label>Логин HTTP Basic Auth (пусто = без пароля)</label>
+            <input type="text" id="sec-user" placeholder="admin" />
+          </div>
+          <div class="field">
+            <label>Пароль HTTP Basic Auth</label>
+            <input type="password" id="sec-pass" placeholder="Оставьте пустым чтобы не менять" />
+          </div>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label>Разрешённые домены CORS (по одному в строке; пусто = любые)</label>
+            <textarea id="sec-origins" style="min-height:84px;" placeholder="https://pos.example.ru&#10;https://crm.example.ru"></textarea>
+          </div>
+          <div class="field">
+            <label>HTTPS порт (например 5894; пусто = только HTTP)</label>
+            <input type="number" id="sec-https-port" placeholder="5894" />
+          </div>
+        </div>
+        <button class="btn primary" onclick="saveSecurity()">Сохранить безопасность</button>
       </div>
     </div>
 
@@ -496,31 +662,31 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         <div class="card-head">
           <div>
             <h2>Системные параметры</h2>
-            <p class="sub">Автозапуск без прав администратора, обновления и приватная телеметрия</p>
+            <p class="sub">Автозапуск, обновления с проверкой SHA-256 и приватная диагностика</p>
           </div>
         </div>
 
-        <label class="toggle-card">
+        <label class="toggle-row">
           <div>
-            <h4>🚀 Автозапуск при входе в систему</h4>
+            <h4>Автозапуск при входе в систему</h4>
             <p id="sys-autostart-desc">Проверка статуса...</p>
           </div>
           <span class="switch"><input type="checkbox" id="sys-autostart" onchange="toggleAutostart(this.checked)" /><span class="slider"></span></span>
         </label>
 
-        <label class="toggle-card">
+        <label class="toggle-row">
           <div>
-            <h4>📡 Анонимная отправка ошибок (Opt-Out)</h4>
-            <p id="sys-telemetry-desc">Только обезличенные коды ошибок на openkkm.mtkv.ru (без ИНН, карт, ФИО и чеков)</p>
+            <h4>Анонимная отправка ошибок (Opt-Out)</h4>
+            <p id="sys-telemetry-desc">Обезличенные коды ошибок на openkkm.mtkv.ru (без ИНН, карт, ФИО и чеков)</p>
           </div>
           <span class="switch"><input type="checkbox" id="sys-telemetry" onchange="toggleTelemetry(this.checked)" /><span class="slider"></span></span>
         </label>
 
-        <div class="item-card" style="margin-top:12px;">
+        <div class="item-card" style="margin-top:10px;">
           <div class="item-row">
             <div>
-              <div class="item-title">🔄 Автообновление OpenKKM (GitHub Releases + SHA-256)</div>
-              <div id="sys-update-text" class="meta">Проверка статуса обновлений...</div>
+              <div class="item-title">Автообновление OpenKKM (GitHub Releases + SHA-256)</div>
+              <div id="sys-update-text" class="meta">Проверка статуса...</div>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button class="btn" onclick="checkUpdates()">Проверить обновления</button>
@@ -528,15 +694,12 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             </div>
           </div>
         </div>
-        <div class="item-card" style="margin-top:12px;">
+
+        <div class="item-card" style="margin-top:10px;">
           <div class="item-row">
             <div>
-              <div class="item-title">👨‍💻 О разработчике</div>
-              <div class="meta"><b>Денис Матаков</b> — автор OpenKKM • Сайт: <a href="https://mtkv.ru" target="_blank" rel="noopener" style="color:var(--accent)">mtkv.ru</a> • Почта: <a href="mailto:d@mtkv.ru" style="color:var(--accent)">d@mtkv.ru</a></div>
-            </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <a class="btn sm" href="https://mtkv.ru" target="_blank" rel="noopener">🌐 mtkv.ru</a>
-              <a class="btn sm" href="mailto:d@mtkv.ru">✉️ d@mtkv.ru</a>
+              <div class="item-title">Разработчик и поддержка</div>
+              <div class="meta"><b>Денис Матаков (МТКВ)</b> · <a href="https://mtkv.ru" target="_blank" rel="noopener">mtkv.ru</a> · <a href="mailto:d@mtkv.ru">d@mtkv.ru</a> · <a href="https://github.com/matacoder/openkkm" target="_blank" rel="noopener">GitHub</a></div>
             </div>
           </div>
         </div>
@@ -546,31 +709,23 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     <!-- TAB: TIPS -->
     <div id="tab-tips" class="tab-pane">
       <div class="card">
-        <h2>Рекомендации и подсказки по оборудованию</h2>
+        <div class="card-head">
+          <div>
+            <h2>Рекомендации по оборудованию и частым ситуациям</h2>
+            <p class="sub">Короткая памятка для кассиров и администраторов</p>
+          </div>
+        </div>
         <div class="callout ok">
-          <b>АТОЛ 55Ф / 22Ф / 30Ф / 77Ф (Платформа 5.0):</b> лучше всего работает по USB с установленным <b>ДТО 10 (x64)</b> — OpenKKM подключается через <code>USB Auto</code> без привязки к номеру COM-порта. Если порт занят другой программой — закройте старый кассовый софт и нажмите «Найти оборудование».
+          <b>АТОЛ 55Ф / 22Ф / 30Ф / 77Ф (Платформа 5.0):</b> для USB ставьте <b>ДТО 10 (x64)</b> — OpenKKM подключается через <code>USB Auto</code> без поиска COM-портов. Поддерживаются ставки НДС 2026 года (<code>5%</code>, <code>7%</code>, <code>10%</code>, <code>20%</code>, <code>22%</code>).
         </div>
         <div class="callout">
-          <b>INPAS SmartSale (PAX S300 / PAX Q25 / Verifone):</b> для Ethernet-терминалов никаких сторонних драйверов ставить не нужно! Убедитесь, что терминал в той же локальной сети и на его экране написано <i>«ОЖИДАНИЕ КОМАНДЫ ОТ ККМ»</i>. При смене IP по DHCP OpenKKM сам найдёт терминал по MAC-адресу <code>C8:40:52</code>.
+          <b>INPAS SmartSale (PAX S300 / PAX Q25 / Verifone):</b> для Ethernet-терминалов внешние драйверы не нужны. Убедитесь, что экран PAX пишет <i>«ОЖИДАНИЕ КОМАНДЫ ОТ ККМ»</i>. При смене IP по DHCP OpenKKM сам найдёт его по MAC <code>C8:40:52</code>.
         </div>
         <div class="callout warn">
-          <b>Двойные чеки и сбои сети:</b> всегда передавайте уникальный UUID в <code>IdCommand</code>. Если кассовая программа отправила чек повторно — OpenKKM вернёт сохранённый ответ (<code>Status = 5 / AlreadyDone</code>) без повторного пробития!
+          <b>Двойные чеки и длинные оплаты:</b> передавайте уникальный UUID в <code>IdCommand</code>. Для неблокирующих оплат передавайте <code>Timeout: 0</code> (или <code>WaitTimeout: 0</code>) — сервер сразу вернёт <code>Status = 1</code>, а результат можно забрать через <code>GetRezult</code>.
         </div>
         <div class="callout">
-          <b>Иконка в системном трее:</b> правый клик по значку OpenKKM возле часов Windows открывает быстрое меню (Настройки, Мастер, Swagger, X-отчёт, Поиск оборудования, Выход). Левый клик мгновенно открывает это окно.
-        </div>
-        <div class="item-card" style="margin-top:14px;">
-          <div class="item-row">
-            <div>
-              <div class="item-title">👨‍💻 Разработчик и контакты</div>
-              <div class="meta"><b>Денис Матаков</b> • Обратная связь, внедрение, поддержка и индивидуальные доработки</div>
-            </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <a class="btn sm primary" href="https://mtkv.ru" target="_blank" rel="noopener">🌐 mtkv.ru</a>
-              <a class="btn sm" href="mailto:d@mtkv.ru">✉️ d@mtkv.ru</a>
-              <a class="btn sm" href="https://github.com/matacoder/openkkm" target="_blank" rel="noopener">GitHub</a>
-            </div>
-          </div>
+          <b>Контакты разработчика:</b> Денис Матаков (команда МТКВ) — <a href="https://mtkv.ru" target="_blank" rel="noopener">mtkv.ru</a> · <a href="mailto:d@mtkv.ru">d@mtkv.ru</a>
         </div>
       </div>
     </div>
@@ -578,23 +733,25 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 </div>
 
 <div id="toast" class="toast"></div>
-<footer style="text-align:center;color:var(--muted);font-size:12.5px;padding:12px 16px 26px;">
-  OpenKKM • Разработчик: <b>Денис Матаков</b> •
-  <a href="https://mtkv.ru" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;">mtkv.ru</a> •
-  <a href="mailto:d@mtkv.ru" style="color:var(--accent);text-decoration:none;">d@mtkv.ru</a>
+<footer>
+  OpenKKM · Разработчик: <b>Денис Матаков</b> ·
+  <a href="https://mtkv.ru" target="_blank" rel="noopener">mtkv.ru</a> ·
+  <a href="mailto:d@mtkv.ru">d@mtkv.ru</a> ·
+  <a href="/swagger" target="_blank">Swagger API</a>
 </footer>
 
 <script>
 let wizardStep = 1;
 let wizardCandidates = [];
 let currentDevices = [];
-let currentPort = location.port || "5893";
+let lastAtolDriverInstalled = true;
+let scanTimerId = null;
+let driverPollTimerId = null;
 
 function initTheme() {
   const saved = localStorage.getItem("openkkm_theme");
   const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-  const theme = saved || (prefersDark ? "dark" : "light");
-  document.documentElement.setAttribute("data-theme", theme);
+  document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
 }
 function toggleTheme() {
   const cur = document.documentElement.getAttribute("data-theme") || "light";
@@ -602,19 +759,15 @@ function toggleTheme() {
   document.documentElement.setAttribute("data-theme", next);
   localStorage.setItem("openkkm_theme", next);
 }
-
 function toast(msg) {
   const el = document.getElementById("toast");
   el.textContent = msg;
   el.classList.add("show");
   setTimeout(() => el.classList.remove("show"), 3200);
 }
-
 function esc(s) {
-  return String(s == null ? "" : s)
-    .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+  return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
 }
-
 function switchTab(id, btn) {
   document.querySelectorAll(".tab-pane").forEach(p => p.classList.remove("active"));
   document.querySelectorAll(".nav-item").forEach(n => n.classList.remove("active"));
@@ -622,22 +775,26 @@ function switchTab(id, btn) {
   if (pane) pane.classList.add("active");
   if (btn) btn.classList.add("active");
   if (id === "drivers") loadDriversPanel();
+  if (id === "marking") loadPermitRegim();
   if (id === "browsers") loadBrowsersPanel();
+  if (id === "security") loadSecurityPanel();
   if (id === "system") loadSystemPanel();
 }
 
-/* ==================== WIZARD LOGIC ==================== */
+/* ==================== WIZARD ==================== */
 function openWizard(step = 1) {
   document.getElementById("settings-view").classList.add("hidden");
   document.getElementById("wizard-view").classList.remove("hidden");
   goStep(step);
 }
 function closeWizard() {
+  stopDriverAutoPoll();
   document.getElementById("wizard-view").classList.add("hidden");
   document.getElementById("settings-view").classList.remove("hidden");
   refreshAll();
 }
 function goStep(step) {
+  if (step !== 1) stopDriverAutoPoll();
   wizardStep = step;
   for (let i = 1; i <= 5; i++) {
     document.getElementById("wstep-" + i).classList.toggle("hidden", i !== step);
@@ -646,7 +803,7 @@ function goStep(step) {
     if (i < step) pill.classList.add("done");
     if (i === step) pill.classList.add("active");
   }
-  if (step === 1) loadWizardDrivers();
+  if (step === 1) loadWizardDrivers(false);
   if (step === 2) scanWizardDevices();
   if (step === 4) loadWizardBrowsers();
   if (step === 5) loadWizardTestDevices();
@@ -656,12 +813,12 @@ function renderDriversHtml(report) {
   return (report.drivers || []).map(d => {
     const cls = d.status === "ok" ? "ok" : (d.status === "warn" ? "warn" : "err");
     const badgeText = d.installed
-      ? ("Установлен ✓" + (d.version ? " • " + d.version : ""))
+      ? ("Установлен" + (d.version ? " · " + d.version : ""))
       : (d.id === "atol_dto10" && d.status === "warn"
           ? "Нужна x64 версия"
           : (d.status === "warn" ? (d.version || "Не подключено") : "Не установлен"));
     const linksHtml = (d.links || []).map(l =>
-      `<a class="btn sm" href="${esc(l.url)}" target="_blank" rel="noopener">⬇ ${esc(l.label)}</a>`
+      `<a class="btn sm" href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label)} ↗</a>`
     ).join("");
     return `
       <div class="item-card">
@@ -679,58 +836,193 @@ function renderDriversHtml(report) {
   }).join("");
 }
 
-async function loadWizardDrivers() {
+function stopDriverAutoPoll() {
+  if (driverPollTimerId) {
+    clearInterval(driverPollTimerId);
+    driverPollTimerId = null;
+  }
+}
+
+function startDriverAutoPoll() {
+  if (driverPollTimerId) return;
+  driverPollTimerId = setInterval(() => {
+    const wizOpen = !document.getElementById("wizard-view").classList.contains("hidden");
+    if (!wizOpen || wizardStep !== 1) {
+      stopDriverAutoPoll();
+      return;
+    }
+    loadWizardDrivers(true);
+  }, 3000);
+}
+
+window.addEventListener("focus", () => {
+  const wizOpen = !document.getElementById("wizard-view").classList.contains("hidden");
+  if (wizOpen && wizardStep === 1 && !lastAtolDriverInstalled) {
+    loadWizardDrivers(true);
+  }
+});
+
+function renderWizardDriversHtml(report) {
+  const drivers = report.drivers || [];
+  const atol = drivers.find(d => d.id === "atol_dto10");
+  const inpas = drivers.find(d => d.id === "inpas_smartsale");
+  const wasInstalled = lastAtolDriverInstalled;
+  lastAtolDriverInstalled = !!(atol && atol.installed);
+
+  const lead = document.getElementById("wiz-drv-lead");
+  const nextBtn = document.getElementById("wiz-next-1");
+  const recheckRow = document.getElementById("wiz-drv-recheck-row");
+
+  let html = "";
+  if (atol && !atol.installed) {
+    const is32 = atol.status === "warn";
+    const dtoUrl = (atol.links && atol.links[0] && atol.links[0].url) || "https://fs.atol.ru/";
+    lead.textContent = "Перед поиском кассы АТОЛ установите 64-битный драйвер. Если у вас только терминал INPAS — можно сразу нажать «Далее».";
+    nextBtn.textContent = "Продолжить без ДТО 10 →";
+    recheckRow.classList.add("hidden");
+    startDriverAutoPoll();
+    html += `
+      <div class="wiz-action-card">
+        <div class="item-row" style="margin-bottom:6px;">
+          <h3>${is32 ? "Нужен 64-битный драйвер кассы АТОЛ (ДТО 10 x64)" : "Установите драйвер кассы АТОЛ (ДТО 10 x64)"}</h3>
+          <span class="badge warn">${is32 ? "Стоит 32-бит — нужна x64" : "Не установлен"}</span>
+        </div>
+        <p>${is32
+          ? "Сейчас на компьютере стоит 32-битная версия, из-за чего OpenKKM не сможет автоматически найти кассу АТОЛ по USB на следующем шаге."
+          : "Без 64-битного драйвера ДТО 10 касса АТОЛ по USB не найдётся автоматически."
+        }</p>
+        <ol class="wiz-steps">
+          <li>Откройте <b>fs.atol.ru</b> → <b>Программное обеспечение → ДТО → 10.x</b></li>
+          <li>Скачайте <code>KKT10-…-windows64-setup</code> <span class="hint">(Инсталлер x64, ~240 МБ — полный архив 1,21 ГБ качать не нужно)</span> и установите его</li>
+          <li>Окно обновится само сразу после установки <span class="hint">(проверяем каждые 3 сек)</span></li>
+        </ol>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+          <a class="btn primary" href="${esc(dtoUrl)}" target="_blank" rel="noopener">Открыть Центр загрузок АТОЛ ↗</a>
+          <button class="btn" onclick="loadWizardDrivers(false)">Проверить сейчас</button>
+          <span class="meta" style="display:inline-flex;align-items:center;gap:6px;"><span class="spinner" style="width:13px;height:13px;border-width:1.8px;"></span>Ждём установку…</span>
+        </div>
+      </div>`;
+  } else if (atol) {
+    stopDriverAutoPoll();
+    if (!wasInstalled) {
+      toast("Драйвер АТОЛ ДТО 10" + (atol.version ? (" (" + atol.version + ")") : "") + " установлен и готов!");
+    }
+    lead.textContent = "Все нужные драйверы готовы — можно переходить к поиску касс и терминалов.";
+    nextBtn.textContent = "Далее: найти кассы →";
+    recheckRow.classList.remove("hidden");
+    html += `
+      <div class="wiz-ok-row">
+        <div class="wiz-ok-left"><span class="dot-ok"></span>Драйвер кассы АТОЛ (ДТО 10 x64)</div>
+        <span class="badge ok">${esc(atol.version ? ("v" + atol.version + " · Готово") : "Установлен · Готово")}</span>
+      </div>`;
+  }
+
+  if (inpas) {
+    html += `
+      <div class="wiz-ok-row">
+        <div class="wiz-ok-left"><span class="dot-ok"></span>Терминалы INPAS SmartSale (PAX / Verifone)</div>
+        <span class="badge ok">Встроен в OpenKKM · Готово</span>
+      </div>`;
+  }
+
+  return html || `<div class="meta">Не удалось получить список драйверов.</div>`;
+}
+
+async function loadWizardDrivers(silent = false) {
   const el = document.getElementById("wiz-drivers-list");
-  el.innerHTML = "Проверка установленных драйверов...";
-  const r = await fetch("/api/drivers");
-  const data = await r.json();
-  el.innerHTML = renderDriversHtml(data);
+  if (!silent) {
+    el.innerHTML = `<div class="wiz-ok-row"><div class="wiz-ok-left"><span class="spinner"></span>Проверка установленных драйверов…</div></div>`;
+  }
+  try {
+    const r = await fetch("/api/drivers");
+    const report = await r.json();
+    el.innerHTML = renderWizardDriversHtml(report);
+  } catch (_) {}
 }
 
 async function scanWizardDevices() {
   const listEl = document.getElementById("wiz-devices-list");
   const btn = document.getElementById("wiz-scan-btn");
+  const nextBtn = document.getElementById("wiz-next-2");
   const note = document.getElementById("wiz-scan-note");
+  const atolHint = document.getElementById("wiz-atol-missing-hint");
+
+  if (scanTimerId) { clearInterval(scanTimerId); scanTimerId = null; }
   btn.disabled = true;
-  note.textContent = "Сканируем USB, COM и локальную сеть...";
-  listEl.innerHTML = `<div class="item-card">Поиск подключённых касс АТОЛ и терминалов INPAS (обычно 2–4 сек)...</div>`;
+  if (nextBtn) nextBtn.disabled = true;
+  if (atolHint) atolHint.classList.add("hidden");
+
+  const t0 = performance.now();
+  note.textContent = "Идёт сканирование…";
+  listEl.innerHTML = `
+    <div class="scan-box">
+      <div class="scan-head">
+        <div class="scan-title"><span class="spinner"></span>Идёт поиск касс и терминалов…</div>
+        <span class="meta" id="scan-elapsed">0 сек</span>
+      </div>
+      <div class="prog-track"><div class="prog-fill" id="scan-prog" style="width:12%"></div></div>
+      <div class="meta" id="scan-phase">Этап 1 из 2: проверка USB-портов и COM-подключений (обычно 3–10 сек)…</div>
+    </div>`;
+
+  scanTimerId = setInterval(() => {
+    const sec = Math.floor((performance.now() - t0) / 1000);
+    const elEl = document.getElementById("scan-elapsed");
+    const progEl = document.getElementById("scan-prog");
+    const phaseEl = document.getElementById("scan-phase");
+    if (elEl) elEl.textContent = sec + " сек";
+    if (progEl) {
+      const pct = Math.min(92, 12 + sec * 9);
+      progEl.style.width = pct + "%";
+    }
+    if (phaseEl) {
+      if (sec >= 6) {
+        phaseEl.textContent = "Завершаем опрос портов и локальной сети (почти готово)…";
+      } else if (sec >= 2) {
+        phaseEl.textContent = "Этап 2 из 2: поиск терминалов INPAS и касс в локальной сети…";
+      }
+    }
+  }, 500);
+
   try {
     const r = await fetch("/api/wizard/scan", { method: "POST" });
     const data = await r.json();
     wizardCandidates = data.candidates || [];
-    note.textContent = `Найдено устройств: ${wizardCandidates.length}`;
+    const elapsedSec = ((performance.now() - t0) / 1000).toFixed(1).replace(".", ",");
+    note.textContent = `Готово за ${elapsedSec} сек · Найдено устройств: ${wizardCandidates.length}`;
     renderWizardCandidates();
+    if (atolHint) {
+      const hasAtol = wizardCandidates.some(c => c.kind === "Atol5" || String(c.kind_label || "").includes("АТОЛ"));
+      atolHint.classList.toggle("hidden", lastAtolDriverInstalled || hasAtol);
+    }
   } catch (e) {
-    listEl.innerHTML = `<div class="callout warn">Не удалось выполнить сканирование: ${esc(e)}</div>`;
+    note.textContent = "Ошибка сканирования";
+    listEl.innerHTML = `<div class="callout warn">Ошибка сканирования: ${esc(e)}</div>`;
   } finally {
+    if (scanTimerId) { clearInterval(scanTimerId); scanTimerId = null; }
     btn.disabled = false;
+    if (nextBtn) nextBtn.disabled = false;
   }
 }
 
 function renderWizardCandidates() {
   const el = document.getElementById("wiz-devices-list");
   if (!wizardCandidates.length) {
-    el.innerHTML = `<div class="callout warn">Реальное оборудование пока не обнаружено. Вы можете подключить кассу позже (Plug &amp; Play подхватит её автоматически) или продолжить с эмуляторами для тестирования.</div>`;
+    el.innerHTML = `<div class="callout warn">Реальное оборудование пока не обнаружено. Подключите кассу позже — Plug &amp; Play подхватит её автоматически.</div>`;
     return;
   }
   el.innerHTML = wizardCandidates.map((c, idx) => {
-    const isNet = c.is_network;
-    const tag = isNet ? `<span class="badge info">Сеть (LAN)</span>` : (c.is_emulator ? `<span class="badge warn">Эмулятор</span>` : `<span class="badge ok">USB / COM</span>`);
+    const tag = c.is_network ? `<span class="badge info">Сеть (LAN)</span>` : (c.is_emulator ? `<span class="badge warn">Эмулятор</span>` : `<span class="badge ok">USB / COM</span>`);
     return `
       <div class="cand-card ${c.selected ? "selected" : ""}" id="cand-wrap-${idx}">
         <input class="cand-check" type="checkbox" ${c.selected ? "checked" : ""} onchange="toggleCand(${idx}, this.checked)" />
         <div class="cand-body">
           <div class="item-row">
-            <div class="item-title">
-              <span>${esc(c.kind_label)}</span>
-              ${tag}
-              <span class="meta">Слот №${c.num_device}</span>
-            </div>
+            <div class="item-title"><span>${esc(c.kind_label)}</span>${tag}<span class="meta">Слот №${c.num_device}</span></div>
             <span class="meta">${esc(c.transport_summary)}</span>
           </div>
           <div class="meta" style="margin-top:4px;">${esc(c.details)}</div>
           <div class="label-row">
-            <span class="meta">Лейбл (название):</span>
+            <span class="meta">Название (лейбл):</span>
             <input type="text" value="${esc(c.label)}" oninput="wizardCandidates[${idx}].label = this.value" placeholder="Например: Касса 1 (Зал)" />
           </div>
         </div>
@@ -751,142 +1043,240 @@ async function applyWizardDevicesAndNext() {
     body: JSON.stringify({ devices: selected })
   });
   const data = await r.json();
-  if (!data.ok) {
-    toast("Ошибка сохранения устройств: " + (data.error || ""));
-    return;
-  }
-  toast(`Подключено устройств: ${selected.length}`);
+  if (!data.ok) { toast("Ошибка: " + (data.error || "")); return; }
+  toast(`Сохранено устройств: ${selected.length}`);
   goStep(3);
 }
 
 async function applyWizardSystemAndNext() {
-  const payload = {
-    auto_start: document.getElementById("wiz-autostart").checked,
-    updater_enabled: document.getElementById("wiz-updater").checked,
-    telemetry_enabled: document.getElementById("wiz-telemetry").checked
-  };
   await fetch("/api/wizard/apply-system", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
+    body: JSON.stringify({
+      auto_start: document.getElementById("wiz-autostart").checked,
+      updater_enabled: document.getElementById("wiz-updater").checked,
+      telemetry_enabled: document.getElementById("wiz-telemetry").checked
+    })
   });
-  toast("Системные настройки применены");
+  toast("Системные параметры применены");
   goStep(4);
 }
 
-function renderBrowsersHtml(st) {
-  const list = (st.browsers || []).map(b => {
-    const status = !b.installed
-      ? `<span class="badge">Не найден</span>`
-      : (b.host_registered ? `<span class="badge ok">Мост настроен ✓</span>` : `<span class="badge warn">Готов к настройке</span>`);
-    const openBtn = b.installed
-      ? `<button class="btn sm" onclick="openBrowserExt('${esc(b.id)}')">Открыть ${esc(b.extensions_url)}</button>`
-      : "";
+function renderBrowsersHtml(st, compact = false) {
+  const all = st.browsers || [];
+  const installed = all.filter(b => b.installed);
+  const missing = all.filter(b => !b.installed);
+
+  const list = installed.map(b => {
+    const status = b.host_registered
+      ? `<span class="badge ok">Мост настроен</span>`
+      : `<span class="badge warn">Готов к настройке</span>`;
+    const openBtn = `<button class="btn sm" onclick="openBrowserExt('${esc(b.id)}')">Открыть ${esc(b.extensions_url)}</button>`;
     return `
-      <div class="item-card">
+      <div class="item-card" style="padding:11px 14px;">
         <div class="item-row">
           <div class="item-title">${esc(b.name)}</div>
-          <div style="display:flex;gap:8px;align-items:center;">${status}${openBtn}</div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">${status}${openBtn}</div>
         </div>
-        <div class="meta">${b.installed ? esc(b.exe_path || "") : "Браузер не установлен на этом ПК"}</div>
+        ${!compact && b.exe_path ? `<div class="meta">${esc(b.exe_path)}</div>` : ""}
       </div>`;
   }).join("");
-  const extInfo = st.extension_ready
+
+  const emptyNote = !installed.length
+    ? `<div class="callout">Поддерживаемые браузеры (Chrome, Яндекс, Edge, Firefox) на этом ПК не найдены.</div>`
+    : "";
+  const missingNote = missing.length
+    ? `<div class="meta" style="padding:2px 4px;">Не установлены на этом ПК: ${missing.map(b => esc(b.name)).join(", ")}</div>`
+    : "";
+  const extInfo = (!compact && st.extension_ready)
     ? `<div class="callout ok">Папка расширения Manifest V3 готова: <code>${esc(st.extension_dir)}</code></div>`
-    : `<div class="callout">Нажмите «Подготовить расширение и прописать мост», чтобы создать расширение и прописать Native Host в HKCU без прав администратора.</div>`;
-  return extInfo + list;
+    : "";
+  return extInfo + (list || emptyNote) + missingNote;
 }
 
 async function loadWizardBrowsers() {
-  const r = await fetch("/api/browsers");
-  const st = await r.json();
-  document.getElementById("wiz-browsers-box").innerHTML = renderBrowsersHtml(st);
+  const st = await (await fetch("/api/browsers")).json();
+  document.getElementById("wiz-browsers-box").innerHTML = renderBrowsersHtml(st, true);
   document.getElementById("wiz-browser-howto").classList.toggle("hidden", !st.extension_ready);
 }
 
 async function installBrowsersNow(inWizard) {
-  const r = await fetch("/api/browsers/install", { method: "POST" });
-  const data = await r.json();
-  if (!data.ok) {
-    toast("Ошибка: " + (data.error || ""));
-    return;
-  }
-  toast("Расширение и мост браузеров настроены (без прав админа)!");
+  const data = await (await fetch("/api/browsers/install", { method: "POST" })).json();
+  if (!data.ok) { toast("Ошибка: " + (data.error || "")); return; }
+  toast("Расширение и мост браузеров настроены");
   if (inWizard) {
-    document.getElementById("wiz-browsers-box").innerHTML = renderBrowsersHtml(data.status);
+    document.getElementById("wiz-browsers-box").innerHTML = renderBrowsersHtml(data.status, true);
     document.getElementById("wiz-browser-howto").classList.remove("hidden");
   } else {
-    document.getElementById("browsers-panel").innerHTML = renderBrowsersHtml(data.status);
+    document.getElementById("browsers-panel").innerHTML = renderBrowsersHtml(data.status, false);
   }
 }
 
 async function openExtFolder() {
-  const r = await fetch("/api/browsers/open-folder", { method: "POST" });
-  const data = await r.json();
+  const data = await (await fetch("/api/browsers/open-folder", { method: "POST" })).json();
   if (!data.ok) toast(data.error || "Сначала нажмите «Настроить в 1 клик»");
 }
-
 async function openBrowserExt(id) {
   await fetch("/api/browsers/open-page/" + encodeURIComponent(id), { method: "POST" });
   toast("Открыта страница расширений браузера");
 }
+let wizardTestDevices = [];
+let wizardTestResults = {};
 
 async function loadWizardTestDevices() {
-  const r = await fetch("/api/devices");
-  const data = await r.json();
-  const sel = document.getElementById("wiz-test-device");
-  const list = data.configs || [];
-  sel.innerHTML = list.map(d => `<option value="${d.num_device}">№${d.num_device} — ${esc(d.name)}</option>`).join("")
-    || `<option value="1">Устройство №1</option>`;
+  const data = await (await fetch("/api/devices")).json();
+  wizardTestDevices = data.configs || [];
+  wizardTestResults = {};
+  document.getElementById("wiz-all-ok-banner").classList.add("hidden");
+  renderWizardTestCards();
 }
 
-async function runWizardXReport() {
-  const num = Number(document.getElementById("wiz-test-device").value || 1);
-  const out = document.getElementById("wiz-test-out");
-  out.classList.remove("hidden");
-  out.textContent = "Отправка команды XReport (печать X-отчёта)...";
-  const r = await fetch("/Execute", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ Command: "XReport", NumDevice: num, IdCommand: "wiz-x-" + Date.now() })
-  });
-  const data = await r.json();
-  out.textContent = JSON.stringify(data, null, 2);
-  if (data.Status === 0) toast("X-отчёт успешно выполнен! ✓");
-  else toast("Касса вернула ответ: " + (data.Error || "проверьте лог"));
+function renderWizardTestCards() {
+  const listEl = document.getElementById("wiz-test-devices-list");
+  if (!wizardTestDevices.length) {
+    listEl.innerHTML = `<div class="callout warn">Нет подключённых устройств. Вернитесь на Шаг 2 и выберите кассу или терминал.</div>`;
+    return;
+  }
+  listEl.innerHTML = wizardTestDevices.map(d => {
+    const isFiscal = d.kind === "Atol5" || d.kind === "KktEmulator";
+    const res = wizardTestResults[d.num_device];
+    const badge = !res
+      ? `<span class="badge">Не проверено</span>`
+      : (res.loading
+          ? `<span class="badge info">Проверка…</span>`
+          : (res.ok ? `<span class="badge ok">Работает отлично</span>` : `<span class="badge err">Ошибка</span>`));
+    const actions = isFiscal
+      ? `<button class="btn sm ok" onclick="runWizardDeviceCheck(${d.num_device}, 'XReport')">Напечатать X-отчёт</button>
+         <button class="btn sm" onclick="runWizardDeviceCheck(${d.num_device}, 'GetDataKKT')">Проверить состояние</button>`
+      : `<button class="btn sm ok" onclick="runWizardDeviceCheck(${d.num_device}, 'DeviceTest')">Проверить связь с терминалом</button>`;
+    const detailHtml = res && res.html ? `<div style="margin-top:6px;">${res.html}</div>` : "";
+    return `
+      <div class="item-card">
+        <div class="item-row">
+          <div>
+            <div class="item-title"><span class="badge info">№${d.num_device}</span> ${esc(d.name)}</div>
+            <div class="meta">${isFiscal ? "Контрольно-кассовая техника (X-отчёт смену не закрывает)" : "Банковский терминал (безопасная проверка связи без оплаты)"}</div>
+          </div>
+          ${badge}
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:2px;">${actions}</div>
+        ${detailHtml}
+      </div>`;
+  }).join("");
+
+  const allChecked = wizardTestDevices.length > 0 && wizardTestDevices.every(d => wizardTestResults[d.num_device] && wizardTestResults[d.num_device].ok);
+  document.getElementById("wiz-all-ok-banner").classList.toggle("hidden", !allChecked);
 }
 
-async function runWizardGetData() {
-  const num = Number(document.getElementById("wiz-test-device").value || 1);
-  const out = document.getElementById("wiz-test-out");
-  out.classList.remove("hidden");
-  out.textContent = "Запрос GetDataKKT...";
-  const r = await fetch("/Execute", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ Command: "GetDataKKT", NumDevice: num })
-  });
-  const data = await r.json();
-  out.textContent = JSON.stringify(data, null, 2);
+function buildDeviceResultHtml(isFiscal, cmd, data) {
+  const ok = data && (data.Status === 0 || data.Status === 5);
+  if (!ok) {
+    const errText = (data && data.Error) ? data.Error : "Устройство не ответило или вернуло ошибку.";
+    return { ok: false, html: `<div class="alert-bar error" style="margin:0;"><b>Не удалось проверить</b>${esc(errText)}</div>` };
+  }
+  const info = data.Info || {};
+  const rows = [];
+  if (typeof info.SessionState === "number") {
+    const stMap = { 1: "Закрыта", 2: "Открыта", 3: "Истекла (>24ч — нужно закрыть)" };
+    rows.push(`<div><b>Смена:</b> ${esc(stMap[info.SessionState] || ("код " + info.SessionState))}</div>`);
+  }
+  if (typeof info.FN_IsFiscal === "boolean") {
+    const ffd = info.FFDVersion ? ` · ФФД ${info.FFDVersion}` : "";
+    const endDate = info.FN_DateEnd ? ` · до ${String(info.FN_DateEnd).slice(0, 10)}` : "";
+    rows.push(`<div><b>ФН:</b> ${info.FN_IsFiscal ? "Фискализирован" : "Не фискализирован"}${esc(ffd + endDate)}</div>`);
+  }
+  if (typeof info.OFD_NumErrorDoc === "number") {
+    const ofdMsg = info.OFD_NumErrorDoc === 0
+      ? "0 неотправленных чеков"
+      : `Не отправлено документов: ${info.OFD_NumErrorDoc}`;
+    rows.push(`<div><b>ОФД:</b> ${esc(ofdMsg)}</div>`);
+  }
+  if (typeof info.PaperOver === "boolean") {
+    rows.push(`<div><b>Бумага:</b> ${info.PaperOver ? "Закончилась" : "В норме"}</div>`);
+  }
+  if (info.FirmwareVersion) {
+    rows.push(`<div><b>Прошивка:</b> ${esc(info.FirmwareVersion)}</div>`);
+  }
+  if (data.TerminalID) {
+    rows.push(`<div><b>Terminal ID:</b> ${esc(data.TerminalID)}</div>`);
+  }
+  const headline = isFiscal
+    ? (cmd === "XReport" ? "Успешно — X-отчёт отправлен на печать, касса работает отлично" : "Успешно — касса на связи и готова к работе")
+    : "Успешно — банковский терминал на связи и готов принимать оплаты";
+  const details = rows.length
+    ? `<div style="margin-top:6px;display:grid;gap:3px;font-size:13px;color:var(--ink);">${rows.join("")}</div>`
+    : "";
+  return { ok: true, html: `<div class="callout ok" style="margin:0;"><b>${headline}</b>${details}</div>` };
 }
 
+async function runWizardDeviceCheck(num, cmd) {
+  const dev = wizardTestDevices.find(d => d.num_device === num);
+  const isFiscal = !dev || dev.kind === "Atol5" || dev.kind === "KktEmulator";
+  wizardTestResults[num] = {
+    loading: true,
+    ok: false,
+    html: `<div class="wiz-ok-row"><div class="wiz-ok-left"><span class="spinner"></span>${cmd === "XReport" ? "Печатаем X-отчёт…" : "Проверяем связь…"}</div></div>`
+  };
+  renderWizardTestCards();
+
+  try {
+    const body = { Command: cmd, NumDevice: num };
+    if (cmd === "XReport") body.IdCommand = "wiz-x-" + Date.now();
+    const data = await (await fetch("/Execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    })).json();
+    document.getElementById("wiz-test-raw-wrap").classList.remove("hidden");
+    document.getElementById("wiz-test-out").textContent = JSON.stringify(data, null, 2);
+    const parsed = buildDeviceResultHtml(isFiscal, cmd, data);
+    wizardTestResults[num] = { loading: false, ok: parsed.ok, html: parsed.html };
+  } catch (e) {
+    wizardTestResults[num] = {
+      loading: false,
+      ok: false,
+      html: `<div class="alert-bar error" style="margin:0;"><b>Ошибка соединения</b>${esc(e)}</div>`
+    };
+  }
+  renderWizardTestCards();
+}
+
+async function runWizardCheckAll() {
+  const btn = document.getElementById("wiz-check-all-btn");
+  btn.disabled = true;
+  try {
+    for (const d of wizardTestDevices) {
+      const isFiscal = d.kind === "Atol5" || d.kind === "KktEmulator";
+      await runWizardDeviceCheck(d.num_device, isFiscal ? "GetDataKKT" : "DeviceTest");
+    }
+    const allOk = wizardTestDevices.length > 0 && wizardTestDevices.every(d => wizardTestResults[d.num_device] && wizardTestResults[d.num_device].ok);
+    toast(allOk ? "Всё оборудование проверено и работает отлично!" : "Проверка завершена — посмотрите статусы устройств");
+  } finally {
+    btn.disabled = false;
+  }
+}
 async function finishWizard() {
   await fetch("/api/wizard/complete", { method: "POST" });
-  toast("Первичная настройка завершена!");
+  toast("Настройка завершена");
   if (location.pathname === "/setup") history.replaceState(null, "", "/");
   closeWizard();
 }
 
-/* ==================== MAIN SETTINGS LOGIC ==================== */
+/* ==================== MAIN SETTINGS ==================== */
 async function refreshAll() {
-  const r = await fetch("/api/devices");
-  const data = await r.json();
+  const [devRes, alRes] = await Promise.all([fetch("/api/devices"), fetch("/api/alerts")]);
+  const data = await devRes.json();
+  const alData = await alRes.json();
+  const alerts = alData.alerts || [];
+  document.getElementById("alerts-box").innerHTML = alerts.map(a =>
+    `<div class="alert-bar ${a.severity === "error" ? "error" : ""}"><b>Внимание — №${a.num_device} ${esc(a.device_name)}</b>${esc(a.message)}</div>`
+  ).join("");
+
   currentDevices = data.configs || [];
   const snaps = data.snapshots || [];
   const listEl = document.getElementById("devices-list");
-
   if (!currentDevices.length) {
-    listEl.innerHTML = `<div class="callout warn">Нет подключённых устройств. Нажмите «Найти оборудование» или запустите «Мастер настройки».</div>`;
+    listEl.innerHTML = `<div class="callout warn">Нет настроенных устройств. Нажмите «Найти оборудование» или запустите Мастер.</div>`;
     return;
   }
 
@@ -901,15 +1291,17 @@ async function refreshAll() {
         <div class="item-row">
           <div class="item-title">
             <span class="badge info">№${cfg.num_device}</span>
-            <input type="text" value="${esc(cfg.name)}" id="dev-name-${cfg.num_device}" style="font-weight:700;min-width:240px;" />
-            <button class="btn sm" onclick="renameDevice(${cfg.num_device})">💾 Лейбл</button>
+            <input type="text" value="${esc(cfg.name)}" id="dev-name-${cfg.num_device}" style="font-weight:600;min-width:230px;" />
+            <button class="btn sm" onclick="renameDevice(${cfg.num_device})">Сохранить лейбл</button>
           </div>
           <span class="badge ${hCls}">${esc(health)}</span>
         </div>
-        <div class="meta">Тип: <code>${esc(cfg.kind)}</code> • Транспорт: <code>${esc(tr)}</code>${snap && snap.last_error ? ` • <span style="color:var(--err)">${esc(snap.last_error)}</span>` : ""}</div>
+        <div class="meta">Тип: <code>${esc(cfg.kind)}</code> · Транспорт: <code>${esc(tr)}</code>${snap && snap.last_error ? ` · <span style="color:var(--err)">${esc(snap.last_error)}</span>` : ""}</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-          ${isFiscal ? `<button class="btn sm ok" onclick="quickX(${cfg.num_device})">🖨 X-отчёт</button>` : ""}
-          <button class="btn sm" onclick="quickGetData(${cfg.num_device})">📊 Статус</button>
+          ${isFiscal ? `<button class="btn sm ok" onclick="quickCmd('XReport', ${cfg.num_device})">X-отчёт</button>` : ""}
+          ${isFiscal ? `<button class="btn sm" onclick="quickCmd('OfdReport', ${cfg.num_device})">Статус ОФД</button>` : ""}
+          ${isFiscal ? `<button class="btn sm" onclick="quickCmd('OpenCashDrawer', ${cfg.num_device})">Денежный ящик</button>` : ""}
+          <button class="btn sm" onclick="quickCmd('${isFiscal ? "GetDataKKT" : "DeviceTest"}', ${cfg.num_device})">${isFiscal ? "Состояние" : "Проверить связь"}</button>
           <button class="btn sm danger" onclick="removeDevice(${cfg.num_device})">Удалить</button>
         </div>
       </div>`;
@@ -922,91 +1314,124 @@ async function renameDevice(num) {
   const name = document.getElementById("dev-name-" + num).value.trim();
   if (!name) return;
   cfg.name = name;
-  await fetch("/api/devices", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(cfg)
-  });
-  toast("Название устройства сохранено");
+  await fetch("/api/devices", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(cfg) });
+  toast("Название сохранено");
   refreshAll();
 }
-
 async function removeDevice(num) {
   await fetch("/api/devices/" + num, { method: "DELETE" });
   toast("Устройство №" + num + " удалено");
   refreshAll();
 }
-
-async function quickX(num) {
-  const r = await fetch("/Execute", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ Command: "XReport", NumDevice: num, IdCommand: "ui-x-" + Date.now() })
-  });
-  const data = await r.json();
-  document.getElementById("cmd-out").classList.remove("hidden");
-  document.getElementById("cmd-out").textContent = JSON.stringify(data, null, 2);
-  toast(data.Status === 0 ? "X-отчёт напечатан ✓" : ("Ошибка: " + data.Error));
+async function quickCmd(cmd, num) {
+  const body = { Command: cmd, NumDevice: num };
+  if (cmd !== "GetDataKKT") body.IdCommand = "ui-" + cmd.toLowerCase() + "-" + Date.now();
+  const data = await (await fetch("/Execute", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+  })).json();
+  const out = document.getElementById("cmd-out");
+  out.classList.remove("hidden");
+  out.textContent = JSON.stringify(data, null, 2);
+  toast(data.Status === 0 ? `${cmd}: выполнено` : `Ошибка: ${data.Error}`);
 }
-
-async function quickGetData(num) {
-  const r = await fetch("/Execute", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ Command: "GetDataKKT", NumDevice: num })
-  });
-  const data = await r.json();
-  document.getElementById("cmd-out").classList.remove("hidden");
-  document.getElementById("cmd-out").textContent = JSON.stringify(data, null, 2);
-}
-
 async function discoverNow() {
   const btn = document.getElementById("btn-discover");
   btn.disabled = true;
   try {
-    const r = await fetch("/api/discover", { method: "POST" });
-    const data = await r.json();
-    toast("Plug & Play завершён. Найдено: " + (data.discovered || []).length);
+    const data = await (await fetch("/api/discover", { method: "POST" })).json();
+    toast("Найдено устройств: " + (data.discovered || []).length);
     refreshAll();
-  } finally {
-    btn.disabled = false;
-  }
+  } finally { btn.disabled = false; }
 }
-
 async function loadDriversPanel() {
-  const r = await fetch("/api/drivers");
-  const data = await r.json();
+  const data = await (await fetch("/api/drivers")).json();
   document.getElementById("drivers-panel").innerHTML = renderDriversHtml(data);
   const ports = data.usb_ports || [];
   document.getElementById("usb-ports-panel").innerHTML = ports.length
     ? ports.map(p => `• <code>${esc(p.port_name)}</code> — ${esc(p.vendor_guess)} ${p.vid ? `(VID ${esc(p.vid)} PID ${esc(p.pid || "")})` : ""} ${p.product ? esc(p.product) : ""}`).join("<br>")
     : "Активные USB-COM порты сейчас не обнаружены.";
 }
-
+async function loadPermitRegim() {
+  const data = await (await fetch("/api/permit-regim")).json();
+  const c = data.config || {};
+  document.getElementById("pr-enabled").checked = !!c.enabled;
+  document.getElementById("pr-sandbox").checked = !!c.sandbox;
+  document.getElementById("pr-key").value = c.api_key || "";
+  document.getElementById("pr-lm").value = c.local_module_url || "";
+}
+async function savePermitRegim() {
+  const r = await fetch("/api/permit-regim", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      enabled: document.getElementById("pr-enabled").checked,
+      sandbox: document.getElementById("pr-sandbox").checked,
+      api_key: document.getElementById("pr-key").value,
+      local_module_url: document.getElementById("pr-lm").value
+    })
+  });
+  const d = await r.json();
+  toast(d.ok ? "Настройки Честного ЗНАКа сохранены" : ("Ошибка: " + d.error));
+}
 async function loadBrowsersPanel() {
-  const r = await fetch("/api/browsers");
-  const st = await r.json();
+  const st = await (await fetch("/api/browsers")).json();
   document.getElementById("browsers-panel").innerHTML = renderBrowsersHtml(st);
 }
-
+async function loadSecurityPanel() {
+  const d = await (await fetch("/api/security")).json();
+  document.getElementById("sec-user").value = d.auth_user || "";
+  document.getElementById("sec-pass").value = d.has_password ? "••••••••" : "";
+  document.getElementById("sec-origins").value = (d.allowed_origins || []).join("\n");
+  document.getElementById("sec-https-port").value = d.https_port || "";
+  if (d.https_port) document.getElementById("tls-port-label").textContent = String(d.https_port);
+  if (d.tls_cert_path) {
+    document.getElementById("tls-status-text").textContent = `Сертификат настроен: ${d.tls_cert_path}`;
+  }
+}
+async function saveSecurity() {
+  const portVal = document.getElementById("sec-https-port").value.trim();
+  const origins = document.getElementById("sec-origins").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  const d = await (await fetch("/api/security", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      auth_user: document.getElementById("sec-user").value,
+      auth_password: document.getElementById("sec-pass").value,
+      allowed_origins: origins,
+      https_port: portVal ? Number(portVal) : null
+    })
+  })).json();
+  toast(d.ok ? "Настройки безопасности сохранены" : ("Ошибка: " + d.error));
+}
+async function installTrustedHttps() {
+  const portVal = Number(document.getElementById("sec-https-port").value || 5894);
+  const d = await (await fetch("/api/tls/install-cert", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ https_port: portVal })
+  })).json();
+  if (d.ok && d.result) {
+    document.getElementById("tls-status-text").textContent = d.result.message;
+    document.getElementById("sec-https-port").value = d.result.https_port;
+    toast("HTTPS-сертификат подготовлен");
+  } else {
+    toast("Ошибка TLS: " + (d.error || ""));
+  }
+}
 async function loadSystemPanel() {
-  const [asR, telR, updR] = await Promise.all([
-    fetch("/api/autostart"),
-    fetch("/api/telemetry"),
-    fetch("/api/update/status")
+  const [asD, telD, updD] = await Promise.all([
+    fetch("/api/autostart").then(r => r.json()),
+    fetch("/api/telemetry").then(r => r.json()),
+    fetch("/api/update/status").then(r => r.json())
   ]);
-  const asD = await asR.json();
-  const telD = await telR.json();
-  const updD = await updR.json();
   document.getElementById("sys-autostart").checked = !!asD.enabled;
-  document.getElementById("sys-autostart-desc").textContent = (asD.enabled ? "Включён: " : "Отключён • ") + (asD.method || "");
+  document.getElementById("sys-autostart-desc").textContent = (asD.enabled ? "Включён · " : "Отключён · ") + (asD.method || "");
   document.getElementById("sys-telemetry").checked = !!telD.enabled;
   document.getElementById("sys-telemetry-desc").textContent = telD.enabled
     ? `Включена (отправка обезличенных ошибок на ${telD.endpoint})`
     : "Отключена пользователем";
   renderUpdateStatus(updD);
 }
-
 function renderUpdateStatus(st) {
   const txt = document.getElementById("sys-update-text");
   const btn = document.getElementById("btn-apply-update");
@@ -1018,74 +1443,53 @@ function renderUpdateStatus(st) {
     btn.classList.add("hidden");
   }
 }
-
 async function toggleAutostart(enabled) {
-  await fetch("/api/autostart", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ enabled })
-  });
-  toast(enabled ? "Автозапуск включён (без прав админа)" : "Автозапуск отключён");
+  await fetch("/api/autostart", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }) });
+  toast(enabled ? "Автозапуск включён" : "Автозапуск отключён");
   loadSystemPanel();
 }
-
 async function toggleTelemetry(enabled) {
-  await fetch("/api/telemetry", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ enabled })
-  });
+  await fetch("/api/telemetry", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }) });
   toast(enabled ? "Анонимная диагностика включена" : "Анонимная диагностика отключена");
   loadSystemPanel();
 }
-
 async function checkUpdates() {
-  const r = await fetch("/api/update/check", { method: "POST" });
-  renderUpdateStatus(await r.json());
+  const st = await (await fetch("/api/update/check", { method: "POST" })).json();
+  renderUpdateStatus(st);
   toast("Проверка обновлений завершена");
 }
-
 async function applyUpdate() {
-  const r = await fetch("/api/update/apply", { method: "POST" });
-  const data = await r.json();
-  toast(data.ok ? (data.message || "Обновление установлено!") : ("Ошибка: " + data.error));
+  const d = await (await fetch("/api/update/apply", { method: "POST" })).json();
+  toast(d.ok ? (d.message || "Обновление установлено") : ("Ошибка: " + d.error));
 }
-
 function preset(name) {
   const map = {
     List: { Command: "List" },
     XReport: { Command: "XReport", NumDevice: 1, IdCommand: "x-" + Date.now() },
+    OfdReport: { Command: "OfdReport", NumDevice: 1, IdCommand: "ofd-" + Date.now() },
     GetDataKKT: { Command: "GetDataKKT", NumDevice: 1 },
     PayCard: { Command: "PayByPaymentCard", NumDevice: 2, Amount: 250.00, IdCommand: "pay-" + Date.now() },
     Marking: { Command: "GetGoodCodeData", BarCode: "010463010678999621VI3)2oZSN_nXf\u001d91EE06\u001d92qb+DR9KnvMyxLaK+lTQweY+e2rWD85W+QrauD1pVzTk=" }
   };
   document.getElementById("cmd-json").value = JSON.stringify(map[name] || { Command: "List" }, null, 2);
 }
-
 async function execJson() {
   const out = document.getElementById("cmd-out");
   const meta = document.getElementById("exec-meta");
   out.classList.remove("hidden");
   out.textContent = "Выполнение...";
   const t0 = performance.now();
-  const r = await fetch("/Execute", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: document.getElementById("cmd-json").value
-  });
+  const r = await fetch("/Execute", { method: "POST", headers: { "Content-Type": "application/json" }, body: document.getElementById("cmd-json").value });
   const ms = Math.round(performance.now() - t0);
-  const data = await r.json();
-  meta.textContent = `HTTP ${r.status} • ${ms} мс`;
-  out.textContent = JSON.stringify(data, null, 2);
+  meta.textContent = `HTTP ${r.status} · ${ms} мс`;
+  out.textContent = JSON.stringify(await r.json(), null, 2);
 }
 
 async function bootstrap() {
   initTheme();
   try {
-    const r = await fetch("/api/wizard/status");
-    const st = await r.json();
+    const st = await (await fetch("/api/wizard/status")).json();
     if (st.version) document.getElementById("ver-pill").textContent = "v" + st.version;
-    if (st.port) currentPort = st.port;
     const forceSetup = location.pathname === "/setup";
     if (forceSetup || !st.onboarding_completed) {
       openWizard(1);
