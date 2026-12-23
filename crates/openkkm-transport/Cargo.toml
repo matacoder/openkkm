@@ -10,6 +10,8 @@ tokio.workspace = true
 async-trait.workspace = true
 tracing.workspace = true
 serialport.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
 tokio-serial.workspace = true
 
 [lints]

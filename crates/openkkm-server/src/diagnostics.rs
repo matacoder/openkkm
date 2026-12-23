@@ -314,7 +314,14 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
                     }
                 }
             }
+            let atol_usb_online = busy_online.contains("usb://atol");
             for cand in openkkm_discovery::usb::enumerate_serial_candidates() {
+                // Skip ATOL's own USB-COM ports (fiscal + EoU OFD) when ATOL UsbAuto is already Online!
+                if atol_usb_online
+                    && cand.hint == openkkm_discovery::usb::UsbVendorHint::Atol
+                {
+                    continue;
+                }
                 if matches!(
                     cand.hint,
                     openkkm_discovery::usb::UsbVendorHint::Atol
