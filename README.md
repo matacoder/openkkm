@@ -48,7 +48,7 @@
 ## Установка и запуск
 
 ### Готовый релиз (Windows — работает БЕЗ прав администратора!)
-1. Скачайте `openkkm-server-windows-x86_64.exe` (и при необходимости `openkkm-addin-windows-x86_64.exe`) из раздела [Releases](https://github.com/matacoder/openkkm/releases/latest) и положите в любую папку пользователя (например, `C:\Users\Кассир\OpenKKM\`).
+1. Скачайте `openkkm-server-windows-x86_64.exe` из раздела [Releases](https://github.com/matacoder/openkkm/releases/latest) (или с сайта [openkkm.mtkv.ru](https://openkkm.mtkv.ru)) и положите в любую папку пользователя (например, `C:\Users\Кассир\OpenKKM\`).
 2. Просто запустите `openkkm-server-windows-x86_64.exe` (двойным кликом или из консоли):
    ```powershell
    .\openkkm-server-windows-x86_64.exe
