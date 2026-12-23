@@ -569,16 +569,21 @@ impl DeviceManager {
         for snap in self.snapshots() {
             let u = &snap.unit_info;
             if u.ofd_num_error_doc > 0 || !u.ofd_error.trim().is_empty() {
+                let is_severe = !u.ofd_error.trim().is_empty() || u.ofd_num_error_doc >= 5;
                 alerts.push(DeviceAlert {
                     num_device: snap.num_device,
                     device_name: snap.name.clone(),
-                    severity: "error".to_string(),
+                    severity: if is_severe { "error" } else { "warn" }.to_string(),
                     kind: "ofd".to_string(),
                     message: format!(
                         "Неотправленных документов в ОФД: {}. {}",
                         u.ofd_num_error_doc,
                         if u.ofd_error.is_empty() {
-                            "Проверьте связь с ОФД."
+                            if is_severe {
+                                "Проверьте связь с ОФД (службу EoU / интернет)."
+                            } else {
+                                "Обычно уходят за 1–2 мин; если число растёт, проверьте EoU / интернет."
+                            }
                         } else {
                             u.ofd_error.as_str()
                         }

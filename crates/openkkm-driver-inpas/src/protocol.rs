@@ -50,6 +50,7 @@ pub mod ops {
     pub const SALE: &str = "1";
     pub const PRE_AUTH: &str = "2";
     pub const CANCEL: &str = "4";
+    pub const TEST_LINK: &str = "26";
     pub const RETURN: &str = "29";
     pub const EMERGENCY_REVERSAL: &str = "53";
     pub const SETTLEMENT: &str = "59";

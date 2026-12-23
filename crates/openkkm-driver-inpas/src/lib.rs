@@ -1,7 +1,7 @@
 pub mod protocol;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{Local, Utc};
 use openkkm_core::api::{CommandRequest, CommandResponse, ExecuteStatus, UnitListItem};
 use openkkm_core::config::{DeviceConfig, InpasDeviceSettings};
 use openkkm_core::driver::DeviceDriver;
@@ -32,11 +32,37 @@ impl InpasDriver {
         let mut msg = SmartSaleMessage::new();
         msg.set_str(tags::OPERATION_CODE, op_code);
         msg.set_str(tags::CURRENCY_CODE, &self.settings.currency_code);
-        if !self.settings.terminal_id.is_empty() {
-            msg.set_str(tags::TERMINAL_ID, &self.settings.terminal_id);
+        msg.set_str(
+            tags::TERMINAL_DATE_TIME,
+            &Local::now().format("%Y%m%d%H%M%S").to_string(),
+        );
+        let tid = self.settings.terminal_id.trim();
+        if !tid.is_empty() && tid != "00000001" {
+            msg.set_str(tags::TERMINAL_ID, tid);
         }
         msg.set_str(tags::MODEL_NO, &self.settings.model_no);
         msg
+    }
+
+    fn format_diagnostic_tags(reply: &SmartSaleMessage) -> String {
+        let mut parts = Vec::new();
+        for (&tag, val) in &reply.fields {
+            // Never log card PAN (tag 10) or full slip (tags 76/90)
+            if matches!(tag, tags::PAN | tags::RECEIPT_DATA_76 | tags::RECEIPT_DATA_90) {
+                continue;
+            }
+            if let Some(s) = reply.get_str(tag) {
+                let clean: String = s
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .take(64)
+                    .collect();
+                parts.push(format!("{tag}={}", clean.trim()));
+            } else {
+                parts.push(format!("{tag}=<{}b>", val.len()));
+            }
+        }
+        parts.join(", ")
     }
 
     fn format_kopecks(amount_rub: f64) -> String {
@@ -139,10 +165,13 @@ impl InpasDriver {
         let mut resp = if approved {
             CommandResponse::ok(&request.command, id_cmd, num)
         } else {
+            let diag = Self::format_diagnostic_tags(reply);
             let err_text = if !text_resp.is_empty() {
-                format!("INPAS отказ (код {host_code}/{status_code}): {text_resp}")
+                format!("INPAS отказ (код {host_code}/{status_code}): {text_resp} [{diag}]")
             } else {
-                format!("INPAS операция отклонена (status={status_code}, host={host_code})")
+                format!(
+                    "INPAS операция отклонена (status={status_code}, host={host_code}) [{diag}]"
+                )
             };
             CommandResponse::error(&request.command, id_cmd, num, ExecuteStatus::Error, err_text)
         };
@@ -209,8 +238,14 @@ impl DeviceDriver for InpasDriver {
 
         match request.command.as_str() {
             "DeviceTest" | "GetDataKKT" => {
-                let mut msg = self.base_message(ops::SERVICE);
-                msg.set_str(tags::COMMAND_MODE, "1");
+                // Standard INPAS SmartSale SA link test (OperationCode = 26)
+                let mut msg = SmartSaleMessage::new();
+                msg.set_str(tags::OPERATION_CODE, ops::TEST_LINK);
+                let tid = self.settings.terminal_id.trim();
+                if !tid.is_empty() && tid != "00000001" {
+                    msg.set_str(tags::TERMINAL_ID, tid);
+                }
+                msg.set_str(tags::MODEL_NO, &self.settings.model_no);
                 let reply = self.exchange(&msg, Duration::from_secs(10)).await?;
                 Ok(self.map_response(request, &reply))
             }
