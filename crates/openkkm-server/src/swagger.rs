@@ -269,6 +269,20 @@ const _tp = new URLSearchParams(location.search).get("theme");
 if (_tp === "light" || _tp === "dark") document.documentElement.setAttribute("data-theme", _tp);
 const OPS = [
   {
+    id: "close_shift_settle", cat: "kkt", method: "POST", path: "/Execute", cmd: "CloseShiftWithSettlement",
+    title: "CloseShiftWithSettlement — Закрыть смену ККТ + сверка итогов INPAS",
+    why: "Одной командой снимает Z-отчёт на кассе АТОЛ, делает сверку итогов (Settlement) на терминале INPAS и печатает банковский слип сверки на чековой ленте.",
+    tip: "Используйте в конце рабочего дня. Передавайте уникальный IdCommand.",
+    body: { Command: "CloseShiftWithSettlement", NumDevice: 1, CashierName: "Иванова А.С.", IdCommand: "eod-001" }
+  },
+  {
+    id: "print_slip", cat: "inpas", method: "POST", path: "/Execute", cmd: "PrintSlip",
+    title: "PrintSlip — Печать банковского слипа на ленте ККТ АТОЛ",
+    why: "Печатает текст банковского слипа (например, от PAX S300/Q25 без встроенного принтера) на чековой ленте фискального регистратора с автоотрезом.",
+    tip: "При оплате с PayByProcessing=true и PrintSlipAfterCheck=true слип печатается автоматически.",
+    body: { Command: "PrintSlip", NumDevice: 1, NumberCopies: 1, TopString: "=== БАНКОВСКИЙ ЧЕК ===\nСумма: 1250.00 RUB\nОДОБРЕНО" }
+  },
+  {
     id: "list", cat: "kkt", method: "POST", path: "/Execute", cmd: "List",
     title: "List — Список всех подключённых касс и терминалов",
     why: "Возвращает слоты (NumDevice), ИНН, серийники, статус связи, ФН и ошибки ОФД по каждому устройству.",

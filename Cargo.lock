@@ -1055,7 +1055,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "openkkm-addin"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "clap",
  "openkkm-core",
@@ -1067,7 +1067,7 @@ dependencies = [
 
 [[package]]
 name = "openkkm-core"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1086,7 +1086,7 @@ dependencies = [
 
 [[package]]
 name = "openkkm-discovery"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "openkkm-core",
  "openkkm-driver-atol",
@@ -1102,7 +1102,7 @@ dependencies = [
 
 [[package]]
 name = "openkkm-driver-atol"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1119,7 +1119,7 @@ dependencies = [
 
 [[package]]
 name = "openkkm-driver-emulator"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1129,7 +1129,7 @@ dependencies = [
 
 [[package]]
 name = "openkkm-driver-inpas"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1142,7 +1142,7 @@ dependencies = [
 
 [[package]]
 name = "openkkm-server"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "axum",
  "axum-server",
@@ -1176,7 +1176,7 @@ dependencies = [
 
 [[package]]
 name = "openkkm-telemetry-collector"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "axum",
  "chrono",
@@ -1190,7 +1190,7 @@ dependencies = [
 
 [[package]]
 name = "openkkm-transport"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "openkkm-core",

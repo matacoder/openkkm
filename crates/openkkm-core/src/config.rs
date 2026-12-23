@@ -300,6 +300,8 @@ pub struct AtolDeviceSettings {
     pub ffd_version: String,
     pub default_tax_variant: String,
     pub auto_cancel_opened_check: bool,
+    /// Automatically open the fiscal shift before RegisterCheck if the shift is currently closed.
+    pub auto_open_shift: bool,
     pub close_port_after_command: bool,
     /// Automatically release the COM/USB handle after this many idle seconds (0 = keep open).
     pub idle_close_secs: u64,
@@ -316,6 +318,7 @@ impl Default for AtolDeviceSettings {
             ffd_version: "1.2".to_string(),
             default_tax_variant: "0".to_string(),
             auto_cancel_opened_check: true,
+            auto_open_shift: true,
             close_port_after_command: false,
             idle_close_secs: 0,
             dto10_library_path: None,
@@ -330,6 +333,9 @@ pub struct InpasDeviceSettings {
     pub currency_code: String,
     pub command_timeout_ms: u64,
     pub print_slip_on_terminal: bool,
+    /// Automatically print the INPAS banking slip on the connected ATOL KKT receipt tape
+    /// when the terminal has no built-in printer (e.g. PAX S300 / Q25).
+    pub auto_print_slip_on_kkt: bool,
     pub model_no: String,
 }
 
@@ -340,6 +346,7 @@ impl Default for InpasDeviceSettings {
             currency_code: "643".to_string(),
             command_timeout_ms: 45_000,
             print_slip_on_terminal: false,
+            auto_print_slip_on_kkt: true,
             model_no: "EFT:SW:OpenKKM;0.1;;SA:;2;".to_string(),
         }
     }

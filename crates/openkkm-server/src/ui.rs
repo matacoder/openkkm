@@ -308,7 +308,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <div class="brand">
     <div class="mark">KKM</div>
     <div>
-      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.3.3</span></div>
+      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.4.0</span></div>
       <div class="brand-sub">АТОЛ ФФД 1.2 · Честный ЗНАК · INPAS SmartSale</div>
     </div>
   </div>
@@ -1371,6 +1371,7 @@ async function refreshAll(quiet = false) {
           ${isFiscal ? `<button class="btn sm ok" onclick="quickCmd('XReport', ${cfg.num_device})">X-отчёт</button>` : ""}
           ${isFiscal ? `<button class="btn sm" onclick="quickCmd('OfdReport', ${cfg.num_device})">Статус ОФД</button>` : ""}
           ${isFiscal ? `<button class="btn sm" onclick="quickCmd('OpenCashDrawer', ${cfg.num_device})">Денежный ящик</button>` : ""}
+          ${isFiscal ? `<button class="btn sm" onclick="closeShiftAndSettle(${cfg.num_device})">Закрыть смену + сверка</button>` : ""}
           <button class="btn sm" onclick="quickCmd('${isFiscal ? "GetDataKKT" : "DeviceTest"}', ${cfg.num_device})">${isFiscal ? "Состояние" : "Проверить связь"}</button>
           <button class="btn sm danger" onclick="removeDevice(${cfg.num_device})">Удалить</button>
         </div>
@@ -1391,6 +1392,11 @@ async function renameDevice(num) {
 async function removeDevice(num) {
   await fetch("/api/devices/" + num, { method: "DELETE" });
   toast("Устройство №" + num + " удалено");
+  refreshAll();
+}
+async function closeShiftAndSettle(num) {
+  if (!confirm("Закрыть кассовую смену (Z-отчёт) и выполнить сверку итогов на банковском терминале?")) return;
+  await quickCmd("CloseShiftWithSettlement", num);
   refreshAll();
 }
 async function quickCmd(cmd, num) {

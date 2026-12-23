@@ -165,6 +165,20 @@ async fn full_fiscal_bridge_http_lifecycle_and_idempotency() {
     check_nums.dedup();
     assert_eq!(check_nums.len(), 25);
 
+    // 6. Coordinated CloseShiftWithSettlement (Z-report + INPAS Settlement + slip print)
+    let eod = post_execute(
+        &app,
+        json!({
+            "Command": "CloseShiftWithSettlement",
+            "NumDevice": 1,
+            "CashierName": "Тест Кассир",
+            "IdCommand": "eod-0001"
+        }),
+    )
+    .await;
+    assert_eq!(eod.status, ExecuteStatus::Ok);
+    assert!(eod.slip.as_deref().unwrap_or("").contains("СВЕРКА ИТОГОВ"));
+
     mgr.shutdown_all().await;
 }
 

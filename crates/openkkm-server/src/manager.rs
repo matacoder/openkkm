@@ -3,7 +3,8 @@ use crate::telemetry::TelemetryReporter;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use openkkm_core::api::{
-    CommandRequest, CommandResponse, ExecuteStatus, ProcessingResult, ServerData, UnitListItem,
+    CheckString, CommandRequest, CommandResponse, ExecuteStatus, PrintString, ProcessingResult,
+    ServerData, UnitListItem,
 };
 use openkkm_core::config::{AppConfig, DeviceConfig, DeviceKind, TransportConfig};
 use openkkm_core::driver::{DeviceDriver, DeviceHealth, DeviceStatusSnapshot};
@@ -865,6 +866,8 @@ impl DeviceManager {
             "GetGoodCodeData" => return self.handle_get_good_code_data(&req).await,
             "ValidationMarkingCode" => return self.handle_validation_marking_code(&req).await,
             "OnOffUnut" => return self.handle_on_off_unit(&req).await,
+            "CloseShiftWithSettlement" => return self.handle_close_shift_with_settlement(&req).await,
+            "PrintSlip" => return self.handle_print_slip(&req).await,
             _ => {}
         }
 
@@ -1096,7 +1099,19 @@ impl DeviceManager {
             .actors
             .get(&target_num)
             .map(|h| format!("{:?}", h.config.kind));
+        let is_acquiring_target = self
+            .actors
+            .get(&target_num)
+            .is_some_and(|h| h.config.kind.is_acquiring());
+        let auto_print_slip_cfg = self
+            .actors
+            .get(&target_num)
+            .and_then(|h| h.config.inpas.as_ref().map(|i| i.auto_print_slip_on_kkt))
+            .unwrap_or(true);
         let cmd_for_tel = req.command.clone();
+        let want_slip_after = req.print_slip_after_check;
+        let want_cashier_slip = req.print_slip_for_cashier.unwrap_or(false);
+        let req_copies = req.number_copies;
         req.num_device = target_num;
         let mut resp = self.send_to_actor(target_num, req).await;
         if resp.status == ExecuteStatus::Error && !resp.error.is_empty() {
@@ -1107,6 +1122,25 @@ impl DeviceManager {
                 &resp.error,
                 started.elapsed().as_millis() as u64,
             );
+        }
+
+        // Auto-print banking slip on connected ATOL KKT for standalone acquiring commands
+        // when the terminal has no built-in printer (PAX S300 / Q25)
+        if is_acquiring_target
+            && resp.status == ExecuteStatus::Ok
+            && !resp.print_slip_on_terminal.unwrap_or(false)
+            && want_slip_after.unwrap_or(auto_print_slip_cfg)
+        {
+            if let Some(ref slip) = resp.slip {
+                if !slip.trim().is_empty() {
+                    if let Some(kkt_num) = self.find_first_fiscal() {
+                        let copies = req_copies
+                            .unwrap_or(if want_cashier_slip { 2 } else { 1 })
+                            .clamp(1, 3);
+                        self.print_slip_on_kkt(kkt_num, slip, copies).await;
+                    }
+                }
+            }
         }
 
         // Attach Permit Mode validation results to KKT marking validation output
@@ -1126,6 +1160,14 @@ impl DeviceManager {
                     "ВНИМАНИЕ: Оплата по карте прошла (RRN: {}, UniversalID: {}), но фискализация чека не удалась!",
                     proc_res.rrn_code, proc_res.universal_id
                 );
+            } else if !proc_res.slip.trim().is_empty()
+                && !proc_res.print_slip_on_terminal
+                && want_slip_after.unwrap_or(true)
+            {
+                let copies = req_copies
+                    .unwrap_or(if want_cashier_slip { 2 } else { 1 })
+                    .clamp(1, 3);
+                self.print_slip_on_kkt(target_num, &proc_res.slip, copies).await;
             }
             resp.rezult_processing = Some(Box::new(proc_res));
         }
@@ -1245,6 +1287,203 @@ impl DeviceManager {
             .collect();
         list.sort_unstable();
         list.first().copied()
+    }
+
+    fn find_first_fiscal(&self) -> Option<u32> {
+        let mut list: Vec<u32> = self
+            .actors
+            .iter()
+            .filter(|e| e.config.enabled && e.config.kind.is_fiscal())
+            .map(|e| e.config.num_device)
+            .collect();
+        list.sort_unstable();
+        list.first().copied()
+    }
+
+    /// Print a banking/settlement slip text on the specified fiscal printer as a non-fiscal receipt.
+    async fn print_slip_on_kkt(&self, kkt_num: u32, slip: &str, copies: u32) {
+        let mut lines: Vec<CheckString> = slip
+            .lines()
+            .map(|line| CheckString {
+                print_text: Some(PrintString {
+                    text: line.trim_end().to_string(),
+                    font: Some(0),
+                    intensity: None,
+                }),
+                ..Default::default()
+            })
+            .collect();
+        lines.push(CheckString {
+            end_page: Some(true),
+            ..Default::default()
+        });
+        let doc_req = CommandRequest {
+            command: "PrintDocument".to_string(),
+            num_device: kkt_num,
+            is_fiscal_check: Some(false),
+            number_copies: Some(copies.clamp(1, 3)),
+            check_strings: Some(lines),
+            ..Default::default()
+        };
+        let res = self.send_to_actor(kkt_num, doc_req).await;
+        if res.status != ExecuteStatus::Ok {
+            tracing::warn!(
+                kkt_num,
+                error = %res.error,
+                "Failed to auto-print acquiring slip on KKT"
+            );
+        }
+    }
+
+    async fn handle_print_slip(&self, req: &CommandRequest) -> CommandResponse {
+        let id_cmd = req.id_command.clone().unwrap_or_default();
+        let kkt_num = if req.num_device > 0 {
+            Some(req.num_device)
+        } else {
+            self.find_first_fiscal()
+        };
+        let Some(kkt_num) = kkt_num else {
+            return CommandResponse::error(
+                "PrintSlip",
+                id_cmd,
+                0,
+                ExecuteStatus::NotFound,
+                "Не найдена фискальная касса для печати слипа",
+            );
+        };
+        let text = req
+            .top_string
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                req.check_strings.as_ref().map(|cs| {
+                    cs.iter()
+                        .filter_map(|l| l.print_text.as_ref().map(|p| p.text.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+            })
+            .unwrap_or_default();
+        if text.trim().is_empty() {
+            return CommandResponse::error(
+                "PrintSlip",
+                id_cmd,
+                kkt_num,
+                ExecuteStatus::Error,
+                "Не передан текст слипа (TopString или CheckStrings)",
+            );
+        }
+        let copies = req.number_copies.unwrap_or(1).clamp(1, 3);
+        self.print_slip_on_kkt(kkt_num, &text, copies).await;
+        let mut resp = CommandResponse::ok("PrintSlip", id_cmd, kkt_num);
+        resp.message = format!("Слип отправлен на печать ({copies} экз.)");
+        resp
+    }
+
+    /// Coordinated end-of-day operation: closes the fiscal shift on KKT (Z-report) AND runs
+    /// acquiring `Settlement` on INPAS, printing the settlement slip on KKT if needed.
+    async fn handle_close_shift_with_settlement(&self, req: &CommandRequest) -> CommandResponse {
+        let id_cmd = req.id_command.clone().unwrap_or_default();
+        let kkt_num = if req.num_device > 0 {
+            Some(req.num_device)
+        } else {
+            self.find_first_fiscal()
+        };
+        let Some(kkt_num) = kkt_num else {
+            return CommandResponse::error(
+                "CloseShiftWithSettlement",
+                id_cmd,
+                0,
+                ExecuteStatus::NotFound,
+                "Не найдена фискальная касса для закрытия смены",
+            );
+        };
+
+        let t0 = std::time::Instant::now();
+        let close_req = CommandRequest {
+            command: "CloseShift".to_string(),
+            num_device: kkt_num,
+            cashier_name: req.cashier_name.clone(),
+            cashier_vatin: req.cashier_vatin.clone(),
+            not_print: req.not_print,
+            id_command: (!id_cmd.is_empty()).then(|| format!("{id_cmd}-kkt")),
+            ..Default::default()
+        };
+        let mut kkt_resp = self.send_to_actor(kkt_num, close_req.clone()).await;
+        let kkt_name = self
+            .actors
+            .get(&kkt_num)
+            .map(|h| h.config.name.clone())
+            .unwrap_or_else(|| format!("Устройство №{kkt_num}"));
+        self.audit
+            .log_command(&kkt_name, &close_req, &kkt_resp, t0.elapsed().as_millis() as u64);
+
+        let acq_num = req
+            .num_device_by_processing
+            .filter(|&n| n > 0)
+            .or_else(|| self.find_first_acquiring());
+
+        kkt_resp.command = "CloseShiftWithSettlement".to_string();
+        kkt_resp.id_command = id_cmd.clone();
+
+        let Some(acq_num) = acq_num else {
+            if kkt_resp.status == ExecuteStatus::Ok {
+                kkt_resp.message = "Смена закрыта (банковский терминал не подключён)".to_string();
+            }
+            return kkt_resp;
+        };
+
+        let t1 = std::time::Instant::now();
+        let set_req = CommandRequest {
+            command: "Settlement".to_string(),
+            num_device: acq_num,
+            detailed: req.detailed,
+            id_command: (!id_cmd.is_empty()).then(|| format!("{id_cmd}-acq")),
+            timeout: req.timeout,
+            ..Default::default()
+        };
+        let set_resp = self.send_to_actor(acq_num, set_req.clone()).await;
+        let acq_name = self
+            .actors
+            .get(&acq_num)
+            .map(|h| h.config.name.clone())
+            .unwrap_or_else(|| format!("Устройство №{acq_num}"));
+        self.audit
+            .log_command(&acq_name, &set_req, &set_resp, t1.elapsed().as_millis() as u64);
+
+        if set_resp.status == ExecuteStatus::Ok {
+            if let Some(ref slip) = set_resp.slip {
+                if !slip.trim().is_empty()
+                    && !set_resp.print_slip_on_terminal.unwrap_or(false)
+                    && !req.not_print.unwrap_or(false)
+                {
+                    self.print_slip_on_kkt(kkt_num, slip, 1).await;
+                }
+                kkt_resp.slip = Some(slip.clone());
+            }
+            kkt_resp.terminal_id = set_resp.terminal_id;
+            if kkt_resp.status == ExecuteStatus::Ok {
+                kkt_resp.message =
+                    "Смена закрыта на ККТ и выполнена сверка итогов на банковском терминале"
+                        .to_string();
+            } else {
+                kkt_resp.warning =
+                    "Сверка итогов на терминале прошла успешно, но закрытие смены на ККТ вернуло ошибку"
+                        .to_string();
+            }
+        } else {
+            let warn = format!("Ошибка сверки итогов на терминале: {}", set_resp.error);
+            if kkt_resp.status == ExecuteStatus::Ok {
+                kkt_resp.warning = warn;
+                kkt_resp.message =
+                    "Смена на ККТ закрыта, но сверка итогов на терминале не удалась".to_string();
+            } else {
+                kkt_resp.error = format!("{} | {}", kkt_resp.error, warn);
+            }
+        }
+
+        kkt_resp
     }
 
     fn handle_list(&self, req: &CommandRequest) -> CommandResponse {

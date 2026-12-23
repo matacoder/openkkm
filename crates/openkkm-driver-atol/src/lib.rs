@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use chrono::Utc;
 use dto10::AtolDto10Session;
 use openkkm_core::api::{
-    CommandRequest, CommandResponse, CounterEntry, ExecuteStatus, KktInfo,
-    MarkingCodeValidationItem, RegisterItem, UnitListItem, ValidationKktResult,
+    AgentData, CommandRequest, CommandResponse, CounterEntry, ExecuteStatus, KktInfo,
+    MarkingCodeValidationItem, PurveyorData, RegisterItem, UnitListItem, ValidationKktResult,
 };
 use openkkm_core::config::{AtolDeviceSettings, DeviceConfig};
 use openkkm_core::driver::DeviceDriver;
@@ -235,7 +235,111 @@ impl Atol5Driver {
         }
     }
 
-    fn build_atol_position(reg: &RegisterItem) -> Value {
+    fn build_agent_type(sign: i32) -> &'static str {
+        match sign {
+            0 => "bankPayingAgent",
+            1 => "bankPayingSubagent",
+            2 => "payingAgent",
+            3 => "payingSubagent",
+            4 => "attorney",
+            5 => "commissionAgent",
+            _ => "another",
+        }
+    }
+
+    fn build_agent_info(
+        agent_sign: Option<i32>,
+        agent_data: Option<&AgentData>,
+    ) -> Option<Value> {
+        if agent_sign.is_none() && agent_data.is_none() {
+            return None;
+        }
+        let mut obj = serde_json::Map::new();
+        if let Some(sign) = agent_sign {
+            obj.insert("agents".to_string(), json!([Self::build_agent_type(sign)]));
+        }
+        if let Some(ad) = agent_data {
+            let mut paying = serde_json::Map::new();
+            if let Some(ref op) = ad.paying_agent_operation.as_deref().filter(|s| !s.is_empty()) {
+                paying.insert("operation".to_string(), json!(op));
+            }
+            if let Some(ref ph) = ad.paying_agent_phone.as_deref().filter(|s| !s.is_empty()) {
+                paying.insert("phones".to_string(), json!([ph]));
+            }
+            if !paying.is_empty() {
+                obj.insert("payingAgent".to_string(), Value::Object(paying));
+            }
+            if let Some(ref ph) = ad
+                .receive_payments_operator_phone
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert(
+                    "receivePaymentsOperator".to_string(),
+                    json!({ "phones": [ph] }),
+                );
+            }
+            let mut mto = serde_json::Map::new();
+            if let Some(ref ph) = ad
+                .money_transfer_operator_phone
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                mto.insert("phones".to_string(), json!([ph]));
+            }
+            if let Some(ref n) = ad
+                .money_transfer_operator_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                mto.insert("name".to_string(), json!(n));
+            }
+            if let Some(ref a) = ad
+                .money_transfer_operator_address
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                mto.insert("address".to_string(), json!(a));
+            }
+            if let Some(ref v) = ad
+                .money_transfer_operator_vatin
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                mto.insert("vatin".to_string(), json!(v));
+            }
+            if !mto.is_empty() {
+                obj.insert("moneyTransferOperator".to_string(), Value::Object(mto));
+            }
+        }
+        if obj.is_empty() {
+            None
+        } else {
+            Some(Value::Object(obj))
+        }
+    }
+
+    fn build_supplier_info(purveyor: Option<&PurveyorData>) -> Option<Value> {
+        let p = purveyor?;
+        let mut obj = serde_json::Map::new();
+        if let Some(ref ph) = p.purveyor_phone.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("phones".to_string(), json!([ph]));
+        }
+        if let Some(ref name) = p.purveyor_name.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("name".to_string(), json!(name));
+        }
+        if let Some(ref vatin) = p.purveyor_vatin.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("vatin".to_string(), json!(vatin));
+        }
+        if obj.is_empty() {
+            None
+        } else {
+            Some(Value::Object(obj))
+        }
+    }
+
+    fn build_atol_position(reg: &RegisterItem, type_check: i32) -> (Value, bool) {
+        let mut has_marking = false;
         let mut pos = json!({
             "type": "position",
             "name": reg.name,
@@ -250,27 +354,59 @@ impl Atol5Driver {
         });
 
         if let Some(ref gc) = reg.good_code_data {
-            let raw_bc = gc
-                .try_bar_code
+            let b64_imc = if let Some(b64) = gc
+                .marking_code_base64
                 .as_deref()
-                .or(gc.bar_code.as_deref())
-                .unwrap_or("");
-            if !raw_bc.is_empty() {
-                let parsed = parse_marking_code(raw_bc);
-                let imc = if !parsed.try_bar_code.is_empty() {
-                    parsed.try_bar_code
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(b64.trim().to_string())
+            } else {
+                let raw_bc = gc
+                    .try_bar_code
+                    .as_deref()
+                    .or(gc.bar_code.as_deref())
+                    .unwrap_or("");
+                if !raw_bc.is_empty() {
+                    let parsed = parse_marking_code(raw_bc);
+                    let imc = if !parsed.try_bar_code.is_empty() {
+                        parsed.try_bar_code
+                    } else {
+                        raw_bc.to_string()
+                    };
+                    Some(base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        imc.as_bytes(),
+                    ))
                 } else {
-                    raw_bc.to_string()
+                    None
+                }
+            };
+
+            if let Some(imc_b64) = b64_imc {
+                has_marking = true;
+                let is_return = matches!(type_check, 1 | 3 | 11 | 13);
+                let mu = reg.measure_of_quantity.unwrap_or(0);
+                let is_measured = reg.package_quantity.unwrap_or(0) > 0
+                    || matches!(mu, 10..=12 | 20..=22 | 40..=42 | 70..=73);
+                let estimated_status = match (is_return, is_measured) {
+                    (false, false) => "itemPieceSold",
+                    (false, true) => "itemDryForSale",
+                    (true, false) => "itemPieceReturn",
+                    (true, true) => "itemDryReturn",
                 };
                 pos["imcParams"] = json!({
                     "imcType": "auto",
-                    "imc": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, imc.as_bytes()),
-                    "itemEstimatedStatus": "itemPieceSold",
+                    "imc": imc_b64,
+                    "itemEstimatedStatus": estimated_status,
                     "imcModeProcessing": 0,
                 });
             }
             // FFD 1.2 Permit Mode sectoral attributes (tag 1260: 1262/1263/1264/1265)
-            if let Some(ref ind_attr) = gc.industry_props.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Some(ref ind_attr) = gc
+                .industry_props
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
                 pos["industryInfo"] = json!([{
                     "foivId": gc.props1262.as_deref().filter(|s| !s.is_empty()).unwrap_or("030"),
                     "date": gc.props1263.as_deref().filter(|s| !s.is_empty()).unwrap_or("21.11.2023"),
@@ -290,6 +426,13 @@ impl Atol5Driver {
             }
         }
 
+        if let Some(agent_info) = Self::build_agent_info(reg.agent_sign, reg.agent_data.as_ref()) {
+            pos["agentInfo"] = agent_info;
+        }
+        if let Some(supplier_info) = Self::build_supplier_info(reg.purveyor_data.as_ref()) {
+            pos["supplierInfo"] = supplier_info;
+        }
+
         if let Some(ref country) = reg.country_of_origin {
             pos["countryCode"] = json!(country);
         }
@@ -302,7 +445,7 @@ impl Atol5Driver {
         if let Some(ref extra) = reg.additional_attribute {
             pos["additionalAttribute"] = json!(extra);
         }
-        pos
+        (pos, has_marking)
     }
 
     fn build_register_check_task(&self, req: &CommandRequest) -> Value {
@@ -348,6 +491,7 @@ impl Atol5Driver {
 
         let type_check = req.type_check.unwrap_or(0);
         let mut items = Vec::new();
+        let mut any_marking = false;
         if let Some(ref lines) = req.check_strings {
             for line in lines {
                 if let Some(ref pt) = line.print_text {
@@ -358,7 +502,11 @@ impl Atol5Driver {
                     }));
                 }
                 if let Some(ref reg) = line.register {
-                    items.push(Self::build_atol_position(reg));
+                    let (pos, has_mark) = Self::build_atol_position(reg, type_check);
+                    if has_mark {
+                        any_marking = true;
+                    }
+                    items.push(pos);
                 }
                 if let Some(ref bc) = line.bar_code {
                     items.push(json!({
@@ -407,14 +555,54 @@ impl Atol5Driver {
         if let Some(taxation) = Self::build_taxation_type(req.tax_variant.as_deref()) {
             task["taxationType"] = json!(taxation);
         }
-        if let Some(ref addr) = req.client_address {
-            if !addr.is_empty() {
-                task["clientInfo"] = json!({
-                    "emailOrPhone": addr,
-                    "name": req.client_info.as_deref().unwrap_or(""),
-                    "vatin": req.client_inn.as_deref().unwrap_or(""),
-                });
+        if any_marking {
+            task["validateMarks"] = json!(true);
+        }
+        // Client info (supports both retail email/phone AND B2B client INN + name without email!)
+        let has_addr = req
+            .client_address
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_info = req
+            .client_info
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_inn = req
+            .client_inn
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_addr || has_info || has_inn {
+            let mut ci = serde_json::Map::new();
+            if let Some(addr) = req.client_address.as_deref().filter(|s| !s.trim().is_empty()) {
+                ci.insert("emailOrPhone".to_string(), json!(addr.trim()));
             }
+            if let Some(name) = req.client_info.as_deref().filter(|s| !s.trim().is_empty()) {
+                ci.insert("name".to_string(), json!(name.trim()));
+            }
+            if let Some(inn) = req.client_inn.as_deref().filter(|s| !s.trim().is_empty()) {
+                ci.insert("vatin".to_string(), json!(inn.trim()));
+            }
+            task["clientInfo"] = Value::Object(ci);
+        }
+        // Receipt-level settlement place (tag 1187), address (tag 1009), internet flag (tag 1125), sender email (tag 1117)
+        if let Some(place) = req.place_market.as_deref().filter(|s| !s.trim().is_empty()) {
+            task["paymentsPlace"] = json!(place.trim());
+        }
+        if let Some(addr) = req.address_settle.as_deref().filter(|s| !s.trim().is_empty()) {
+            task["paymentsAddress"] = json!(addr.trim());
+        }
+        if req.internet_mode == Some(true) {
+            task["internet"] = json!(true);
+        }
+        if let Some(email) = req.sender_email.as_deref().filter(|s| !s.trim().is_empty()) {
+            task["senderEmail"] = json!(email.trim());
+        }
+        // Receipt-level agent & supplier attributes (tags 1057, 1222, 1224, 1226)
+        if let Some(agent_info) = Self::build_agent_info(req.agent_sign, req.agent_data.as_ref()) {
+            task["agentInfo"] = agent_info;
+        }
+        if let Some(supplier_info) = Self::build_supplier_info(req.purveyor_data.as_ref()) {
+            task["supplierInfo"] = supplier_info;
         }
         if let Some(ref extra) = req.additional_attribute {
             task["additionalAttribute"] = json!(extra);
@@ -705,7 +893,31 @@ impl DeviceDriver for Atol5Driver {
                         .await;
                 }
                 let task = self.build_register_check_task(request);
-                let out = self.run_json_task(&task, timeout).await?;
+                let out = match self.run_json_task(&task, timeout).await {
+                    Ok(v) => v,
+                    Err(OpenKkmError::FiscalDevice { code, ref message })
+                        if request.is_fiscal_check.unwrap_or(true)
+                            && self.settings.auto_open_shift
+                            && (code == 68
+                                || message.to_lowercase().contains("смена закрыта")
+                                || message.to_lowercase().contains("смена не открыта")) =>
+                    {
+                        tracing::info!(
+                            "ATOL shift is closed — auto-opening shift before RegisterCheck"
+                        );
+                        let open_task = json!({
+                            "type": "openShift",
+                            "operator": {
+                                "name": request.cashier_name.as_deref().unwrap_or("Кассир"),
+                                "vatin": request.cashier_vatin.as_deref().unwrap_or(""),
+                            }
+                        });
+                        let _ = self.run_json_task(&open_task, timeout).await?;
+                        self.cached_info.session_state = 2;
+                        self.run_json_task(&task, timeout).await?
+                    }
+                    Err(e) => return Err(e),
+                };
                 // Print extra non-fiscal copies if NumberCopies > 1
                 let copies = request.number_copies.unwrap_or(1);
                 if copies > 1 && !request.is_fiscal_check.unwrap_or(true) {
@@ -923,5 +1135,86 @@ impl DeviceDriver for Atol5Driver {
                 transport.disconnect().await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openkkm_core::api::{CheckString, GoodCodeData};
+    use openkkm_core::config::{DeviceKind, TransportConfig};
+    use openkkm_transport::mock::MockTransport;
+
+    fn test_driver() -> Atol5Driver {
+        let cfg = DeviceConfig {
+            num_device: 1,
+            id_device: "atol-test".to_string(),
+            name: "АТОЛ 55Ф".to_string(),
+            kind: DeviceKind::Atol5,
+            enabled: true,
+            hardware_id: None,
+            auto_managed: false,
+            transport: TransportConfig::Virtual,
+            atol: Some(AtolDeviceSettings::default()),
+            inpas: None,
+        };
+        Atol5Driver::new(cfg, Box::new(MockTransport::new("mock-atol")))
+    }
+
+    #[test]
+    fn builds_ffd12_return_marking_agent_b2b_and_place_tags() {
+        let drv = test_driver();
+        let req = CommandRequest {
+            command: "RegisterCheck".to_string(),
+            num_device: 1,
+            is_fiscal_check: Some(true),
+            type_check: Some(1), // sellReturn
+            client_info: Some("ООО Ромашка".to_string()),
+            client_inn: Some("7701234567".to_string()),
+            place_market: Some("Клуб Буэнос Падел".to_string()),
+            address_settle: Some("Москва, ул. Примерная, 1".to_string()),
+            internet_mode: Some(true),
+            electronic_payment: Some(500.0),
+            check_strings: Some(vec![CheckString {
+                register: Some(RegisterItem {
+                    name: "Вода 0.5л".to_string(),
+                    quantity: 1.0,
+                    price: 500.0,
+                    amount: 500.0,
+                    tax: Some(22),
+                    agent_sign: Some(5), // commissionAgent
+                    purveyor_data: Some(PurveyorData {
+                        purveyor_name: Some("ООО Поставщик".to_string()),
+                        purveyor_vatin: Some("7709876543".to_string()),
+                        purveyor_phone: Some("+79990001122".to_string()),
+                    }),
+                    good_code_data: Some(GoodCodeData {
+                        bar_code: Some("010463010678999621VI3)2oZSN_nXf\u{001d}91EE06\u{001d}92abc".to_string()),
+                        industry_props: Some("UUID=123&Time=1700000000".to_string()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+
+        let task = drv.build_register_check_task(&req);
+        assert_eq!(task["type"], "sellReturn");
+        assert_eq!(task["validateMarks"], true);
+        assert_eq!(task["paymentsPlace"], "Клуб Буэнос Падел");
+        assert_eq!(task["paymentsAddress"], "Москва, ул. Примерная, 1");
+        assert_eq!(task["internet"], true);
+        // B2B clientInfo present even without ClientAddress email/phone!
+        assert_eq!(task["clientInfo"]["name"], "ООО Ромашка");
+        assert_eq!(task["clientInfo"]["vatin"], "7701234567");
+
+        let pos = &task["items"][0];
+        assert_eq!(pos["tax"]["type"], "vat22");
+        assert_eq!(pos["imcParams"]["itemEstimatedStatus"], "itemPieceReturn");
+        assert_eq!(pos["agentInfo"]["agents"][0], "commissionAgent");
+        assert_eq!(pos["supplierInfo"]["vatin"], "7709876543");
+        assert_eq!(pos["industryInfo"][0]["industryAttribute"], "UUID=123&Time=1700000000");
     }
 }
