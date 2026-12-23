@@ -1,0 +1,1046 @@
+use crate::telemetry::TelemetryReporter;
+use chrono::{DateTime, Utc};
+use dashmap::DashMap;
+use openkkm_core::api::{
+    CommandRequest, CommandResponse, ExecuteStatus, ProcessingResult, ServerData, UnitListItem,
+};
+use openkkm_core::config::{AppConfig, DeviceConfig, DeviceKind, TransportConfig};
+use openkkm_core::driver::{DeviceDriver, DeviceHealth, DeviceStatusSnapshot};
+use openkkm_core::idempotency::{CommandRecord, CommandStore};
+use openkkm_core::marking::{parse_marking_code, PermitRegimClient};
+use openkkm_core::{OpenKkmError, Result};
+use openkkm_discovery::DiscoveredDevice;
+use openkkm_driver_atol::Atol5Driver;
+use openkkm_driver_emulator::{GateEmulatorDriver, KktEmulatorDriver};
+use openkkm_driver_inpas::InpasDriver;
+use openkkm_transport::build_transport;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use sysinfo::System;
+use tokio::sync::{mpsc, oneshot, watch, RwLock};
+
+enum ActorMsg {
+    Execute {
+        request: Box<CommandRequest>,
+        reply: oneshot::Sender<Result<CommandResponse>>,
+    },
+    SetEnabled {
+        enabled: bool,
+        reply: oneshot::Sender<()>,
+    },
+    Shutdown,
+}
+
+struct DeviceHandle {
+    config: DeviceConfig,
+    tx: mpsc::Sender<ActorMsg>,
+    status_rx: watch::Receiver<DeviceStatusSnapshot>,
+}
+
+/// Central supervisor coordinating per-device actors, idempotency journal,
+/// Permit Mode (Честный ЗНАК), and dynamic configuration persistence.
+pub struct DeviceManager {
+    config_path: Option<PathBuf>,
+    config: RwLock<AppConfig>,
+    actors: DashMap<u32, DeviceHandle>,
+    store: Arc<CommandStore>,
+    permit_client: PermitRegimClient,
+    telemetry: TelemetryReporter,
+    started_at: DateTime<Utc>,
+}
+
+impl DeviceManager {
+    pub fn new(config: AppConfig, config_path: Option<PathBuf>) -> Result<Arc<Self>> {
+        let wal_path = if config.server.data_dir.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(&config.server.data_dir).join("commands_wal.jsonl"))
+        };
+        let store = Arc::new(CommandStore::open(wal_path, config.server.max_command_history)?);
+        let permit_client = PermitRegimClient::new(config.permit_regim.clone());
+        let telemetry = TelemetryReporter::start(&config.telemetry);
+
+        let mgr = Arc::new(Self {
+            config_path,
+            config: RwLock::new(config.clone()),
+            actors: DashMap::new(),
+            store,
+            permit_client,
+            telemetry,
+            started_at: Utc::now(),
+        });
+
+        for dev in config.devices {
+            if let Err(e) = mgr.spawn_device_actor(dev.clone()) {
+                tracing::error!(
+                    num_device = dev.num_device,
+                    name = %dev.name,
+                    error = %e,
+                    "Failed to spawn device actor"
+                );
+            }
+        }
+        Ok(mgr)
+    }
+
+    fn build_driver(cfg: DeviceConfig) -> Result<Box<dyn DeviceDriver>> {
+        match cfg.kind {
+            DeviceKind::KktEmulator => Ok(Box::new(KktEmulatorDriver::new(cfg))),
+            DeviceKind::GateEmulator => Ok(Box::new(GateEmulatorDriver::new(cfg))),
+            DeviceKind::Atol5 => Ok(Box::new(Atol5Driver::auto(cfg)?)),
+            DeviceKind::InpasSmartSale => {
+                let transport = build_transport(&cfg.transport)?;
+                Ok(Box::new(InpasDriver::new(cfg, transport)))
+            }
+        }
+    }
+
+    pub fn spawn_device_actor(&self, cfg: DeviceConfig) -> Result<()> {
+        let mut driver = Self::build_driver(cfg.clone())?;
+        let initial_health = if cfg.enabled {
+            DeviceHealth::Offline
+        } else {
+            DeviceHealth::Disabled
+        };
+        let initial_snap = DeviceStatusSnapshot {
+            num_device: cfg.num_device,
+            id_device: cfg.id_device.clone(),
+            name: cfg.name.clone(),
+            health: initial_health,
+            last_error: None,
+            last_ok_at: None,
+            total_commands: 0,
+            failed_commands: 0,
+            unit_info: driver.list_item(cfg.enabled),
+        };
+
+        let (tx, mut rx) = mpsc::channel::<ActorMsg>(256);
+        let (status_tx, status_rx) = watch::channel(initial_snap);
+
+        let num = cfg.num_device;
+        let mut enabled = cfg.enabled;
+
+        tokio::spawn(async move {
+            let mut total_commands = 0u64;
+            let mut failed_commands = 0u64;
+            let mut last_error: Option<String> = None;
+            let mut last_ok_at: Option<DateTime<Utc>> = None;
+            let mut health = initial_health;
+
+            // Non-blocking initial hardware probe
+            if enabled {
+                match driver.init().await {
+                    Ok(()) => {
+                        health = DeviceHealth::Online;
+                        last_ok_at = Some(Utc::now());
+                        last_error = None;
+                    }
+                    Err(e) => {
+                        health = DeviceHealth::Offline;
+                        last_error = Some(e.to_string());
+                        tracing::warn!(num_device = num, error = %e, "Initial device probe failed; will auto-reconnect on demand");
+                    }
+                }
+                let _ = status_tx.send(DeviceStatusSnapshot {
+                    num_device: num,
+                    id_device: driver.config().id_device.clone(),
+                    name: driver.config().name.clone(),
+                    health,
+                    last_error: last_error.clone(),
+                    last_ok_at,
+                    total_commands,
+                    failed_commands,
+                    unit_info: driver.list_item(enabled && health == DeviceHealth::Online),
+                });
+            }
+
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    ActorMsg::Shutdown => {
+                        driver.reset_connection().await;
+                        break;
+                    }
+                    ActorMsg::SetEnabled { enabled: flag, reply } => {
+                        enabled = flag;
+                        if !enabled {
+                            driver.reset_connection().await;
+                            health = DeviceHealth::Disabled;
+                        } else {
+                            health = match driver.init().await {
+                                Ok(()) => {
+                                    last_ok_at = Some(Utc::now());
+                                    last_error = None;
+                                    DeviceHealth::Online
+                                }
+                                Err(e) => {
+                                    last_error = Some(e.to_string());
+                                    DeviceHealth::Offline
+                                }
+                            };
+                        }
+                        let _ = status_tx.send(DeviceStatusSnapshot {
+                            num_device: num,
+                            id_device: driver.config().id_device.clone(),
+                            name: driver.config().name.clone(),
+                            health,
+                            last_error: last_error.clone(),
+                            last_ok_at,
+                            total_commands,
+                            failed_commands,
+                            unit_info: driver.list_item(enabled && health == DeviceHealth::Online),
+                        });
+                        let _ = reply.send(());
+                    }
+                    ActorMsg::Execute { request, reply } => {
+                        if !enabled {
+                            let _ = reply.send(Err(OpenKkmError::DeviceInactive(format!(
+                                "Устройство №{num} отключено"
+                            ))));
+                            continue;
+                        }
+
+                        total_commands += 1;
+                        let is_read_only = matches!(
+                            request.command.as_str(),
+                            "DeviceTest" | "GetDataKKT" | "GetLineLength" | "GetCounters" | "GetDataCheck" | "PrintSlipOnTerminal"
+                        );
+
+                        let mut res = driver.execute(&request).await;
+                        // Automatic single reconnect + retry ONLY for safe read-only probes
+                        if let Err(ref err) = res {
+                            if is_read_only && err.is_retryable_transport() {
+                                tracing::warn!(
+                                    num_device = num,
+                                    cmd = %request.command,
+                                    error = %err,
+                                    "Transient transport error on read-only command; resetting port and retrying once"
+                                );
+                                driver.reset_connection().await;
+                                res = driver.execute(&request).await;
+                            }
+                        }
+
+                        match &res {
+                            Ok(resp) if resp.status == ExecuteStatus::Ok => {
+                                health = DeviceHealth::Online;
+                                last_ok_at = Some(Utc::now());
+                                last_error = None;
+                            }
+                            Ok(resp) => {
+                                failed_commands += 1;
+                                last_error = Some(resp.error.clone());
+                            }
+                            Err(e) => {
+                                failed_commands += 1;
+                                last_error = Some(e.to_string());
+                                if e.is_retryable_transport() {
+                                    driver.reset_connection().await;
+                                    health = DeviceHealth::Offline;
+                                } else {
+                                    health = DeviceHealth::Degraded;
+                                }
+                            }
+                        }
+
+                        let _ = status_tx.send(DeviceStatusSnapshot {
+                            num_device: num,
+                            id_device: driver.config().id_device.clone(),
+                            name: driver.config().name.clone(),
+                            health,
+                            last_error: last_error.clone(),
+                            last_ok_at,
+                            total_commands,
+                            failed_commands,
+                            unit_info: driver.list_item(enabled && health == DeviceHealth::Online),
+                        });
+
+                        let _ = reply.send(res);
+                    }
+                }
+            }
+        });
+
+        self.actors.insert(
+            num,
+            DeviceHandle {
+                config: cfg,
+                tx,
+                status_rx,
+            },
+        );
+        Ok(())
+    }
+
+    pub async fn shutdown_all(&self) {
+        for entry in self.actors.iter() {
+            let _ = entry.tx.send(ActorMsg::Shutdown).await;
+        }
+    }
+
+    pub fn telemetry(&self) -> &TelemetryReporter {
+        &self.telemetry
+    }
+
+    pub async fn set_telemetry_enabled(&self, enabled: bool) -> Result<()> {
+        self.telemetry.set_enabled(enabled);
+        let mut cfg = self.config.write().await;
+        cfg.telemetry.enabled = enabled;
+        cfg.telemetry.instance_id = Some(self.telemetry.instance_id().to_string());
+        if let Some(ref path) = self.config_path {
+            cfg.save(path)?;
+        }
+        Ok(())
+    }
+
+    pub async fn config_snapshot(&self) -> AppConfig {
+        self.config.read().await.clone()
+    }
+
+    pub fn snapshots(&self) -> Vec<DeviceStatusSnapshot> {
+        let mut out: Vec<DeviceStatusSnapshot> = self
+            .actors
+            .iter()
+            .map(|e| e.status_rx.borrow().clone())
+            .collect();
+        out.sort_by_key(|s| s.num_device);
+        out
+    }
+
+    pub fn recent_commands(&self, limit: usize) -> Vec<CommandRecord> {
+        self.store.recent(limit)
+    }
+
+    pub async fn upsert_device(&self, cfg: DeviceConfig) -> Result<()> {
+        let num = cfg.num_device;
+        if let Some((_, old)) = self.actors.remove(&num) {
+            let _ = old.tx.send(ActorMsg::Shutdown).await;
+        }
+        self.spawn_device_actor(cfg.clone())?;
+
+        let mut app_cfg = self.config.write().await;
+        app_cfg.devices.retain(|d| d.num_device != num);
+        app_cfg.devices.push(cfg);
+        app_cfg.devices.sort_by_key(|d| d.num_device);
+        if let Some(ref path) = self.config_path {
+            app_cfg.save(path)?;
+        }
+        Ok(())
+    }
+
+    pub async fn remove_device(&self, num_device: u32) -> Result<bool> {
+        let existed = if let Some((_, old)) = self.actors.remove(&num_device) {
+            let _ = old.tx.send(ActorMsg::Shutdown).await;
+            true
+        } else {
+            false
+        };
+        let mut app_cfg = self.config.write().await;
+        app_cfg.devices.retain(|d| d.num_device != num_device);
+        if let Some(ref path) = self.config_path {
+            app_cfg.save(path)?;
+        }
+        Ok(existed)
+    }
+
+    /// Collect transport endpoints currently held by `Online` devices so Plug-and-Play scanning
+    /// never disrupts an active, healthy KKT or acquiring terminal.
+    pub fn busy_online_endpoints(&self) -> std::collections::HashSet<String> {
+        let mut set = std::collections::HashSet::new();
+        for entry in self.actors.iter() {
+            let snap = entry.status_rx.borrow();
+            if snap.health == DeviceHealth::Online {
+                match &entry.config.transport {
+                    TransportConfig::UsbAuto => {
+                        set.insert("usb://atol".to_string());
+                    }
+                    TransportConfig::Serial { port, .. } => {
+                        set.insert(format!("serial://{port}"));
+                    }
+                    TransportConfig::Tcp { host, port, .. } => {
+                        set.insert(format!("tcp://{host}:{port}"));
+                    }
+                    TransportConfig::Virtual => {}
+                }
+            }
+        }
+        set
+    }
+
+    /// Apply a list of discovered physical devices using true Plug-and-Play rules:
+    /// 1. If a device with the same `hardware_id` already exists (e.g. Windows moved ATOL from
+    ///    COM3 -> COM7 or DHCP changed PAX Q25 IP), hot-rebind that exact `NumDevice` slot!
+    /// 2. Otherwise, auto-assign `NumDevice = 1` for the first real KKT and `NumDevice = 2`
+    ///    for the first real acquiring terminal (replacing auto-managed emulators if enabled).
+    pub async fn apply_discovered_devices(&self, discovered: &[DiscoveredDevice]) -> Vec<u32> {
+        let mut updated_slots = Vec::new();
+        let replace_emu = self.config.read().await.discovery.replace_emulators_with_real;
+
+        for dev in discovered {
+            let current_devices = self.config.read().await.devices.clone();
+
+            // Case 1: Match existing device by stable hardware_id (COM/IP drift self-healing!)
+            if let Some(existing) = current_devices
+                .iter()
+                .find(|d| d.hardware_id.as_deref() == Some(dev.hardware_id.as_str()))
+            {
+                let same_transport = serde_json::to_string(&existing.transport).ok()
+                    == serde_json::to_string(&dev.transport).ok();
+                let is_online = self
+                    .actors
+                    .get(&existing.num_device)
+                    .map(|h| h.status_rx.borrow().health == DeviceHealth::Online)
+                    .unwrap_or(false);
+                if same_transport && is_online {
+                    continue;
+                }
+                let mut rebound = dev.to_device_config(
+                    existing.num_device,
+                    Some(existing.id_device.clone()),
+                );
+                // Preserve user custom device settings while updating transport
+                if existing.atol.is_some() {
+                    rebound.atol = existing.atol.clone();
+                }
+                if existing.inpas.is_some() {
+                    let mut inp = existing.inpas.clone().unwrap_or_default();
+                    if let Some(ref tid) = dev.terminal_id {
+                        if !tid.is_empty() {
+                            inp.terminal_id = tid.clone();
+                        }
+                    }
+                    rebound.inpas = Some(inp);
+                }
+                tracing::info!(
+                    num_device = rebound.num_device,
+                    hw_id = %dev.hardware_id,
+                    transport = ?rebound.transport,
+                    "Plug-and-Play auto-rebound existing device to new port/IP"
+                );
+                if self.upsert_device(rebound.clone()).await.is_ok() {
+                    updated_slots.push(rebound.num_device);
+                }
+                continue;
+            }
+
+            // Case 2: Brand-new physical device — pick preferred default slot
+            // Slot 1 = first KKT, Slot 2 = first Acquiring terminal
+            let preferred_slot = if dev.kind.is_fiscal() { 1 } else { 2 };
+            let target_slot = match current_devices.iter().find(|d| d.num_device == preferred_slot) {
+                None => preferred_slot,
+                Some(occ)
+                    if replace_emu
+                        && occ.auto_managed
+                        && matches!(occ.kind, DeviceKind::KktEmulator | DeviceKind::GateEmulator) =>
+                {
+                    preferred_slot
+                }
+                Some(_) => {
+                    let max_num = current_devices
+                        .iter()
+                        .map(|d| d.num_device)
+                        .max()
+                        .unwrap_or(2);
+                    max_num + 1
+                }
+            };
+
+            let new_cfg = dev.to_device_config(target_slot, None);
+            tracing::info!(
+                num_device = target_slot,
+                name = %new_cfg.name,
+                hw_id = %dev.hardware_id,
+                transport = ?new_cfg.transport,
+                "Plug-and-Play auto-provisioned new device"
+            );
+            if self.upsert_device(new_cfg).await.is_ok() {
+                updated_slots.push(target_slot);
+            }
+        }
+        updated_slots
+    }
+
+    /// Run an on-demand Plug-and-Play hardware scan and auto-configure discovered devices.
+    pub async fn run_discovery_once(&self) -> Vec<DiscoveredDevice> {
+        let disc_cfg = self.config.read().await.discovery.clone();
+        let busy = self.busy_online_endpoints();
+        let found = openkkm_discovery::scan_all(&disc_cfg, &busy).await;
+        if !found.is_empty() {
+            let _ = self.apply_discovered_devices(&found).await;
+        }
+        found
+    }
+
+    /// Spawn continuous background Plug-and-Play hot-plug watcher (USB/COM + LAN self-healing).
+    pub fn spawn_plug_and_play_watcher(
+        self: &Arc<Self>,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            let disc_cfg = mgr.config.read().await.discovery.clone();
+            if !disc_cfg.enabled {
+                tracing::info!("Plug-and-Play auto-discovery disabled in config");
+                return;
+            }
+            let interval = Duration::from_secs(disc_cfg.scan_interval_secs.max(2));
+            tracing::info!(
+                interval_secs = interval.as_secs(),
+                scan_lan = disc_cfg.scan_lan,
+                "Plug-and-Play hot-plug watcher started"
+            );
+
+            // Initial startup scan (USB + LAN)
+            let _ = mgr.run_discovery_once().await;
+            let mut last_sig = openkkm_discovery::serial_port_signature();
+            let mut ticks_since_lan = 0u32;
+
+            loop {
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            tracing::info!("Plug-and-Play watcher stopped");
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(interval) => {
+                        let cur_sig = openkkm_discovery::serial_port_signature();
+                        let any_offline = mgr.snapshots().iter().any(|s| {
+                            s.health == DeviceHealth::Offline
+                        });
+                        ticks_since_lan = ticks_since_lan.saturating_add(1);
+
+                        // Probe immediately when USB topology changes, or every ~30s if a device is Offline
+                        if cur_sig != last_sig || (any_offline && ticks_since_lan >= 10) {
+                            tracing::info!(
+                                usb_changed = (cur_sig != last_sig),
+                                any_offline,
+                                "Plug-and-Play triggering hardware rescan"
+                            );
+                            let _ = mgr.run_discovery_once().await;
+                            last_sig = cur_sig;
+                            ticks_since_lan = 0;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Main entry point for `POST /Execute` and Native Messaging AddIn commands.
+    pub async fn execute_command(self: &Arc<Self>, req: CommandRequest) -> CommandResponse {
+        let cmd_name = req.command.clone();
+        let id_cmd = req.id_command.clone().unwrap_or_default();
+
+        // 1. Server-level commands (do not target a single hardware actor)
+        match cmd_name.as_str() {
+            "List" => return self.handle_list(&req),
+            "GetServerData" => return self.handle_server_data(&id_cmd),
+            "GetRezult" => return self.handle_get_rezult(&id_cmd),
+            "GetGoodCodeData" => return self.handle_get_good_code_data(&req).await,
+            "OnOffUnut" => return self.handle_on_off_unit(&req).await,
+            _ => {}
+        }
+
+        // 2. Resolve target device
+        let Some(target_num) = self.resolve_device(&req) else {
+            return CommandResponse::error(
+                cmd_name,
+                id_cmd,
+                req.num_device,
+                ExecuteStatus::NotFound,
+                format!(
+                    "Подходящее устройство не найдено (NumDevice={}, InnKkm={:?}, KktNumber={:?})",
+                    req.num_device, req.inn_kkm, req.kkt_number
+                ),
+            );
+        };
+
+        // 3. Idempotency check via crash-safe CommandStore
+        if !id_cmd.is_empty() {
+            match self.store.try_begin(&id_cmd, &cmd_name, target_num).await {
+                Ok(Some(existing)) => {
+                    let mut cached = existing.response;
+                    if cached.status == ExecuteStatus::Ok {
+                        cached.status = ExecuteStatus::AlreadyDone;
+                        if cached.warning.is_empty() {
+                            cached.warning =
+                                "Команда с данным IdCommand уже была выполнена ранее (возвращён кэшированный результат)".to_string();
+                        }
+                    }
+                    return cached;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::error!(id_command = %id_cmd, error = %e, "CommandStore WAL error");
+                }
+            }
+        }
+
+        // 4. Mark running & execute inside background task so async timeout (`Status = 1`)
+        //    never cancels a mid-flight fiscal receipt or card payment!
+        let wait_secs = req.timeout.unwrap_or(60);
+        let mgr = Arc::clone(self);
+        let req_clone = req.clone();
+        let id_for_task = id_cmd.clone();
+        let cmd_for_task = cmd_name.clone();
+
+        let (done_tx, done_rx) = oneshot::channel::<CommandResponse>();
+
+        tokio::spawn(async move {
+            if !id_for_task.is_empty() {
+                let mut running = CommandResponse::ok(&cmd_for_task, &id_for_task, target_num);
+                running.status = ExecuteStatus::Run;
+                let _ = mgr.store.update(&id_for_task, running).await;
+            }
+
+            let resp = mgr.execute_on_device(target_num, req_clone).await;
+
+            if !id_for_task.is_empty() {
+                let _ = mgr.store.update(&id_for_task, resp.clone()).await;
+            }
+            let _ = done_tx.send(resp);
+        });
+
+        // WaitTimeout = 0 means immediate async return; Timeout = 0 uses default 60s
+        let effective_wait = match req.wait_timeout {
+            Some(0) => Duration::from_millis(10),
+            Some(w) => Duration::from_secs(w),
+            None => Duration::from_secs(if wait_secs == 0 { 60 } else { wait_secs }),
+        };
+
+        match tokio::time::timeout(effective_wait, done_rx).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(_)) => CommandResponse::error(
+                cmd_name,
+                id_cmd,
+                target_num,
+                ExecuteStatus::Error,
+                "Внутренний канал выполнения команды закрыт",
+            ),
+            Err(_) => {
+                // Command is STILL safely running in the actor; client can poll `GetRezult(IdCommand)`!
+                let mut running = CommandResponse::ok(cmd_name, id_cmd, target_num);
+                running.status = ExecuteStatus::Run;
+                running.message =
+                    "Команда выполняется асинхронно; запросите результат через GetRezult"
+                        .to_string();
+                running
+            }
+        }
+    }
+
+    async fn execute_on_device(&self, target_num: u32, mut req: CommandRequest) -> CommandResponse {
+        let id_cmd = req.id_command.clone().unwrap_or_default();
+
+        // Optional Permit Mode (Разрешительный режим ЧЗ) pre-validation for RegisterCheck
+        let mut pr_results = Vec::new();
+        if req.command == "RegisterCheck" && req.is_fiscal_check.unwrap_or(true) {
+            if let Some(ref lines) = req.check_strings {
+                for line in lines {
+                    if let Some(ref reg) = line.register {
+                        if let Some(ref gc) = reg.good_code_data {
+                            let raw = gc
+                                .try_bar_code
+                                .as_deref()
+                                .or(gc.bar_code.as_deref())
+                                .unwrap_or("");
+                            if !raw.is_empty() {
+                                let parsed = parse_marking_code(raw);
+                                let pr = self.permit_client.validate_code(&parsed).await;
+                                let blocked = !pr.validation_disabled
+                                    && !pr.validation_result
+                                    && !gc.accept_on_bad.unwrap_or(false);
+                                pr_results.push((reg.name.clone(), raw.to_string(), pr.clone()));
+                                if blocked {
+                                    return CommandResponse::error(
+                                        &req.command,
+                                        id_cmd,
+                                        target_num,
+                                        ExecuteStatus::Error,
+                                        format!(
+                                            "Разрешительный режим ЧЗ заблокировал продажу '{}': {}",
+                                            reg.name, pr.decryption_result
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Optional coordinated acquiring (`PayByProcessing = true` + `ElectronicPayment > 0`)
+        let mut processing_result: Option<ProcessingResult> = None;
+        if req.command == "RegisterCheck"
+            && req.is_fiscal_check.unwrap_or(true)
+            && req.pay_by_processing.unwrap_or(false)
+            && req.electronic_payment.unwrap_or(0.0) > 0.0
+        {
+            let acq_num = req
+                .num_device_by_processing
+                .filter(|&n| n > 0)
+                .or_else(|| self.find_first_acquiring());
+            let Some(acq_num) = acq_num else {
+                return CommandResponse::error(
+                    &req.command,
+                    id_cmd,
+                    target_num,
+                    ExecuteStatus::NotFound,
+                    "Не найден эквайринговый терминал для PayByProcessing",
+                );
+            };
+            let acq_cmd = match req.type_check.unwrap_or(0) {
+                1 | 3 => "ReturnPaymentByPaymentCard",
+                _ => "PayByPaymentCard",
+            };
+            let acq_req = CommandRequest {
+                command: acq_cmd.to_string(),
+                num_device: acq_num,
+                amount: req.electronic_payment,
+                receipt_number: req.receipt_number.clone(),
+                universal_id: req.universal_id.clone(),
+                id_command: Some(format!("{id_cmd}-acq")),
+                timeout: req.timeout,
+                ..Default::default()
+            };
+            let acq_resp = self.send_to_actor(acq_num, acq_req).await;
+            if acq_resp.status != ExecuteStatus::Ok {
+                let mut err = CommandResponse::error(
+                    &req.command,
+                    id_cmd,
+                    target_num,
+                    ExecuteStatus::Error,
+                    format!("Отказ эквайринга перед печатью чека: {}", acq_resp.error),
+                );
+                err.rezult_processing = Some(Box::new(ProcessingResult {
+                    universal_id: acq_resp.universal_id.unwrap_or_default(),
+                    amount: acq_resp.amount.unwrap_or(0.0),
+                    card_number: acq_resp.card_number.unwrap_or_default(),
+                    receipt_number: acq_resp.receipt_number.unwrap_or_default(),
+                    rrn_code: acq_resp.rrn_code.unwrap_or_default(),
+                    authorization_code: acq_resp.authorization_code.unwrap_or_default(),
+                    id_processing: acq_resp.id_processing.unwrap_or_default(),
+                    slip: acq_resp.slip.unwrap_or_default(),
+                    print_slip_on_terminal: acq_resp.print_slip_on_terminal.unwrap_or(false),
+                    terminal_id: acq_resp.terminal_id.unwrap_or_default(),
+                    trans_date: acq_resp.trans_date.unwrap_or_default(),
+                }));
+                return err;
+            }
+            processing_result = Some(ProcessingResult {
+                universal_id: acq_resp.universal_id.unwrap_or_default(),
+                amount: acq_resp.amount.unwrap_or(0.0),
+                card_number: acq_resp.card_number.unwrap_or_default(),
+                receipt_number: acq_resp.receipt_number.unwrap_or_default(),
+                rrn_code: acq_resp.rrn_code.unwrap_or_default(),
+                authorization_code: acq_resp.authorization_code.unwrap_or_default(),
+                id_processing: acq_resp.id_processing.unwrap_or_default(),
+                slip: acq_resp.slip.unwrap_or_default(),
+                print_slip_on_terminal: acq_resp.print_slip_on_terminal.unwrap_or(false),
+                terminal_id: acq_resp.terminal_id.unwrap_or_default(),
+                trans_date: acq_resp.trans_date.unwrap_or_default(),
+            });
+        }
+
+        let started = std::time::Instant::now();
+        let dev_kind = self
+            .actors
+            .get(&target_num)
+            .map(|h| format!("{:?}", h.config.kind));
+        let cmd_for_tel = req.command.clone();
+        req.num_device = target_num;
+        let mut resp = self.send_to_actor(target_num, req).await;
+        if resp.status == ExecuteStatus::Error && !resp.error.is_empty() {
+            self.telemetry.report_error(
+                dev_kind,
+                &cmd_for_tel,
+                "device_command",
+                &resp.error,
+                started.elapsed().as_millis() as u64,
+            );
+        }
+
+        // Attach Permit Mode validation results to KKT marking validation output
+        if !pr_results.is_empty() {
+            if let Some(ref mut list) = resp.marking_code_validation {
+                for item in list.iter_mut() {
+                    if let Some((_, _, pr)) = pr_results.iter().find(|(_, bc, _)| *bc == item.bar_code) {
+                        item.validation_pr = Some(pr.clone());
+                    }
+                }
+            }
+        }
+
+        if let Some(proc_res) = processing_result {
+            if resp.status != ExecuteStatus::Ok {
+                resp.warning = format!(
+                    "ВНИМАНИЕ: Оплата по карте прошла (RRN: {}, UniversalID: {}), но фискализация чека не удалась!",
+                    proc_res.rrn_code, proc_res.universal_id
+                );
+            }
+            resp.rezult_processing = Some(Box::new(proc_res));
+        }
+
+        resp
+    }
+
+    async fn send_to_actor(&self, num_device: u32, req: CommandRequest) -> CommandResponse {
+        let cmd = req.command.clone();
+        let id_cmd = req.id_command.clone().unwrap_or_default();
+        let Some(handle) = self.actors.get(&num_device) else {
+            return CommandResponse::error(
+                cmd,
+                id_cmd,
+                num_device,
+                ExecuteStatus::NotFound,
+                format!("Устройство №{num_device} не найдено"),
+            );
+        };
+        let tx = handle.tx.clone();
+        drop(handle);
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if tx
+            .send(ActorMsg::Execute {
+                request: Box::new(req),
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return CommandResponse::error(
+                cmd,
+                id_cmd,
+                num_device,
+                ExecuteStatus::Error,
+                format!("Актор устройства №{num_device} недоступен"),
+            );
+        }
+
+        match reply_rx.await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(e)) => {
+                CommandResponse::error(cmd, id_cmd, num_device, e.to_execute_status(), e.to_string())
+            }
+            Err(_) => CommandResponse::error(
+                cmd,
+                id_cmd,
+                num_device,
+                ExecuteStatus::Error,
+                "Актор устройства не вернул ответ",
+            ),
+        }
+    }
+
+    fn resolve_device(&self, req: &CommandRequest) -> Option<u32> {
+        if req.num_device > 0 {
+            return self.actors.contains_key(&req.num_device).then_some(req.num_device);
+        }
+        // Search by IdDevice, InnKkm, or KktNumber
+        let snaps = self.snapshots();
+        if let Some(id_dev) = req.id_device.as_ref().filter(|s| !s.is_empty()) {
+            if let Some(s) = snaps.iter().find(|s| s.id_device == *id_dev) {
+                return Some(s.num_device);
+            }
+        }
+        if let Some(inn) = req.inn_kkm.as_ref().filter(|s| !s.is_empty()) {
+            if let Some(s) = snaps.iter().find(|s| s.unit_info.inn == *inn) {
+                return Some(s.num_device);
+            }
+        }
+        if let Some(sn) = req.kkt_number.as_ref().filter(|s| !s.is_empty()) {
+            if let Some(s) = snaps.iter().find(|s| s.unit_info.kkt_number == *sn) {
+                return Some(s.num_device);
+            }
+        }
+
+        // Default: first enabled device matching command category (acquiring vs fiscal)
+        let wants_acquiring = matches!(
+            req.command.as_str(),
+            "PayByPaymentCard"
+                | "ReturnPaymentByPaymentCard"
+                | "CancelPaymentByPaymentCard"
+                | "AuthorisationByPaymentCard"
+                | "AuthConfirmationByPaymentCard"
+                | "CancelAuthorisationByPaymentCard"
+                | "EmergencyReversal"
+                | "Settlement"
+                | "TerminalReport"
+                | "TransactionDetails"
+                | "PrintSlipOnTerminal"
+        );
+
+        let mut matching: Vec<u32> = self
+            .actors
+            .iter()
+            .filter(|e| {
+                e.config.enabled
+                    && if wants_acquiring {
+                        e.config.kind.is_acquiring()
+                    } else {
+                        e.config.kind.is_fiscal()
+                    }
+            })
+            .map(|e| e.config.num_device)
+            .collect();
+        matching.sort_unstable();
+        matching.first().copied()
+    }
+
+    fn find_first_acquiring(&self) -> Option<u32> {
+        let mut list: Vec<u32> = self
+            .actors
+            .iter()
+            .filter(|e| e.config.enabled && e.config.kind.is_acquiring())
+            .map(|e| e.config.num_device)
+            .collect();
+        list.sort_unstable();
+        list.first().copied()
+    }
+
+    fn handle_list(&self, req: &CommandRequest) -> CommandResponse {
+        let mut units: Vec<UnitListItem> = self
+            .snapshots()
+            .into_iter()
+            .map(|s| s.unit_info)
+            .filter(|u| req.num_device == 0 || u.num_device == req.num_device)
+            .filter(|u| {
+                req.inn_kkm
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|inn| u.inn == inn)
+            })
+            .filter(|u| req.active.is_none_or(|a| u.active == a))
+            .filter(|u| req.on_off.is_none_or(|o| u.on_off == o))
+            .filter(|u| req.fn_is_fiscal.is_none_or(|f| u.fn_is_fiscal == f))
+            .filter(|u| req.fn_mem_overflowl.is_none_or(|f| u.fn_mem_overflowl == f))
+            .collect();
+        units.sort_by_key(|u| u.num_device);
+
+        let mut resp = CommandResponse::ok(
+            "List",
+            req.id_command.clone().unwrap_or_default(),
+            req.num_device,
+        );
+        resp.list_unit = Some(units);
+        resp
+    }
+
+    fn handle_server_data(&self, id_cmd: &str) -> CommandResponse {
+        let mut sys = System::new();
+        sys.refresh_memory();
+        let uptime_secs = (Utc::now() - self.started_at).num_seconds().max(0);
+        let hours = uptime_secs / 3600;
+        let mins = (uptime_secs % 3600) / 60;
+        let secs = uptime_secs % 60;
+
+        let mut resp = CommandResponse::ok("GetServerData", id_cmd, 0);
+        resp.server_data = Some(ServerData {
+            server_name: "OpenKKM (Rust)".to_string(),
+            server_version: env!("CARGO_PKG_VERSION").to_string(),
+            server_date_start: self.started_at.format("%Y-%m-%dT%H:%M:%S").to_string(),
+            server_up_time: format!("{hours:02}:{mins:02}:{secs:02}"),
+            os_version: System::os_version().unwrap_or_default(),
+            os_platform: std::env::consts::OS.to_string(),
+            os_name: System::name().unwrap_or_else(|| std::env::consts::OS.to_string()),
+            os_cur_date_time: Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+            pc_server_name: System::host_name().unwrap_or_default(),
+            pc_physical_memory: sys.total_memory(),
+            pc_free_physical_memory: sys.available_memory(),
+            pc_number_of_cores: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+        });
+        resp
+    }
+
+    fn handle_get_rezult(&self, id_cmd: &str) -> CommandResponse {
+        if id_cmd.is_empty() {
+            return CommandResponse::error(
+                "GetRezult",
+                "",
+                0,
+                ExecuteStatus::InvalidRequest_or_NotFound(),
+                "Не указан IdCommand для GetRezult",
+            );
+        }
+        match self.store.get(id_cmd) {
+            Some(rec) => {
+                let mut resp = rec.response.clone();
+                resp.rezult = Some(Box::new(rec.response));
+                resp
+            }
+            None => CommandResponse::error(
+                "GetRezult",
+                id_cmd,
+                0,
+                ExecuteStatus::NotFound,
+                format!("Команда с IdCommand={id_cmd} не найдена"),
+            ),
+        }
+    }
+
+    async fn handle_get_good_code_data(&self, req: &CommandRequest) -> CommandResponse {
+        let id_cmd = req.id_command.clone().unwrap_or_default();
+        let bc = req.bar_code.as_deref().unwrap_or("");
+        let parsed = parse_marking_code(bc);
+        let pr = self.permit_client.validate_code(&parsed).await;
+
+        let mut resp = CommandResponse::ok("GetGoodCodeData", id_cmd, req.num_device);
+        if !parsed.is_parsed {
+            resp.warning = parsed.errors.clone();
+        }
+        resp.data_product_code = Some(parsed);
+        resp.validation_pr = Some(pr);
+        resp
+    }
+
+    async fn handle_on_off_unit(&self, req: &CommandRequest) -> CommandResponse {
+        let id_cmd = req.id_command.clone().unwrap_or_default();
+        let num = req.num_device;
+        let enabled = req.active.or(req.on_off).unwrap_or(true);
+        let Some(handle) = self.actors.get(&num) else {
+            return CommandResponse::error(
+                "OnOffUnut",
+                id_cmd,
+                num,
+                ExecuteStatus::NotFound,
+                format!("Устройство №{num} не найдено"),
+            );
+        };
+        let tx = handle.tx.clone();
+        drop(handle);
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let _ = tx
+            .send(ActorMsg::SetEnabled {
+                enabled,
+                reply: reply_tx,
+            })
+            .await;
+        let _ = reply_rx.await;
+
+        let mut app_cfg = self.config.write().await;
+        if let Some(d) = app_cfg.devices.iter_mut().find(|d| d.num_device == num) {
+            d.enabled = enabled;
+        }
+        if let Some(ref path) = self.config_path {
+            let _ = app_cfg.save(path);
+        }
+
+        CommandResponse::ok("OnOffUnut", id_cmd, num)
+    }
+}
+
+trait StatusExt {
+    #[allow(non_snake_case)]
+    fn InvalidRequest_or_NotFound() -> Self;
+}
+
+impl StatusExt for ExecuteStatus {
+    fn InvalidRequest_or_NotFound() -> Self {
+        ExecuteStatus::NotFound
+    }
+}

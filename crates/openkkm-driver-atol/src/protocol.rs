@@ -1,0 +1,468 @@
+use openkkm_core::{OpenKkmError, Result};
+use openkkm_transport::ByteTransport;
+use std::time::Duration;
+
+/// Atol Transport Protocol v5 control bytes.
+pub const STX: u8 = 0xFE;
+pub const ESC: u8 = 0xFD;
+pub const ESC_STX: u8 = 0xEE;
+pub const ESC_ESC: u8 = 0xED;
+
+/// Atol Task Buffer commands.
+pub const CMD_ADD: u8 = 0xC1;
+pub const CMD_ACK: u8 = 0xC2;
+pub const CMD_REQ: u8 = 0xC3;
+pub const CMD_ABORT: u8 = 0xC4;
+
+/// Atol Task Buffer status responses.
+pub const STATE_PENDING: u8 = 0xA1;
+pub const STATE_IN_PROGRESS: u8 = 0xA2;
+pub const STATE_RESULT: u8 = 0xA3;
+pub const STATE_ERROR: u8 = 0xA4;
+pub const STATE_STOPPED: u8 = 0xA5;
+
+/// Atol low-level transport error codes.
+pub const ERR_OVERFLOW: u8 = 0xFE;
+pub const ERR_ALREADY_EXISTS: u8 = 0xFD;
+pub const ERR_NOT_FOUND: u8 = 0xEE;
+pub const ERR_ILLEGAL_VALUE: u8 = 0xED;
+
+pub const MAX_PAYLOAD_LEN: usize = 16_383; // 14-bit length limit
+
+/// CRC-8 Dallas/Maxim (polynomial 0x31, initial value 0xFF) used by Atol Protocol v5.
+pub fn crc8_atol(data: &[u8]) -> u8 {
+    let mut crc: u8 = 0xFF;
+    for &byte in data {
+        crc ^= byte;
+        for _ in 0..8 {
+            if (crc & 0x80) != 0 {
+                crc = (crc << 1) ^ 0x31;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Apply Atol v5 byte-stuffing: `0xFE -> 0xFD 0xEE`, `0xFD -> 0xFD 0xED`.
+pub fn escape_bytes(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() + 8);
+    for &b in input {
+        match b {
+            STX => {
+                out.push(ESC);
+                out.push(ESC_STX);
+            }
+            ESC => {
+                out.push(ESC);
+                out.push(ESC_ESC);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Reverse Atol v5 byte-stuffing.
+pub fn unescape_bytes(input: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == ESC {
+            if i + 1 >= input.len() {
+                return Err(OpenKkmError::Protocol {
+                    protocol: "Atol5".to_string(),
+                    message: "Незавершённая ESC-последовательность в кадре".to_string(),
+                });
+            }
+            match input[i + 1] {
+                ESC_STX => out.push(STX),
+                ESC_ESC => out.push(ESC),
+                other => {
+                    return Err(OpenKkmError::Protocol {
+                        protocol: "Atol5".to_string(),
+                        message: format!("Неизвестный ESC-байт: 0x{other:02X}"),
+                    });
+                }
+            }
+            i += 2;
+        } else {
+            out.push(input[i]);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Encode a single Atol v5 transport frame:
+/// `[STX(0xFE)][LEN_LO(7b)][LEN_HI(7b)][escaped(TID + BODY + CRC8)]`.
+pub fn encode_frame(tid: u8, body: &[u8]) -> Result<Vec<u8>> {
+    if body.len() > MAX_PAYLOAD_LEN {
+        return Err(OpenKkmError::Protocol {
+            protocol: "Atol5".to_string(),
+            message: format!(
+                "Размер тела кадра ({} байт) превышает лимит {MAX_PAYLOAD_LEN}",
+                body.len()
+            ),
+        });
+    }
+    let len = body.len();
+    let len_lo = (len & 0x7F) as u8;
+    let len_hi = ((len >> 7) & 0x7F) as u8;
+
+    let mut raw_inner = Vec::with_capacity(1 + body.len() + 1);
+    raw_inner.push(tid);
+    raw_inner.extend_from_slice(body);
+    let crc = crc8_atol(&raw_inner);
+    raw_inner.push(crc);
+
+    let escaped = escape_bytes(&raw_inner);
+    let mut frame = Vec::with_capacity(3 + escaped.len());
+    frame.push(STX);
+    frame.push(len_lo);
+    frame.push(len_hi);
+    frame.extend_from_slice(&escaped);
+    Ok(frame)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedFrame {
+    pub tid: u8,
+    pub body: Vec<u8>,
+}
+
+/// Read and verify a single Atol v5 frame from `transport`, resynchronizing past any
+/// leading garbage bytes until `STX (0xFE)`.
+pub async fn read_frame(
+    transport: &mut dyn ByteTransport,
+    timeout: Duration,
+) -> Result<DecodedFrame> {
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    // 1. Resynchronize on STX (0xFE), ignoring leading noise
+    let mut skipped = 0usize;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(OpenKkmError::Timeout {
+                timeout_ms: timeout.as_millis() as u64,
+                context: "Ожидание STX (0xFE) от ККТ АТОЛ".to_string(),
+            });
+        }
+        let b = transport.read_byte(deadline - now).await?;
+        if b == STX {
+            break;
+        }
+        skipped += 1;
+        if skipped > 4096 {
+            return Err(OpenKkmError::Protocol {
+                protocol: "Atol5".to_string(),
+                message: "Превышен лимит мусорных байт до STX (0xFE)".to_string(),
+            });
+        }
+    }
+
+    // 2. Read 2-byte 14-bit length header
+    let mut len_hdr = [0u8; 2];
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    transport.read_exact(&mut len_hdr, rem).await?;
+    let body_len = usize::from(len_hdr[0] & 0x7F) | (usize::from(len_hdr[1] & 0x7F) << 7);
+    if body_len > MAX_PAYLOAD_LEN {
+        return Err(OpenKkmError::Protocol {
+            protocol: "Atol5".to_string(),
+            message: format!("Некорректная длина кадра АТОЛ: {body_len}"),
+        });
+    }
+
+    // 3. Read unescaped inner bytes: TID (1) + BODY (body_len) + CRC8 (1)
+    let expected_unescaped = 1 + body_len + 1;
+    let mut inner = Vec::with_capacity(expected_unescaped);
+    while inner.len() < expected_unescaped {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err(OpenKkmError::Timeout {
+                timeout_ms: timeout.as_millis() as u64,
+                context: format!(
+                    "Тайм-аут чтения тела кадра АТОЛ ({}/{expected_unescaped} байт)",
+                    inner.len()
+                ),
+            });
+        }
+        let b = transport.read_byte(rem).await?;
+        if b == ESC {
+            let rem2 = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let next = transport.read_byte(rem2).await?;
+            match next {
+                ESC_STX => inner.push(STX),
+                ESC_ESC => inner.push(ESC),
+                other => {
+                    return Err(OpenKkmError::Protocol {
+                        protocol: "Atol5".to_string(),
+                        message: format!("Некорректный ESC-байт 0x{other:02X} в потоке АТОЛ"),
+                    });
+                }
+            }
+        } else {
+            inner.push(b);
+        }
+    }
+
+    let got_crc = *inner.last().ok_or_else(|| OpenKkmError::Protocol {
+        protocol: "Atol5".to_string(),
+        message: "Пустой внутренний буфер кадра".to_string(),
+    })?;
+    let payload_without_crc = &inner[..inner.len() - 1];
+    let calc_crc = crc8_atol(payload_without_crc);
+    if got_crc != calc_crc {
+        return Err(OpenKkmError::Protocol {
+            protocol: "Atol5".to_string(),
+            message: format!(
+                "Ошибка CRC8 кадра АТОЛ: получено 0x{got_crc:02X}, ожидалось 0x{calc_crc:02X}"
+            ),
+        });
+    }
+
+    Ok(DecodedFrame {
+        tid: payload_without_crc[0],
+        body: payload_without_crc[1..].to_vec(),
+    })
+}
+
+/// High-level Atol v5 Task Buffer transaction:
+/// 1. Sends `ADD (0xC1)` with `task_id` and `payload`.
+/// 2. Polls `REQ (0xC3)` until `STATE_RESULT (0xA3)` or `STATE_ERROR (0xA4)`.
+/// 3. Sends `ACK (0xC2)` to release the KKT task buffer slot (preventing buffer overflow!).
+pub async fn execute_task_buffer(
+    transport: &mut dyn ByteTransport,
+    task_id: u8,
+    payload: &[u8],
+    io_timeout: Duration,
+    total_timeout: Duration,
+) -> Result<Vec<u8>> {
+    transport.purge_rx().await;
+
+    // Build ADD frame body: [CMD_ADD, flags(0x00), payload...]
+    let mut add_body = Vec::with_capacity(2 + payload.len());
+    add_body.push(CMD_ADD);
+    add_body.push(0x00);
+    add_body.extend_from_slice(payload);
+    let add_frame = encode_frame(task_id, &add_body)?;
+
+    // Retry ADD up to 3 times on transient CRC/timeout before giving up
+    let mut add_resp = None;
+    let mut last_err = None;
+    for attempt in 1..=3 {
+        if let Err(e) = transport.write_all(&add_frame, io_timeout).await {
+            last_err = Some(e);
+            continue;
+        }
+        match read_frame(transport, io_timeout).await {
+            Ok(frame) if frame.tid == task_id => {
+                add_resp = Some(frame);
+                break;
+            }
+            Ok(other) => {
+                tracing::warn!(
+                    expected_tid = task_id,
+                    got_tid = other.tid,
+                    attempt,
+                    "Atol5 TID mismatch on ADD"
+                );
+                last_err = Some(OpenKkmError::Protocol {
+                    protocol: "Atol5".to_string(),
+                    message: format!("Несовпадение TID: ожидался {task_id}, получен {}", other.tid),
+                });
+            }
+            Err(e) => {
+                tracing::warn!(attempt, error = %e, "Atol5 ADD read failed");
+                last_err = Some(e);
+            }
+        }
+    }
+
+    let first = add_resp.ok_or_else(|| {
+        last_err.unwrap_or_else(|| OpenKkmError::Protocol {
+            protocol: "Atol5".to_string(),
+            message: "ККТ АТОЛ не ответила на команду ADD (0xC1)".to_string(),
+        })
+    })?;
+
+    // Check immediate response from ADD
+    if let Some(result) = interpret_task_response(transport, task_id, &first.body, io_timeout).await? {
+        return Ok(result);
+    }
+
+    // Poll with REQ (0xC3) until finished or total_timeout expires
+    let deadline = tokio::time::Instant::now() + total_timeout;
+    let req_frame = encode_frame(task_id, &[CMD_REQ])?;
+
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            // Attempt ABORT to avoid leaving a stuck task in KKT buffer
+            if let Ok(abort_frame) = encode_frame(task_id, &[CMD_ABORT]) {
+                let _ = transport.write_all(&abort_frame, Duration::from_millis(500)).await;
+            }
+            return Err(OpenKkmError::Timeout {
+                timeout_ms: total_timeout.as_millis() as u64,
+                context: format!("ККТ АТОЛ не завершила задачу TID={task_id} за отведённое время"),
+            });
+        }
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        transport.write_all(&req_frame, io_timeout).await?;
+        let resp = read_frame(transport, io_timeout).await?;
+        if resp.tid != task_id {
+            continue;
+        }
+        if let Some(result) = interpret_task_response(transport, task_id, &resp.body, io_timeout).await? {
+            return Ok(result);
+        }
+    }
+}
+
+async fn interpret_task_response(
+    transport: &mut dyn ByteTransport,
+    task_id: u8,
+    body: &[u8],
+    io_timeout: Duration,
+) -> Result<Option<Vec<u8>>> {
+    let Some(&state) = body.first() else {
+        return Err(OpenKkmError::Protocol {
+            protocol: "Atol5".to_string(),
+            message: "Пустой ответ буфера задач АТОЛ".to_string(),
+        });
+    };
+
+    match state {
+        STATE_PENDING | STATE_IN_PROGRESS => Ok(None),
+        STATE_RESULT => {
+            // Send ACK (0xC2) to release task slot in KKT
+            let ack = encode_frame(task_id, &[CMD_ACK])?;
+            let _ = transport.write_all(&ack, io_timeout).await;
+            Ok(Some(body[1..].to_vec()))
+        }
+        STATE_ERROR => {
+            let ack = encode_frame(task_id, &[CMD_ACK])?;
+            let _ = transport.write_all(&ack, io_timeout).await;
+            let code = body.get(1).copied().unwrap_or(0);
+            let msg = match code {
+                ERR_OVERFLOW => "Переполнение буфера задач ККТ (0xFE)".to_string(),
+                ERR_ALREADY_EXISTS => "Задача с таким TID уже существует (0xFD)".to_string(),
+                ERR_NOT_FOUND => "Задача не найдена в буфере ККТ (0xEE)".to_string(),
+                ERR_ILLEGAL_VALUE => "Недопустимое значение параметра (0xED)".to_string(),
+                other => {
+                    let text = String::from_utf8_lossy(body.get(2..).unwrap_or_default());
+                    if text.trim().is_empty() {
+                        format!("Ошибка выполнения задачи АТОЛ: 0x{other:02X}")
+                    } else {
+                        format!("Ошибка АТОЛ (0x{other:02X}): {}", text.trim())
+                    }
+                }
+            };
+            Err(OpenKkmError::FiscalDevice {
+                code: i32::from(code),
+                message: msg,
+            })
+        }
+        STATE_STOPPED => {
+            let ack = encode_frame(task_id, &[CMD_ACK])?;
+            let _ = transport.write_all(&ack, io_timeout).await;
+            Err(OpenKkmError::FiscalDevice {
+                code: i32::from(STATE_STOPPED),
+                message: "Выполнение задачи прервано на ККТ АТОЛ".to_string(),
+            })
+        }
+        ERR_OVERFLOW => Err(OpenKkmError::FiscalDevice {
+            code: i32::from(ERR_OVERFLOW),
+            message: "Переполнение буфера задач ККТ АТОЛ (0xFE)".to_string(),
+        }),
+        other => Err(OpenKkmError::Protocol {
+            protocol: "Atol5".to_string(),
+            message: format!("Неизвестный статус ответа АТОЛ: 0x{other:02X}"),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openkkm_transport::mock::{MockAction, MockTransport};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn crc8_and_frame_escaping_roundtrip() {
+        // Payload containing STX (0xFE) and ESC (0xFD) to verify byte-stuffing
+        let payload = vec![0xC1, 0x00, 0xFE, 0xFD, 0x41, 0x42, 0xFE];
+        let frame = encode_frame(0x15, &payload).unwrap_or_default();
+        assert_eq!(frame[0], STX);
+        // No raw STX (0xFE) may appear anywhere after byte 0!
+        assert!(!frame[1..].contains(&STX));
+
+        let unescaped = unescape_bytes(&frame[3..]).unwrap_or_default();
+        assert_eq!(unescaped[0], 0x15);
+        assert_eq!(&unescaped[1..1 + payload.len()], payload.as_slice());
+        let expected_crc = crc8_atol(&unescaped[..unescaped.len() - 1]);
+        assert_eq!(*unescaped.last().unwrap_or(&0), expected_crc);
+    }
+
+    #[tokio::test]
+    async fn task_buffer_handles_garbage_prefix_pending_poll_and_ack() {
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_clone = Arc::clone(&step);
+
+        let mut mock = MockTransport::with_responder("atol5-test", move |written| {
+            // Decode request tid
+            let unesc = unescape_bytes(&written[3..]).unwrap_or_default();
+            let tid = unesc[0];
+            let cmd = unesc[1];
+            let n = step_clone.fetch_add(1, Ordering::SeqCst);
+            match cmd {
+                CMD_ADD => {
+                    // Return leading noise + Pending state
+                    let mut resp = vec![0x00, 0xAA, 0x55];
+                    let f = encode_frame(tid, &[STATE_PENDING]).unwrap_or_default();
+                    resp.extend_from_slice(&f);
+                    vec![MockAction::Bytes(resp)]
+                }
+                CMD_REQ => {
+                    if n == 1 {
+                        let f = encode_frame(tid, &[STATE_IN_PROGRESS]).unwrap_or_default();
+                        vec![MockAction::Bytes(f)]
+                    } else {
+                        let mut body = vec![STATE_RESULT];
+                        body.extend_from_slice(br#"{"status":"ok","fiscalDocumentNumber":77}"#);
+                        let f = encode_frame(tid, &body).unwrap_or_default();
+                        vec![MockAction::Bytes(f)]
+                    }
+                }
+                CMD_ACK => vec![],
+                _ => vec![],
+            }
+        });
+
+        // Deliver 3 bytes per read to stress fragmented serial framing!
+        mock.set_max_read_chunk(3);
+        let _ = mock.connect().await;
+
+        let res = execute_task_buffer(
+            &mut mock,
+            0x07,
+            br#"{"type":"getDeviceStatus"}"#,
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert!(res.is_ok(), "expected ok, got {res:?}");
+        let bytes = res.unwrap_or_default();
+        assert_eq!(bytes, br#"{"status":"ok","fiscalDocumentNumber":77}"#);
+
+        // Verify ACK (0xC2) was sent as the final frame
+        let sent = mock.sent_frames();
+        assert!(sent.len() >= 4);
+        let last_unesc = unescape_bytes(&sent[sent.len() - 1][3..]).unwrap_or_default();
+        assert_eq!(last_unesc[1], CMD_ACK);
+    }
+}

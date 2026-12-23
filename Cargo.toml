@@ -1,0 +1,53 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/openkkm-core",
+    "crates/openkkm-transport",
+    "crates/openkkm-driver-atol",
+    "crates/openkkm-driver-inpas",
+    "crates/openkkm-driver-emulator",
+    "crates/openkkm-discovery",
+    "crates/openkkm-server",
+    "crates/openkkm-addin",
+    "crates/openkkm-telemetry-collector",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+base64 = "0.22"
+axum = { version = "0.8", features = ["macros"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace", "timeout"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+encoding_rs = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+toml = "0.8"
+dashmap = "6"
+serialport = "4"
+tokio-serial = "5"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
+rcgen = "0.13"
+ring = "0.17"
+sysinfo = "0.33"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

@@ -1,0 +1,181 @@
+pub mod lan;
+pub mod probe;
+pub mod usb;
+
+use openkkm_core::config::{
+    AtolDeviceSettings, DeviceConfig, DeviceKind, DiscoveryConfig, InpasDeviceSettings,
+    TransportConfig,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+/// A physical device detected via USB/COM or LAN Plug-and-Play probing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredDevice {
+    pub kind: DeviceKind,
+    pub display_name: String,
+    /// Stable hardware identity (KKT serial number, INPAS TerminalID, USB serial, or MAC).
+    pub hardware_id: String,
+    pub transport: TransportConfig,
+    pub serial_number: Option<String>,
+    pub terminal_id: Option<String>,
+    pub mac_address: Option<String>,
+    pub usb_vid_pid: Option<String>,
+    pub firmware_version: Option<String>,
+}
+
+impl DiscoveredDevice {
+    /// Convert a discovered physical device into a ready-to-run `DeviceConfig`.
+    pub fn to_device_config(&self, num_device: u32, existing_id: Option<String>) -> DeviceConfig {
+        let atol = if self.kind == DeviceKind::Atol5 {
+            Some(AtolDeviceSettings::default())
+        } else {
+            None
+        };
+        let inpas = if self.kind == DeviceKind::InpasSmartSale {
+            let mut s = InpasDeviceSettings::default();
+            if let Some(ref tid) = self.terminal_id {
+                if !tid.is_empty() {
+                    s.terminal_id = tid.clone();
+                }
+            }
+            Some(s)
+        } else {
+            None
+        };
+        DeviceConfig {
+            num_device,
+            id_device: existing_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            name: self.display_name.clone(),
+            kind: self.kind,
+            enabled: true,
+            hardware_id: Some(self.hardware_id.clone()),
+            auto_managed: true,
+            transport: self.transport.clone(),
+            atol,
+            inpas,
+        }
+    }
+}
+
+/// Snapshot of currently attached serial ports (used to detect USB plug/unplug events cheaply).
+pub fn serial_port_signature() -> Vec<String> {
+    let mut ports: Vec<String> = usb::enumerate_serial_candidates()
+        .into_iter()
+        .map(|c| {
+            format!(
+                "{}:{:04x}:{:04x}:{}",
+                c.port_name,
+                c.vid.unwrap_or(0),
+                c.pid.unwrap_or(0),
+                c.usb_serial.as_deref().unwrap_or("")
+            )
+        })
+        .collect();
+    ports.sort();
+    ports
+}
+
+/// Run a full Plug-and-Play discovery scan across USB/COM ports and (optionally) LAN ARP neighbors.
+/// Skips endpoints already actively owned by `busy_endpoints` so running devices are never disturbed!
+pub async fn scan_all(
+    cfg: &DiscoveryConfig,
+    busy_endpoints: &HashSet<String>,
+) -> Vec<DiscoveredDevice> {
+    let mut found = Vec::new();
+    let mut seen_hw_ids = HashSet::new();
+
+    // 0. Fast USB Auto-Probe for ATOL via installed ATOL Driver v10 (fptr10.dll / libfptr10.so)
+    if !busy_endpoints.contains("usb://atol") {
+        let dto_probe = tokio::task::spawn_blocking(|| {
+            openkkm_driver_atol::dto10::probe_usb_atol_dto10(None)
+        })
+        .await;
+        if let Ok(Some(info)) = dto_probe {
+            let root = info.get("deviceInfo").unwrap_or(&info);
+            let sn = root
+                .get("serialNumber")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let model = root
+                .get("modelName")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("АТОЛ 5.x");
+            let fw = root
+                .get("configurationVersion")
+                .or_else(|| root.get("firmwareVersion"))
+                .and_then(serde_json::Value::as_str)
+                .map(String::from);
+            let hw_id = if !sn.is_empty() {
+                format!("atol:{sn}")
+            } else {
+                "atol:usb-auto".to_string()
+            };
+            let display_name = if sn.is_empty() {
+                model.to_string()
+            } else {
+                format!("{model} ({sn})")
+            };
+            if seen_hw_ids.insert(hw_id.clone()) {
+                found.push(DiscoveredDevice {
+                    kind: DeviceKind::Atol5,
+                    display_name,
+                    hardware_id: hw_id,
+                    transport: TransportConfig::UsbAuto,
+                    serial_number: if sn.is_empty() { None } else { Some(sn) },
+                    terminal_id: None,
+                    mac_address: None,
+                    usb_vid_pid: Some("2912:AUTO".to_string()),
+                    firmware_version: fw,
+                });
+            }
+        }
+    }
+
+    // 1. Scan USB / Serial ports in parallel
+    let serial_candidates = usb::enumerate_serial_candidates();
+    let mut serial_tasks = Vec::new();
+    for cand in serial_candidates {
+        let ep_prefix = format!("serial://{}", cand.port_name);
+        if busy_endpoints.iter().any(|b| b.starts_with(&ep_prefix)) {
+            continue;
+        }
+        let bauds = cfg.serial_baud_rates.clone();
+        serial_tasks.push(tokio::spawn(async move {
+            probe::probe_serial_candidate(&cand, &bauds).await
+        }));
+    }
+
+    for task in serial_tasks {
+        if let Ok(Some(dev)) = task.await {
+            if seen_hw_ids.insert(dev.hardware_id.clone()) {
+                found.push(dev);
+            }
+        }
+    }
+
+    // 2. Scan LAN ARP neighbors (PAX Q25 / PAX S300 Ethernet terminals & network ATOL KKT)
+    if cfg.scan_lan {
+        let lan_candidates = lan::enumerate_lan_candidates();
+        let mut lan_tasks = Vec::new();
+        for host in lan_candidates {
+            let inpas_ports = cfg.inpas_tcp_ports.clone();
+            let atol_ports = cfg.atol_tcp_ports.clone();
+            let busy = busy_endpoints.clone();
+            lan_tasks.push(tokio::spawn(async move {
+                probe::probe_lan_candidate(&host, &inpas_ports, &atol_ports, &busy).await
+            }));
+        }
+        for task in lan_tasks {
+            if let Ok(Some(dev)) = task.await {
+                if seen_hw_ids.insert(dev.hardware_id.clone()) {
+                    found.push(dev);
+                }
+            }
+        }
+    }
+
+    tracing::info!(discovered = found.len(), "Plug-and-Play scan finished");
+    found
+}

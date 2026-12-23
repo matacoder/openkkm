@@ -1,0 +1,9 @@
+/target
+/reference
+/manifests
+/data
+*.log
+*.db
+*.db-wal
+*.db-shm
+openkkm.toml

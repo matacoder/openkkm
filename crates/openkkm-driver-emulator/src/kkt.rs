@@ -1,0 +1,452 @@
+use async_trait::async_trait;
+use chrono::Utc;
+use openkkm_core::api::{
+    CommandRequest, CommandResponse, CounterEntry, ExecuteStatus, KktInfo,
+    MarkingCodeValidationItem, StoredCheck, StoredCheckItem, UnitListItem, ValidationKktResult,
+};
+use openkkm_core::config::DeviceConfig;
+use openkkm_core::driver::DeviceDriver;
+use openkkm_core::marking::parse_marking_code;
+use openkkm_core::{OpenKkmError, Result};
+use std::collections::BTreeMap;
+
+/// Full-featured stateful FFD 1.2 Fiscal Register Emulator.
+pub struct KktEmulatorDriver {
+    config: DeviceConfig,
+    info: KktInfo,
+    session_number: u64,
+    fiscal_doc_number: u64,
+    session_check_number: u64,
+    line_length: i32,
+    checks: BTreeMap<u64, StoredCheck>,
+    sell_count: u64,
+    sell_sum: f64,
+    sell_cash: f64,
+    sell_elec: f64,
+    return_count: u64,
+    return_sum: f64,
+}
+
+impl KktEmulatorDriver {
+    pub fn new(config: DeviceConfig) -> Self {
+        let info = KktInfo {
+            url_server_ofd: "ofd.openkkm.local".to_string(),
+            port_server_ofd: "7790".to_string(),
+            name_ofd: "Эмулятор ОФД".to_string(),
+            url_ofd: "https://check.ofd.ru/rec/".to_string(),
+            inn_ofd: "7709364346".to_string(),
+            name_organization: "ООО OpenKKM Тест".to_string(),
+            tax_variant: "0,1".to_string(),
+            address_settle: "г. Москва, тестовый адрес".to_string(),
+            place_settle: "Касса №1".to_string(),
+            sender_email: "receipt@openkkm.local".to_string(),
+            inn_organization: "7707083893".to_string(),
+            kkt_number: format!("0010610000{:06}", config.num_device),
+            fn_number: format!("9999078900{:06}", config.num_device),
+            reg_number: format!("0000521455{:06}", config.num_device),
+            fn_is_fiscal: true,
+            ofd_error: String::new(),
+            ofd_num_error_doc: 0,
+            ofd_date_error_doc: "0001-01-01T00:00:00".to_string(),
+            fn_date_end: "2028-12-31T23:59:59".to_string(),
+            fn_mem_overflowl: false,
+            session_state: 1, // Closed initially
+            ffd_version: "1.2".to_string(),
+            ffd_version_fn: "1.2".to_string(),
+            ffd_version_kkt: "1.2".to_string(),
+            balance_cash: 0.0,
+            paper_over: false,
+            firmware_version: "OpenKKM-Emulator-1.2".to_string(),
+            ..Default::default()
+        };
+        Self {
+            config,
+            info,
+            session_number: 1,
+            fiscal_doc_number: 0,
+            session_check_number: 0,
+            line_length: 48,
+            checks: BTreeMap::new(),
+            sell_count: 0,
+            sell_sum: 0.0,
+            sell_cash: 0.0,
+            sell_elec: 0.0,
+            return_count: 0,
+            return_sum: 0.0,
+        }
+    }
+
+    fn next_fd(&mut self) -> (u64, String) {
+        self.fiscal_doc_number += 1;
+        let fpd = format!("{:010}", (self.fiscal_doc_number * 2_654_435_761) % 4_294_967_295);
+        (self.fiscal_doc_number, fpd)
+    }
+
+    fn build_qr(&self, fd: u64, fpd: &str, sum: f64, op_type: i32) -> String {
+        let dt = Utc::now().format("%Y%m%dT%H%M%S");
+        let n = match op_type {
+            0 | 2 => 1,
+            1 | 3 => 2,
+            10 | 12 => 3,
+            11 | 13 => 4,
+            _ => 1,
+        };
+        format!(
+            "t={dt}&s={sum:.2}&fn={}&i={fd}&fp={fpd}&n={n}",
+            self.info.fn_number
+        )
+    }
+}
+
+#[async_trait]
+impl DeviceDriver for KktEmulatorDriver {
+    fn config(&self) -> &DeviceConfig {
+        &self.config
+    }
+
+    async fn init(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
+        let id_cmd = request.id_command.clone().unwrap_or_default();
+        let num = self.config.num_device;
+
+        match request.command.as_str() {
+            "DeviceTest" | "GetDataKKT" => {
+                let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
+                resp.check_number = Some(self.fiscal_doc_number);
+                resp.session_number = Some(self.session_number);
+                resp.line_length = Some(self.line_length);
+                resp.info = Some(self.info.clone());
+                Ok(resp)
+            }
+            "GetLineLength" | "PrintLineLength" => {
+                let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
+                resp.line_length = Some(self.line_length);
+                Ok(resp)
+            }
+            "OpenShift" => {
+                if self.info.session_state == 2 {
+                    return Ok(CommandResponse::error(
+                        &request.command,
+                        id_cmd,
+                        num,
+                        ExecuteStatus::Error,
+                        "Смена уже открыта",
+                    ));
+                }
+                self.info.session_state = 2;
+                self.session_number += 1;
+                self.session_check_number = 0;
+                self.sell_count = 0;
+                self.sell_sum = 0.0;
+                self.sell_cash = 0.0;
+                self.sell_elec = 0.0;
+                self.return_count = 0;
+                self.return_sum = 0.0;
+                let (fd, fpd) = self.next_fd();
+                let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
+                resp.check_number = Some(fd);
+                resp.session_number = Some(self.session_number);
+                resp.qr_code = Some(self.build_qr(fd, &fpd, 0.0, 0));
+                Ok(resp)
+            }
+            "CloseShift" => {
+                if self.info.session_state == 1 {
+                    return Ok(CommandResponse::error(
+                        &request.command,
+                        id_cmd,
+                        num,
+                        ExecuteStatus::Error,
+                        "Смена уже закрыта",
+                    ));
+                }
+                self.info.session_state = 1;
+                let (fd, fpd) = self.next_fd();
+                let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
+                resp.check_number = Some(fd);
+                resp.session_number = Some(self.session_number);
+                resp.qr_code = Some(self.build_qr(fd, &fpd, 0.0, 0));
+                Ok(resp)
+            }
+            "XReport" | "OfdReport" | "OpenCashDrawer" | "PrintOpenCashDrawer" => {
+                let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
+                resp.session_number = Some(self.session_number);
+                resp.check_number = Some(self.fiscal_doc_number);
+                Ok(resp)
+            }
+            "DepositingCash" => {
+                let amount = request.amount.unwrap_or(0.0);
+                if amount < 0.0 {
+                    return Err(OpenKkmError::InvalidRequest("Сумма внесения не может быть отрицательной".into()));
+                }
+                self.info.balance_cash += amount;
+                let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
+                resp.cash = Some(self.info.balance_cash);
+                Ok(resp)
+            }
+            "PaymentCash" => {
+                let amount = request.amount.unwrap_or(0.0);
+                if amount > self.info.balance_cash + 0.001 {
+                    return Ok(CommandResponse::error(
+                        &request.command,
+                        id_cmd,
+                        num,
+                        ExecuteStatus::Error,
+                        format!(
+                            "Недостаточно наличных в денежном ящике (доступно {:.2}, запрошено {:.2})",
+                            self.info.balance_cash, amount
+                        ),
+                    ));
+                }
+                self.info.balance_cash -= amount;
+                let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
+                resp.cash = Some(self.info.balance_cash);
+                Ok(resp)
+            }
+            "RegisterCheck" | "PrintDocument" => {
+                let is_fiscal = request.is_fiscal_check.unwrap_or(true)
+                    && request.command == "RegisterCheck";
+                if !is_fiscal {
+                    let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
+                    resp.session_number = Some(self.session_number);
+                    return Ok(resp);
+                }
+
+                // Auto-open shift if closed for smooth POS checkout flow
+                if self.info.session_state == 1 {
+                    self.info.session_state = 2;
+                    self.session_number += 1;
+                    self.session_check_number = 0;
+                }
+
+                let type_check = request.type_check.unwrap_or(0);
+                let mut items_total = 0.0f64;
+                let mut stored_items = Vec::new();
+                let mut marking_results = Vec::new();
+
+                if let Some(ref lines) = request.check_strings {
+                    for line in lines {
+                        if let Some(ref reg) = line.register {
+                            items_total += reg.amount;
+                            let mut gc_str = None;
+                            if let Some(ref gc) = reg.good_code_data {
+                                let raw = gc
+                                    .try_bar_code
+                                    .as_deref()
+                                    .or(gc.bar_code.as_deref())
+                                    .unwrap_or("");
+                                if !raw.is_empty() {
+                                    let parsed = parse_marking_code(raw);
+                                    gc_str = Some(parsed.cis.clone());
+                                    let kkt_ok = if parsed.is_parsed { 15u8 } else { 0u8 };
+                                    marking_results.push(MarkingCodeValidationItem {
+                                        name: reg.name.clone(),
+                                        bar_code: raw.to_string(),
+                                        try_bar_code: parsed.try_bar_code.clone(),
+                                        cis: parsed.cis.clone(),
+                                        industry_props: gc.industry_props.clone(),
+                                        validation_pr: None,
+                                        validation_kkt: Some(ValidationKktResult {
+                                            validation_result: kkt_ok,
+                                            decryption_result: if parsed.is_parsed {
+                                                "Проверка КМ в ФН пройдена [M+]".to_string()
+                                            } else {
+                                                format!("Ошибка формата КМ: {}", parsed.errors)
+                                            },
+                                        }),
+                                    });
+                                }
+                            }
+                            stored_items.push(StoredCheckItem {
+                                name: reg.name.clone(),
+                                quantity: reg.quantity,
+                                amount: reg.amount,
+                                tax: reg.tax.unwrap_or(-1),
+                                good_code_data: gc_str,
+                            });
+                        }
+                    }
+                }
+
+                let cash = request.cash.unwrap_or(0.0);
+                let elec = request.electronic_payment.unwrap_or(0.0);
+                let adv = request.advance_payment.unwrap_or(0.0);
+                let cred = request.credit.unwrap_or(0.0);
+                let prov = request.cash_provision.unwrap_or(0.0);
+                let paid_total = cash + elec + adv + cred + prov;
+
+                if items_total > 0.0 && paid_total + 0.009 < items_total {
+                    return Ok(CommandResponse::error(
+                        &request.command,
+                        id_cmd,
+                        num,
+                        ExecuteStatus::Error,
+                        format!(
+                            "Сумма оплаты ({paid_total:.2}) меньше суммы чека ({items_total:.2})"
+                        ),
+                    ));
+                }
+
+                let effective_sum = if items_total > 0.0 { items_total } else { paid_total };
+                self.session_check_number += 1;
+                let (fd, fpd) = self.next_fd();
+
+                if type_check == 0 || type_check == 2 {
+                    self.sell_count += 1;
+                    self.sell_sum += effective_sum;
+                    self.sell_cash += cash;
+                    self.sell_elec += elec;
+                    self.info.balance_cash += cash;
+                } else if type_check == 1 || type_check == 3 {
+                    self.return_count += 1;
+                    self.return_sum += effective_sum;
+                    self.info.balance_cash = (self.info.balance_cash - cash).max(0.0);
+                }
+
+                let qr = self.build_qr(fd, &fpd, effective_sum, type_check);
+                let stored = StoredCheck {
+                    fiscal_number: fd,
+                    fiscal_sign: fpd,
+                    date_time: Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+                    type_check,
+                    amount: effective_sum,
+                    cash,
+                    electronic_payment: elec,
+                    advance_payment: adv,
+                    credit: cred,
+                    cash_provision: prov,
+                    cashier_name: request.cashier_name.clone().unwrap_or_default(),
+                    items: stored_items,
+                };
+                self.checks.insert(fd, stored);
+
+                let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
+                resp.check_number = Some(fd);
+                resp.session_number = Some(self.session_number);
+                resp.session_check_number = Some(self.session_check_number);
+                resp.qr_code = Some(qr.clone());
+                resp.url = Some(format!("{}?{qr}", self.info.url_ofd));
+                resp.cash = Some(cash);
+                resp.electronic_payment = Some(elec);
+                resp.advance_payment = Some(adv);
+                resp.credit = Some(cred);
+                resp.cash_provision = Some(prov);
+                if !marking_results.is_empty() {
+                    resp.marking_code_validation = Some(marking_results);
+                }
+                Ok(resp)
+            }
+            "GetDataCheck" => {
+                let target_fd = match request.fiscal_number.unwrap_or(0) {
+                    0 => self.fiscal_doc_number,
+                    n => n,
+                };
+                if let Some(chk) = self.checks.get(&target_fd) {
+                    let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
+                    resp.check_number = Some(chk.fiscal_number);
+                    resp.check = Some(chk.clone());
+                    let qr = self.build_qr(chk.fiscal_number, &chk.fiscal_sign, chk.amount, chk.type_check);
+                    resp.qr_code = Some(qr.clone());
+                    resp.url = Some(format!("{}?{qr}", self.info.url_ofd));
+                    Ok(resp)
+                } else {
+                    Ok(CommandResponse::error(
+                        &request.command,
+                        id_cmd,
+                        num,
+                        ExecuteStatus::NotFound,
+                        format!("Чек с ФД №{target_fd} не найден в архиве эмулятора"),
+                    ))
+                }
+            }
+            "GetCounters" => {
+                let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
+                resp.counters = Some(vec![
+                    CounterEntry {
+                        counters_type: "Shift".to_string(),
+                        receipt_type: "Sell".to_string(),
+                        count: self.sell_count,
+                        sum: self.sell_sum,
+                        cash: self.sell_cash,
+                        electronic_payment: self.sell_elec,
+                        ..Default::default()
+                    },
+                    CounterEntry {
+                        counters_type: "Shift".to_string(),
+                        receipt_type: "ReturnSell".to_string(),
+                        count: self.return_count,
+                        sum: self.return_sum,
+                        ..Default::default()
+                    },
+                ]);
+                Ok(resp)
+            }
+            "KkmRegOfd" => {
+                if let Some(ref reg) = request.reg_kkm_ofd {
+                    if let Some(ref org) = reg.name_organization {
+                        self.info.name_organization = org.clone();
+                    }
+                    if let Some(ref inn) = reg.inn_organization {
+                        self.info.inn_organization = inn.clone();
+                    }
+                    if let Some(ref addr) = reg.address_settle {
+                        self.info.address_settle = addr.clone();
+                    }
+                    if let Some(ref ofd) = reg.name_ofd {
+                        self.info.name_ofd = ofd.clone();
+                    }
+                }
+                let (fd, _) = self.next_fd();
+                let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
+                resp.check_number = Some(fd);
+                Ok(resp)
+            }
+            "DoAdditionalAction" => Ok(CommandResponse::ok(&request.command, id_cmd, num)),
+            other => Err(OpenKkmError::UnsupportedCommand(format!(
+                "Эмулятор ККТ не поддерживает команду {other}"
+            ))),
+        }
+    }
+
+    fn list_item(&self, active: bool) -> UnitListItem {
+        UnitListItem {
+            num_device: self.config.num_device,
+            id_device: self.config.id_device.clone(),
+            on_off: self.config.enabled,
+            active,
+            type_device: self.config.kind.kkm_type_device().to_string(),
+            id_type_device: self.config.kind.kkm_id_type_device().to_string(),
+            firmware_version: self.info.firmware_version.clone(),
+            ip: String::new(),
+            port: "virtual".to_string(),
+            name_device: self.config.name.clone(),
+            unit_name: self.config.name.clone(),
+            kkt_number: self.info.kkt_number.clone(),
+            inn: self.info.inn_organization.clone(),
+            reg_number: self.info.reg_number.clone(),
+            fn_number: self.info.fn_number.clone(),
+            inn_ofd: self.info.inn_ofd.clone(),
+            name_organization: self.info.name_organization.clone(),
+            address_settle: self.info.address_settle.clone(),
+            tax_variant: self.info.tax_variant.clone(),
+            add_date: Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+            bso_mode: self.info.bso_mode,
+            service_mode: self.info.service_mode,
+            ofd_error: self.info.ofd_error.clone(),
+            ofd_num_error_doc: self.info.ofd_num_error_doc,
+            ofd_date_error_doc: self.info.ofd_date_error_doc.clone(),
+            fn_date_end: self.info.fn_date_end.clone(),
+            fn_mem_overflowl: self.info.fn_mem_overflowl,
+            fn_is_fiscal: self.info.fn_is_fiscal,
+            paper_over: self.info.paper_over,
+            ffd_version: self.info.ffd_version.clone(),
+            ffd_version_fn: self.info.ffd_version_fn.clone(),
+            ffd_version_kkt: self.info.ffd_version_kkt.clone(),
+            is_register_check: true,
+        }
+    }
+
+    async fn reset_connection(&mut self) {}
+}

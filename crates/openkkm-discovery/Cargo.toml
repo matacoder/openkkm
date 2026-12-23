@@ -1,0 +1,20 @@
+[package]
+name = "openkkm-discovery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openkkm-core = { path = "../openkkm-core" }
+openkkm-transport = { path = "../openkkm-transport" }
+openkkm-driver-atol = { path = "../openkkm-driver-atol" }
+openkkm-driver-inpas = { path = "../openkkm-driver-inpas" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+serialport.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

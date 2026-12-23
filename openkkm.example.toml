@@ -1,0 +1,85 @@
+# OpenKKM Configuration Example
+# Copy to `openkkm.toml` and adjust settings if needed.
+# With [discovery].enabled = true, connected ATOL and INPAS hardware is detected automatically!
+
+[server]
+bind_addr = "127.0.0.1"
+port = 5893
+# Uncomment to also enable HTTPS (auto-generates self-signed localhost cert if cert/key not set):
+# https_port = 5894
+auth_user = ""
+auth_password = ""
+data_dir = "data"
+default_timeout_secs = 60
+max_command_history = 10000
+
+[discovery]
+enabled = true
+scan_interval_secs = 3
+scan_lan = true
+replace_emulators_with_real = true
+inpas_tcp_ports = [5555, 8888, 2000, 8000, 27015]
+atol_tcp_ports = [5555, 16732]
+serial_baud_rates = [115200, 9600, 57600]
+
+[telemetry]
+# Анонимная диагностика ошибок (без ИНН, карт, ФИО и чеков). Для отказа установите enabled = false
+enabled = true
+endpoint = "https://openkkm.mtkv.ru/api/v1/events"
+send_heartbeat = true
+
+[updater]
+enabled = true
+auto_apply = false
+github_repo = "matacoder/openkkm"
+check_interval_hours = 6
+
+[permit_regim]
+enabled = false
+sandbox = false
+# api_key = "YOUR-CHESTNY-ZNAK-X-API-KEY"
+# local_module_url = "https://localhost:51401"
+timeout_ms = 1500
+
+# Example 1: ATOL 55Ф over USB (Automatic Plug-and-Play via ATOL Driver v10)
+[[devices]]
+num_device = 1
+id_device = "11111111-1111-1111-1111-111111111111"
+name = "АТОЛ 55Ф (Платформа 5.0)"
+kind = "Atol5"
+enabled = true
+auto_managed = true
+
+[devices.transport]
+type = "usbauto"
+
+[devices.atol]
+access_password = "0"
+operator_password = "30"
+line_length = 48
+ffd_version = "1.2"
+default_tax_variant = "0"
+auto_cancel_opened_check = true
+close_port_after_command = false
+
+# Example 2: INPAS SmartSale (PAX S300 / PAX Q25) over Ethernet TCP
+[[devices]]
+num_device = 2
+id_device = "22222222-2222-2222-2222-222222222222"
+name = "INPAS: Платежный терминал (PAX)"
+kind = "InpasSmartSale"
+enabled = true
+auto_managed = true
+
+[devices.transport]
+type = "tcp"
+host = "192.168.1.50"
+port = 5555
+timeout_ms = 5000
+
+[devices.inpas]
+terminal_id = "00000001"
+currency_code = "643"
+command_timeout_ms = 45000
+print_slip_on_terminal = false
+model_no = "EFT:SW:OpenKKM;0.1;;SA:;2;"

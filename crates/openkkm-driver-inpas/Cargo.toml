@@ -1,0 +1,17 @@
+[package]
+name = "openkkm-driver-inpas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openkkm-core = { path = "../openkkm-core" }
+openkkm-transport = { path = "../openkkm-transport" }
+tokio.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+encoding_rs.workspace = true
+
+[lints]
+workspace = true

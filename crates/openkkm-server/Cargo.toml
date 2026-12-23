@@ -1,0 +1,38 @@
+[package]
+name = "openkkm-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openkkm-core = { path = "../openkkm-core" }
+openkkm-transport = { path = "../openkkm-transport" }
+openkkm-driver-atol = { path = "../openkkm-driver-atol" }
+openkkm-driver-inpas = { path = "../openkkm-driver-inpas" }
+openkkm-driver-emulator = { path = "../openkkm-driver-emulator" }
+openkkm-discovery = { path = "../openkkm-discovery" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+base64.workspace = true
+axum.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+axum-server.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+ring.workspace = true
+reqwest.workspace = true
+clap.workspace = true
+dashmap.workspace = true
+sysinfo.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.7"
+
+[lints]
+workspace = true

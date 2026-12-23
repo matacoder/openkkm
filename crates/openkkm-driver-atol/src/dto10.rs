@@ -1,0 +1,420 @@
+//! Dynamic runtime loader for ATOL Driver v10 (`fptr10.dll` / `libfptr10.so`).
+//!
+//! This module loads the vendor C library dynamically at runtime when present on the host OS,
+//! isolating all FFI calls behind a single per-device actor with strict timeouts and automatic
+//! handle teardown on failure. If the library is absent, OpenKKM falls back cleanly to the
+//! pure-Rust transport protocol without failing to start.
+
+#![allow(unsafe_code)]
+
+use openkkm_core::{OpenKkmError, Result, TransportConfig};
+use serde_json::Value;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub const LIBFPTR_PARAM_JSON_DATA: i32 = 65645;
+pub const LIBFPTR_PORT_COM: &str = "0";
+pub const LIBFPTR_PORT_USB: &str = "1";
+pub const LIBFPTR_PORT_TCPIP: &str = "2";
+pub const LIBFPTR_MODEL_ATOL_AUTO: &str = "500";
+
+#[cfg(windows)]
+type WChar = u16;
+#[cfg(unix)]
+type WChar = i32;
+
+type FnCreate = unsafe extern "C" fn(*mut *mut c_void) -> i32;
+type FnDestroy = unsafe extern "C" fn(*mut *mut c_void);
+type FnSetSingleSetting = unsafe extern "C" fn(*mut c_void, *const WChar, *const WChar);
+type FnApplySingleSettings = unsafe extern "C" fn(*mut c_void) -> i32;
+type FnOpen = unsafe extern "C" fn(*mut c_void) -> i32;
+type FnClose = unsafe extern "C" fn(*mut c_void) -> i32;
+type FnIsOpened = unsafe extern "C" fn(*mut c_void) -> i32;
+type FnSetParamStr = unsafe extern "C" fn(*mut c_void, i32, *const WChar);
+type FnProcessJson = unsafe extern "C" fn(*mut c_void) -> i32;
+type FnGetParamStr = unsafe extern "C" fn(*mut c_void, i32, *mut WChar, i32) -> i32;
+type FnErrorCode = unsafe extern "C" fn(*mut c_void) -> i32;
+type FnErrorDescription = unsafe extern "C" fn(*mut c_void, *mut WChar, i32) -> i32;
+
+fn to_wide_nul(s: &str) -> Vec<WChar> {
+    #[cfg(windows)]
+    {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    #[cfg(unix)]
+    {
+        s.chars()
+            .map(|c| c as WChar)
+            .chain(std::iter::once(0))
+            .collect()
+    }
+}
+
+fn from_wide_slice(buf: &[WChar]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    #[cfg(windows)]
+    {
+        String::from_utf16_lossy(&buf[..end])
+    }
+    #[cfg(unix)]
+    {
+        buf[..end]
+            .iter()
+            .filter_map(|&c| char::from_u32(c as u32))
+            .collect()
+    }
+}
+
+struct DynLib {
+    #[cfg(windows)]
+    module: windows_sys::Win32::Foundation::HMODULE,
+    #[cfg(unix)]
+    module: *mut c_void,
+    create: FnCreate,
+    destroy: FnDestroy,
+    set_single_setting: FnSetSingleSetting,
+    apply_single_settings: FnApplySingleSettings,
+    open: FnOpen,
+    close: FnClose,
+    is_opened: FnIsOpened,
+    set_param_str: FnSetParamStr,
+    process_json: FnProcessJson,
+    get_param_str: FnGetParamStr,
+    error_code: FnErrorCode,
+    error_description: FnErrorDescription,
+}
+
+unsafe impl Send for DynLib {}
+unsafe impl Sync for DynLib {}
+
+impl Drop for DynLib {
+    fn drop(&mut self) {
+        unsafe {
+            #[cfg(windows)]
+            {
+                if self.module != 0 {
+                    windows_sys::Win32::Foundation::FreeLibrary(self.module);
+                }
+            }
+            #[cfg(unix)]
+            {
+                if !self.module.is_null() {
+                    libc::dlclose(self.module);
+                }
+            }
+        }
+    }
+}
+
+/// Candidate paths searched automatically when locating ATOL Driver v10 on the host OS.
+pub fn candidate_library_paths(custom_path: Option<&str>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(p) = custom_path.filter(|s| !s.trim().is_empty()) {
+        paths.push(PathBuf::from(p));
+    }
+    if let Ok(env_p) = std::env::var("OPENKKM_FPTR10_PATH") {
+        if !env_p.trim().is_empty() {
+            paths.push(PathBuf::from(env_p));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                paths.push(dir.join("fptr10.dll"));
+            }
+        }
+        paths.push(PathBuf::from("fptr10.dll"));
+        paths.push(PathBuf::from(r"C:\Program Files\ATOL\Drivers10\KKT\bin\fptr10.dll"));
+        paths.push(PathBuf::from(r"C:\Program Files (x86)\ATOL\Drivers10\KKT\bin\fptr10.dll"));
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                paths.push(dir.join("libfptr10.so"));
+            }
+        }
+        paths.push(PathBuf::from("libfptr10.so"));
+        paths.push(PathBuf::from("/usr/lib/libfptr10.so"));
+        paths.push(PathBuf::from("/usr/local/lib/libfptr10.so"));
+    }
+    paths
+}
+
+impl DynLib {
+    fn load_any(custom_path: Option<&str>) -> Option<Arc<Self>> {
+        for path in candidate_library_paths(custom_path) {
+            if let Ok(lib) = Self::load_path(&path) {
+                tracing::info!(library = %path.display(), "Loaded ATOL DTO10 library dynamically");
+                return Some(Arc::new(lib));
+            }
+        }
+        None
+    }
+
+    #[cfg(windows)]
+    fn load_path(path: &std::path::Path) -> Result<Self> {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let wide = to_wide_nul(&path.to_string_lossy());
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if module == 0 {
+            return Err(OpenKkmError::Transport {
+                endpoint: path.display().to_string(),
+                message: "Не удалось загрузить fptr10.dll".to_string(),
+            });
+        }
+        macro_rules! sym {
+            ($name:literal, $ty:ty) => {{
+                let ptr = unsafe { GetProcAddress(module, concat!($name, "\0").as_ptr()) };
+                match ptr {
+                    Some(f) => unsafe {
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(f)
+                    },
+                    None => {
+                        unsafe { windows_sys::Win32::Foundation::FreeLibrary(module) };
+                        return Err(OpenKkmError::Protocol {
+                            protocol: "ATOL-DTO10".to_string(),
+                            message: format!("Отсутствует символ {} в fptr10.dll", $name),
+                        });
+                    }
+                }
+            }};
+        }
+        Ok(Self {
+            module,
+            create: sym!("libfptr_create", FnCreate),
+            destroy: sym!("libfptr_destroy", FnDestroy),
+            set_single_setting: sym!("libfptr_set_single_setting", FnSetSingleSetting),
+            apply_single_settings: sym!("libfptr_apply_single_settings", FnApplySingleSettings),
+            open: sym!("libfptr_open", FnOpen),
+            close: sym!("libfptr_close", FnClose),
+            is_opened: sym!("libfptr_is_opened", FnIsOpened),
+            set_param_str: sym!("libfptr_set_param_str", FnSetParamStr),
+            process_json: sym!("libfptr_process_json", FnProcessJson),
+            get_param_str: sym!("libfptr_get_param_str", FnGetParamStr),
+            error_code: sym!("libfptr_error_code", FnErrorCode),
+            error_description: sym!("libfptr_error_description", FnErrorDescription),
+        })
+    }
+
+    #[cfg(unix)]
+    fn load_path(path: &std::path::Path) -> Result<Self> {
+        use std::ffi::CString;
+        let c_path = CString::new(path.to_string_lossy().as_bytes()).map_err(|e| {
+            OpenKkmError::InvalidRequest(format!("Некорректный путь к libfptr10.so: {e}"))
+        })?;
+        let module = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_LAZY) };
+        if module.is_null() {
+            return Err(OpenKkmError::Transport {
+                endpoint: path.display().to_string(),
+                message: "Не удалось загрузить libfptr10.so".to_string(),
+            });
+        }
+        macro_rules! sym {
+            ($name:literal, $ty:ty) => {{
+                let ptr = unsafe { libc::dlsym(module, concat!($name, "\0").as_ptr().cast()) };
+                if ptr.is_null() {
+                    unsafe { libc::dlclose(module) };
+                    return Err(OpenKkmError::Protocol {
+                        protocol: "ATOL-DTO10".to_string(),
+                        message: format!("Отсутствует символ {} в libfptr10.so", $name),
+                    });
+                }
+                unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) }
+            }};
+        }
+        Ok(Self {
+            module,
+            create: sym!("libfptr_create", FnCreate),
+            destroy: sym!("libfptr_destroy", FnDestroy),
+            set_single_setting: sym!("libfptr_set_single_setting", FnSetSingleSetting),
+            apply_single_settings: sym!("libfptr_apply_single_settings", FnApplySingleSettings),
+            open: sym!("libfptr_open", FnOpen),
+            close: sym!("libfptr_close", FnClose),
+            is_opened: sym!("libfptr_is_opened", FnIsOpened),
+            set_param_str: sym!("libfptr_set_param_str", FnSetParamStr),
+            process_json: sym!("libfptr_process_json", FnProcessJson),
+            get_param_str: sym!("libfptr_get_param_str", FnGetParamStr),
+            error_code: sym!("libfptr_error_code", FnErrorCode),
+            error_description: sym!("libfptr_error_description", FnErrorDescription),
+        })
+    }
+}
+
+/// Safe wrapper around an ATOL DTO10 driver handle with RAII cleanup.
+pub struct AtolDto10Session {
+    lib: Arc<DynLib>,
+    handle: *mut c_void,
+    transport_cfg: TransportConfig,
+}
+
+unsafe impl Send for AtolDto10Session {}
+
+impl Drop for AtolDto10Session {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                (self.lib.close)(self.handle);
+                (self.lib.destroy)(&mut self.handle);
+            }
+        }
+    }
+}
+
+impl AtolDto10Session {
+    /// Attempt to open an ATOL DTO10 session if `fptr10.dll` / `libfptr10.so` is installed.
+    pub fn try_create(
+        transport_cfg: TransportConfig,
+        custom_lib_path: Option<&str>,
+    ) -> Option<Self> {
+        let lib = DynLib::load_any(custom_lib_path)?;
+        let mut handle: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { (lib.create)(&mut handle) };
+        if rc != 0 || handle.is_null() {
+            tracing::warn!(rc, "libfptr_create failed");
+            return None;
+        }
+        let session = Self {
+            lib,
+            handle,
+            transport_cfg,
+        };
+        session.configure_settings();
+        Some(session)
+    }
+
+    fn set_setting(&self, key: &str, value: &str) {
+        let k = to_wide_nul(key);
+        let v = to_wide_nul(value);
+        unsafe {
+            (self.lib.set_single_setting)(self.handle, k.as_ptr(), v.as_ptr());
+        }
+    }
+
+    fn configure_settings(&self) {
+        self.set_setting("Model", LIBFPTR_MODEL_ATOL_AUTO);
+        match &self.transport_cfg {
+            TransportConfig::UsbAuto => {
+                self.set_setting("Port", LIBFPTR_PORT_USB);
+            }
+            TransportConfig::Serial {
+                port, baud_rate, ..
+            } => {
+                self.set_setting("Port", LIBFPTR_PORT_COM);
+                self.set_setting("ComFile", port);
+                self.set_setting("BaudRate", &baud_rate.to_string());
+            }
+            TransportConfig::Tcp { host, port, .. } => {
+                self.set_setting("Port", LIBFPTR_PORT_TCPIP);
+                self.set_setting("IPAddress", host);
+                self.set_setting("IPPort", &port.to_string());
+            }
+            TransportConfig::Virtual => {}
+        }
+        unsafe {
+            (self.lib.apply_single_settings)(self.handle);
+        }
+    }
+
+    fn last_error(&self) -> (i32, String) {
+        let code = unsafe { (self.lib.error_code)(self.handle) };
+        let mut buf = vec![0 as WChar; 512];
+        let needed = unsafe {
+            (self.lib.error_description)(self.handle, buf.as_mut_ptr(), buf.len() as i32)
+        };
+        if needed as usize > buf.len() {
+            buf.resize(needed as usize + 1, 0 as WChar);
+            unsafe {
+                (self.lib.error_description)(self.handle, buf.as_mut_ptr(), buf.len() as i32);
+            }
+        }
+        (code, from_wide_slice(&buf))
+    }
+
+    pub fn ensure_open(&self) -> Result<()> {
+        let opened = unsafe { (self.lib.is_opened)(self.handle) };
+        if opened != 0 {
+            return Ok(());
+        }
+        let rc = unsafe { (self.lib.open)(self.handle) };
+        if rc != 0 {
+            let (code, desc) = self.last_error();
+            return Err(OpenKkmError::Transport {
+                endpoint: format!("{:?}", self.transport_cfg),
+                message: format!("ATOL DTO10 open failed (код {code}): {desc}"),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn close(&self) {
+        unsafe {
+            (self.lib.close)(self.handle);
+        }
+    }
+
+    pub fn process_json(&self, task: &Value) -> Result<Value> {
+        self.ensure_open()?;
+        let json_str = serde_json::to_string(task).map_err(|e| {
+            OpenKkmError::Internal(format!("Ошибка сериализации JSON-задания АТОЛ: {e}"))
+        })?;
+        let wide = to_wide_nul(&json_str);
+        unsafe {
+            (self.lib.set_param_str)(self.handle, LIBFPTR_PARAM_JSON_DATA, wide.as_ptr());
+        }
+        let rc = unsafe { (self.lib.process_json)(self.handle) };
+
+        let mut buf = vec![0 as WChar; 8192];
+        let needed = unsafe {
+            (self.lib.get_param_str)(
+                self.handle,
+                LIBFPTR_PARAM_JSON_DATA,
+                buf.as_mut_ptr(),
+                buf.len() as i32,
+            )
+        };
+        if needed as usize > buf.len() {
+            buf.resize(needed as usize + 1, 0 as WChar);
+            unsafe {
+                (self.lib.get_param_str)(
+                    self.handle,
+                    LIBFPTR_PARAM_JSON_DATA,
+                    buf.as_mut_ptr(),
+                    buf.len() as i32,
+                );
+            }
+        }
+        let resp_str = from_wide_slice(&buf);
+
+        if rc != 0 {
+            let (code, desc) = self.last_error();
+            return Err(OpenKkmError::FiscalDevice {
+                code,
+                message: if desc.is_empty() {
+                    format!("ATOL DTO10 error rc={rc}")
+                } else {
+                    desc
+                },
+            });
+        }
+
+        if resp_str.trim().is_empty() {
+            return Ok(serde_json::json!({ "status": "ok" }));
+        }
+
+        serde_json::from_str(&resp_str).map_err(|e| OpenKkmError::Protocol {
+            protocol: "ATOL-DTO10".to_string(),
+            message: format!("Невалидный JSON от fptr10: {e}"),
+        })
+    }
+}
+
+/// Quick check whether ATOL DTO10 is installed and can auto-connect to a USB ATOL KKT.
+pub fn probe_usb_atol_dto10(custom_lib_path: Option<&str>) -> Option<Value> {
+    let session = AtolDto10Session::try_create(TransportConfig::UsbAuto, custom_lib_path)?;
+    let info = session.process_json(&serde_json::json!({ "type": "getDeviceInfo" })).ok()?;
+    session.close();
+    Some(info)
+}

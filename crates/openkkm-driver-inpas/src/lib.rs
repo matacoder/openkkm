@@ -1,0 +1,350 @@
+pub mod protocol;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use openkkm_core::api::{CommandRequest, CommandResponse, ExecuteStatus, UnitListItem};
+use openkkm_core::config::{DeviceConfig, InpasDeviceSettings};
+use openkkm_core::driver::DeviceDriver;
+use openkkm_core::{OpenKkmError, Result};
+use openkkm_transport::ByteTransport;
+use protocol::{ops, tags, SmartSaleMessage};
+use std::time::Duration;
+
+/// Pure-Rust INPAS SmartSale (DualConnector SA) acquiring terminal driver.
+/// Works natively over TCP and COM/USB-serial on both Windows and Linux without DualConnector COM DLLs.
+pub struct InpasDriver {
+    config: DeviceConfig,
+    settings: InpasDeviceSettings,
+    transport: Box<dyn ByteTransport>,
+}
+
+impl InpasDriver {
+    pub fn new(config: DeviceConfig, transport: Box<dyn ByteTransport>) -> Self {
+        let settings = config.inpas.clone().unwrap_or_default();
+        Self {
+            config,
+            settings,
+            transport,
+        }
+    }
+
+    fn base_message(&self, op_code: &str) -> SmartSaleMessage {
+        let mut msg = SmartSaleMessage::new();
+        msg.set_str(tags::OPERATION_CODE, op_code);
+        msg.set_str(tags::CURRENCY_CODE, &self.settings.currency_code);
+        if !self.settings.terminal_id.is_empty() {
+            msg.set_str(tags::TERMINAL_ID, &self.settings.terminal_id);
+        }
+        msg.set_str(tags::MODEL_NO, &self.settings.model_no);
+        msg
+    }
+
+    fn format_kopecks(amount_rub: f64) -> String {
+        let kop = (amount_rub.abs() * 100.0).round() as u64;
+        kop.to_string()
+    }
+
+    async fn exchange(
+        &mut self,
+        msg: &SmartSaleMessage,
+        cmd_timeout: Duration,
+    ) -> Result<SmartSaleMessage> {
+        self.transport.ensure_connected(3).await?;
+        let io_timeout = Duration::from_secs(5);
+        let res = protocol::run_command(self.transport.as_mut(), msg, io_timeout, cmd_timeout).await;
+        match res {
+            Ok(mut reply) => {
+                // For financial/settlement ops, if terminal requests explicit session completion
+                // or omits receipt slip, fetch slip (Op 63 Mode2=16) and send Confirm (Op 63 Mode2=17)
+                // so PAX S300/Q25 returns cleanly to idle screen ("ОЖИДАНИЕ КОМАНДЫ ОТ ККМ").
+                let is_financial = matches!(
+                    msg.get_str(tags::OPERATION_CODE).as_deref(),
+                    Some(ops::SALE | ops::RETURN | ops::CANCEL | ops::PRE_AUTH | ops::EMERGENCY_REVERSAL)
+                );
+                let approved = matches!(
+                    reply.get_str(tags::STATUS).as_deref(),
+                    Some("1" | "00")
+                ) || reply.get_str(tags::RESPONSE_CODE_HOST).as_deref() == Some("00");
+
+                if is_financial && approved && reply.get_str(tags::RECEIPT_DATA_90).is_none() && reply.get_str(tags::RECEIPT_DATA_76).is_none() {
+                    let mut slip_req = self.base_message(ops::SERVICE);
+                    slip_req.set_str(tags::COMMAND_MODE_2, "16");
+                    if let Ok(slip_reply) = protocol::run_command(
+                        self.transport.as_mut(),
+                        &slip_req,
+                        io_timeout,
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    {
+                        if let Some(s) = slip_reply.fields.get(&tags::RECEIPT_DATA_90) {
+                            reply.set_bytes(tags::RECEIPT_DATA_90, s.clone());
+                        }
+                    }
+                }
+                Ok(reply)
+            }
+            Err(e) => {
+                if e.is_retryable_transport() {
+                    self.transport.disconnect().await;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn map_response(
+        &self,
+        request: &CommandRequest,
+        reply: &SmartSaleMessage,
+    ) -> CommandResponse {
+        let id_cmd = request.id_command.clone().unwrap_or_default();
+        let num = self.config.num_device;
+
+        let status_code = reply.get_str(tags::STATUS).unwrap_or_default();
+        let host_code = reply.get_str(tags::RESPONSE_CODE_HOST).unwrap_or_default();
+        let text_resp = reply.get_str(tags::TEXT_RESPONSE).unwrap_or_default();
+
+        // In INPAS SmartSale: Tag 39 ("1" = approved) or Tag 15 ("00" = approved)
+        let approved = status_code == "1" || host_code == "00" || status_code == "00";
+
+        let rrn = reply.get_str(tags::REFERENCE_NUMBER).unwrap_or_default();
+        let auth = reply.get_str(tags::AUTHORIZATION_CODE).unwrap_or_default();
+        let pan = reply.get_str(tags::PAN).unwrap_or_default();
+        let trx_id = reply.get_str(tags::TERMINAL_TRX_ID).unwrap_or_default();
+        let tid = reply
+            .get_str(tags::TERMINAL_ID)
+            .unwrap_or_else(|| self.settings.terminal_id.clone());
+        let slip = reply
+            .get_str(tags::RECEIPT_DATA_90)
+            .or_else(|| reply.get_str(tags::RECEIPT_DATA_76))
+            .unwrap_or_default();
+        let receipt_num = reply
+            .get_str(tags::SLIP_NUMBER)
+            .or_else(|| reply.get_str(tags::SLIP_NUMBER_108))
+            .unwrap_or_else(|| request.receipt_number.clone().unwrap_or_default());
+        let trans_date = reply
+            .get_str(tags::DATE_TIME_HOST)
+            .or_else(|| reply.get_str(tags::TERMINAL_DATE_TIME))
+            .unwrap_or_else(|| Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string());
+
+        let universal_id = if !rrn.is_empty() && !auth.is_empty() {
+            format!("{rrn};{auth};{trx_id}")
+        } else if !rrn.is_empty() {
+            rrn.clone()
+        } else {
+            trx_id
+        };
+
+        let mut resp = if approved {
+            CommandResponse::ok(&request.command, id_cmd, num)
+        } else {
+            let err_text = if !text_resp.is_empty() {
+                format!("INPAS отказ (код {host_code}/{status_code}): {text_resp}")
+            } else {
+                format!("INPAS операция отклонена (status={status_code}, host={host_code})")
+            };
+            CommandResponse::error(&request.command, id_cmd, num, ExecuteStatus::Error, err_text)
+        };
+
+        resp.universal_id = Some(universal_id);
+        resp.amount = request.amount;
+        resp.card_number = Some(pan);
+        resp.receipt_number = Some(receipt_num);
+        resp.rrn_code = Some(rrn);
+        resp.authorization_code = Some(auth);
+        resp.slip = Some(slip);
+        resp.print_slip_on_terminal = Some(self.settings.print_slip_on_terminal);
+        resp.terminal_id = Some(tid);
+        resp.trans_date = Some(trans_date);
+        resp.message = text_resp;
+        resp
+    }
+
+    fn apply_universal_id(msg: &mut SmartSaleMessage, req: &CommandRequest) {
+        if let Some(ref uid) = req.universal_id {
+            let parts: Vec<&str> = uid.split(';').collect();
+            if let Some(rrn) = parts.first().filter(|s| !s.is_empty()) {
+                msg.set_str(tags::REFERENCE_NUMBER, rrn);
+            }
+            if let Some(auth) = parts.get(1).filter(|s| !s.is_empty()) {
+                msg.set_str(tags::AUTHORIZATION_CODE, auth);
+            }
+            if let Some(trx) = parts.get(2).filter(|s| !s.is_empty()) {
+                msg.set_str(tags::TERMINAL_TRX_ID, trx);
+            }
+        }
+        if let Some(ref rrn) = req.rrn_code {
+            if !rrn.is_empty() {
+                msg.set_str(tags::REFERENCE_NUMBER, rrn);
+            }
+        }
+        if let Some(ref auth) = req.authorization_code {
+            if !auth.is_empty() {
+                msg.set_str(tags::AUTHORIZATION_CODE, auth);
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl DeviceDriver for InpasDriver {
+    fn config(&self) -> &DeviceConfig {
+        &self.config
+    }
+
+    async fn init(&mut self) -> Result<()> {
+        self.transport.ensure_connected(3).await
+    }
+
+    async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
+        let timeout_ms = request
+            .timeout
+            .map(|s| s * 1000)
+            .unwrap_or(self.settings.command_timeout_ms)
+            .max(5_000);
+        let cmd_timeout = Duration::from_millis(timeout_ms);
+        let id_cmd = request.id_command.clone().unwrap_or_default();
+        let num = self.config.num_device;
+
+        match request.command.as_str() {
+            "DeviceTest" => {
+                let mut msg = self.base_message(ops::SERVICE);
+                msg.set_str(tags::COMMAND_MODE, "1");
+                let reply = self.exchange(&msg, Duration::from_secs(10)).await?;
+                Ok(self.map_response(request, &reply))
+            }
+            "PrintSlipOnTerminal" => {
+                let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
+                resp.print_slip_on_terminal = Some(self.settings.print_slip_on_terminal);
+                resp.terminal_id = Some(self.settings.terminal_id.clone());
+                Ok(resp)
+            }
+            "PayByPaymentCard" => {
+                let amount = request.amount.ok_or_else(|| {
+                    OpenKkmError::InvalidRequest("Не указана сумма Amount для PayByPaymentCard".into())
+                })?;
+                let mut msg = self.base_message(ops::SALE);
+                msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount));
+                if let Some(ref rn) = request.receipt_number {
+                    msg.set_str(tags::SLIP_NUMBER, rn);
+                }
+                let reply = self.exchange(&msg, cmd_timeout).await?;
+                Ok(self.map_response(request, &reply))
+            }
+            "ReturnPaymentByPaymentCard" => {
+                let amount = request.amount.ok_or_else(|| {
+                    OpenKkmError::InvalidRequest("Не указана сумма Amount для возврата".into())
+                })?;
+                let mut msg = self.base_message(ops::RETURN);
+                msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount));
+                Self::apply_universal_id(&mut msg, request);
+                let reply = self.exchange(&msg, cmd_timeout).await?;
+                Ok(self.map_response(request, &reply))
+            }
+            "CancelPaymentByPaymentCard" => {
+                let mut msg = self.base_message(ops::CANCEL);
+                if let Some(amount) = request.amount {
+                    msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount));
+                }
+                Self::apply_universal_id(&mut msg, request);
+                let reply = self.exchange(&msg, cmd_timeout).await?;
+                Ok(self.map_response(request, &reply))
+            }
+            "AuthorisationByPaymentCard" => {
+                let amount = request.amount.ok_or_else(|| {
+                    OpenKkmError::InvalidRequest("Не указана сумма Amount для предавторизации".into())
+                })?;
+                let mut msg = self.base_message(ops::PRE_AUTH);
+                msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount));
+                msg.set_str(tags::COMMAND_MODE, "1");
+                let reply = self.exchange(&msg, cmd_timeout).await?;
+                Ok(self.map_response(request, &reply))
+            }
+            "AuthConfirmationByPaymentCard" => {
+                let amount = request.amount.ok_or_else(|| {
+                    OpenKkmError::InvalidRequest("Не указана сумма Amount для подтверждения".into())
+                })?;
+                let mut msg = self.base_message(ops::PRE_AUTH);
+                msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount));
+                msg.set_str(tags::COMMAND_MODE, "2");
+                Self::apply_universal_id(&mut msg, request);
+                let reply = self.exchange(&msg, cmd_timeout).await?;
+                Ok(self.map_response(request, &reply))
+            }
+            "CancelAuthorisationByPaymentCard" => {
+                let mut msg = self.base_message(ops::CANCEL);
+                if let Some(amount) = request.amount {
+                    msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount));
+                }
+                Self::apply_universal_id(&mut msg, request);
+                let reply = self.exchange(&msg, cmd_timeout).await?;
+                Ok(self.map_response(request, &reply))
+            }
+            "EmergencyReversal" => {
+                let mut msg = self.base_message(ops::EMERGENCY_REVERSAL);
+                if let Some(amount) = request.amount {
+                    msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount));
+                }
+                Self::apply_universal_id(&mut msg, request);
+                let reply = self.exchange(&msg, cmd_timeout).await?;
+                Ok(self.map_response(request, &reply))
+            }
+            "Settlement" => {
+                let msg = self.base_message(ops::SETTLEMENT);
+                let reply = self.exchange(&msg, cmd_timeout).await?;
+                Ok(self.map_response(request, &reply))
+            }
+            "TerminalReport" => {
+                let mut msg = self.base_message(ops::SERVICE);
+                let mode2 = if request.detailed.unwrap_or(false) { "21" } else { "20" };
+                msg.set_str(tags::COMMAND_MODE_2, mode2);
+                let reply = self.exchange(&msg, cmd_timeout).await?;
+                Ok(self.map_response(request, &reply))
+            }
+            "TransactionDetails" => {
+                let mut msg = self.base_message(ops::SERVICE);
+                msg.set_str(tags::COMMAND_MODE_2, "22");
+                Self::apply_universal_id(&mut msg, request);
+                let reply = self.exchange(&msg, cmd_timeout).await?;
+                Ok(self.map_response(request, &reply))
+            }
+            other => Err(OpenKkmError::UnsupportedCommand(format!(
+                "Терминал INPAS не поддерживает команду {other}"
+            ))),
+        }
+    }
+
+    fn list_item(&self, active: bool) -> UnitListItem {
+        let (ip, port) = match &self.config.transport {
+            openkkm_core::TransportConfig::Tcp { host, port, .. } => {
+                (host.clone(), port.to_string())
+            }
+            openkkm_core::TransportConfig::Serial { port, baud_rate, .. } => {
+                (String::new(), format!("{port}@{baud_rate}"))
+            }
+            openkkm_core::TransportConfig::UsbAuto => (String::new(), "USB (auto)".to_string()),
+            openkkm_core::TransportConfig::Virtual => (String::new(), "virtual".to_string()),
+        };
+        UnitListItem {
+            num_device: self.config.num_device,
+            id_device: self.config.id_device.clone(),
+            on_off: self.config.enabled,
+            active,
+            type_device: self.config.kind.kkm_type_device().to_string(),
+            id_type_device: self.config.kind.kkm_id_type_device().to_string(),
+            firmware_version: "INPAS-SA-2.2".to_string(),
+            ip,
+            port,
+            name_device: self.config.name.clone(),
+            unit_name: self.config.name.clone(),
+            kkt_number: self.settings.terminal_id.clone(),
+            add_date: Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+            ..Default::default()
+        }
+    }
+
+    async fn reset_connection(&mut self) {
+        self.transport.disconnect().await;
+    }
+}

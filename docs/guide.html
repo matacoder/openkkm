@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpenKKM — Полное руководство пользователя и администратора</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #131c31;
+      --surface2: #0f172a;
+      --border: #25324b;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    .hero {
+      background: linear-gradient(135deg, #070c18 0%, #10203e 100%);
+      border-bottom: 1px solid var(--border);
+      padding: 48px 24px;
+      text-align: center;
+    }
+    .hero h1 { margin: 0 0 12px; font-size: 36px; letter-spacing: -0.02em; }
+    .hero p { max-width: 780px; margin: 0 auto 20px; color: var(--muted); font-size: 16px; }
+    .badges { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
+    .badge {
+      padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      background: rgba(56,189,248,.14); color: var(--accent); border: 1px solid rgba(56,189,248,.35);
+    }
+    .badge.ok { background: rgba(34,197,94,.14); color: var(--ok); border-color: rgba(34,197,94,.35); }
+    .layout {
+      max-width: 1180px; margin: 30px auto 60px; padding: 0 22px;
+      display: grid; grid-template-columns: 240px 1fr; gap: 28px;
+    }
+    @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } nav { position: static !important; } }
+    nav {
+      position: sticky; top: 20px; align-self: start;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px;
+    }
+    nav h3 { margin: 0 0 10px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+    nav a {
+      display: block; color: var(--text); text-decoration: none; font-size: 13px;
+      padding: 6px 8px; border-radius: 6px; margin-bottom: 2px;
+    }
+    nav a:hover { background: var(--surface2); color: var(--accent); }
+    section {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      padding: 26px 28px; margin-bottom: 24px;
+    }
+    h2 { margin: 0 0 14px; font-size: 22px; color: var(--accent); border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+    h3 { margin: 20px 0 8px; font-size: 16px; color: #f8fafc; }
+    code {
+      font-family: ui-monospace, Consolas, monospace; font-size: 13px;
+      background: #070c18; padding: 2px 6px; border-radius: 5px; color: #7dd3fc;
+    }
+    pre {
+      background: #070c18; border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px 16px; overflow-x: auto; font-size: 13px; line-height: 1.5; color: #e2e8f0;
+    }
+    pre code { background: transparent; padding: 0; color: inherit; }
+    figure { margin: 18px 0; text-align: center; }
+    figure img {
+      max-width: 100%; border-radius: 10px; border: 1px solid var(--border);
+      box-shadow: 0 12px 32px rgba(0,0,0,.45);
+    }
+    figcaption { margin-top: 8px; font-size: 13px; color: var(--muted); }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    @media (max-width: 720px) { .grid2 { grid-template-columns: 1fr; } }
+    .box {
+      background: var(--surface2); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
+    }
+    .callout {
+      border-left: 4px solid var(--accent); background: rgba(56,189,248,.08);
+      padding: 12px 16px; border-radius: 0 8px 8px 0; margin: 14px 0; font-size: 14px;
+    }
+    .callout.ok { border-color: var(--ok); background: rgba(34,197,94,.08); }
+    .callout.warn { border-color: var(--warn); background: rgba(245,158,11,.08); }
+    table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 13.5px; }
+    th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+    th { color: var(--muted); font-size: 12px; text-transform: uppercase; background: var(--surface2); }
+    .tag-err { color: var(--err); font-weight: 600; }
+    .tag-ok { color: var(--ok); font-weight: 600; }
+    footer { text-align: center; color: var(--muted); font-size: 13px; padding: 20px; border-top: 1px solid var(--border); }
+  </style>
+</head>
+<body>
+  <div class="hero">
+    <h1>OpenKKM — Кассовый и эквайринговый сервер на Rust</h1>
+    <p>
+      Надёжный, быстрый и кроссплатформенный мост для онлайн-касс <b>АТОЛ (Платформа 5.0 / ФФД 1.2)</b>,
+      маркировки <b>Честный ЗНАК</b> и платёжных терминалов <b>INPAS SmartSale (PAX S300, PAX Q25, Verifone)</b>
+      с полным Plug &amp; Play, автообновлением и анонимной наблюдаемостью.
+    </p>
+    <div class="badges">
+      <span class="badge ok">Rust • 0 паник</span>
+      <span class="badge">Windows + Linux</span>
+      <span class="badge">Plug &amp; Play USB + LAN</span>
+      <span class="badge">ФФД 1.2 &amp; Честный ЗНАК</span>
+      <span class="badge">Автообновление (SHA-256)</span>
+    </div>
+  </div>
+
+  <div class="layout">
+    <nav>
+      <h3>Содержание</h3>
+      <a href="#features">1. Возможности и архитектура</a>
+      <a href="#install">2. Установка и быстрый старт</a>
+      <a href="#pnp">3. Plug &amp; Play (АТОЛ + INPAS)</a>
+      <a href="#webui">4. Панель управления и консоль</a>
+      <a href="#api">5. Примеры JSON API</a>
+      <a href="#telemetry">6. Анонимная наблюдаемость</a>
+      <a href="#updater">7. Автообновление</a>
+      <a href="#dokploy">8. Сервер телеметрии (Dokploy)</a>
+      <a href="#errors">9. Частые ошибки и решения</a>
+      <a href="#service">10. Служба Windows и расширение</a>
+    </nav>
+
+    <div>
+      <section id="features">
+        <h2>1. Возможности и архитектура стабильности</h2>
+        <div class="grid2">
+          <div class="box">
+            <h3>Изоляция устройств (Per-Device Actors)</h3>
+            <p>Каждая касса и каждый банковский терминал работают в собственном асинхронном акторе Tokio с выделенной очередью. Два параллельных HTTP-запроса никогда не перемешают байты на COM- или TCP-порту.</p>
+          </div>
+          <div class="box">
+            <h3>Защита от двойного пробития (WAL)</h3>
+            <p>Каждый <code>IdCommand</code> сохраняется в журнал <code>data/commands_wal.jsonl</code>. При повторной отправке клиент получает кэшированный ответ (<code>Status = 5</code> / <code>AlreadyDone</code>), даже после перезапуска сервера.</p>
+          </div>
+          <div class="box">
+            <h3>АТОЛ 5.x + ФФД 1.2 + Честный ЗНАК</h3>
+            <p>Динамически подключает установленный <code>fptr10.dll</code> / <code>libfptr10.so</code> в изолированном потоке с жёстким тайм-аутом (USB Auto без поиска COM-портов), а также содержит нативный транспорт Протокола 5.0 на чистом Rust.</p>
+          </div>
+          <div class="box">
+            <h3>INPAS SmartSale на чистом Rust</h3>
+            <p>Прямой бинарный протокол SmartSale SA (<code>STX</code> + 3-байтовые TLV + CRC-16 + <code>ACK/NAK</code> + слипы CP1251) по TCP и COM для <b>PAX S300</b>, <b>PAX Q25</b> и Verifone — без COM-обёрток и сторонних DLL.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="install">
+        <h2>2. Установка и быстрый старт</h2>
+        <h3>Вариант А: Готовый релиз (рекомендуется для кассы)</h3>
+        <ol>
+          <li>Скачайте <code>openkkm-server.exe</code> (и при необходимости <code>openkkm-addin.exe</code>) со страницы <b>GitHub Releases</b>.</li>
+          <li>Поместите файл в папку, например <code>C:\OpenKKM\</code>.</li>
+          <li>Запустите сервер (при первом запуске конфигурация создастся автоматически, а Plug &amp; Play сразу найдёт подключённые кассы и терминалы):</li>
+        </ol>
+        <pre><code>C:\OpenKKM\openkkm-server.exe run</code></pre>
+        <div class="callout ok">
+          <b>Готово!</b> Сервер запустится менее чем за 50 мс и откроет веб-панель по адресу
+          <code>http://127.0.0.1:5893/</code> (API доступен на <code>POST http://127.0.0.1:5893/Execute</code>).
+        </div>
+
+        <h3>Вариант Б: Сборка из исходного кода</h3>
+        <pre><code>git clone https://github.com/matacoder/openkkm.git
+cd openkkm
+cargo build --release</code></pre>
+      </section>
+
+      <section id="pnp">
+        <h2>3. Автонастройка оборудования (Plug &amp; Play)</h2>
+        <p>OpenKKM каждые 3 секунды без нагрузки на процессор отслеживает USB-шину и при изменении состава устройств или переходе устройства в <code>Offline</code> запускает автопоиск:</p>
+        <table>
+          <thead>
+            <tr><th>Оборудование</th><th>Как OpenKKM его находит</th><th>Назначенный слот</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><b>АТОЛ 55Ф / 22Ф / 30Ф / 77Ф / Sigma</b></td>
+              <td>1) Мгновенный USB Auto-поиск через <code>fptr10.dll</code> (<code>Port=USB</code>, <code>Model=500</code>).<br/>2) Сканирование USB-COM по VID <code>0x2912</code> (автоматически отличает порт ККТ от порта EoU/ОФД).</td>
+              <td><b>№1</b> (Фискальный регистратор)</td>
+            </tr>
+            <tr>
+              <td><b>INPAS PAX S300 / PAX Q25 (Ethernet)</b></td>
+              <td>Сканирование локальной ARP-таблицы с приоритетом MAC OUI PAX (<code>C8:40:52</code>, <code>00:18:C8</code> и др.) + опрос портов TCP <code>5555, 8888, 2000, 8000, 27015</code> с проверкой CRC-16 и чтением <code>TerminalID</code>.</td>
+              <td><b>№2</b> (Эквайринговый терминал)</td>
+            </tr>
+            <tr>
+              <td><b>INPAS PAX / Verifone (USB / COM)</b></td>
+              <td>Сканирование USB VID <code>0x2FB8</code> (PAX), <code>0x11CA</code> (Verifone), <code>0x0B00</code> (Ingenico), FTDI/CP210x/CH340 на скоростях <code>115200 / 9600 / 57600</code>.</td>
+              <td><b>№2</b> (Эквайринговый терминал)</td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="callout">
+          <b>Самовосстановление при смене COM-порта или IP:</b> OpenKKM запоминает <code>hardware_id</code>
+          (заводской номер ККТ или <code>TerminalID</code> / MAC терминала). Если Windows после перезагрузки перенёс АТОЛ с <code>COM3</code> на <code>COM7</code>,
+          или роутер выдал PAX Q25 другой IP по DHCP, OpenKKM сам перепривяжет порт/IP на тот же <code>NumDevice</code> и сохранит <code>openkkm.toml</code>.
+        </div>
+      </section>
+
+      <section id="webui">
+        <h2>4. Панель управления и тестовая консоль</h2>
+        <p>Откройте <code>http://127.0.0.1:5893/</code> в браузере. В верхней таблице отображаются все найденные и настроенные устройства, их статус (<code>Online</code> / <code>Degraded</code> / <code>Offline</code>) и счётчик выполненных команд и ошибок.</p>
+        <figure>
+          <img src="screenshots/dashboard.png" alt="Главная панель управления OpenKKM" />
+          <figcaption>Рис. 1. Главная панель OpenKKM: список устройств, кнопка Plug &amp; Play поиска, блок «Наблюдаемость и Автообновление».</figcaption>
+        </figure>
+        <p>В нижней части страницы расположена интерактивная консоль <code>POST /Execute</code> для мгновенной проверки чеков ФФД 1.2 с маркировкой, банковских оплат, X-отчётов и парсинга кодов Честный ЗНАК.</p>
+        <figure>
+          <img src="screenshots/console_check.png" alt="Консоль выполнения чека ФФД 1.2 в OpenKKM" />
+          <figcaption>Рис. 2. Успешное выполнение комплексного чека (RegisterCheck + PayByProcessing + проверка КМ ФФД 1.2) в консоли.</figcaption>
+        </figure>
+      </section>
+
+      <section id="api">
+        <h2>5. Примеры запросов JSON API (POST /Execute)</h2>
+        <h3>Проверка списка устройств</h3>
+        <pre><code>curl -X POST http://127.0.0.1:5893/Execute \
+  -H "Content-Type: application/json" \
+  -d '{"Command": "List"}'</code></pre>
+
+        <h3>Чек продажи ФФД 1.2 с кодом маркировки и оплатой по терминалу INPAS</h3>
+        <pre><code>{
+  "Command": "RegisterCheck",
+  "NumDevice": 1,
+  "IdCommand": "f1a2b3c4-0001-4000-8000-000000000001",
+  "IsFiscalCheck": true,
+  "TypeCheck": 0,
+  "CashierName": "Иванова А.С.",
+  "CashierVATIN": "770708389300",
+  "ElectronicPayment": 189.90,
+  "PayByProcessing": true,
+  "NumDeviceByProcessing": 2,
+  "CheckStrings": [
+    {
+      "Register": {
+        "Name": "Молоко 3.2% 1л",
+        "Quantity": 1,
+        "Price": 189.90,
+        "Amount": 189.90,
+        "Tax": 10,
+        "SignMethodCalculation": 4,
+        "SignCalculationObject": 33,
+        "MeasureOfQuantity": 0,
+        "GoodCodeData": {
+          "BarCode": "010463010678999621VI3)2oZSN_nXf\u001d91EE06\u001d92qb+DR9KnvMyxLaK+lTQweY+e2rWD85W+QrauD1pVzTk="
+        }
+      }
+    }
+  ]
+}</code></pre>
+
+        <h3>Сверка итогов на терминале INPAS (Settlement)</h3>
+        <pre><code>{
+  "Command": "Settlement",
+  "NumDevice": 2,
+  "IdCommand": "settlement-2026-12-23"
+}</code></pre>
+      </section>
+
+      <section id="telemetry">
+        <h2>6. Анонимная наблюдаемость и защита данных (Opt-Out)</h2>
+        <p>Чтобы оперативно находить и исправлять ошибки на реальных кассах, OpenKKM отправляет анонимные технические события об ошибках на сервер <code>https://openkkm.mtkv.ru/api/v1/events</code>.</p>
+        <div class="callout ok">
+          <b>Строгая приватность (PII Redaction):</b> перед отправкой текст ошибки автоматически очищается —
+          вырезаются любые 9+ значные числа (ИНН, номера ФН, номера карт, телефоны, RRN → <code>[NUM]</code>),
+          email (<code>[EMAIL]</code>), локальные IP (<code>[IP]</code>) и пути пользователей (<code>[PATH]</code>).
+          Содержимое чеков, суммы, товары и коды маркировки <b>никогда не передаются</b>.
+        </div>
+        <h3>Как отказаться от отправки телеметрии (любой из 3 способов):</h3>
+        <ul>
+          <li><b>В веб-панели:</b> снимите галочку в блоке «Наблюдаемость и Автообновление» — настройка мгновенно сохранится в <code>openkkm.toml</code>.</li>
+          <li><b>В файле <code>openkkm.toml</code>:</b> установите <code>[telemetry] enabled = false</code>.</li>
+          <li><b>Переменной окружения:</b> задайте <code>OPENKKM_TELEMETRY=0</code>.</li>
+        </ul>
+      </section>
+
+      <section id="updater">
+        <h2>7. Автообновление</h2>
+        <p>OpenKKM каждые 6 часов проверяет свежие релизы на GitHub (<code>matacoder/openkkm</code>):</p>
+        <ol>
+          <li>В веб-панели появляется кнопка <b>«Установить обновление»</b> (или включите <code>auto_apply = true</code> в <code>openkkm.toml</code> для полностью автоматического обновления).</li>
+          <li>При установке OpenKKM скачивает бинарник, сверяет его <b>SHA-256</b> с файлом <code>SHA256SUMS.txt</code> из релиза, безопасно переименовывает текущий <code>.exe</code> в <code>.exe.bak</code> и активирует новую версию (при ошибке — автоматический откат).</li>
+        </ol>
+      </section>
+
+      <section id="dokploy">
+        <h2>8. Развёртывание сервера телеметрии на openkkm.mtkv.ru (Dokploy)</h2>
+        <p>В репозитории уже готов легковесный Rust-коллектор <code>openkkm-telemetry-collector</code> с <code>telemetry-collector/Dockerfile</code> и <code>telemetry-collector/docker-compose.yml</code>.</p>
+        <ol>
+          <li>В <b>Dokploy</b> создайте новый сервис типа <b>Docker Compose</b> (или Application → Dockerfile) из репозитория <code>matacoder/openkkm</code>, указав путь <code>telemetry-collector/Dockerfile</code> (контекст — корень репозитория).</li>
+          <li>Назначьте домен <code>openkkm.mtkv.ru</code> с HTTPS (Let's Encrypt) на внутренний порт <code>8080</code>.</li>
+          <li>Задайте переменные окружения:
+            <ul>
+              <li><code>DASHBOARD_TOKEN</code> — ваш секретный пароль для входа в дашборд <code>https://openkkm.mtkv.ru/?token=...</code></li>
+              <li><code>TELEGRAM_BOT_TOKEN</code> и <code>TELEGRAM_CHAT_ID</code> (опционально) — мгновенные уведомления в Telegram о каждой ошибке на кассе!</li>
+            </ul>
+          </li>
+          <li>Примонтируйте volume на <code>/data</code> для хранения журнала <code>telemetry_events.jsonl</code>.</li>
+        </ol>
+        <figure>
+          <img src="screenshots/telemetry_collector.png" alt="Веб-дашборд сервера телеметрии OpenKKM" />
+          <figcaption>Рис. 3. Веб-панель коллектора телеметрии openkkm.mtkv.ru: видно очистку ПДн ([IP], [NUM], [EMAIL]) в реальном времени.</figcaption>
+        </figure>
+      </section>
+
+      <section id="errors">
+        <h2>9. Частые ошибки и способы их решения</h2>
+        <table>
+          <thead>
+            <tr><th>Ошибка / Симптом</th><th>Причина</th><th>Решение</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="tag-err">ATOL DTO10 open failed / Не удалось открыть COM-порт</span></td>
+              <td>Порт занят другой программой (например, старым кассовым сервером или утилитой теста драйвера АТОЛ) либо отошёл USB-кабель.</td>
+              <td>Закройте конкурирующую программу/службу, переткните USB — Plug &amp; Play переподключит кассу за 3 секунды. Убедитесь, что установлен Драйвер ККТ АТОЛ v10 (<code>fptr10.dll</code>).</td>
+            </tr>
+            <tr>
+              <td><span class="tag-err">INPAS: Ожидание ответа (STX) — тайм-аут</span></td>
+              <td>Покупатель не приложил карту за 45 сек, либо на терминале PAX сменился порт/IP, либо PAX не переведён в режим «Интеграция с ККМ» (экран должен писать <i>«ОЖИДАНИЕ КОМАНДЫ ОТ ККМ»</i>).</td>
+              <td>Нажмите «Найти оборудование (Plug &amp; Play)» — OpenKKM найдёт новый IP PAX по MAC <code>C8:40:52</code>. Проверьте, что ПК и терминал в одной подсети и на PAX открыт порт SmartSale (обычно <code>5555</code>).</td>
+            </tr>
+            <tr>
+              <td><span class="tag-err">Ошибка CRC16 / 3x NAK от терминала INPAS</span></td>
+              <td>Помехи на кабеле RS-232/USB или несовпадение скорости COM-порта.</td>
+              <td>OpenKKM автоматически повторяет кадр до 3 раз. Если ошибка повторяется — проверьте скорость (<code>115200</code> / <code>9600</code>) или переведите PAX на Ethernet.</td>
+            </tr>
+            <tr>
+              <td><span class="tag-err">Status = 5 (AlreadyDone)</span></td>
+              <td>Кассовая программа повторно отправила запрос с уже использованным <code>IdCommand</code>.</td>
+              <td><span class="tag-ok">Это защита от дублей!</span> Чек НЕ пробит повторно — OpenKKM вернул результат первого успешного пробития из WAL. Для нового чека передайте новый UUID в <code>IdCommand</code>.</td>
+            </tr>
+            <tr>
+              <td><span class="tag-err">Смена превысила 24 часа (SessionState = 3)</span></td>
+              <td>Не было закрытия смены (Z-отчёта) более 24 часов.</td>
+              <td>Выполните команду <code>CloseShift</code>, затем <code>OpenShift</code> (или отправьте новый чек после закрытия смены).</td>
+            </tr>
+            <tr>
+              <td><span class="tag-err">Разрешительный режим ЧЗ заблокировал продажу</span></td>
+              <td>Код маркировки не прошёл проверку в ЧЗ CDN / Локальном модуле (продано ранее, заблокировано или нет связи).</td>
+              <td>Проверьте токен <code>api_key</code> в <code>[permit_regim]</code> и доступность Локального модуля <code>https://localhost:51401</code>.</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="service">
+        <h2>10. Запуск как служба Windows и нативный хост браузера</h2>
+        <h3>Установка службы Windows (автозапуск при старте ПК)</h3>
+        <pre><code>sc.exe create OpenKKM binPath= "C:\OpenKKM\openkkm-server.exe --config C:\OpenKKM\openkkm.toml service" start= auto
+sc.exe failure OpenKKM reset= 60 actions= restart/5000/restart/5000/restart/10000
+sc.exe start OpenKKM</code></pre>
+        <div class="callout warn">
+          <b>Совет по надёжности:</b> команда <code>sc.exe failure</code> гарантирует, что Windows автоматически перезапустит службу через 5 секунд даже при внешнем аварийном завершении.
+        </div>
+
+        <h3>Нативный хост для браузерного расширения (Chrome / Firefox)</h3>
+        <pre><code>C:\OpenKKM\openkkm-addin.exe --write-manifests C:\OpenKKM\manifests \
+  --host-name org.openkkm.bridge \
+  --allowed-origin chrome-extension://ID_ВАШЕГО_РАСШИРЕНИЯ/</code></pre>
+        <p>Затем пропишите путь к <code>openkkm_chrome_host.json</code> в реестр Windows в ветку <code>HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts\&lt;host-name&gt;</code>.</p>
+      </section>
+    </div>
+  </div>
+
+  <footer>
+    OpenKKM • Открытый кассовый сервер на Rust • Лицензия MIT / Apache-2.0
+  </footer>
+</body>
+</html>

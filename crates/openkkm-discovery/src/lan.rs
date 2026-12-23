@@ -1,0 +1,161 @@
+use std::process::Command;
+
+/// Known Ethernet MAC OUI prefixes (uppercase `XX:XX:XX`) for POS acquiring terminals and KKT.
+/// Includes PAX Computer Technology (`C8:40:52`, seen on PAX Q25 / S300 terminals).
+pub const PAX_OUIS: &[&str] = &[
+    "C8:40:52", // PAX Computer Technology (Shenzhen) — Q25 / S300 / D200
+    "00:18:C8", // PAX Technology
+    "00:26:B8", // PAX Technology
+    "40:A3:6B", // PAX Technology
+    "84:7E:40", // PAX Technology
+    "D4:81:D7", // PAX / POS terminal
+    "00:08:DC", // WIZnet (used in many POS & KKT Ethernet modules)
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanCandidate {
+    pub ip: String,
+    pub mac: String,
+    pub is_known_pos_vendor: bool,
+}
+
+pub fn normalize_mac(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().replace('-', ":").to_ascii_uppercase();
+    let parts: Vec<&str> = cleaned.split(':').collect();
+    if parts.len() != 6 || parts.iter().any(|p| p.len() != 2 || !p.chars().all(|c| c.is_ascii_hexdigit())) {
+        return None;
+    }
+    Some(parts.join(":"))
+}
+
+pub fn is_known_pos_oui(mac: &str) -> bool {
+    if mac.len() < 8 {
+        return false;
+    }
+    let prefix = &mac[..8];
+    PAX_OUIS.contains(&prefix)
+}
+
+/// Parse Windows `arp -a` output into `LanCandidate` entries.
+pub fn parse_windows_arp(output: &str) -> Vec<LanCandidate> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let ip = cols[0];
+        if !is_unicast_ipv4(ip) {
+            continue;
+        }
+        let Some(mac) = normalize_mac(cols[1]) else {
+            continue;
+        };
+        if mac == "FF:FF:FF:FF:FF:FF" || mac == "00:00:00:00:00:00" {
+            continue;
+        }
+        let is_known_pos_vendor = is_known_pos_oui(&mac);
+        out.push(LanCandidate {
+            ip: ip.to_string(),
+            mac,
+            is_known_pos_vendor,
+        });
+    }
+    // Prioritize known PAX / POS vendors first
+    out.sort_by_key(|c| (!c.is_known_pos_vendor, c.ip.clone()));
+    out
+}
+
+/// Parse Linux `/proc/net/arp` table into `LanCandidate` entries.
+pub fn parse_linux_proc_arp(content: &str) -> Vec<LanCandidate> {
+    let mut out = Vec::new();
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let ip = cols[0];
+        if !is_unicast_ipv4(ip) {
+            continue;
+        }
+        let Some(mac) = normalize_mac(cols[3]) else {
+            continue;
+        };
+        if mac == "FF:FF:FF:FF:FF:FF" || mac == "00:00:00:00:00:00" {
+            continue;
+        }
+        let is_known_pos_vendor = is_known_pos_oui(&mac);
+        out.push(LanCandidate {
+            ip: ip.to_string(),
+            mac,
+            is_known_pos_vendor,
+        });
+    }
+    out.sort_by_key(|c| (!c.is_known_pos_vendor, c.ip.clone()));
+    out
+}
+
+fn is_unicast_ipv4(s: &str) -> bool {
+    let Ok(ip) = s.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let oct = ip.octets();
+    !ip.is_loopback()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !ip.is_unspecified()
+        && oct[3] != 255
+}
+
+/// Enumerate LAN neighbors from the OS ARP cache.
+/// To keep scanning ultra-fast and non-intrusive on busy networks, returns all known POS OUI hosts
+/// plus up to 32 recent dynamic LAN hosts.
+pub fn enumerate_lan_candidates() -> Vec<LanCandidate> {
+    #[cfg(windows)]
+    let mut list = Command::new("arp")
+        .arg("-a")
+        .output()
+        .ok()
+        .map(|o| parse_windows_arp(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+
+    #[cfg(not(windows))]
+    let mut list = std::fs::read_to_string("/proc/net/arp")
+        .map(|s| parse_linux_proc_arp(&s))
+        .unwrap_or_default();
+
+    list.truncate(32);
+    list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_pax_q25_mac_in_windows_arp() {
+        let sample = r#"
+Interface: 192.168.1.10 --- 0x6
+  Internet Address      Physical Address      Type
+  192.168.1.1           aa-bb-cc-dd-ee-01     dynamic
+  192.168.1.45          c8-40-52-e4-7e-c5     dynamic
+  192.168.1.255         ff-ff-ff-ff-ff-ff     static
+  224.0.0.22            01-00-5e-00-00-16     static
+"#;
+        let parsed = parse_windows_arp(sample);
+        assert_eq!(parsed.len(), 2);
+        // PAX Q25 (C8:40:52:E4:7E:C5) must be prioritized first!
+        assert_eq!(parsed[0].ip, "192.168.1.45");
+        assert_eq!(parsed[0].mac, "C8:40:52:E4:7E:C5");
+        assert!(parsed[0].is_known_pos_vendor);
+    }
+
+    #[test]
+    fn detects_pax_in_linux_proc_arp() {
+        let sample = "IP address       HW type     Flags       HW address            Mask     Device\n\
+                      192.168.1.77     0x1         0x2         c8:40:52:e4:7e:c5     *        eth0\n";
+        let parsed = parse_linux_proc_arp(sample);
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].is_known_pos_vendor);
+    }
+}

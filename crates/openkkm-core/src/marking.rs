@@ -1,0 +1,617 @@
+use crate::api::{DataProductCode, ValidationPrResult};
+use crate::config::PermitRegimConfig;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
+
+const GS: char = '\x1d';
+
+/// Parse a scanned marking barcode (GS1 DataMatrix, EAN-8, EAN-13, ITF-14, Tobacco, Fur, EGAIS).
+/// Used by `GetGoodCodeData` and `RegisterCheck` marking validation.
+pub fn parse_marking_code(raw: &str) -> DataProductCode {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DataProductCode {
+            bar_code: raw.to_string(),
+            is_parsed: false,
+            product_code_type: "NotParse".to_string(),
+            errors: "Пустой код маркировки".to_string(),
+            ..Default::default()
+        };
+    }
+
+    // Normalize common scanner representations of FNC1/GS (0x1D)
+    let normalized = trimmed
+        .replace("<FNC1>", "\x1d")
+        .replace("<GS>", "\x1d")
+        .replace("\\u001d", "\x1d");
+
+    // 1. Check for Fur (КИЗ шуб: XX-XXXXXX-XXXXXXXXXX)
+    if is_fur_code(&normalized) {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(normalized.as_bytes());
+        return DataProductCode {
+            bar_code: raw.to_string(),
+            is_parsed: true,
+            representation_bar_code: normalized.clone(),
+            cis: normalized.clone(),
+            try_bar_code: normalized,
+            contains_serial_number: true,
+            marking_code_base64: b64,
+            product_code_type: "Fur".to_string(),
+            ..Default::default()
+        };
+    }
+
+    // 2. Check for EGAIS-2 (68 chars) / EGAIS-3 (150 chars)
+    if normalized.len() == 68 && normalized.chars().all(|c| c.is_ascii_alphanumeric()) {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(normalized.as_bytes());
+        return DataProductCode {
+            bar_code: raw.to_string(),
+            is_parsed: true,
+            representation_bar_code: normalized.clone(),
+            cis: normalized.clone(),
+            try_bar_code: normalized,
+            contains_serial_number: true,
+            marking_code_base64: b64,
+            product_code_type: "EGAIS2".to_string(),
+            ..Default::default()
+        };
+    }
+    if normalized.len() == 150 && normalized.chars().all(|c| c.is_ascii_alphanumeric()) {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(normalized.as_bytes());
+        return DataProductCode {
+            bar_code: raw.to_string(),
+            is_parsed: true,
+            representation_bar_code: normalized.clone(),
+            cis: normalized.clone(),
+            try_bar_code: normalized,
+            contains_serial_number: true,
+            marking_code_base64: b64,
+            product_code_type: "EGAIS3".to_string(),
+            ..Default::default()
+        };
+    }
+
+    // 3. Check for plain EAN-8 / EAN-13 / ITF-14 (all digits)
+    if normalized.chars().all(|c| c.is_ascii_digit()) {
+        match normalized.len() {
+            8 if validate_gtin_check_digit(&normalized) => {
+                let gtin = format!("000000{normalized}");
+                let tag1162 = build_tag_1162_gtin_only(0x4508, &normalized);
+                return DataProductCode {
+                    bar_code: raw.to_string(),
+                    is_parsed: true,
+                    representation_bar_code: normalized.clone(),
+                    ean: normalized.clone(),
+                    gtin,
+                    contains_serial_number: false,
+                    marking_code_base64: base64::engine::general_purpose::STANDARD.encode(&tag1162),
+                    try_bar_code: normalized,
+                    product_code_type: "EAN8".to_string(),
+                    ..Default::default()
+                };
+            }
+            13 if validate_gtin_check_digit(&normalized) => {
+                let gtin = format!("0{normalized}");
+                let tag1162 = build_tag_1162_gtin_only(0x450D, &normalized);
+                return DataProductCode {
+                    bar_code: raw.to_string(),
+                    is_parsed: true,
+                    representation_bar_code: normalized.clone(),
+                    ean: normalized.clone(),
+                    gtin,
+                    contains_serial_number: false,
+                    marking_code_base64: base64::engine::general_purpose::STANDARD.encode(&tag1162),
+                    try_bar_code: normalized,
+                    product_code_type: "EAN13".to_string(),
+                    ..Default::default()
+                };
+            }
+            14 if validate_gtin_check_digit(&normalized) => {
+                let tag1162 = build_tag_1162_gtin_only(0x490E, &normalized);
+                return DataProductCode {
+                    bar_code: raw.to_string(),
+                    is_parsed: true,
+                    representation_bar_code: normalized.clone(),
+                    ean: normalized[1..].to_string(),
+                    gtin: normalized.clone(),
+                    contains_serial_number: false,
+                    marking_code_base64: base64::engine::general_purpose::STANDARD.encode(&tag1162),
+                    try_bar_code: normalized,
+                    product_code_type: "ITF14".to_string(),
+                    ..Default::default()
+                };
+            }
+            _ => {}
+        }
+    }
+
+    // 4. Short Tobacco DataMatrix (29 chars: 14-digit GTIN + 7-char serial + 4-char MRC + 4-char crypto)
+    if normalized.len() == 29 && normalized[..14].chars().all(|c| c.is_ascii_digit()) {
+        let gtin = normalized[..14].to_string();
+        let serial = normalized[14..21].to_string();
+        let cis = format!("{gtin}{serial}");
+        let mut fields = BTreeMap::new();
+        fields.insert("01".to_string(), gtin.clone());
+        fields.insert("21".to_string(), serial.clone());
+        let tag1162 = build_tag_1162_gs1(0x0005, &gtin, &serial);
+        return DataProductCode {
+            bar_code: raw.to_string(),
+            is_parsed: true,
+            representation_bar_code: format!("(01){gtin}(21){serial}"),
+            ean: gtin.strip_prefix('0').unwrap_or(&gtin).to_string(),
+            gtin,
+            serial_number: serial,
+            contains_serial_number: true,
+            marking_code_base64: base64::engine::general_purpose::STANDARD.encode(&tag1162),
+            cis,
+            try_bar_code: normalized,
+            data_bar_code: fields,
+            product_code_type: "GS1".to_string(),
+            ..Default::default()
+        };
+    }
+
+    // 5. GS1 DataMatrix (with brackets `(01)...(21)...` or raw `01<14>21<sn>\x1d91...\x1d92...`)
+    if let Some(parsed) = parse_gs1_datamatrix(raw, &normalized) {
+        return parsed;
+    }
+
+    DataProductCode {
+        bar_code: raw.to_string(),
+        is_parsed: false,
+        product_code_type: "NotParse".to_string(),
+        errors: "Не удалось распознать формат кода маркировки".to_string(),
+        ..Default::default()
+    }
+}
+
+fn is_fur_code(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    parts.len() == 3
+        && parts[0].len() == 2
+        && parts[1].len() == 6
+        && parts[2].len() == 10
+        && parts
+            .iter()
+            .all(|p| p.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+pub fn validate_gtin_check_digit(digits: &str) -> bool {
+    if digits.len() < 2 || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let bytes = digits.as_bytes();
+    let check = bytes[bytes.len() - 1] - b'0';
+    let mut sum = 0u32;
+    for (idx, &b) in bytes[..bytes.len() - 1].iter().rev().enumerate() {
+        let d = u32::from(b - b'0');
+        sum += if idx % 2 == 0 { d * 3 } else { d };
+    }
+    let expected = ((10 - (sum % 10)) % 10) as u8;
+    check == expected
+}
+
+fn parse_gs1_datamatrix(raw: &str, normalized: &str) -> Option<DataProductCode> {
+    // Strip leading GS if scanner emitted FNC1 at position 0
+    let s = normalized.trim_start_matches(GS);
+
+    let fields = if s.starts_with("(01)") {
+        parse_gs1_bracketed(s)?
+    } else {
+        parse_gs1_raw(s)?
+    };
+
+    let gtin = fields.get("01")?.clone();
+    if gtin.len() != 14 || !gtin.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let serial = fields.get("21").cloned().unwrap_or_default();
+    let contains_serial = !serial.is_empty();
+
+    let mut repr = String::new();
+    let mut try_bc = String::new();
+    let ordered_ais = ["01", "21", "17", "10", "240", "7003", "8005", "91", "92", "93"];
+    for ai in ordered_ais {
+        if let Some(val) = fields.get(ai) {
+            repr.push_str(&format!("({ai}){val}"));
+            if matches!(ai, "91" | "92" | "93" | "240" | "7003" | "8005") && !try_bc.is_empty() {
+                try_bc.push(GS);
+            }
+            try_bc.push_str(ai);
+            try_bc.push_str(val);
+        }
+    }
+    for (k, v) in &fields {
+        if !ordered_ais.contains(&k.as_str()) {
+            repr.push_str(&format!("({k}){v}"));
+        }
+    }
+
+    let cis = if contains_serial {
+        format!("01{gtin}21{serial}")
+    } else {
+        format!("01{gtin}")
+    };
+
+    let tag1162 = build_tag_1162_gs1(0x444D, &gtin, &serial);
+    let ean = gtin.strip_prefix('0').unwrap_or(&gtin).to_string();
+
+    Some(DataProductCode {
+        bar_code: raw.to_string(),
+        is_parsed: true,
+        representation_bar_code: repr,
+        ean,
+        gtin,
+        serial_number: serial,
+        contains_serial_number: contains_serial,
+        marking_code_base64: base64::engine::general_purpose::STANDARD.encode(&tag1162),
+        cis,
+        try_bar_code: try_bc,
+        data_bar_code: fields,
+        product_code_type: "GS1".to_string(),
+        errors: String::new(),
+    })
+}
+
+fn parse_gs1_bracketed(s: &str) -> Option<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        rest = rest.strip_prefix('(')?;
+        let close = rest.find(')')?;
+        let ai = &rest[..close];
+        rest = &rest[close + 1..];
+        let next_open = rest.find('(').unwrap_or(rest.len());
+        let val = rest[..next_open].trim_end_matches(GS);
+        map.insert(ai.to_string(), val.to_string());
+        rest = &rest[next_open..];
+    }
+    Some(map)
+}
+
+fn parse_gs1_raw(s: &str) -> Option<BTreeMap<String, String>> {
+    if !s.starts_with("01") || s.len() < 16 {
+        return None;
+    }
+    let mut map = BTreeMap::new();
+    let gtin = &s[2..16];
+    if !gtin.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    map.insert("01".to_string(), gtin.to_string());
+
+    let mut rest = &s[16..];
+    // Split on GS (0x1D) or space separator used by misconfigured scanners
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches([GS, ' ']);
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(after) = rest.strip_prefix("21") {
+            let end = find_gs1_field_end(after, &["\x1d", " 91", " 92", " 93", " 240", " 8005"]);
+            map.insert("21".to_string(), after[..end].to_string());
+            rest = &after[end..];
+        } else if let Some(after) = rest.strip_prefix("91") {
+            let end = find_gs1_field_end(after, &["\x1d", " 92", " 93"]);
+            // Standard AI 91 is 4 chars when no separator exists before 92
+            let cut = if end == after.len() && after.len() > 6 && after[4..].starts_with("92") {
+                4
+            } else {
+                end
+            };
+            map.insert("91".to_string(), after[..cut].to_string());
+            rest = &after[cut..];
+        } else if let Some(after) = rest.strip_prefix("92") {
+            let end = find_gs1_field_end(after, &["\x1d"]);
+            map.insert("92".to_string(), after[..end].to_string());
+            rest = &after[end..];
+        } else if let Some(after) = rest.strip_prefix("93") {
+            let end = find_gs1_field_end(after, &["\x1d", " "]);
+            map.insert("93".to_string(), after[..end].to_string());
+            rest = &after[end..];
+        } else if let Some(after) = rest.strip_prefix("17") {
+            if after.len() >= 6 && after[..6].chars().all(|c| c.is_ascii_digit()) {
+                map.insert("17".to_string(), after[..6].to_string());
+                rest = &after[6..];
+            } else {
+                break;
+            }
+        } else if let Some(after) = rest.strip_prefix("10") {
+            let end = find_gs1_field_end(after, &["\x1d", " "]);
+            map.insert("10".to_string(), after[..end].to_string());
+            rest = &after[end..];
+        } else if let Some(after) = rest.strip_prefix("240") {
+            let end = find_gs1_field_end(after, &["\x1d", " "]);
+            map.insert("240".to_string(), after[..end].to_string());
+            rest = &after[end..];
+        } else if let Some(after) = rest.strip_prefix("8005") {
+            if after.len() >= 6 {
+                map.insert("8005".to_string(), after[..6].to_string());
+                rest = &after[6..];
+            } else {
+                break;
+            }
+        } else {
+            // Skip unknown segment until next GS
+            let end = rest.find(GS).unwrap_or(rest.len());
+            rest = &rest[end..];
+        }
+    }
+
+    Some(map)
+}
+
+fn find_gs1_field_end(s: &str, markers: &[&str]) -> usize {
+    let mut best = s.len();
+    for m in markers {
+        if let Some(pos) = s.find(m) {
+            if pos < best {
+                best = pos;
+            }
+        }
+    }
+    best
+}
+
+fn build_tag_1162_gtin_only(prefix: u16, digits: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    out.extend_from_slice(&prefix.to_be_bytes());
+    let gtin_val: u64 = digits.parse().unwrap_or(0);
+    let be = gtin_val.to_be_bytes();
+    out.extend_from_slice(&be[2..8]); // 6-byte big-endian GTIN
+    out
+}
+
+fn build_tag_1162_gs1(prefix: u16, gtin: &str, serial: &str) -> Vec<u8> {
+    let mut out = build_tag_1162_gtin_only(prefix, gtin);
+    out.extend_from_slice(serial.as_bytes());
+    out
+}
+
+/// Client for Честный ЗНАК Permit Mode (Разрешительный режим — CDN + Local Module / ТС ПИоТ).
+pub struct PermitRegimClient {
+    config: PermitRegimConfig,
+    http: reqwest::Client,
+    cached_cdn_hosts: RwLock<Option<(Instant, Vec<String>)>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CdnInfoResponse {
+    #[serde(default)]
+    hosts: Vec<CdnHostItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CdnHostItem {
+    host: String,
+}
+
+#[derive(Debug, Serialize)]
+struct CodesCheckRequest<'a> {
+    codes: &'a [String],
+}
+
+#[derive(Debug, Deserialize)]
+struct CodesCheckResponse {
+    #[serde(default)]
+    code: i32,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    codes: Vec<CheckedCodeItem>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckedCodeItem {
+    #[serde(default)]
+    cis: String,
+    #[serde(default)]
+    found: bool,
+    #[serde(default)]
+    valid: bool,
+    #[serde(default)]
+    verified: bool,
+    #[serde(default)]
+    realizable: bool,
+    #[serde(default)]
+    utilised: bool,
+    #[serde(default)]
+    is_blocked: bool,
+    #[serde(default)]
+    sold: bool,
+}
+
+impl PermitRegimClient {
+    pub fn new(config: PermitRegimConfig) -> Self {
+        let timeout = Duration::from_millis(config.timeout_ms.max(500));
+        let http = reqwest::Client::builder()
+            .timeout(timeout)
+            .connect_timeout(Duration::from_millis(config.timeout_ms.clamp(300, 2000)))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            config,
+            http,
+            cached_cdn_hosts: RwLock::new(None),
+        }
+    }
+
+    /// Validate a marking code via Permit Mode (CDN or Local Module ТС ПИоТ).
+    /// Never blocks indefinitely: enforces strict timeout and returns clear diagnostics.
+    pub async fn validate_code(&self, code: &DataProductCode) -> ValidationPrResult {
+        if !self.config.enabled {
+            return ValidationPrResult {
+                validation_result: true,
+                validation_disabled: true,
+                decryption_result: "Разрешительный режим отключен в настройках".to_string(),
+                cis: code.cis.clone(),
+                log: None,
+            };
+        }
+
+        let check_str = if !code.try_bar_code.is_empty() {
+            code.try_bar_code.clone()
+        } else {
+            code.cis.clone()
+        };
+
+        // 1. Try Local Module (ТС ПИоТ) if configured
+        if let Some(lm_url) = &self.config.local_module_url {
+            if let Some(res) = self.try_check_host(lm_url, &check_str, &code.cis).await {
+                return res;
+            }
+        }
+
+        // 2. Try CDN hosts
+        let hosts = self.get_cdn_hosts().await;
+        for host in &hosts {
+            if let Some(res) = self.try_check_host(host, &check_str, &code.cis).await {
+                return res;
+            }
+        }
+
+        ValidationPrResult {
+            validation_result: false,
+            validation_disabled: false,
+            decryption_result: "Не удалось связаться с серверами ЧЗ CDN / Локальным модулем"
+                .to_string(),
+            cis: code.cis.clone(),
+            log: Some(format!("Tried hosts: {hosts:?}")),
+        }
+    }
+
+    async fn get_cdn_hosts(&self) -> Vec<String> {
+        {
+            let guard = self.cached_cdn_hosts.read().await;
+            if let Some((ts, hosts)) = guard.as_ref() {
+                if ts.elapsed() < Duration::from_secs(6 * 3600) && !hosts.is_empty() {
+                    return hosts.clone();
+                }
+            }
+        }
+
+        let base = if self.config.sandbox {
+            "https://markirovka.sandbox.crptech.ru"
+        } else {
+            "https://cdn.crpt.ru"
+        };
+        let url = format!("{base}/api/v4/true-api/cdn/info");
+        let mut req = self.http.get(&url);
+        if let Some(token) = &self.config.api_key {
+            req = req.header("X-API-KEY", token);
+        }
+
+        if let Ok(resp) = req.send().await {
+            if let Ok(info) = resp.json::<CdnInfoResponse>().await {
+                let hosts: Vec<String> = info.hosts.into_iter().map(|h| h.host).collect();
+                if !hosts.is_empty() {
+                    let mut guard = self.cached_cdn_hosts.write().await;
+                    *guard = Some((Instant::now(), hosts.clone()));
+                    return hosts;
+                }
+            }
+        }
+
+        vec![base.to_string()]
+    }
+
+    async fn try_check_host(
+        &self,
+        host: &str,
+        code_to_check: &str,
+        cis: &str,
+    ) -> Option<ValidationPrResult> {
+        let url = format!("{}/api/v4/true-api/codes/check", host.trim_end_matches('/'));
+        let body = CodesCheckRequest {
+            codes: &[code_to_check.to_string()],
+        };
+        let mut req = self.http.post(&url).json(&body);
+        if let Some(token) = &self.config.api_key {
+            req = req.header("X-API-KEY", token);
+        }
+        let resp = req.send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let parsed: CodesCheckResponse = resp.json().await.ok()?;
+        if let Some(item) = parsed.codes.first() {
+            let ok = item.found
+                && item.valid
+                && item.verified
+                && item.realizable
+                && !item.is_blocked
+                && !item.sold;
+            let desc = if ok {
+                "Код маркировки прошёл проверку в ЧЗ".to_string()
+            } else {
+                format!(
+                    "Отклонено ЧЗ (found={}, valid={}, verified={}, realizable={}, utilised={}, blocked={}, sold={})",
+                    item.found,
+                    item.valid,
+                    item.verified,
+                    item.realizable,
+                    item.utilised,
+                    item.is_blocked,
+                    item.sold
+                )
+            };
+            return Some(ValidationPrResult {
+                validation_result: ok,
+                validation_disabled: false,
+                decryption_result: desc,
+                cis: if item.cis.is_empty() {
+                    cis.to_string()
+                } else {
+                    item.cis.clone()
+                },
+                log: Some(format!("CDN {host}: code={} {}", parsed.code, parsed.description)),
+            });
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_gs1_datamatrix_with_gs() {
+        let bc = "010463010678999621VI3)2oZSN_nXf\x1d91EE06\x1d92qb+DR9KnvMyxLaK+lTQweY+e2rWD85W+QrauD1pVzTk=";
+        let parsed = parse_marking_code(bc);
+        assert!(parsed.is_parsed);
+        assert_eq!(parsed.product_code_type, "GS1");
+        assert_eq!(parsed.gtin, "04630106789996");
+        assert_eq!(parsed.ean, "4630106789996");
+        assert_eq!(parsed.serial_number, "VI3)2oZSN_nXf");
+        assert!(parsed.contains_serial_number);
+        assert_eq!(parsed.cis, "010463010678999621VI3)2oZSN_nXf");
+        assert!(!parsed.marking_code_base64.is_empty());
+    }
+
+    #[test]
+    fn parses_gs1_with_fnc1_and_space_separators() {
+        let bc = "<FNC1>0108691234567890211323424679<FNC1>1707011910AX785910BC";
+        let parsed = parse_marking_code(bc);
+        assert!(parsed.is_parsed);
+        assert_eq!(parsed.gtin, "08691234567890");
+        assert_eq!(parsed.serial_number, "1323424679");
+        assert_eq!(parsed.data_bar_code.get("17").map(String::as_str), Some("070119"));
+        assert_eq!(parsed.data_bar_code.get("10").map(String::as_str), Some("AX785910BC"));
+    }
+
+    #[test]
+    fn validates_ean13_and_rejects_bad_check_digit() {
+        assert!(validate_gtin_check_digit("4607009520100"));
+        let ok = parse_marking_code("4607009520100");
+        assert!(ok.is_parsed);
+        assert_eq!(ok.product_code_type, "EAN13");
+        assert!(!ok.contains_serial_number);
+
+        assert!(!validate_gtin_check_digit("4607009520103"));
+    }
+}

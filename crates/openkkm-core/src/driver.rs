@@ -1,0 +1,47 @@
+use crate::api::{CommandRequest, CommandResponse, UnitListItem};
+use crate::config::DeviceConfig;
+use crate::error::Result;
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceHealth {
+    Online,
+    Degraded,
+    Offline,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceStatusSnapshot {
+    pub num_device: u32,
+    pub id_device: String,
+    pub name: String,
+    pub health: DeviceHealth,
+    pub last_error: Option<String>,
+    pub last_ok_at: Option<DateTime<Utc>>,
+    pub total_commands: u64,
+    pub failed_commands: u64,
+    pub unit_info: UnitListItem,
+}
+
+/// Unified asynchronous device driver trait.
+/// Each driver instance is owned exclusively by a single Tokio actor task —
+/// eliminating shared lock contention, race conditions, and interleaved serial frames.
+#[async_trait]
+pub trait DeviceDriver: Send + Sync {
+    fn config(&self) -> &DeviceConfig;
+
+    /// Initialize or probe hardware connectivity. Must be safe to call repeatedly on reconnect.
+    async fn init(&mut self) -> Result<()>;
+
+    /// Execute a JSON API command on this device.
+    async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse>;
+
+    /// Build a `List` entry snapshot for this device.
+    fn list_item(&self, active: bool) -> UnitListItem;
+
+    /// Close/reset underlying port handles cleanly (e.g., on fatal transport error or shutdown).
+    async fn reset_connection(&mut self);
+}

@@ -1,0 +1,16 @@
+[package]
+name = "openkkm-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openkkm-core = { path = "../openkkm-core" }
+tokio.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+serialport.workspace = true
+tokio-serial.workspace = true
+
+[lints]
+workspace = true

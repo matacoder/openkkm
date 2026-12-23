@@ -1,0 +1,118 @@
+# OpenKKM — Быстрый и отказоустойчивый кассовый сервер на Rust
+
+[![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](https://www.rust-lang.org/)
+[![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](#лицензия)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-brightgreen.svg)](#установка-и-запуск)
+
+**OpenKKM** — кроссплатформенный (Windows + Linux) кассовый и эквайринговый мост нового поколения, написанный на **Rust** для максимальной стабильности на торговых точках. Поддерживает онлайн-кассы **АТОЛ (Платформа 5.0 / ФФД 1.2)**, маркировку **Честный ЗНАК (Разрешительный режим + ТС ПИоТ)** и банковские терминалы **INPAS SmartSale (PAX S300, PAX Q25, Verifone)** в режиме полного **Plug & Play**.
+
+📖 **Полная иллюстрированная HTML-инструкция со скриншотами и разбором ошибок:** [`docs/guide.html`](docs/guide.html)
+
+![Главная панель OpenKKM](docs/screenshots/dashboard.png)
+
+---
+
+## Почему OpenKKM работает стабильно
+
+| Проблема на кассе | Решение в OpenKKM |
+|---|---|
+| Зависания COM/USB и взаимные блокировки | **Per-Device Tokio Actors**: каждое устройство изолировано в собственном асинхронном акторе с FIFO-очередью — гонки на портах невозможны. |
+| Смена COM-порта (`COM3 → COM7`) или DHCP IP терминала | **Полный Plug & Play (`openkkm-discovery`)**: автопоиск АТОЛ по USB (`fptr10` USB Auto + VID `0x2912`) и INPAS PAX по USB (`0x2FB8`) и LAN ARP (`C8:40:52`) с автоперепривязкой по заводскому номеру / `TerminalID`. |
+| Двойное пробитие чека при повторном запросе | **Идемпотентность `IdCommand` + WAL на диске**: дубли возвращают кэшированный результат (`Status = 5` / `AlreadyDone`) даже после перезапуска сервера. |
+| Падения процесса и утечки памяти | Запрет `unwrap()`, `expect()` и `panic!()` на уровне компилятора (`clippy = "deny"`), RAII-закрытие портов, отсутствие тяжёлого GUI. |
+| Долгая диагностика сбоев на точках | **Анонимная наблюдаемость (opt-out)** с автоматической вырезкой ПДн (ИНН, карт, email, IP) + готовый Docker-коллектор для Dokploy с алертами в Telegram. |
+| Ручное обновление парка касс | **Встроенное автообновление** через GitHub Releases с проверкой контрольной суммы **SHA-256** и атомарной заменой бинарника с откатом. |
+
+---
+
+## Скриншоты интерфейса
+
+### Выполнение чека ФФД 1.2 + Маркировка + Эквайринг
+![Консоль OpenKKM](docs/screenshots/console_check.png)
+
+### Сервер анонимной наблюдаемости (`openkkm-telemetry-collector`)
+![Дашборд телеметрии](docs/screenshots/telemetry_collector.png)
+
+---
+
+## Установка и запуск
+
+### Готовый релиз (Windows)
+1. Скачайте `openkkm-server.exe` и `openkkm-addin.exe` из раздела [Releases](https://github.com/matacoder/openkkm/releases/latest).
+2. Запустите сервер (автопоиск АТОЛ и INPAS заработает сразу):
+   ```powershell
+   .\openkkm-server.exe run
+   ```
+3. Откройте панель управления: **http://127.0.0.1:5893/**
+
+### Установка как службы Windows
+```powershell
+sc.exe create OpenKKM binPath= "C:\OpenKKM\openkkm-server.exe --config C:\OpenKKM\openkkm.toml service" start= auto
+sc.exe failure OpenKKM reset= 60 actions= restart/5000/restart/5000/restart/10000
+sc.exe start OpenKKM
+```
+
+### Сборка из исходников (Windows / Linux)
+```bash
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release
+```
+
+---
+
+## Примеры HTTP JSON API (`POST /Execute`)
+
+```bash
+# Список подключённых устройств
+curl -X POST http://127.0.0.1:5893/Execute \
+  -H "Content-Type: application/json" \
+  -d '{"Command":"List"}'
+
+# Оплата картой на терминале INPAS (устройство №2)
+curl -X POST http://127.0.0.1:5893/Execute \
+  -H "Content-Type: application/json" \
+  -d '{"Command":"PayByPaymentCard","NumDevice":2,"Amount":250.00,"IdCommand":"pay-001"}'
+```
+
+---
+
+## Анонимная наблюдаемость (Opt-Out)
+
+OpenKKM отправляет обезличенные отчёты об ошибках на `https://openkkm.mtkv.ru/api/v1/events`, чтобы команда могла мгновенно находить и чинить проблемы с прошивками и протоколами.
+
+- **Что НИКОГДА не отправляется:** ИНН, названия организаций, ФИО кассиров, email/телефоны клиентов, номера карт, суммы, товары, коды маркировки, локальные IP-адреса. Встроенный фильтр (`sanitize_error_message`) принудительно заменяет их на `[NUM]`, `[EMAIL]`, `[IP]`, `[PATH]`.
+- **Как отключить (любой способ):**
+  1. Снять галочку «Отправлять анонимные отчёты об ошибках» в веб-панели `http://127.0.0.1:5893/`.
+  2. Указать в `openkkm.toml`:
+     ```toml
+     [telemetry]
+     enabled = false
+     ```
+  3. Запустить с переменной окружения `OPENKKM_TELEMETRY=0`.
+
+---
+
+## Сервер сбора телеметрии для Dokploy
+
+Готовый Docker-образ коллектора расположен в [`telemetry-collector/`](telemetry-collector/):
+- `POST /api/v1/events` — приём анонимных событий и мгновенная пересылка ошибок в Telegram (`TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`).
+- `GET /?token=<DASHBOARD_TOKEN>` — веб-дашборд ошибок в реальном времени.
+- `GET /health` — проверка состояния для Dokploy.
+
+---
+
+## Частые ошибки и быстрое решение
+
+| Ошибка | Что делать |
+|---|---|
+| `ATOL DTO10 open failed` / порт занят | Закройте другую кассовую программу, удерживающую COM/USB-порт, и переподключите кабель — Plug & Play восстановит связь автоматически. |
+| `INPAS: тайм-аут ожидания STX` | Убедитесь, что экран PAX показывает *«ОЖИДАНИЕ КОМАНДЫ ОТ ККМ»*, и нажмите «Найти оборудование (Plug & Play)» в веб-панели для поиска нового IP по MAC `C8:40:52`. |
+| `Status = 5 (AlreadyDone)` | Это защита от двойного чека: запрос с данным `IdCommand` уже выполнен ранее, возвращён кэш из WAL. |
+| `Смена превысила 24 часа` | Закройте смену (`CloseShift`) и откройте новую (`OpenShift`). |
+
+---
+
+## Лицензия
+
+Двойная лицензия **MIT** или **Apache-2.0**.
