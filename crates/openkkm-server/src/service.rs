@@ -14,6 +14,7 @@ pub async fn run_server(
 ) -> Result<()> {
     let manager = DeviceManager::new(config.clone(), config_path)?;
     manager.spawn_plug_and_play_watcher(shutdown_rx.clone());
+    manager.telemetry().spawn_heartbeat(shutdown_rx.clone());
     let updater = AutoUpdater::new(config.updater.clone());
     updater.spawn_background_checker(shutdown_rx.clone());
     let state = AppState {

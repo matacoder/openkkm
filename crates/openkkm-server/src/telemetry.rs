@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// Anonymous technical event payload sent to the OpenKKM telemetry collector.
 /// Contains strictly non-PII diagnostic fields.
@@ -95,6 +95,7 @@ fn redact_long_digit_runs(s: &str) -> String {
 #[derive(Clone)]
 pub struct TelemetryReporter {
     enabled: Arc<AtomicBool>,
+    send_heartbeat: bool,
     instance_id: String,
     endpoint: String,
     tx: mpsc::Sender<TelemetryEvent>,
@@ -138,6 +139,7 @@ impl TelemetryReporter {
 
         let reporter = Self {
             enabled,
+            send_heartbeat: cfg.send_heartbeat,
             instance_id,
             endpoint,
             tx,
@@ -145,6 +147,29 @@ impl TelemetryReporter {
 
         reporter.report_event("startup", None, None, None, None, None, None);
         reporter
+    }
+
+    /// Spawn periodic 6-hour anonymous heartbeat so the collector can track active installations & versions.
+    pub fn spawn_heartbeat(&self, mut shutdown_rx: watch::Receiver<bool>) {
+        if !self.send_heartbeat {
+            return;
+        }
+        let reporter = self.clone();
+        tokio::spawn(async move {
+            let interval = Duration::from_secs(6 * 3600);
+            loop {
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(interval) => {
+                        reporter.report_event("heartbeat", None, None, None, None, None, None);
+                    }
+                }
+            }
+        });
     }
 
     pub fn is_enabled(&self) -> bool {

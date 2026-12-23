@@ -119,7 +119,9 @@ impl DeviceManager {
         let (status_tx, status_rx) = watch::channel(initial_snap);
 
         let num = cfg.num_device;
+        let kind_label = format!("{:?}", cfg.kind);
         let mut enabled = cfg.enabled;
+        let telemetry = self.telemetry.clone();
 
         tokio::spawn(async move {
             let mut total_commands = 0u64;
@@ -138,8 +140,18 @@ impl DeviceManager {
                     }
                     Err(e) => {
                         health = DeviceHealth::Offline;
-                        last_error = Some(e.to_string());
+                        let err_str = e.to_string();
+                        last_error = Some(err_str.clone());
                         tracing::warn!(num_device = num, error = %e, "Initial device probe failed; will auto-reconnect on demand");
+                        telemetry.report_event(
+                            "init_error",
+                            Some(kind_label.clone()),
+                            Some("init".to_string()),
+                            Some("device_init".to_string()),
+                            None,
+                            Some(&err_str),
+                            None,
+                        );
                     }
                 }
                 let _ = status_tx.send(DeviceStatusSnapshot {
@@ -467,6 +479,17 @@ impl DeviceManager {
         let found = openkkm_discovery::scan_all(&disc_cfg, &busy).await;
         if !found.is_empty() {
             let _ = self.apply_discovered_devices(&found).await;
+            let summary: Vec<String> = found.iter().map(|d| format!("{:?}", d.kind)).collect();
+            let msg = format!("Plug & Play found {}: {}", found.len(), summary.join(", "));
+            self.telemetry.report_event(
+                "discovery",
+                None,
+                Some("PlugAndPlay".to_string()),
+                None,
+                None,
+                Some(&msg),
+                None,
+            );
         }
         found
     }
