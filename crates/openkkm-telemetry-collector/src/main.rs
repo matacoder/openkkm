@@ -17,6 +17,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const MAX_RECENT_EVENTS: usize = 500;
+const LANDING_HTML: &str = include_str!("../assets/landing.html");
+const ICON_512: &[u8] = include_bytes!("../assets/icon-512.png");
+const ICON_192: &[u8] = include_bytes!("../assets/icon-192.png");
+const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../assets/apple-touch-icon.png");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct IncomingEvent {
@@ -125,7 +129,11 @@ async fn main() {
         .route("/api/v1/events", post(ingest_event))
         .route("/api/v1/stats", get(get_stats))
         .route("/api/v1/export", get(export_jsonl))
-        .route("/", get(dashboard))
+        .route("/", get(home))
+        .route("/icon-512.png", get(|| png(ICON_512)))
+        .route("/icon-192.png", get(|| png(ICON_192)))
+        .route("/apple-touch-icon.png", get(|| png(APPLE_TOUCH_ICON)))
+        .route("/favicon.ico", get(|| png(ICON_192)))
         .with_state(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -260,13 +268,27 @@ async fn export_jsonl(
         .into_response()
 }
 
-async fn dashboard(
-    State(st): State<Arc<CollectorState>>,
-    Query(q): Query<DashQuery>,
-) -> Response {
-    if !check_token(&st, &q) {
-        return (StatusCode::UNAUTHORIZED, "Требуется параметр ?token=...").into_response();
+async fn png(bytes: &'static [u8]) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+/// Public landing page; `/?token=<DASHBOARD_TOKEN>` keeps opening the dashboard.
+async fn home(State(st): State<Arc<CollectorState>>, Query(q): Query<DashQuery>) -> Response {
+    match q.token {
+        None => Html(LANDING_HTML).into_response(),
+        Some(_) if check_token(&st, &q) => dashboard(),
+        Some(_) => (StatusCode::UNAUTHORIZED, "Неверный токен").into_response(),
     }
+}
+
+fn dashboard() -> Response {
     Html(r##"<!DOCTYPE html>
 <html lang="ru"><head><meta charset="UTF-8"><title>OpenKKM — Мониторинг ошибок</title>
 <style>body{font-family:system-ui,sans-serif;background:#0b1120;color:#e2e8f0;margin:0;padding:24px}
