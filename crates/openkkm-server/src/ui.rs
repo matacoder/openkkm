@@ -617,10 +617,13 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         <div class="item-card">
           <div class="item-row">
             <div>
-              <div class="item-title">Сертификат для https://localhost:<span id="tls-port-label">5894</span></div>
+              <div class="item-title">
+                <span>Сертификат для https://localhost:<span id="tls-port-label">5894</span></span>
+                <span id="tls-badge" class="badge hidden"></span>
+              </div>
               <div id="tls-status-text" class="meta">Нажмите кнопку, чтобы сгенерировать сертификат и установить его в хранилище текущего пользователя Windows.</div>
             </div>
-            <button class="btn primary" onclick="installTrustedHttps()">Установить HTTPS-сертификат</button>
+            <button class="btn primary" id="btn-install-tls" onclick="installTrustedHttps()">Установить HTTPS-сертификат</button>
           </div>
         </div>
       </div>
@@ -1378,6 +1381,22 @@ async function loadBrowsersPanel() {
   const st = await (await fetch("/api/browsers")).json();
   document.getElementById("browsers-panel").innerHTML = renderBrowsersHtml(st);
 }
+function setTlsUiState(installed, statusText) {
+  const badge = document.getElementById("tls-badge");
+  const btn = document.getElementById("btn-install-tls");
+  const txt = document.getElementById("tls-status-text");
+  if (statusText) txt.textContent = statusText;
+  if (installed) {
+    badge.textContent = "✓ Установлен";
+    badge.className = "badge ok";
+    btn.textContent = "Переустановить сертификат";
+    btn.className = "btn";
+  } else {
+    badge.className = "badge hidden";
+    btn.textContent = "Установить HTTPS-сертификат";
+    btn.className = "btn primary";
+  }
+}
 async function loadSecurityPanel() {
   const d = await (await fetch("/api/security")).json();
   document.getElementById("sec-user").value = d.auth_user || "";
@@ -1386,7 +1405,9 @@ async function loadSecurityPanel() {
   document.getElementById("sec-https-port").value = d.https_port || "";
   if (d.https_port) document.getElementById("tls-port-label").textContent = String(d.https_port);
   if (d.tls_cert_path) {
-    document.getElementById("tls-status-text").textContent = `Сертификат настроен: ${d.tls_cert_path}`;
+    setTlsUiState(true, `Доверенный сертификат установлен (${d.tls_cert_path}).`);
+  } else {
+    setTlsUiState(false, "Нажмите кнопку, чтобы сгенерировать сертификат и установить его в хранилище текущего пользователя Windows.");
   }
 }
 async function saveSecurity() {
@@ -1405,18 +1426,27 @@ async function saveSecurity() {
   toast(d.ok ? "Настройки безопасности сохранены" : ("Ошибка: " + d.error));
 }
 async function installTrustedHttps() {
-  const portVal = Number(document.getElementById("sec-https-port").value || 5894);
-  const d = await (await fetch("/api/tls/install-cert", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ https_port: portVal })
-  })).json();
-  if (d.ok && d.result) {
-    document.getElementById("tls-status-text").textContent = d.result.message;
-    document.getElementById("sec-https-port").value = d.result.https_port;
-    toast("HTTPS-сертификат подготовлен");
-  } else {
-    toast("Ошибка TLS: " + (d.error || ""));
+  const btn = document.getElementById("btn-install-tls");
+  btn.disabled = true;
+  btn.textContent = "Установка сертификата…";
+  try {
+    const portVal = Number(document.getElementById("sec-https-port").value || 5894);
+    const d = await (await fetch("/api/tls/install-cert", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ https_port: portVal })
+    })).json();
+    if (d.ok && d.result) {
+      document.getElementById("sec-https-port").value = d.result.https_port;
+      document.getElementById("tls-port-label").textContent = String(d.result.https_port);
+      setTlsUiState(true, d.result.message);
+      toast("HTTPS-сертификат установлен");
+    } else {
+      toast("Ошибка TLS: " + (d.error || ""));
+      setTlsUiState(false, "Не удалось установить сертификат: " + (d.error || ""));
+    }
+  } finally {
+    btn.disabled = false;
   }
 }
 async function loadSystemPanel() {
