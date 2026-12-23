@@ -167,8 +167,30 @@ async fn main() {
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     tracing::info!("OpenKKM Telemetry Collector listening on http://{addr}");
     if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await;
     }
+}
+
+/// Resolves on SIGTERM (Swarm stopping the old task) or Ctrl+C, so in-flight requests finish.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            s.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = term => {},
+    }
+    tracing::info!("Shutdown signal received, draining connections");
 }
 
 fn check_token(st: &CollectorState, q: &DashQuery) -> bool {

@@ -108,6 +108,7 @@ OpenKKM отправляет обезличенные отчёты об ошиб
 Готовый Docker-образ коллектора расположен в [`telemetry-collector/`](telemetry-collector/):
 - `POST /api/v1/events` — приём анонимных событий и мгновенная пересылка ошибок в Telegram (`TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`).
 - `GET /` — публичная посадочная страница [openkkm.mtkv.ru](https://openkkm.mtkv.ru): скачивание последнего релиза, установка, ссылка на Swagger, блок о команде МТКВ (`crates/openkkm-telemetry-collector/assets/landing.html`; иконка-исходник в `docs/brand/`).
+- Деплой: Dokploy application `openkkm-collector` (Docker Swarm, обновление start-first с healthcheck — без простоя; пересборка только при изменениях коллектора). На сайте переключатель светлой/тёмной темы (по умолчанию — системная).
 - `GET /?token=<DASHBOARD_TOKEN>` — веб-дашборд ошибок в реальном времени.
 - `GET /health` — проверка состояния для Dokploy.
 
