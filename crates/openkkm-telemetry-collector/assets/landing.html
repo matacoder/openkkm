@@ -96,6 +96,21 @@ summary::-webkit-details-marker{display:none}
 summary:after{content:"+";color:var(--muted);font-weight:400;font-size:22px;line-height:1}
 details[open] summary:after{content:"–"}
 details p{color:var(--muted);margin:12px 0 0;font-size:15px}
+.mtkv{display:grid;grid-template-columns:1.25fr 1fr;gap:40px;align-items:center;background:var(--card);border-radius:28px;padding:48px;box-shadow:var(--shadow)}
+.mtkv .kicker{font-size:13px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--accent2);margin-bottom:12px}
+.mtkv h2{text-align:left;margin-bottom:16px}
+.mtkv p{color:var(--muted);margin:0 0 14px}
+.mtkv .who{display:flex;gap:14px;align-items:center;margin:22px 0 26px}
+.mtkv .ava{flex:none;width:52px;height:52px;border-radius:50%;display:grid;place-items:center;color:#fff;font-weight:700;
+  background:linear-gradient(135deg,var(--accent),var(--accent2))}
+.mtkv .who b{display:block;color:var(--fg)}
+.mtkv .who span{color:var(--muted);font-size:14px}
+.mtkv .who .ava{color:#fff;font-size:17px}
+.mtkv ul{list-style:none;margin:0;padding:0;display:grid;gap:12px}
+.mtkv li{background:var(--soft);border-radius:14px;padding:14px 16px;font-size:15px;color:var(--muted)}
+.mtkv li b{color:var(--fg);display:block;margin-bottom:2px}
+.mtkv .cta{justify-content:flex-start}
+@media (max-width:860px){.mtkv{grid-template-columns:1fr;padding:28px}}
 footer{border-top:1px solid var(--line);padding:32px 0 48px;color:var(--muted);font-size:14px}
 footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between}
 @media (max-width:860px){
@@ -113,7 +128,7 @@ footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between}
   <a class="brand" href="#"><img src="/icon-192.png" alt="">OpenKKM</a>
   <div class="links">
     <a href="#how">Как это работает</a><a href="#download">Скачать</a><a href="#install">Установка</a><a href="#faq">Вопросы</a>
-    <a href="#api">API</a><a href="https://github.com/matacoder/openkkm">GitHub</a>
+    <a href="#api">API</a><a href="#mtkv">МТКВ</a><a href="https://github.com/matacoder/openkkm">GitHub</a>
   </div>
 </div></nav>
 
@@ -228,8 +243,34 @@ sc.exe start OpenKKM</pre>
   </div>
 </div></section>
 
+<section id="mtkv"><div class="wrap">
+  <div class="mtkv">
+    <div>
+      <div class="kicker">Создаёт и поддерживает</div>
+      <h2>МТКВ — ИТ-отдел по подписке</h2>
+      <p>OpenKKM делает и сопровождает команда МТКВ. Мы ведём весь ИТ бизнеса с физическими точками: клубов, клиник, студий и магазинов. Серверы, сайты, приложения, CRM и интеграции с 1С, amoCRM, Битрикс24, телефонией, кассами и приёмом оплаты.</p>
+      <p>Серверы, домены, код и доступы оформляем на компанию клиента с первого дня. Каждый месяц поднимаем систему из резервной копии и показываем, что всё сошлось.</p>
+      <div class="who">
+        <span class="ava">ДМ</span>
+        <span><b>Денис Матаков</b><span>Основатель МТКВ. В ИТ с 2006 года, бывший руководитель архитектуры и платформы разработки группы «Самолёт», CTO сети Buenos Padel.</span></span>
+      </div>
+      <div class="cta">
+        <a class="btn primary" href="https://mtkv.ru/?utm_source=openkkm&amp;utm_medium=landing">Узнать про МТКВ</a>
+        <a class="btn ghost" href="https://t.me/matakov">Написать в Telegram</a>
+      </div>
+      <p style="margin:16px 0 0;font-size:14px">Или на почту <a href="mailto:hi@mtkv.ru">hi@mtkv.ru</a> · канал <a href="https://t.me/matakov_cto?utm_source=openkkm">@matakov_cto</a></p>
+    </div>
+    <ul>
+      <li><b>Внедрим OpenKKM у вас</b>Подключим кассы и терминалы, свяжем с вашей учётной системой и будем следить за работой.</li>
+      <li><b>Мониторинг и дежурство</b>О сбое узнаём раньше ваших клиентов. Сотрудники пишут в Telegram, каждая просьба становится задачей.</li>
+      <li><b>Проверенные бэкапы</b>Полное восстановление Buenos Padel из копии занимает 136 секунд.</li>
+      <li><b>Начинаем с аудита</b>Опись систем и доступов, проверка копий и рисков. Стоимость засчитываем в первый месяц подписки.</li>
+    </ul>
+  </div>
+</div></section>
+
 <footer><div class="wrap">
-  <span>OpenKKM · MIT / Apache-2.0</span>
+  <span>OpenKKM · MIT / Apache-2.0 · создание и поддержка — <a href="https://mtkv.ru/?utm_source=openkkm&amp;utm_medium=footer">МТКВ</a></span>
   <span><a href="https://github.com/matacoder/openkkm">GitHub</a> · <a href="https://github.com/matacoder/openkkm/releases">Релизы</a> · <a href="https://github.com/matacoder/openkkm/blob/main/docs/guide.html">Инструкция</a></span>
 </div></footer>
 
