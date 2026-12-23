@@ -72,6 +72,11 @@ h2{font-size:clamp(30px,4vw,44px);letter-spacing:-.02em;line-height:1.1;margin:0
 .dl.main{background:linear-gradient(135deg,var(--accent),#5b5bf7 60%,var(--accent2));color:#fff}
 .dl.main .t span,.dl.main .size,.dl.main .arrow{color:rgba(255,255,255,.85)}
 .dl.main .ico{background:rgba(255,255,255,.18);color:#fff}
+.rel-notes{max-width:760px;margin:18px auto 0;background:var(--card);border-radius:var(--r);padding:20px 24px;box-shadow:var(--shadow);display:none}
+.rel-notes.show{display:block}
+.rel-notes h3{margin:0 0 10px;font-size:16px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.rel-notes ul{margin:0;padding-left:20px;color:var(--muted);font-size:14.5px}
+.rel-notes li{margin:5px 0}
 .note{max-width:760px;margin:18px auto 0;color:var(--muted);font-size:14px;text-align:center}
 .install{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px}
 .panel{background:var(--card);border-radius:var(--r);padding:32px;box-shadow:var(--shadow)}
@@ -139,7 +144,7 @@ footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between}
   <div class="cta">
     <a class="btn primary" id="cta-main" href="https://github.com/matacoder/openkkm/releases/latest/download/openkkm-server-windows-x86_64.exe">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 5-5m-5 5-5-5M4 19h16"/></svg>
-      Скачать для Windows
+      <span id="cta-main-label">Скачать для Windows</span>
     </a>
     <a class="btn ghost" href="#install">Как установить</a>
   </div>
@@ -151,9 +156,9 @@ footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between}
   <p class="sub">Без драйверов-посредников, служб и долгой настройки.</p>
   <div class="steps">
     <div class="step"><h3>Скачайте</h3><p>Один файл <code>.exe</code>. Положите его в любую папку, например <code>C:\OpenKKM</code>.</p></div>
-    <div class="step"><h3>Запустите</h3><p>Двойной клик. Права администратора не нужны, а автозапуск включится сам.</p></div>
-    <div class="step"><h3>Подключите</h3><p>Plug &amp; Play найдёт кассу АТОЛ по USB и терминал INPAS по USB или в сети.</p></div>
-    <div class="step"><h3>Пробейте чек</h3><p>Откройте панель <code>127.0.0.1:5893</code> или отправьте команду из своей учётной системы.</p></div>
+    <div class="step"><h3>Запустите</h3><p>Двойной клик — откроется пошаговый Мастер настройки и иконка в трее. Права администратора не нужны.</p></div>
+    <div class="step"><h3>Выберите кассы</h3><p>Мастер проверит драйверы АТОЛ/INPAS, найдёт кассы по USB и сети, даст подписать их лейблами.</p></div>
+    <div class="step"><h3>Напечатайте X-отчёт</h3><p>Проверьте печать в 1 клик, подключите расширение Chrome/Яндекс и откройте встроенный Swagger.</p></div>
   </div>
 </div></section>
 
@@ -176,6 +181,10 @@ footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between}
       <span class="t"><b>Контрольные суммы SHA-256</b><span>Чтобы убедиться, что файл скачался целым</span></span>
       <span class="arrow">Открыть</span>
     </a>
+  </div>
+  <div class="rel-notes" id="rel-notes">
+    <h3><span id="rel-notes-title">Что нового в свежем релизе</span><a id="rel-notes-link" href="https://github.com/matacoder/openkkm/releases/latest" style="font-size:13px;font-weight:600">Подробнее на GitHub →</a></h3>
+    <ul id="rel-notes-list"></ul>
   </div>
   <p class="note">Все версии и история изменений — на <a href="https://github.com/matacoder/openkkm/releases">странице релизов</a>. Обновления программа ставит сама и откатывает, если что-то пошло не так.</p>
 </div></section>
@@ -258,7 +267,7 @@ sc.exe start OpenKKM</pre>
         <a class="btn primary" href="https://mtkv.ru/?utm_source=openkkm&amp;utm_medium=landing">Узнать про МТКВ</a>
         <a class="btn ghost" href="https://t.me/matakov">Написать в Telegram</a>
       </div>
-      <p style="margin:16px 0 0;font-size:14px">Или на почту <a href="mailto:hi@mtkv.ru">hi@mtkv.ru</a> · канал <a href="https://t.me/matakov_cto?utm_source=openkkm">@matakov_cto</a></p>
+      <p style="margin:16px 0 0;font-size:14px">Личный сайт <a href="https://dmtkv.ru">dmtkv.ru</a> · почта <a href="mailto:hi@mtkv.ru">hi@mtkv.ru</a> · канал <a href="https://t.me/matakov_cto?utm_source=openkkm">@matakov_cto</a></p>
     </div>
     <ul>
       <li><b>Внедрим OpenKKM у вас</b>Подключим кассы и терминалы, свяжем с вашей учётной системой и будем следить за работой.</li>
@@ -275,21 +284,60 @@ sc.exe start OpenKKM</pre>
 </div></footer>
 
 <script>
-// Fills version, date and sizes from the latest GitHub release; static links stay as a fallback.
+// Loads the newest GitHub release via our server-cached endpoint (zero browser rate-limits),
+// falling back to GitHub API and static /releases/latest links.
 (async () => {
+  async function fetchRelease() {
+    for (const url of ['/api/v1/latest-release', 'https://api.github.com/repos/matacoder/openkkm/releases/latest']) {
+      try {
+        const r = await fetch(url);
+        if (r.ok) {
+          const data = await r.json();
+          if (data && data.tag_name) return data;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
   try {
-    const r = await fetch('https://api.github.com/repos/matacoder/openkkm/releases/latest');
-    if (!r.ok) return;
-    const rel = await r.json();
+    const rel = await fetchRelease();
+    if (!rel) return;
     const mb = b => (b / 1048576).toFixed(1).replace('.', ',') + ' МБ';
-    const date = new Date(rel.published_at).toLocaleDateString('ru-RU', {day: 'numeric', month: 'long', year: 'numeric'}).replace(/ г\.$/, '');
-    document.getElementById('hero-meta').textContent = `Версия ${rel.tag_name} от ${date} · бесплатно · открытый код`;
-    document.getElementById('dl-sub').textContent = `Версия ${rel.tag_name} от ${date}. Каждый файл сверяется по SHA-256.`;
+    const date = rel.published_at
+      ? new Date(rel.published_at).toLocaleDateString('ru-RU', {day: 'numeric', month: 'long', year: 'numeric'}).replace(/ г\.$/, '')
+      : '';
+    const verMeta = date ? `Версия ${rel.tag_name} от ${date}` : `Версия ${rel.tag_name}`;
+    document.getElementById('hero-meta').textContent = `${verMeta} · бесплатно · открытый код · Windows 10/11, Linux`;
+    document.getElementById('dl-sub').textContent = `${verMeta}. Каждый файл сверяется по SHA-256.`;
+    const ctaLabel = document.getElementById('cta-main-label');
+    if (ctaLabel) ctaLabel.textContent = `Скачать ${rel.tag_name} для Windows`;
     for (const a of rel.assets || []) {
       for (const link of document.querySelectorAll(`a[href$="/${CSS.escape(a.name)}"]`)) {
         link.href = a.browser_download_url;
         const arrow = link.querySelector('.arrow');
-        if (arrow && !a.name.endsWith('.txt')) arrow.insertAdjacentHTML('beforebegin', `<span class="size">${mb(a.size)}</span>`);
+        if (arrow && !a.name.endsWith('.txt') && !link.querySelector('.size')) {
+          arrow.insertAdjacentHTML('beforebegin', `<span class="size">${mb(a.size)}</span>`);
+        }
+      }
+    }
+    // Render bullet highlights from release notes
+    if (rel.body) {
+      const bullets = rel.body.split(/\r?\n/)
+        .map(l => l.trim())
+        .filter(l => l.startsWith('- '))
+        .map(l => l.slice(2).replace(/\*\*(.+?)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1'))
+        .slice(0, 5);
+      if (bullets.length) {
+        document.getElementById('rel-notes-title').textContent = `Что нового в ${rel.tag_name}`;
+        if (rel.html_url) document.getElementById('rel-notes-link').href = rel.html_url;
+        const ul = document.getElementById('rel-notes-list');
+        ul.innerHTML = '';
+        for (const text of bullets) {
+          const li = document.createElement('li');
+          li.textContent = text;
+          ul.appendChild(li);
+        }
+        document.getElementById('rel-notes').classList.add('show');
       }
     }
   } catch (_) {}

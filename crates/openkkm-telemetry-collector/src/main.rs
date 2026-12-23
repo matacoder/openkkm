@@ -14,9 +14,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
 
 const MAX_RECENT_EVENTS: usize = 500;
+const RELEASE_CACHE_TTL: Duration = Duration::from_secs(300);
 const LANDING_HTML: &str = include_str!("../assets/landing.html");
 const ICON_512: &[u8] = include_bytes!("../assets/icon-512.png");
 const ICON_192: &[u8] = include_bytes!("../assets/icon-192.png");
@@ -52,6 +54,9 @@ struct CollectorState {
     dashboard_token: Option<String>,
     telegram_bot_token: Option<String>,
     telegram_chat_id: Option<String>,
+    github_repo: String,
+    github_token: Option<String>,
+    latest_release_cache: RwLock<Option<(Instant, serde_json::Value)>>,
     http: reqwest::Client,
 }
 
@@ -118,8 +123,17 @@ async fn main() {
         telegram_chat_id: std::env::var("TELEGRAM_CHAT_ID")
             .ok()
             .filter(|s| !s.is_empty()),
+        github_repo: std::env::var("GITHUB_REPO")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "matacoder/openkkm".to_string()),
+        github_token: std::env::var("GITHUB_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty()),
+        latest_release_cache: RwLock::new(None),
         http: reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(8))
+            .user_agent(format!("OpenKKM-Site/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new()),
     });
@@ -129,6 +143,7 @@ async fn main() {
         .route("/api/v1/events", post(ingest_event))
         .route("/api/v1/stats", get(get_stats))
         .route("/api/v1/export", get(export_jsonl))
+        .route("/api/v1/latest-release", get(latest_release))
         .route("/", get(home))
         .route("/icon-512.png", get(|| png(ICON_512)))
         .route("/icon-192.png", get(|| png(ICON_192)))
@@ -268,6 +283,98 @@ async fn export_jsonl(
         .into_response()
 }
 
+fn summarize_release(raw: &serde_json::Value) -> Option<serde_json::Value> {
+    let tag_name = raw.get("tag_name")?.as_str()?;
+    let assets: Vec<serde_json::Value> = raw
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    Some(json!({
+                        "name": a.get("name")?.as_str()?,
+                        "size": a.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
+                        "browser_download_url": a.get("browser_download_url")?.as_str()?,
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(json!({
+        "tag_name": tag_name,
+        "name": raw.get("name").and_then(|v| v.as_str()).unwrap_or(tag_name),
+        "published_at": raw.get("published_at").and_then(|v| v.as_str()).unwrap_or(""),
+        "html_url": raw.get("html_url").and_then(|v| v.as_str()).unwrap_or(""),
+        "body": raw.get("body").and_then(|v| v.as_str()).unwrap_or(""),
+        "assets": assets,
+    }))
+}
+
+/// Cached proxy for the latest GitHub release so landing page visitors always see the newest
+/// version immediately without hitting GitHub unauthenticated browser rate limits.
+async fn latest_release(State(st): State<Arc<CollectorState>>) -> Response {
+    {
+        let cache = st.latest_release_cache.read().await;
+        if let Some((fetched_at, ref payload)) = *cache {
+            if fetched_at.elapsed() < RELEASE_CACHE_TTL {
+                return (
+                    StatusCode::OK,
+                    [(header::CACHE_CONTROL, "public, max-age=300")],
+                    Json(payload.clone()),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let url = format!(
+        "https://api.github.com/repos/{}/releases/latest",
+        st.github_repo
+    );
+    let mut req = st
+        .http
+        .get(&url)
+        .header(header::ACCEPT, "application/vnd.github+json");
+    if let Some(ref tok) = st.github_token {
+        req = req.bearer_auth(tok);
+    }
+
+    if let Ok(resp) = req.send().await {
+        if resp.status().is_success() {
+            if let Ok(raw) = resp.json::<serde_json::Value>().await {
+                if let Some(summary) = summarize_release(&raw) {
+                    let mut cache = st.latest_release_cache.write().await;
+                    *cache = Some((Instant::now(), summary.clone()));
+                    return (
+                        StatusCode::OK,
+                        [(header::CACHE_CONTROL, "public, max-age=300")],
+                        Json(summary),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+
+    // Fallback to stale cache if GitHub API is temporarily unreachable
+    let cache = st.latest_release_cache.read().await;
+    if let Some((_, ref stale)) = *cache {
+        return (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "public, max-age=60")],
+            Json(stale.clone()),
+        )
+            .into_response();
+    }
+
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({ "error": "Не удалось получить свежий релиз с GitHub" })),
+    )
+        .into_response()
+}
+
 async fn png(bytes: &'static [u8]) -> Response {
     (
         [
@@ -351,5 +458,26 @@ mod tests {
         assert_eq!(total, 2);
         assert_eq!(recent.len(), 2);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn summarizes_github_release_payload() {
+        let raw = json!({
+            "tag_name": "v0.2.0",
+            "name": "OpenKKM v0.2.0",
+            "published_at": "2026-12-23T13:34:00Z",
+            "html_url": "https://github.com/matacoder/openkkm/releases/tag/v0.2.0",
+            "body": "## Что нового\n- Мастер настройки",
+            "assets": [{
+                "name": "openkkm-server-windows-x86_64.exe",
+                "size": 10485760,
+                "browser_download_url": "https://example.com/openkkm-server-windows-x86_64.exe"
+            }]
+        });
+        let s = summarize_release(&raw);
+        assert!(s.is_some());
+        let s = s.unwrap_or_default();
+        assert_eq!(s["tag_name"], "v0.2.0");
+        assert_eq!(s["assets"][0]["name"], "openkkm-server-windows-x86_64.exe");
     }
 }
