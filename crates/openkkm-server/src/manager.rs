@@ -34,7 +34,16 @@ enum ActorMsg {
         enabled: bool,
         reply: oneshot::Sender<()>,
     },
-    Shutdown,
+    /// Force-close stale connection and re-run `driver.init()`, returning the real result.
+    Reconnect(oneshot::Sender<Result<()>>),
+    Shutdown(oneshot::Sender<()>),
+}
+
+async fn stop_actor_and_wait(tx: &mpsc::Sender<ActorMsg>) {
+    let (done_tx, done_rx) = oneshot::channel();
+    if tx.send(ActorMsg::Shutdown(done_tx)).await.is_ok() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), done_rx).await;
+    }
 }
 
 struct DeviceHandle {
@@ -54,6 +63,7 @@ pub struct DeviceManager {
     telemetry: TelemetryReporter,
     audit: Arc<AuditLogger>,
     events_tx: broadcast::Sender<LiveServerEvent>,
+    discovery_lock: tokio::sync::Mutex<()>,
     started_at: DateTime<Utc>,
 }
 
@@ -79,6 +89,7 @@ impl DeviceManager {
             telemetry,
             audit,
             events_tx,
+            discovery_lock: tokio::sync::Mutex::new(()),
             started_at: Utc::now(),
         });
 
@@ -226,9 +237,43 @@ impl DeviceManager {
                     break;
                 };
                 match msg {
-                    ActorMsg::Shutdown => {
+                    ActorMsg::Shutdown(done) => {
                         driver.reset_connection().await;
+                        let _ = done.send(());
                         break;
+                    }
+                    ActorMsg::Reconnect(reply) => {
+                        if !enabled {
+                            let _ = reply.send(Err(OpenKkmError::DeviceInactive(format!(
+                                "Устройство №{num} отключено"
+                            ))));
+                            continue;
+                        }
+                        driver.reset_connection().await;
+                        let init_res = driver.init().await;
+                        match &init_res {
+                            Ok(()) => {
+                                health = DeviceHealth::Online;
+                                last_ok_at = Some(Utc::now());
+                                last_error = None;
+                            }
+                            Err(e) => {
+                                health = DeviceHealth::Offline;
+                                last_error = Some(e.to_string());
+                            }
+                        }
+                        let _ = status_tx.send(DeviceStatusSnapshot {
+                            num_device: num,
+                            id_device: driver.config().id_device.clone(),
+                            name: driver.config().name.clone(),
+                            health,
+                            last_error: last_error.clone(),
+                            last_ok_at,
+                            total_commands,
+                            failed_commands,
+                            unit_info: driver.list_item(enabled && health == DeviceHealth::Online),
+                        });
+                        let _ = reply.send(init_res);
                     }
                     ActorMsg::SetEnabled { enabled: flag, reply } => {
                         enabled = flag;
@@ -342,8 +387,10 @@ impl DeviceManager {
     }
 
     pub async fn shutdown_all(&self) {
-        for entry in self.actors.iter() {
-            let _ = entry.tx.send(ActorMsg::Shutdown).await;
+        let txs: Vec<mpsc::Sender<ActorMsg>> =
+            self.actors.iter().map(|e| e.tx.clone()).collect();
+        for tx in txs {
+            stop_actor_and_wait(&tx).await;
         }
     }
 
@@ -382,8 +429,9 @@ impl DeviceManager {
     /// Scan USB/COM and LAN hardware for the onboarding wizard without immediately mutating config,
     /// returning candidates with pre-checked selection and editable labels.
     pub async fn scan_wizard_candidates(&self) -> Vec<WizardDeviceCandidate> {
+        let _guard = self.discovery_lock.lock().await;
         let app_cfg = self.config.read().await.clone();
-        let busy = self.busy_online_endpoints();
+        let busy = self.discovery_busy_endpoints();
         let found = openkkm_discovery::scan_all(&app_cfg.discovery, &busy).await;
 
         let mut candidates = Vec::new();
@@ -460,7 +508,7 @@ impl DeviceManager {
         let old_nums: Vec<u32> = self.actors.iter().map(|e| *e.key()).collect();
         for num in old_nums {
             if let Some((_, old)) = self.actors.remove(&num) {
-                let _ = old.tx.send(ActorMsg::Shutdown).await;
+                stop_actor_and_wait(&old.tx).await;
             }
         }
 
@@ -701,7 +749,7 @@ impl DeviceManager {
     pub async fn upsert_device(&self, cfg: DeviceConfig) -> Result<()> {
         let num = cfg.num_device;
         if let Some((_, old)) = self.actors.remove(&num) {
-            let _ = old.tx.send(ActorMsg::Shutdown).await;
+            stop_actor_and_wait(&old.tx).await;
         }
         self.spawn_device_actor(cfg.clone())?;
 
@@ -717,7 +765,7 @@ impl DeviceManager {
 
     pub async fn remove_device(&self, num_device: u32) -> Result<bool> {
         let existed = if let Some((_, old)) = self.actors.remove(&num_device) {
-            let _ = old.tx.send(ActorMsg::Shutdown).await;
+            stop_actor_and_wait(&old.tx).await;
             true
         } else {
             false
@@ -730,30 +778,46 @@ impl DeviceManager {
         Ok(existed)
     }
 
-    /// Re-initialize all enabled devices (releases stale handles and retries `init()`).
-    pub async fn reconnect_all_devices(&self) -> usize {
-        let targets: Vec<(u32, mpsc::Sender<ActorMsg>)> = self
+    /// Force-reconnect all enabled devices in parallel (returns `(online_ok, total_enabled)`).
+    pub async fn reconnect_all_devices(&self) -> (usize, usize) {
+        self.reconnect_devices_filtered(false).await
+    }
+
+    /// Force-reconnect only currently Offline enabled devices (returns `(online_ok, attempted)`).
+    pub async fn reconnect_offline_devices(&self) -> (usize, usize) {
+        self.reconnect_devices_filtered(true).await
+    }
+
+    async fn reconnect_devices_filtered(&self, only_offline: bool) -> (usize, usize) {
+        let targets: Vec<mpsc::Sender<ActorMsg>> = self
             .actors
             .iter()
-            .filter(|e| e.config.enabled)
-            .map(|e| (e.config.num_device, e.tx.clone()))
+            .filter(|e| {
+                e.config.enabled
+                    && (!only_offline || e.status_rx.borrow().health == DeviceHealth::Offline)
+            })
+            .map(|e| e.tx.clone())
             .collect();
-        let mut count = 0usize;
-        for (_, tx) in targets {
-            let (rtx, rrx) = oneshot::channel();
-            if tx
-                .send(ActorMsg::SetEnabled {
-                    enabled: true,
-                    reply: rtx,
+        let total = targets.len();
+        let mut tasks = Vec::with_capacity(total);
+        for tx in targets {
+            tasks.push(tokio::spawn(async move {
+                let (rtx, rrx) = oneshot::channel();
+                let res = tokio::time::timeout(Duration::from_secs(5), async {
+                    tx.send(ActorMsg::Reconnect(rtx)).await.ok()?;
+                    rrx.await.ok()
                 })
-                .await
-                .is_ok()
-            {
-                let _ = tokio::time::timeout(Duration::from_secs(6), rrx).await;
-                count += 1;
+                .await;
+                matches!(res, Ok(Some(Ok(()))))
+            }));
+        }
+        let mut ok_count = 0usize;
+        for t in tasks {
+            if matches!(t.await, Ok(true)) {
+                ok_count += 1;
             }
         }
-        count
+        (ok_count, total)
     }
 
     /// Switch an existing (or new slot 2) INPAS terminal to the local DualConnector 2.0 HTTP proxy.
@@ -841,8 +905,7 @@ impl DeviceManager {
         moved
     }
 
-    /// Collect transport endpoints currently held by `Online` devices so Plug-and-Play scanning
-    /// never disrupts an active, healthy KKT or acquiring terminal.
+    /// Collect transport endpoints currently held by `Online` devices.
     pub fn busy_online_endpoints(&self) -> std::collections::HashSet<String> {
         let mut set = std::collections::HashSet::new();
         for entry in self.actors.iter() {
@@ -853,7 +916,8 @@ impl DeviceManager {
                         set.insert("usb://atol".to_string());
                     }
                     TransportConfig::Serial { port, .. } => {
-                        set.insert(format!("serial://{port}"));
+                        let c = openkkm_transport::serial::canonical_port_name(port);
+                        set.insert(format!("serial://{c}"));
                     }
                     TransportConfig::Tcp { host, port, .. } => {
                         set.insert(format!("tcp://{host}:{port}"));
@@ -863,6 +927,23 @@ impl DeviceManager {
                     }
                     TransportConfig::Virtual => {}
                 }
+            }
+        }
+        set
+    }
+
+    /// Endpoints Plug-and-Play discovery must NEVER probe concurrently:
+    /// all Online devices PLUS every enabled Serial device (its actor owns that COM port even
+    /// while initializing or Offline; reconnection is performed directly by the actor itself).
+    pub fn discovery_busy_endpoints(&self) -> std::collections::HashSet<String> {
+        let mut set = self.busy_online_endpoints();
+        for entry in self.actors.iter() {
+            if !entry.config.enabled {
+                continue;
+            }
+            if let TransportConfig::Serial { port, .. } = &entry.config.transport {
+                let c = openkkm_transport::serial::canonical_port_name(port);
+                set.insert(format!("serial://{c}"));
             }
         }
         set
@@ -887,12 +968,9 @@ impl DeviceManager {
             {
                 let same_transport = serde_json::to_string(&existing.transport).ok()
                     == serde_json::to_string(&dev.transport).ok();
-                let is_online = self
-                    .actors
-                    .get(&existing.num_device)
-                    .map(|h| h.status_rx.borrow().health == DeviceHealth::Online)
-                    .unwrap_or(false);
-                if same_transport && is_online {
+                if same_transport {
+                    // Never restart an actor onto the exact same COM/IP transport it already owns;
+                    // reconnecting an Offline actor is handled directly via ActorMsg::Reconnect.
                     continue;
                 }
                 let mut rebound = dev.to_device_config(
@@ -1048,9 +1126,11 @@ impl DeviceManager {
     }
 
     /// Run an on-demand Plug-and-Play hardware scan and auto-configure discovered devices.
+    /// Serialized behind `discovery_lock` so watcher, UI and wizard never probe the same port simultaneously.
     pub async fn run_discovery_once(&self) -> Vec<DiscoveredDevice> {
+        let _guard = self.discovery_lock.lock().await;
         let disc_cfg = self.config.read().await.discovery.clone();
-        let busy = self.busy_online_endpoints();
+        let busy = self.discovery_busy_endpoints();
         let found = openkkm_discovery::scan_all(&disc_cfg, &busy).await;
         if !found.is_empty() {
             let _ = self.apply_discovered_devices(&found).await;
@@ -1109,15 +1189,17 @@ impl DeviceManager {
                         });
                         ticks_since_lan = ticks_since_lan.saturating_add(1);
 
-                        // Probe immediately when USB topology changes, or every ~30s if a device is Offline
-                        if cur_sig != last_sig || (any_offline && ticks_since_lan >= 10) {
-                            tracing::info!(
-                                usb_changed = (cur_sig != last_sig),
-                                any_offline,
-                                "Plug-and-Play triggering hardware rescan"
-                            );
+                        // Probe immediately when USB topology changes, or reconnect Offline actors every ~30s
+                        if cur_sig != last_sig {
+                            tracing::info!("USB topology changed — triggering Plug-and-Play rescan");
                             let _ = mgr.run_discovery_once().await;
+                            let _ = mgr.reconnect_offline_devices().await;
                             last_sig = cur_sig;
+                            ticks_since_lan = 0;
+                        } else if any_offline && ticks_since_lan >= 10 {
+                            tracing::info!("Offline devices present — retrying reconnect and LAN discovery");
+                            let _ = mgr.reconnect_offline_devices().await;
+                            let _ = mgr.run_discovery_once().await;
                             ticks_since_lan = 0;
                         }
                     }

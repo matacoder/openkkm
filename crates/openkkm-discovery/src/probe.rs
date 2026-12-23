@@ -148,6 +148,11 @@ pub async fn probe_serial_candidate(
     cand: &SerialCandidate,
     bauds: &[u32],
 ) -> Option<DiscoveredDevice> {
+    // Never probe a COM port currently held by an active OpenKKM actor/probe!
+    if openkkm_transport::serial::is_port_held_by_self(&cand.port_name) {
+        return None;
+    }
+
     let vid_pid = match (cand.vid, cand.pid) {
         (Some(v), Some(p)) => Some(format!("{v:04X}:{p:04X}")),
         _ => None,
@@ -206,6 +211,7 @@ pub async fn probe_serial_candidate(
             None => format!("inpas:serial://{}@{baud}", cand.port_name),
         };
         let label = match cand.product.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(p) if p.contains(&cand.port_name) => format!("INPAS: {p}"),
             Some(p) => format!("INPAS: {p} ({})", cand.port_name),
             None => format!("INPAS: Платежный терминал ({})", cand.port_name),
         };

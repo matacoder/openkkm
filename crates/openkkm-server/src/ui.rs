@@ -272,6 +272,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   .scan-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
   .scan-title { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14.5px; }
   .spinner {
+    display: inline-block; vertical-align: -3px; margin-right: 6px;
     width: 17px; height: 17px; border-radius: 50%;
     border: 2px solid var(--line-strong); border-top-color: var(--accent);
     animation: okkm-spin .75s linear infinite; flex: none;
@@ -308,7 +309,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <div class="brand">
     <div class="mark">KKM</div>
     <div>
-      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.6.4</span></div>
+      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.6.5</span></div>
       <div class="brand-sub">АТОЛ · Штрих-М · ФФД 1.2 · Честный ЗНАК · INPAS · Сбербанк</div>
     </div>
   </div>
@@ -1708,11 +1709,15 @@ async function runDiagnosticFix(action, target) {
     resEl.innerHTML = `<div class="callout" style="margin:0;"><span class="spinner"></span>Выполняем починку… Если Windows покажет окно UAC («Разрешить этому приложению вносить изменения»), нажмите «Да».</div>`;
   }
   try {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 35000);
     const resp = await fetch("/api/diagnostics/fix", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action, target })
+      body: JSON.stringify({ action, target }),
+      signal: ac.signal
     });
+    clearTimeout(timer);
     const data = await resp.json();
     if (resEl) {
       const boxCls = data.ok ? "callout ok" : "alert-bar error";
@@ -1723,9 +1728,10 @@ async function runDiagnosticFix(action, target) {
     toast(data.ok ? "Починка выполнена!" : (data.message || "Не всё удалось починить"));
     refreshAll();
   } catch (e) {
-    if (resEl) resEl.innerHTML = `<div class="alert-bar error" style="margin:0;">Ошибка починки: ${esc(e)}</div>`;
+    if (resEl) resEl.innerHTML = `<div class="alert-bar error" style="margin:0;">${e && e.name === "AbortError" ? "Истекло время ожидания ответа (35 сек). Нажмите «Проверить снова»." : ("Ошибка починки: " + esc(e))}</div>`;
   } finally {
     if (scanBtn) scanBtn.disabled = false;
+    if (fixAllBtn) fixAllBtn.disabled = false;
   }
 }
 

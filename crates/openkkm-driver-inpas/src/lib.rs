@@ -50,7 +50,7 @@ impl InpasDriver {
 
     fn enrich_direct_transport_error(err: OpenKkmError) -> OpenKkmError {
         if let OpenKkmError::Transport { endpoint, message } = err {
-            let lower = message.to_ascii_lowercase();
+            let lower = message.to_lowercase();
             let access_denied = lower.contains("отказано в доступе")
                 || lower.contains("access is denied")
                 || lower.contains("permission denied");

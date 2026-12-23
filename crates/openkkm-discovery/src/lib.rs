@@ -173,8 +173,11 @@ pub async fn scan_all(
     let serial_candidates = usb::enumerate_serial_candidates();
     let mut serial_tasks = Vec::new();
     for cand in serial_candidates {
-        let ep_prefix = format!("serial://{}", cand.port_name);
-        if busy_endpoints.iter().any(|b| b.starts_with(&ep_prefix)) {
+        let canonical = openkkm_transport::serial::canonical_port_name(&cand.port_name);
+        let ep_key = format!("serial://{canonical}");
+        if busy_endpoints.contains(&ep_key)
+            || openkkm_transport::serial::is_port_held_by_self(&canonical)
+        {
             continue;
         }
         let bauds = cfg.serial_baud_rates.clone();

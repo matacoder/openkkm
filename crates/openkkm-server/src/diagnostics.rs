@@ -93,7 +93,7 @@ fn classify_process_or_service(name: &str, display_or_cmd: &str) -> Option<Confl
         return None;
     }
 
-    if n.starts_with("openkkm-server") {
+    if n.starts_with("openkkm") && !n.contains("addin") {
         return Some(ConflictCategory::DuplicateOpenKkm);
     }
 
@@ -151,10 +151,21 @@ fn list_running_processes() -> Vec<RunningProcessInfo> {
             continue;
         }
         let name = proc_info.name().to_string_lossy().into_owned();
-        let cmd_hint = proc_info
+        let exe_str = proc_info
             .exe()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
+        let args_str = proc_info
+            .cmd()
+            .iter()
+            .map(|s| s.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let cmd_hint = if args_str.is_empty() {
+            exe_str
+        } else {
+            format!("{exe_str} {args_str}")
+        };
         out.push(RunningProcessInfo {
             pid: pid_u32,
             name,
@@ -236,9 +247,30 @@ fn parse_sc_query_output(text: &str) -> Vec<WindowsServiceInfo> {
     services
 }
 
-/// Probe a COM port non-destructively to detect `ERROR_ACCESS_DENIED` (`Отказано в доступе`).
+/// Classify a serial-port open error message (supports Russian and English Windows locales).
+pub fn is_busy_serial_error_text(msg: &str) -> bool {
+    let lower = msg.to_lowercase();
+    [
+        "отказано в доступе",
+        "access is denied",
+        "permission denied",
+        "используется другим процессом",
+        "being used by another process",
+        "sharing violation",
+        "нарушение совместного доступа",
+        "занят",
+        "busy",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Probe a COM port non-destructively to detect foreign locks (`ERROR_ACCESS_DENIED` / sharing violation).
+/// Acquires the in-process port guard first so diagnostics NEVER races OpenKKM's own device actors!
 fn is_com_port_access_denied(port_name: &str) -> Option<String> {
-    match serialport::new(port_name, 115_200)
+    let canonical = openkkm_transport::serial::canonical_port_name(port_name);
+    let _guard = openkkm_transport::serial::try_acquire_port_guard(&canonical)?;
+    match serialport::new(&canonical, 115_200)
         .timeout(std::time::Duration::from_millis(200))
         .open()
     {
@@ -248,16 +280,9 @@ fn is_com_port_access_denied(port_name: &str) -> Option<String> {
         }
         Err(e) => {
             let msg = e.to_string();
-            let lower = msg.to_ascii_lowercase();
-            if e.kind() == serialport::ErrorKind::Io(std::io::ErrorKind::PermissionDenied)
-                || lower.contains("отказано в доступе")
-                || lower.contains("access is denied")
-                || lower.contains("permission denied")
-            {
-                Some(msg)
-            } else {
-                None
-            }
+            let busy = e.kind() == serialport::ErrorKind::Io(std::io::ErrorKind::PermissionDenied)
+                || is_busy_serial_error_text(&msg);
+            busy.then_some(msg)
         }
     }
 }
@@ -283,8 +308,9 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
                     continue;
                 }
                 if let TransportConfig::Serial { port, .. } = &dev.transport {
-                    if !busy_online.contains(&format!("serial://{port}")) {
-                        ports_to_check.insert(port.clone());
+                    let c = openkkm_transport::serial::canonical_port_name(port);
+                    if !busy_online.contains(&format!("serial://{c}")) {
+                        ports_to_check.insert(c);
                     }
                 }
             }
@@ -293,9 +319,11 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
                     cand.hint,
                     openkkm_discovery::usb::UsbVendorHint::Atol
                         | openkkm_discovery::usb::UsbVendorHint::InpasTerminal
-                ) && !busy_online.contains(&format!("serial://{}", cand.port_name))
-                {
-                    ports_to_check.insert(cand.port_name);
+                ) {
+                    let c = openkkm_transport::serial::canonical_port_name(&cand.port_name);
+                    if !busy_online.contains(&format!("serial://{c}")) {
+                        ports_to_check.insert(c);
+                    }
                 }
             }
 
@@ -435,10 +463,15 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
                 true,
             ),
         };
+        let severity = if cat == ConflictCategory::DualConnectorService && dc_listening {
+            "warn"
+        } else {
+            "error"
+        };
         checks.push(DiagnosticCheck {
             id: format!("proc-{}", p.pid),
             title,
-            severity: "error".to_string(),
+            severity: severity.to_string(),
             details,
             recommendation: rec,
             fix: Some(DiagnosticFixAction {
@@ -644,8 +677,8 @@ pub async fn apply_diagnostic_fix(
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                let reconnected = manager.reconnect_all_devices().await;
-                steps.push(format!("Переподключено устройств: {reconnected}"));
+                let (re_ok, re_tot) = manager.reconnect_all_devices().await;
+                steps.push(format!("Онлайн после переподключения: {re_ok} из {re_tot}"));
             }
         }
         "kill_process" => {
@@ -690,8 +723,8 @@ pub async fn apply_diagnostic_fix(
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                let reconnected = manager.reconnect_all_devices().await;
-                steps.push(format!("Переподключено устройств: {reconnected}"));
+                let (re_ok, re_tot) = manager.reconnect_all_devices().await;
+                steps.push(format!("Онлайн после переподключения: {re_ok} из {re_tot}"));
             }
         }
         "switch_inpas_dualconnector" => {
@@ -719,12 +752,11 @@ pub async fn apply_diagnostic_fix(
             });
         }
         "reconnect_all" => {
-            let reconnected = manager.reconnect_all_devices().await;
-            let found = manager.run_discovery_once().await;
-            steps.push(format!(
-                "Переподключено устройств: {reconnected}, найдено Plug & Play: {}",
-                found.len()
-            ));
+            let (re_ok, re_tot) = manager.reconnect_all_devices().await;
+            if re_ok < re_tot {
+                ok = false;
+            }
+            steps.push(format!("Онлайн после переподключения: {re_ok} из {re_tot}"));
         }
         "fix_all" => {
             let pre = run_diagnostics(manager).await;
@@ -744,7 +776,7 @@ pub async fn apply_diagnostic_fix(
                             }
                         }
                     }
-                    "kill_process" => {
+                    "kill_process" if c.severity == "error" => {
                         if let Some(pid) = fix.target.as_deref().and_then(|s| s.parse::<u32>().ok())
                         {
                             if !pids_to_kill.contains(&pid) {
@@ -792,12 +824,11 @@ pub async fn apply_diagnostic_fix(
                 }
             }
 
-            let reconnected = manager.reconnect_all_devices().await;
-            let found = manager.run_discovery_once().await;
-            steps.push(format!(
-                "Переподключено устройств: {reconnected}, автопоиск Plug & Play нашёл: {}",
-                found.len()
-            ));
+            let (re_ok, re_tot) = manager.reconnect_all_devices().await;
+            if re_ok < re_tot {
+                ok = false;
+            }
+            steps.push(format!("Онлайн после переподключения: {re_ok} из {re_tot}"));
         }
         other => {
             ok = false;
@@ -893,59 +924,83 @@ fn stop_services_and_pids_batched(
     }
 
     if !need_uac_services.is_empty() || !need_uac_pids.is_empty() {
-        let mut script = String::from("$ErrorActionPreference = 'SilentlyContinue'\r\n");
-        for svc in &need_uac_services {
-            // Single-quoted PowerShell literal; `is_safe_service_name` guarantees no quotes/metachars
-            script.push_str(&format!(
-                "Stop-Service -Name '{svc}' -Force\r\nSet-Service -Name '{svc}' -StartupType Disabled\r\nsc.exe config \"{svc}\" start= disabled | Out-Null\r\n"
-            ));
-        }
-        for &pid in &need_uac_pids {
-            script.push_str(&format!("Stop-Process -Id {pid} -Force\r\n"));
-        }
-
-        let ps1_path = std::env::temp_dir().join(format!(
-            "openkkm-fix-{}-{}.ps1",
+        let stamp = format!(
+            "{}-{}",
             std::process::id(),
             chrono::Utc::now().timestamp_millis()
+        );
+        let ps1_path = std::env::temp_dir().join(format!("openkkm-fix-{stamp}.ps1"));
+        let done_path = std::env::temp_dir().join(format!("openkkm-fix-{stamp}.done"));
+
+        // Never use blocking `Stop-Service` (which hangs forever on STOP_PENDING services)!
+        // Instead: disable service, send async `sc stop`, wait 600ms, then force-kill residual PID.
+        let mut script = String::from("$ErrorActionPreference = 'SilentlyContinue'\r\n");
+        for svc in &need_uac_services {
+            script.push_str(&format!(
+                "sc.exe config \"{svc}\" start= disabled | Out-Null\r\n\
+                 sc.exe stop \"{svc}\" | Out-Null\r\n"
+            ));
+        }
+        if !need_uac_services.is_empty() {
+            script.push_str("Start-Sleep -Milliseconds 600\r\n");
+            for svc in &need_uac_services {
+                script.push_str(&format!(
+                    "$q = sc.exe queryex \"{svc}\" | Out-String\r\n\
+                     if ($q -match 'PID\\s*:\\s*(\\d+)') {{ $sp = [int]$Matches[1]; if ($sp -gt 0) {{ taskkill.exe /PID $sp /F | Out-Null }} }}\r\n"
+                ));
+            }
+        }
+        for &pid in &need_uac_pids {
+            script.push_str(&format!("taskkill.exe /PID {pid} /F | Out-Null\r\n"));
+        }
+        script.push_str(&format!(
+            "Set-Content -Path '{}' -Value 'OK' -Encoding ascii\r\n",
+            done_path.display()
         ));
+
         std::fs::write(&ps1_path, script)
             .map_err(|e| format!("Не удалось создать временный скрипт починки: {e}"))?;
 
-        let ps_arg = format!(
-            "Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{}')",
-            ps1_path.display()
-        );
-        let uac = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_arg])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        let _ = std::fs::remove_file(&ps1_path);
+        let launched = launch_elevated_powershell(&ps1_path);
+        if !launched {
+            let _ = std::fs::remove_file(&ps1_path);
+            let _ = std::fs::remove_file(&done_path);
+            return Err(
+                "Запрос прав администратора (UAC) был отклонён — службы не остановлены. Подтвердите окно UAC («Да») или остановите службу вручную в services.msc."
+                    .to_string(),
+            );
+        }
 
-        match uac {
-            Ok(o) if o.status.success() => {
-                if !need_uac_services.is_empty() {
-                    done_notes.push(format!(
-                        "службы ({}) остановлены и отключены от имени администратора",
-                        need_uac_services.join(", ")
-                    ));
-                }
-                if !need_uac_pids.is_empty() {
-                    done_notes.push(format!(
-                        "процессы PID {:?} завершены от имени администратора",
-                        need_uac_pids
-                    ));
-                }
+        // Wait up to 15 seconds (hard bounded timeout — NEVER hangs!) for `.done` marker file.
+        let mut completed = false;
+        for _ in 0..100 {
+            if done_path.exists() {
+                completed = true;
+                break;
             }
-            Ok(_) => {
-                return Err(
-                    "Запрос прав администратора (UAC) был отклонён — службы не остановлены. Подтвердите окно UAC или остановите службу вручную в services.msc."
-                        .to_string(),
-                );
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        let _ = std::fs::remove_file(&ps1_path);
+        let _ = std::fs::remove_file(&done_path);
+
+        if completed {
+            if !need_uac_services.is_empty() {
+                done_notes.push(format!(
+                    "службы ({}) остановлены и отключены от имени администратора",
+                    need_uac_services.join(", ")
+                ));
             }
-            Err(e) => {
-                return Err(format!("Не удалось запросить права администратора: {e}"));
+            if !need_uac_pids.is_empty() {
+                done_notes.push(format!(
+                    "процессы PID {:?} завершены от имени администратора",
+                    need_uac_pids
+                ));
             }
+        } else {
+            return Err(
+                "Истёк тайм-аут ожидания (15 сек) выполнения починки от имени администратора — проверьте, что окно UAC подтверждено, и нажмите «Проверить снова»."
+                    .to_string(),
+            );
         }
     }
 
@@ -954,6 +1009,40 @@ fn stop_services_and_pids_batched(
     } else {
         Ok(done_notes.join("; "))
     }
+}
+
+/// Launch PowerShell with UAC elevation directly via Win32 `ShellExecuteW("runas", ...)`,
+/// bringing the Windows UAC dialog cleanly to the foreground without flashing a console window.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn launch_elevated_powershell(ps1_path: &std::path::Path) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let verb = to_wide("runas");
+    let file = to_wide("powershell.exe");
+    let params = to_wide(&format!(
+        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\"",
+        ps1_path.display()
+    ));
+
+    let res = unsafe {
+        ShellExecuteW(
+            0,
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            SW_HIDE,
+        )
+    };
+    res > 32
 }
 
 #[cfg(not(windows))]
@@ -1026,5 +1115,15 @@ DISPLAY_NAME: INPAS Dual Connector Service
         assert!(svcs[0].running);
         assert_eq!(svcs[1].name, "DualConnectorService");
         assert_eq!(svcs[1].display_name, "INPAS Dual Connector Service");
+    }
+
+    #[test]
+    fn detects_russian_and_english_access_denied_messages() {
+        assert!(is_busy_serial_error_text("Отказано в доступе."));
+        assert!(is_busy_serial_error_text("Access is denied. (os error 5)"));
+        assert!(is_busy_serial_error_text(
+            "Процесс не может получить доступ к файлу, так как этот файл используется другим процессом."
+        ));
+        assert!(!is_busy_serial_error_text("Не удаётся найти указанный файл."));
     }
 }

@@ -178,8 +178,19 @@ pub async fn run_server_with_desktop(
 async fn bind_or_replace_previous_instance(
     http_addr: SocketAddr,
 ) -> Result<(tokio::net::TcpListener, bool)> {
+    let mut replaced_any = false;
     match tokio::net::TcpListener::bind(http_addr).await {
-        Ok(l) => return Ok((l, false)),
+        Ok(l) => {
+            // Even when port 5893 is free, an older zombie OpenKKM instance (e.g. v0.2) may
+            // still be alive holding COM6 / ATOL USB. Clean it up before opening hardware!
+            #[cfg(windows)]
+            {
+                if terminate_other_openkkm_instances_windows() > 0 {
+                    replaced_any = true;
+                }
+            }
+            return Ok((l, replaced_any));
+        }
         Err(e) if e.kind() != std::io::ErrorKind::AddrInUse => {
             return Err(OpenKkmError::Internal(format!(
                 "Не удалось открыть HTTP порт {http_addr}: {e}"
@@ -207,15 +218,19 @@ async fn bind_or_replace_previous_instance(
     for _ in 0..8 {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         if let Ok(l) = tokio::net::TcpListener::bind(http_addr).await {
+            #[cfg(windows)]
+            {
+                let _ = terminate_other_openkkm_instances_windows();
+            }
             return Ok((l, true));
         }
     }
 
-    // 2. On Windows, cleanly terminate any older openkkm-server*.exe (e.g. v0.2.0 / v0.3.0 / v0.3.1)
+    // 2. On Windows, cleanly terminate any older openkkm*.exe (e.g. v0.2.0 / v0.3.0 / v0.3.1)
     //    with CREATE_NO_WINDOW so upgrading by double-clicking a new .exe works in 1 click.
     #[cfg(windows)]
     {
-        terminate_other_openkkm_instances_windows();
+        let _ = terminate_other_openkkm_instances_windows();
         for _ in 0..10 {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             if let Ok(l) = tokio::net::TcpListener::bind(http_addr).await {
@@ -224,6 +239,7 @@ async fn bind_or_replace_previous_instance(
         }
     }
 
+    let _ = replaced_any;
     tokio::net::TcpListener::bind(http_addr)
         .await
         .map(|l| (l, true))
@@ -235,7 +251,7 @@ async fn bind_or_replace_previous_instance(
 }
 
 #[cfg(windows)]
-fn terminate_other_openkkm_instances_windows() {
+fn terminate_other_openkkm_instances_windows() -> usize {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -245,9 +261,10 @@ fn terminate_other_openkkm_instances_windows() {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     else {
-        return;
+        return 0;
     };
 
+    let mut killed = 0usize;
     let text = String::from_utf8_lossy(&out.stdout);
     for line in text.lines() {
         let mut cols = line.split("\",\"");
@@ -257,14 +274,20 @@ fn terminate_other_openkkm_instances_windows() {
         let Ok(pid) = pid_raw.trim_matches('"').parse::<u32>() else {
             continue;
         };
-        if pid != my_pid && img.starts_with("openkkm-server") && img.ends_with(".exe") {
+        if pid != my_pid
+            && img.starts_with("openkkm")
+            && !img.contains("addin")
+            && img.ends_with(".exe")
+        {
             tracing::info!(pid, image = %img, "Stopping previous OpenKKM instance for takeover");
             let _ = std::process::Command::new("taskkill")
                 .args(["/PID", &pid.to_string(), "/F"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
+            killed += 1;
         }
     }
+    killed
 }
 
 fn resolve_existing_tls_pair(
