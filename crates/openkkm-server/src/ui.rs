@@ -108,7 +108,8 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     max-width: 1180px; margin: 22px auto 48px; padding: 0 20px;
     display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 22px; align-items: start;
   }
-  @media (max-width: 860px) { .shell { grid-template-columns: 1fr; } .sidebar { position: static !important; } }
+  .shell > section { min-width: 0; max-width: 100%; }
+  @media (max-width: 860px) { .shell { grid-template-columns: minmax(0, 1fr); } .sidebar { position: static !important; } }
 
   .sidebar {
     position: sticky; top: 74px;
@@ -128,7 +129,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   /* Cards & alerts */
   .card {
     background: var(--surface); border: 1px solid var(--line); border-radius: var(--r);
-    padding: 20px 22px; margin-bottom: 16px;
+    padding: 20px 22px; margin-bottom: 16px; min-width: 0; max-width: 100%; overflow: hidden;
   }
   .card-head {
     display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap;
@@ -163,16 +164,40 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   .callout.ok { border-left-color: var(--ok); }
   .callout.warn { border-left-color: var(--warn); }
 
-  .grid-list { display: grid; grid-template-columns: 1fr; gap: 10px; }
+  .grid-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; }
   .item-card {
     background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
-    padding: 14px 16px; display: flex; flex-direction: column; gap: 8px;
+    padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; min-width: 0; max-width: 100%;
   }
-  .item-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-  .item-title { font-weight: 600; font-size: 14px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .meta { font-size: 12.5px; color: var(--muted); }
+  .item-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; min-width: 0; }
+  .item-title { font-weight: 600; font-size: 14px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: 1 1 220px; min-width: 0; }
+  .meta { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; word-break: break-word; min-width: 0; }
   code {
     font: 12px/1.4 ui-monospace, "SF Mono", Consolas, monospace;
+    overflow-wrap: anywhere; word-break: break-word;
+  }
+  .cmd-card {
+    margin-top: 6px; padding: 12px 14px; border-radius: 9px;
+    border: 1px solid var(--line); background: var(--surface);
+    display: flex; flex-direction: column; gap: 10px; min-width: 0;
+  }
+  .cmd-card.ok { border-left: 3px solid var(--ok); }
+  .cmd-card.err { border-left: 3px solid var(--err); }
+  .cmd-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .cmd-card-title { font-weight: 600; font-size: 13.5px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .kv-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 8px 14px;
+    padding: 8px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line);
+  }
+  .kv-item { min-width: 0; }
+  .kv-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+  .kv-val { font-size: 13px; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+  .slip-box {
+    margin: 0; padding: 10px 12px; border-radius: 8px;
+    background: var(--subtle); border: 1px solid var(--line); color: var(--ink);
+    font: 12px/1.45 ui-monospace, "SF Mono", Consolas, monospace;
+    white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto;
+  }
     background: var(--subtle); border: 1px solid var(--line); padding: 1px 6px; border-radius: 5px; color: var(--ink);
   }
 
@@ -309,7 +334,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <div class="brand">
     <div class="mark">KKM</div>
     <div>
-      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.6.9</span></div>
+      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.6.10</span></div>
       <div class="brand-sub">АТОЛ · Штрих-М · ФФД 1.2 · Честный ЗНАК · INPAS · Сбербанк</div>
     </div>
   </div>
@@ -567,6 +592,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           <button class="btn primary" onclick="execJson()">Выполнить</button>
           <span id="exec-meta" class="meta"></span>
         </div>
+        <div id="cmd-pretty" class="hidden" style="margin-top:10px;"></div>
         <pre id="cmd-out" class="out hidden"></pre>
       </div>
     </div>
@@ -912,8 +938,21 @@ async function apiFetch(url, options = {}) {
     if (e.name === "TimeoutError") throw new Error("Сервер не ответил вовремя. Повторите попытку.");
     throw new Error("Нет связи с сервером OpenKKM");
   }
-  if (r.status === 401) throw new Error("Требуется авторизация (HTTP 401). Проверьте логин и пароль.");
-  if (!r.ok) throw new Error("Запрос не выполнен (HTTP " + r.status + "). Проверьте журнал сервера.");
+  if (r.status === 401) {
+    const err = new Error("Требуется авторизация (HTTP 401). Проверьте логин и пароль.");
+    err.status = 401;
+    throw err;
+  }
+  if (!r.ok) {
+    let detail = "";
+    try {
+      const payload = await r.clone().json();
+      detail = payload.error || payload.message || "";
+    } catch {}
+    const err = new Error(detail || ("Запрос не выполнен (HTTP " + r.status + "). Проверьте журнал сервера."));
+    err.status = r.status;
+    throw err;
+  }
   return r;
 }
 async function apiJson(url, options) {
@@ -1563,21 +1602,23 @@ async function refreshAll(quiet = false) {
     const snap = snaps.find(s => s.num_device === cfg.num_device);
     const health = snap ? snap.health : "Offline";
     const hCls = health === "Online" ? "ok" : (health === "Degraded" ? "warn" : "err");
-    const tr = cfg.transport ? JSON.stringify(cfg.transport) : "";
+    const trFull = cfg.transport ? JSON.stringify(cfg.transport) : "";
+    const trShort = formatTransportLabel(cfg.transport);
     const isFiscal = cfg.kind === "Atol5" || cfg.kind === "ShtrihM" || cfg.kind === "KktEmulator";
     const isScale = cfg.kind === "Scale";
     const isScanner = cfg.kind === "BarcodeScanner";
+    const cardRes = deviceCardResults[cfg.num_device] || "";
     return `
       <div class="item-card">
         <div class="item-row">
           <div class="item-title">
             <span class="badge info">№${cfg.num_device}</span>
-            <input type="text" value="${esc(cfg.name)}" id="dev-name-${cfg.num_device}" style="font-weight:600;min-width:230px;" />
+            <input type="text" value="${esc(cfg.name)}" id="dev-name-${cfg.num_device}" style="font-weight:600;flex:1 1 170px;min-width:130px;max-width:290px;" />
             <button class="btn sm" onclick="renameDevice(${cfg.num_device})">Сохранить лейбл</button>
           </div>
-          <span class="badge ${hCls}">${esc(health)}</span>
+          <span class="badge ${hCls}" style="flex:none;">${esc(health)}</span>
         </div>
-        <div class="meta">Тип: <code>${esc(cfg.kind)}</code> · Транспорт: <code>${esc(tr)}</code>${snap && snap.last_error ? ` · <span style="color:var(--err)">${esc(snap.last_error)}</span>` : ""}</div>
+        <div class="meta">Тип: <code>${esc(cfg.kind)}</code> · Транспорт: <code title="${esc(trFull)}">${esc(trShort)}</code>${snap && snap.last_error ? ` · <span style="color:var(--err)">${esc(snap.last_error)}</span>` : ""}</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
           ${isFiscal ? `<button class="btn sm ok" onclick="quickCmd('XReport', ${cfg.num_device})">X-отчёт</button>` : ""}
           ${isFiscal ? `<button class="btn sm" onclick="quickCmd('OfdReport', ${cfg.num_device})">Статус ОФД</button>` : ""}
@@ -1588,8 +1629,136 @@ async function refreshAll(quiet = false) {
           ${!isScale && !isScanner ? `<button class="btn sm" onclick="quickCmd('${isFiscal ? "GetDataKKT" : "DeviceTest"}', ${cfg.num_device})">${isFiscal ? "Состояние" : "Проверить связь"}</button>` : ""}
           <button class="btn sm danger" onclick="removeDevice(${cfg.num_device})">Удалить</button>
         </div>
+        <div id="dev-res-${cfg.num_device}">${cardRes}</div>
       </div>`;
   }).join("");
+}
+
+const deviceCardResults = {};
+function clearDeviceCardResult(num) {
+  delete deviceCardResults[num];
+  const el = document.getElementById("dev-res-" + num);
+  if (el) el.innerHTML = "";
+}
+function formatTransportLabel(tr) {
+  if (!tr || !tr.type) return "—";
+  if (tr.type === "usbauto") return "USB Auto (ДТО 10)";
+  if (tr.type === "dualconnector_dll") return "DualConnector.dll (ПО INPAS)";
+  if (tr.type === "http") return "DualConnector HTTP (" + (tr.url || "127.0.0.1:9015").replace(/^https?:\/\//i, "") + ")";
+  if (tr.type === "serial") return (tr.port || "COM") + " · " + (tr.baud_rate || 115200);
+  if (tr.type === "tcp") return "TCP " + (tr.host || "") + ":" + (tr.port || "");
+  if (tr.type === "virtual") return "Виртуальный / DLL";
+  return JSON.stringify(tr);
+}
+function fmtTransDate(raw) {
+  const s = String(raw || "").trim();
+  if (/^\d{14}$/.test(s)) {
+    return `${s.slice(6,8)}.${s.slice(4,6)}.${s.slice(0,4)} ${s.slice(8,10)}:${s.slice(10,12)}:${s.slice(12,14)}`;
+  }
+  return s;
+}
+function renderParsedCommandResult(cmd, data, ms, closeOnClick) {
+  const ok = data && (data.Status === 0 || data.Status === 3);
+  const cmdTitles = {
+    GetDataKKT: "Состояние кассы (ФН и ОФД)",
+    XReport: "X-отчёт (без гашения)",
+    OfdReport: "Отчёт о состоянии ОФД",
+    OpenCashDrawer: "Денежный ящик",
+    CloseShiftWithSettlement: "Закрытие смены и сверка",
+    CloseShift: "Закрытие смены (Z-отчёт)",
+    OpenShift: "Открытие смены",
+    DeviceTest: "Проверка связи с терминалом и банком",
+    Settlement: "Сверка итогов терминала",
+    PayByPaymentCard: "Оплата картой",
+    GetWeight: "Взвешивание",
+    ReadBarcode: "Сканер штрихкодов",
+    List: "Список устройств"
+  };
+  const title = cmdTitles[cmd] || cmd || (data && data.Command) || "Ответ команды";
+  const badge = ok
+    ? `<span class="badge ok">Выполнено</span>`
+    : `<span class="badge err">Ошибка (Status ${esc(data ? data.Status : "?")})</span>`;
+  const msBadge = typeof ms === "number" ? `<span class="meta">${ms} мс</span>` : "";
+  const closeBtn = closeOnClick ? `<button class="btn sm" onclick="${closeOnClick}">Скрыть</button>` : "";
+
+  const kv = [];
+  const pushKv = (label, val, cls = "") => {
+    if (val === undefined || val === null || val === "") return;
+    kv.push(`<div class="kv-item"><div class="kv-label">${esc(label)}</div><div class="kv-val"${cls ? ` style="color:var(--${cls})"` : ""}>${esc(val)}</div></div>`);
+  };
+
+  let bodyHtml = "";
+  if (!ok && data && (data.Error || data.Message)) {
+    bodyHtml += `<div class="alert-bar error" style="margin:0;">${esc(data.Error || data.Message)}</div>`;
+  }
+
+  const info = data && data.Info;
+  if (info && typeof info === "object") {
+    const sessMap = { 1: "Закрыта", 2: "Открыта", 3: "Истекла (>24ч — закройте смену!)" };
+    const sessTxt = sessMap[info.SessionState] || (info.SessionState != null ? String(info.SessionState) : "");
+    const sessCls = info.SessionState === 2 ? "ok" : (info.SessionState === 3 ? "err" : "");
+    pushKv("Смена", sessTxt + (data.SessionNumber ? ` (№${data.SessionNumber})` : ""), sessCls);
+    const ofdCnt = Number(info.OFD_NumErrorDoc || 0);
+    pushKv(
+      "Очередь ОФД",
+      ofdCnt === 0 ? "0 — все документы отправлены" : `${ofdCnt} не отправлено` + (info.OFD_DateErrorDoc ? ` (с ${info.OFD_DateErrorDoc})` : ""),
+      ofdCnt === 0 ? "ok" : "warn"
+    );
+    if (data.CheckNumber) pushKv("Последний ФД", "#" + data.CheckNumber);
+    if (info.DateEndFN) pushKv("Срок ФН до", info.DateEndFN);
+    if (info.FN_MemOverflowl === true) pushKv("Память ФН", "Переполнена!", "err");
+    else if (info.FN_IsFiscal === true) pushKv("ФН", "Фискализирован", "ok");
+    if (typeof info.PaperOver === "boolean") pushKv("Чековая лента", info.PaperOver ? "Закончилась!" : "В порядке", info.PaperOver ? "err" : "ok");
+    if (info.KktNumber) pushKv("Зав. № ККТ", info.KktNumber);
+    if (info.FnNumber) pushKv("№ ФН", info.FnNumber);
+    if (info.InnOrganization) pushKv("ИНН", info.InnOrganization);
+    if (info.FFDVersion) pushKv("ФФД", info.FFDVersion);
+    if (info.Firmware_Version) pushKv("Прошивка", info.Firmware_Version);
+  } else if (data) {
+    if (data.TerminalID) pushKv("TerminalID", data.TerminalID);
+    if (data.TransDate) pushKv("Время банка", fmtTransDate(data.TransDate));
+    if (data.SessionNumber) pushKv("Смена", "№" + data.SessionNumber);
+    if (data.CheckNumber) pushKv("Номер ФД", "#" + data.CheckNumber);
+    if (data.RRNCode) pushKv("RRN", data.RRNCode);
+    if (data.AuthorizationCode) pushKv("Код авторизации", data.AuthorizationCode);
+    if (data.CardNumber) pushKv("Карта", data.CardNumber);
+    if (data.Amount != null && data.Amount !== 0) pushKv("Сумма", data.Amount + " ₽");
+    if (data.Weight != null) pushKv("Вес", data.Weight + " кг");
+    if (data.BarCode) pushKv("Штрихкод", data.BarCode);
+    if (Array.isArray(data.ListUnit)) pushKv("Устройств", String(data.ListUnit.length));
+    if (ok && data.Message) pushKv("Сообщение", data.Message, "ok");
+  }
+
+  if (kv.length) {
+    bodyHtml += `<div class="kv-grid">${kv.join("")}</div>`;
+  } else if (ok) {
+    const fallbackOk = {
+      XReport: "X-отчёт отправлен на печать (смена остаётся открытой).",
+      OfdReport: "Отчёт о состоянии расчётов и очереди ОФД отправлен на печать.",
+      OpenCashDrawer: "Команда на открытие денежного ящика выполнена.",
+      DeviceTest: "Связь с банковским терминалом подтверждена."
+    }[cmd] || "Команда выполнена успешно.";
+    bodyHtml += `<div class="meta" style="color:var(--ok);font-weight:600;">${esc(fallbackOk)}</div>`;
+  }
+
+  if (data && data.Slip && String(data.Slip).trim()) {
+    const cleanSlip = String(data.Slip).replace(/~+$/g, "").trim();
+    bodyHtml += `<div><div class="kv-label" style="margin-bottom:4px;">Слип терминала</div><pre class="slip-box">${esc(cleanSlip)}</pre></div>`;
+  }
+
+  const rawJson = JSON.stringify(data, null, 2);
+  return `
+    <div class="cmd-card ${ok ? "ok" : "err"}">
+      <div class="cmd-card-head">
+        <div class="cmd-card-title">${esc(title)} ${badge} ${msBadge}</div>
+        ${closeBtn}
+      </div>
+      ${bodyHtml}
+      <details>
+        <summary style="cursor:pointer;font-size:12px;color:var(--muted);font-weight:600;">Технический ответ (JSON)</summary>
+        <pre class="out" style="margin-top:6px;max-height:260px;">${esc(rawJson)}</pre>
+      </details>
+    </div>`;
 }
 
 function toggleAddDeviceForm() {
@@ -1690,20 +1859,35 @@ async function closeShiftAndSettle(num) {
   refreshAll();
 }
 async function quickCmd(cmd, num) {
+  const resEl = document.getElementById("dev-res-" + num);
+  const setLoading = (txt) => {
+    const html = `<div class="cmd-card"><div class="cmd-card-title"><span class="spinner"></span>${esc(txt)}</div></div>`;
+    deviceCardResults[num] = html;
+    if (resEl) resEl.innerHTML = html;
+  };
   try {
     const body = { Command: cmd, NumDevice: num };
     if (cmd !== "GetDataKKT") body.IdCommand = "ui-" + cmd.toLowerCase() + "-" + Date.now();
     if (cmd === "DeviceTest") body.Timeout = 45;
-    const out = document.getElementById("cmd-out");
-    out.classList.remove("hidden");
-    out.textContent = `Выполняем ${cmd} на устройстве №${num}…`;
+    const t0 = performance.now();
+    setLoading(`Выполняется ${cmd}…`);
     const data = await executeWithPoll(body, (sec) => {
-      out.textContent = `Выполняем ${cmd} на устройстве №${num}… ожидание ответа терминала (${sec} сек)`;
+      setLoading(`Выполняется ${cmd}… ожидание ответа (${sec} сек)`);
     });
-    out.textContent = JSON.stringify(data, null, 2);
-    toast(data.Status === 0 ? `${cmd}: выполнено` : `Ошибка: ${data.Error || data.Message || "см. вывод"}`);
-    refreshAll();
-  } catch (e) { document.getElementById("cmd-out").textContent = e.message; showFailure(e); }
+    const ms = Math.round(performance.now() - t0);
+    const html = renderParsedCommandResult(cmd, data, ms, `clearDeviceCardResult(${num})`);
+    deviceCardResults[num] = html;
+    const targetEl = document.getElementById("dev-res-" + num);
+    if (targetEl) targetEl.innerHTML = html;
+    toast(data.Status === 0 ? `${cmd}: выполнено` : `Ошибка: ${data.Error || data.Message || "см. карточку"}`);
+    refreshAll(true);
+  } catch (e) {
+    const errHtml = `<div class="cmd-card err"><div class="cmd-card-head"><div class="cmd-card-title">${esc(cmd)} <span class="badge err">Ошибка</span></div><button class="btn sm" onclick="clearDeviceCardResult(${num})">Скрыть</button></div><div class="alert-bar error" style="margin:0;">${esc(e.message)}</div></div>`;
+    deviceCardResults[num] = errHtml;
+    const targetEl = document.getElementById("dev-res-" + num);
+    if (targetEl) targetEl.innerHTML = errHtml;
+    showFailure(e);
+  }
 }
 async function discoverNow() {
   const btn = document.getElementById("btn-discover");
@@ -2072,7 +2256,7 @@ async function checkUpdates() {
     if (btn) { btn.disabled = false; btn.textContent = "Проверить обновления"; }
   }
 }
-async function applyUpdate() {
+async function applyUpdate(force = false) {
   const btn = document.getElementById("btn-apply-update");
   const checkBtn = document.getElementById("btn-check-update");
   const txt = document.getElementById("sys-update-text");
@@ -2101,7 +2285,12 @@ async function applyUpdate() {
   }, 400);
 
   try {
-    const d = await apiJson("/api/update/apply", { method: "POST", signal: AbortSignal.timeout(60000) });
+    const reqOpts = { method: "POST", signal: AbortSignal.timeout(60000) };
+    if (force) {
+      reqOpts.headers = { "Content-Type": "application/json" };
+      reqOpts.body = JSON.stringify({ force: true });
+    }
+    const d = await apiJson("/api/update/apply", reqOpts);
     clearInterval(updTimer);
     const barEl = document.getElementById("upd-bar");
     const stageEl = document.getElementById("upd-stage");
@@ -2136,8 +2325,16 @@ async function applyUpdate() {
     }
   } catch (e) {
     const message = e.message;
-    progBox.innerHTML = `<div class="alert-bar error" style="margin:0;">${esc(message)}</div>`;
-    toast("Ошибка обновления");
+    if (e.status === 409 && !force) {
+      progBox.innerHTML = `<div class="alert-bar" style="margin:0;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <div><b>Обновление отложено</b>${esc(message)} (Открытая смена в ФН при перезапуске сохраняется.)</div>
+        <button class="btn primary sm" onclick="applyUpdate(true)">Обновить принудительно</button>
+      </div>`;
+      toast("Смена открыта — подтвердите принудительное обновление");
+    } else {
+      progBox.innerHTML = `<div class="alert-bar error" style="margin:0;">${esc(message)}</div>`;
+      toast("Ошибка обновления");
+    }
   } finally {
     clearInterval(updTimer);
     btn.disabled = false;
@@ -2159,15 +2356,35 @@ function preset(name) {
 async function execJson() {
   try {
     const out = document.getElementById("cmd-out");
+    const pretty = document.getElementById("cmd-pretty");
     const meta = document.getElementById("exec-meta");
-    out.classList.remove("hidden");
-    out.textContent = "Выполнение...";
+    out.classList.add("hidden");
+    if (pretty) {
+      pretty.classList.remove("hidden");
+      pretty.innerHTML = `<div class="cmd-card"><div class="cmd-card-title"><span class="spinner"></span>Выполнение команды…</div></div>`;
+    }
     const t0 = performance.now();
-    const r = await apiFetch("/Execute", { method: "POST", headers: { "Content-Type": "application/json" }, body: document.getElementById("cmd-json").value });
+    const rawBody = document.getElementById("cmd-json").value;
+    let cmdName = "";
+    try { cmdName = JSON.parse(rawBody).Command || ""; } catch {}
+    const r = await apiFetch("/Execute", { method: "POST", headers: { "Content-Type": "application/json" }, body: rawBody });
     const ms = Math.round(performance.now() - t0);
     meta.textContent = `HTTP ${r.status} · ${ms} мс`;
-    out.textContent = JSON.stringify(await r.json(), null, 2);
-  } catch (e) { document.getElementById("cmd-out").textContent = e.message; showFailure(e); }
+    const parsed = await r.json();
+    if (pretty) {
+      pretty.innerHTML = renderParsedCommandResult(cmdName || parsed.Command, parsed, ms, `document.getElementById('cmd-pretty').classList.add('hidden')`);
+    } else {
+      out.classList.remove("hidden");
+      out.textContent = JSON.stringify(parsed, null, 2);
+    }
+  } catch (e) {
+    const pretty = document.getElementById("cmd-pretty");
+    if (pretty) {
+      pretty.classList.remove("hidden");
+      pretty.innerHTML = `<div class="alert-bar error" style="margin:0;">${esc(e.message)}</div>`;
+    }
+    showFailure(e);
+  }
 }
 
 let activeLogFilter = "all";

@@ -119,10 +119,14 @@ fn classify_process_or_service(name: &str, display_or_cmd: &str) -> Option<Confl
         return Some(ConflictCategory::DualConnectorService);
     }
 
-    if combined.contains("software watchdog")
-        || n == "watchdog.exe"
-        || n == "softwarewatchdog.exe"
-        || d.contains("software watchdog")
+    let is_fiscal_watchdog_path = combined.contains("software watchdog")
+        || combined.contains("softwarewatchdog")
+        || combined.contains("atol")
+        || combined.contains("kkt")
+        || combined.contains("fiscal")
+        || combined.contains("fptr");
+    if is_fiscal_watchdog_path
+        && (combined.contains("watchdog") || n == "watchdog.exe" || n == "softwarewatchdog.exe")
     {
         return Some(ConflictCategory::WatchDog);
     }
@@ -479,7 +483,14 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
             ),
             ConflictCategory::WatchDog => (
                 format!("Сторожевой процесс WatchDog ({}, PID {})", p.name, p.pid),
-                "Сторожевой процесс может автоматически перезапускать сторонний кассовый сервер.".to_string(),
+                if p.cmd_hint.is_empty() {
+                    "Сторожевой процесс может автоматически перезапускать сторонний кассовый сервер.".to_string()
+                } else {
+                    format!(
+                        "Сторожевой процесс кассового ПО ({}) может автоматически перезапускать сторонний кассовый сервер.",
+                        p.cmd_hint
+                    )
+                },
                 "Завершите WatchDog перед остановкой конфликтующих процессов.".to_string(),
                 "Завершить WatchDog",
                 true,
