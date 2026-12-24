@@ -29,6 +29,7 @@ pub struct InpasDriver {
     config: DeviceConfig,
     settings: InpasDeviceSettings,
     backend: InpasBackend,
+    dll_verified: bool,
 }
 
 impl InpasDriver {
@@ -37,6 +38,7 @@ impl InpasDriver {
         Self {
             config,
             settings,
+            dll_verified: false,
             backend: InpasBackend::DirectSa(transport),
         }
     }
@@ -47,16 +49,26 @@ impl InpasDriver {
         Ok(Self {
             config,
             settings,
+            dll_verified: false,
             backend: InpasBackend::DualConnectorHttp(client),
         })
     }
 
     pub fn new_dualconnector_dll(config: DeviceConfig, dll_path: Option<String>) -> Result<Self> {
-        let settings = config.inpas.clone().unwrap_or_default();
+        let mut settings = config.inpas.clone().unwrap_or_default();
+        // Таймаут команды имеет приоритет над транспортом, затем настройкой устройства.
+        if let openkkm_core::TransportConfig::DualConnectorDll { timeout_ms, .. } =
+            &config.transport
+        {
+            if *timeout_ms > 0 {
+                settings.command_timeout_ms = *timeout_ms;
+            }
+        }
         let client = dualconnector_dll::DualConnectorDllClient::new(dll_path)?;
         Ok(Self {
             config,
             settings,
+            dll_verified: false,
             backend: InpasBackend::DualConnectorDll(client),
         })
     }
@@ -100,24 +112,46 @@ impl InpasDriver {
     }
 
     fn format_diagnostic_tags(reply: &SmartSaleMessage) -> String {
-        let mut parts = Vec::new();
-        for (&tag, val) in &reply.fields {
-            // Never log card PAN (tag 10) or full slip (tag 90)
-            if matches!(tag, tags::PAN | tags::RECEIPT_DATA_90) {
-                continue;
-            }
-            if let Some(s) = reply.get_str(tag) {
-                let clean: String = s
-                    .chars()
-                    .map(|c| if c.is_control() { ' ' } else { c })
-                    .take(64)
-                    .collect();
-                parts.push(format!("{tag}={}", clean.trim()));
+        [tags::STATUS, tags::RESPONSE_CODE_HOST, tags::OPERATION_CODE]
+            .into_iter()
+            .filter_map(|tag| {
+                reply
+                    .get_str(tag)
+                    .filter(|s| s.len() <= 4 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+                    .map(|s| format!("{tag}={s}"))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn redact(text: &str) -> String {
+        let mut result = String::new();
+        let mut run = String::new();
+        let flush = |out: &mut String, run: &mut String| {
+            let digits = run.bytes().filter(u8::is_ascii_digit).count();
+            if digits >= 12 {
+                out.push_str("****");
+                out.extend(run.chars().filter(char::is_ascii_digit).skip(digits - 4));
+                out.push_str(
+                    &run[run
+                        .trim_end_matches(|c: char| c.is_whitespace() || c == '-')
+                        .len()..],
+                );
             } else {
-                parts.push(format!("{tag}=<{}b>", val.len()));
+                out.push_str(run);
+            }
+            run.clear();
+        };
+        for c in text.chars() {
+            if c.is_ascii_digit() || (!run.is_empty() && (c.is_whitespace() || c == '-')) {
+                run.push(c);
+            } else {
+                flush(&mut result, &mut run);
+                result.push(c);
             }
         }
-        parts.join(", ")
+        flush(&mut result, &mut run);
+        result
     }
 
     /// Strip INPAS SmartSale printable-tag wrappers (`~0xDF^^...~0xDD^^/~`, `~0xDE^^`, etc.)
@@ -147,7 +181,7 @@ impl InpasDriver {
             }
             out.push_str(cleaned);
         }
-        out.trim().to_string()
+        Self::redact(out.trim())
     }
 
     /// Official DualConnector / INPAS SA Status (Tag 39) & Host Response (Tag 15) evaluation:
@@ -409,13 +443,10 @@ impl InpasDriver {
             // Detect INPAS DualConnector Host-Proxy tunnel request over direct COM:
             // [25=63, 64=1, 65=16, 70=<bank_ip>;<bank_port>;] — terminal has no direct
             // Ethernet/Wi-Fi to the bank and expects DC Service to proxy TCP packets.
-            if reply_op == ops::SERVICE
-                && reply.get_str(tags::COMMAND_MODE).as_deref() == Some("1")
+            if reply_op == ops::SERVICE && reply.get_str(tags::COMMAND_MODE).as_deref() == Some("1")
             {
                 if let Some(raw_host) = reply.get_str(70).map(|s| s.trim().to_string()) {
-                    let host_display = raw_host
-                        .trim_end_matches(';')
-                        .replace(';', ":");
+                    let host_display = raw_host.trim_end_matches(';').replace(';', ":");
                     tracing::warn!(
                         bank_host = %host_display,
                         tags = %Self::format_diagnostic_tags(&reply),
@@ -498,13 +529,19 @@ impl InpasDriver {
         };
         let status_code = reply.get_str(tags::STATUS).unwrap_or_default();
         let host_code = reply.get_str(tags::RESPONSE_CODE_HOST).unwrap_or_default();
-        let text_resp = reply.get_str(tags::TEXT_RESPONSE).unwrap_or_default();
+        let text_resp = Self::redact(&reply.get_str(tags::TEXT_RESPONSE).unwrap_or_default());
 
         let approved = Self::is_reply_approved(req_op, reply);
 
         let rrn = reply.get_str(tags::REFERENCE_NUMBER).unwrap_or_default();
         let auth = reply.get_str(tags::AUTHORIZATION_CODE).unwrap_or_default();
-        let pan = reply.get_str(tags::PAN).unwrap_or_default();
+        let raw_pan = reply.get_str(tags::PAN).unwrap_or_default();
+        let digits: String = raw_pan.chars().filter(char::is_ascii_digit).collect();
+        let pan = if digits.is_empty() {
+            String::new()
+        } else {
+            format!("****{}", &digits[digits.len().saturating_sub(4)..])
+        };
         let trx_id = reply.get_str(tags::TERMINAL_TRX_ID).unwrap_or_default();
         let tid = reply
             .get_str(tags::TERMINAL_ID)
@@ -521,10 +558,26 @@ impl InpasDriver {
             .or_else(|| reply.get_str(tags::TERMINAL_DATE_TIME))
             .unwrap_or_else(|| Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string());
 
-        let mut uid_parts = Vec::with_capacity(5);
-        if !pan.is_empty() {
-            uid_parts.push(format!("CN:{pan}"));
-        }
+        // Исключаем повтор PAN в других ответных полях, сохраняя обычные RRN и даты.
+        let safe_field = |v: String| {
+            if digits.len() >= 12
+                && v.chars()
+                    .filter(char::is_ascii_digit)
+                    .collect::<String>()
+                    .contains(&digits)
+            {
+                String::new()
+            } else {
+                v
+            }
+        };
+        let rrn = safe_field(rrn);
+        let auth = safe_field(auth);
+        let trx_id = safe_field(trx_id);
+        let receipt_num = safe_field(receipt_num);
+        let tid = safe_field(tid);
+        let trans_date = safe_field(trans_date);
+        let mut uid_parts = Vec::with_capacity(4);
         if !receipt_num.is_empty() {
             uid_parts.push(format!("RN:{receipt_num}"));
         }
@@ -573,7 +626,7 @@ impl InpasDriver {
                 id_cmd,
                 num,
                 ExecuteStatus::Error,
-                err_text,
+                Self::redact(&err_text),
             )
         };
 
@@ -650,11 +703,30 @@ impl DeviceDriver for InpasDriver {
                 .await
                 .map_err(Self::enrich_direct_transport_error),
             InpasBackend::DualConnectorHttp(client) => client.check_reachable().await,
-            InpasBackend::DualConnectorDll(client) => client.probe_installed().await,
+            InpasBackend::DualConnectorDll(client) => {
+                self.dll_verified = false;
+                let tid = client
+                    .probe_terminal(Duration::from_millis(
+                        self.settings.command_timeout_ms.clamp(5000, 45000),
+                    ))
+                    .await?;
+                let expected = self.settings.terminal_id.trim();
+                if !expected.is_empty() && expected != "00000001" && expected != tid {
+                    return Err(OpenKkmError::DeviceNotFound(
+                        "Другой TerminalID INPAS".into(),
+                    ));
+                }
+                self.settings.terminal_id = tid;
+                self.dll_verified = true;
+                Ok(())
+            }
         }
     }
 
     async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
+        if matches!(self.backend, InpasBackend::DualConnectorDll(_)) && !self.dll_verified {
+            self.init().await?;
+        }
         let timeout_ms = request
             .timeout
             .filter(|&s| s > 0)
@@ -845,6 +917,7 @@ impl DeviceDriver for InpasDriver {
     }
 
     async fn reset_connection(&mut self) {
+        self.dll_verified = false;
         if let InpasBackend::DirectSa(transport) = &mut self.backend {
             transport.disconnect().await;
         }
@@ -902,6 +975,7 @@ mod tests {
                     // After host ACKs slip chunk 2, send final approval frame
                     let mut fin = SmartSaleMessage::new();
                     fin.set_str(tags::OPERATION_CODE, ops::SALE);
+                    fin.set_str(tags::AMOUNT, "105000");
                     fin.set_str(tags::TERMINAL_ID, "95039854");
                     fin.set_str(tags::STATUS, "1");
                     fin.set_str(tags::RESPONSE_CODE_HOST, "00");
@@ -974,6 +1048,7 @@ mod tests {
                     // Host replied ACK to terminal's ENQ -> terminal sends final approved frame
                     let mut fin = SmartSaleMessage::new();
                     fin.set_str(tags::OPERATION_CODE, ops::SALE);
+                    fin.set_str(tags::AMOUNT, "25000");
                     fin.set_str(tags::TERMINAL_ID, "95039854");
                     fin.set_str(tags::STATUS, "1");
                     fin.set_str(tags::RESPONSE_CODE_HOST, "00");
@@ -1018,6 +1093,7 @@ mod tests {
             }
             let mut fin = SmartSaleMessage::new();
             fin.set_str(tags::OPERATION_CODE, ops::SALE);
+            fin.set_str(tags::AMOUNT, "10000");
             fin.set_str(tags::TERMINAL_ID, "95039854");
             fin.set_str(tags::STATUS, "17"); // Approved OFFLINE
             fin.set_str(tags::REFERENCE_NUMBER, "555666777888");
@@ -1053,6 +1129,7 @@ mod tests {
             }
             let mut fin = SmartSaleMessage::new();
             fin.set_str(tags::OPERATION_CODE, ops::SALE);
+            fin.set_str(tags::AMOUNT, "10000");
             fin.set_str(tags::TERMINAL_ID, "95039854");
             fin.set_str(tags::STATUS, "1");
             fin.set_str(tags::RESPONSE_CODE_HOST, "00");
@@ -1153,6 +1230,32 @@ mod tests {
         assert_eq!(r.terminal_id.as_deref(), Some("95039854"));
     }
 
+    #[test]
+    fn approval_redacts_pan_in_slip_message_and_persisted_identifiers() -> Result<()> {
+        let driver = InpasDriver::new(
+            test_inpas_cfg("123"),
+            Box::new(MockTransport::new("redact")),
+        );
+        let mut reply = SmartSaleMessage::new();
+        reply.set_str(tags::STATUS, "1");
+        for t in [
+            tags::PAN,
+            tags::SLIP_NUMBER_108,
+            tags::TEXT_RESPONSE,
+            tags::RECEIPT_DATA_90,
+        ] {
+            reply.set_str(t, "4111111111111111");
+        }
+        reply.set_str(tags::REFERENCE_NUMBER, "123456789012");
+        let result = driver.map_response(&CommandRequest::default(), &reply);
+        assert_eq!(result.card_number.as_deref(), Some("****1111"));
+        assert_eq!(result.universal_id.as_deref(), Some("RRN:123456789012"));
+        assert!(!serde_json::to_string(&result)
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))?
+            .contains("4111111111111111"));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn decline_includes_diagnostic_tags_and_never_leaks_pan() {
         let mock = MockTransport::with_responder("inpas-decline", move |written| {
@@ -1161,6 +1264,7 @@ mod tests {
             }
             let mut reply = SmartSaleMessage::new();
             reply.set_str(tags::OPERATION_CODE, ops::SALE);
+            reply.set_str(tags::AMOUNT, "15000");
             reply.set_str(tags::STATUS, "0");
             reply.set_str(tags::RESPONSE_CODE_HOST, "51");
             reply.set_str(tags::TEXT_RESPONSE, "НЕДОСТАТОЧНО СРЕДСТВ");
@@ -1181,6 +1285,14 @@ mod tests {
             .await
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(resp.status, ExecuteStatus::Error);
+        assert_eq!(resp.card_number.as_deref(), Some("****3333"));
+        assert!(!serde_json::to_string(&resp)
+            .unwrap_or_default()
+            .contains("4276111122223333"));
+        assert_eq!(
+            InpasDriver::sanitize_receipt_slip("PAN 4276-1111 2222 3333"),
+            "PAN ****3333"
+        );
         assert!(resp.error.contains("51"));
         assert!(resp.error.contains("НЕДОСТАТОЧНО СРЕДСТВ"));
         assert!(resp.error.contains("39=0"));
@@ -1209,6 +1321,9 @@ mod tests {
                             tags::OPERATION_CODE,
                             &parsed.get_str(tags::OPERATION_CODE).unwrap_or_default(),
                         );
+                        if let Some(amount) = parsed.get_str(tags::AMOUNT) {
+                            reply.set_str(tags::AMOUNT, &amount);
+                        }
                         if let Ok(mut g) = cap_c.lock() {
                             g.push(parsed);
                         }
@@ -1421,7 +1536,7 @@ mod tests {
         );
         assert_eq!(
             resp.universal_id.as_deref(),
-            Some("CN:4276****5678;RRN:999888777666;AC:B98765")
+            Some("RRN:999888777666;AC:B98765")
         );
     }
 }

@@ -583,6 +583,7 @@ async fn chaos_inpas_recovers_from_nak_and_completes_payment() {
             inpas_tags::OPERATION_CODE,
             openkkm_driver_inpas::protocol::ops::SALE,
         );
+        reply.set_str(inpas_tags::AMOUNT, "49990");
         reply.set_str(inpas_tags::STATUS, "1");
         reply.set_str(inpas_tags::RESPONSE_CODE_HOST, "00");
         reply.set_str(inpas_tags::REFERENCE_NUMBER, "987654321012");

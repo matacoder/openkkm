@@ -194,11 +194,12 @@ impl ByteTransport for SerialTransport {
         let port = std::mem::take(&mut self.port);
         if let Some(guard) = self._port_guard.take() {
             // До завершения последнего ввода-вывода порт остаётся занят.
-            tokio::task::spawn_blocking(move || {
+            let _ = tokio::task::spawn_blocking(move || {
                 let handle = port.lock().unwrap_or_else(|e| e.into_inner()).take();
                 drop(handle);
                 drop(guard);
-            });
+            })
+            .await;
         }
     }
 
@@ -481,7 +482,7 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn disconnect_returns_while_port_is_busy() {
+    async fn disconnect_waits_for_last_io_and_releases_port() {
         let mut transport =
             SerialTransport::new("COM_TEST_BUSY".into(), 9600, Duration::from_secs(1));
         transport._port_guard = try_acquire_port_guard(&transport.port_name);
@@ -494,10 +495,19 @@ mod tests {
             let _ = wait.recv_timeout(Duration::from_secs(2));
         });
         assert!(started.await.is_ok());
-        transport.disconnect().await;
+        let name = transport.port_name.clone();
+        {
+            let close = transport.disconnect();
+            tokio::pin!(close);
+            assert!(tokio::time::timeout(Duration::from_millis(30), &mut close)
+                .await
+                .is_err());
+            assert!(is_port_held_by_self(&name));
+            assert!(release.send(()).is_ok());
+            close.await;
+        }
         assert!(!transport.is_connected());
-        assert!(is_port_held_by_self(&transport.port_name));
-        assert!(release.send(()).is_ok());
+        assert!(!is_port_held_by_self(&name));
         assert!(worker.await.is_ok());
     }
 

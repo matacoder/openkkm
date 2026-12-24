@@ -176,6 +176,19 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     font: 12px/1.4 ui-monospace, "SF Mono", Consolas, monospace;
     overflow-wrap: anywhere; word-break: break-word;
   }
+  .log-tools,.log-row {display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 0}
+  .log-tools input[type=search] {flex:1;min-width:180px}
+  .log-tools label {cursor:pointer;white-space:nowrap}
+  .log-tools input[type=checkbox] {width:auto;vertical-align:middle;accent-color:var(--accent)}
+  .log-row {border-top:1px solid var(--line);font-size:13px;font-variant-numeric:tabular-nums}
+  .log-row time,.log-row small {color:var(--muted)}
+  .log-row .badge {min-width:56px;justify-content:center}
+  .log-body {flex:1 1 270px;line-height:1.55;overflow-wrap:anywhere}
+  .log-body b {display:block}
+  #log-lines-box {min-width:0;overflow-wrap:anywhere}
+  #log-lines-box.raw {white-space:pre-wrap;font:12px/1.7 Consolas,monospace}
+  #log-more {margin:14px auto}
+  #log-more[hidden] {display:none}
   .cmd-card {
     margin-top: 6px; padding: 12px 14px; border-radius: 9px;
     border: 1px solid var(--line); background: var(--surface);
@@ -326,6 +339,22 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     text-align: center; color: var(--muted); font-size: 12.5px;
     padding: 12px 16px 26px; border-top: 1px solid var(--line); margin-top: 20px;
   }
+  .help-actions { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
+  .help-actions .btn { white-space: normal; }
+  #help-search {
+    min-width: 0; width: 100%; padding: 11px 12px; font: inherit;
+    border: 1px solid var(--line-strong); border-radius: 8px; background: var(--bg); color: var(--ink);
+  }
+  #help-search:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #help-status { color: var(--muted); font-size: 14px; margin: 8px 0 0; }
+  #help-status:empty { margin: 0; }
+  #help-topics { min-width: 0; overflow-wrap: anywhere; }
+  #help-topics summary { cursor: pointer; font-size: 16px; font-weight: 600; }
+  #help-topics summary::marker { color: var(--link); }
+  #help-topics p, #help-topics ul { margin: 12px 0 0; line-height: 1.6; }
+  #help-topics ul { padding-left: 20px; }
+  #help-topics li + li { margin-top: 8px; }
+  #help-topics code { white-space: normal; }
 </style>
 </head>
 <body>
@@ -334,7 +363,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <div class="brand">
     <div class="mark">KKM</div>
     <div>
-      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.6.10</span></div>
+      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.6.11</span></div>
       <div class="brand-sub">АТОЛ · Штрих-М · ФФД 1.2 · Честный ЗНАК · INPAS · Сбербанк</div>
     </div>
   </div>
@@ -502,7 +531,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     </button>
     <button class="nav-item" data-tab="tips" onclick="switchTab('tips', this)">
       <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>
-      Подсказки
+      Справка
     </button>
     <div class="nav-sep"></div>
     <a class="nav-item" href="/swagger" target="_blank">
@@ -868,7 +897,12 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           </div>
         </div>
         <div id="log-dir-meta" class="meta" style="margin-bottom:8px;"></div>
-        <pre id="log-lines-box" class="out" style="max-height:460px;margin-top:0;">Загрузка журнала…</pre>
+        <div class="log-tools">
+          <input type="search" id="log-search" placeholder="Поиск по событиям, устройству, RRN…" aria-label="Поиск по загруженным строкам" oninput="renderLogs(true)">
+          <label><input id="log-raw" type="checkbox" role="switch" onchange="renderLogs()"> Сырой .log</label>
+        </div>
+        <div id="log-lines-box">Загрузка журнала…</div>
+        <button class="btn sm" hidden id="log-more" onclick="logCount+=100;renderLogs()">Показать ещё</button>
       </div>
     </div>
 
@@ -877,22 +911,81 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
       <div class="card">
         <div class="card-head">
           <div>
-            <h2>Рекомендации по оборудованию и частым ситуациям</h2>
-            <p class="sub">Короткая памятка для кассиров и администраторов</p>
+            <h2>Справка OpenKKM</h2>
+            <p class="sub">Выберите тему или введите часть сообщения об ошибке.</p>
+          </div>
+          <div class="help-actions">
+            <button class="btn sm" onclick="switchTab('diagnostics')">Диагностика и починка</button>
+            <button class="btn sm" onclick="switchTab('drivers')">Драйверы</button>
+            <button class="btn sm" onclick="switchTab('logs')">Логи</button>
+            <a class="btn sm" href="/swagger" target="_blank" rel="noopener">Swagger API</a>
           </div>
         </div>
-        <div class="callout ok">
-          <b>АТОЛ 55Ф / 22Ф / 30Ф / 77Ф (Платформа 5.0):</b> для USB ставьте <b>ДТО 10 (x64)</b> — OpenKKM подключается через <code>USB Auto</code> без поиска COM-портов. Поддерживаются ставки НДС 2026 года (<code>5%</code>, <code>7%</code>, <code>10%</code>, <code>20%</code>, <code>22%</code>).
-        </div>
-        <div class="callout">
-          <b>INPAS SmartSale (PAX S300 / PAX Q25 / Verifone):</b> для Ethernet-терминалов внешние драйверы не нужны. Убедитесь, что экран PAX пишет <i>«ОЖИДАНИЕ КОМАНДЫ ОТ ККМ»</i>. При смене IP по DHCP OpenKKM сам найдёт его по MAC <code>C8:40:52</code>.
-        </div>
-        <div class="callout warn">
-          <b>Двойные чеки и длинные оплаты:</b> передавайте уникальный UUID в <code>IdCommand</code>. Для неблокирующих оплат передавайте <code>Timeout: 0</code> (или <code>WaitTimeout: 0</code>) — сервер сразу вернёт <code>Status = 1</code>, а результат можно забрать через <code>GetRezult</code>.
-        </div>
-        <div class="callout">
-          <b>Контакты разработчика:</b> Денис Матаков (команда МТКВ) — <a href="https://mtkv.ru" target="_blank" rel="noopener">mtkv.ru</a> · <a href="mailto:d@mtkv.ru">d@mtkv.ru</a>
-        </div>
+        <input type="search" placeholder="Поиск по справке (например: ОФД, DualConnector, смена, HTTPS)…" id="help-search" aria-label="Поиск по справке" aria-controls="help-topics">
+        <p id="help-status" role="status"></p>
+      </div>
+      <div id="help-topics">
+        <details class="card" open>
+          <summary>Быстрый старт и установка</summary>
+          <p><strong>Первый запуск.</strong> Скачайте <a href="https://github.com/matacoder/openkkm/releases/latest" target="_blank" rel="noopener">последний выпуск OpenKKM</a> для Windows и запустите установщик под учётной записью кассира. Программа устанавливается в <code>%LOCALAPPDATA%\OpenKKM</code>. Чтобы открыть папку, нажмите <strong>Win + R</strong>, вставьте путь и нажмите <strong>Enter</strong>.</p>
+          <p><strong>Перед первой продажей.</strong> В мастере включите автозапуск при входе в Windows. Для этого права администратора не нужны. Включите кассу и терминал, подключите их к компьютеру или сети. На вкладке «Устройства» нажмите «Обновить». Проверьте модель и номер каждого устройства. Если нужного устройства нет, выберите «+ Добавить вручную».</p>
+          <p><strong>Как вернуться к настройкам?</strong> Откройте ярлык OpenKKM на рабочем столе или в меню «Пуск». Повторный запуск открывает настройки уже работающей программы. Текущая смена остаётся открытой.</p>
+        </details>
+        <details class="card">
+          <summary>Кассы АТОЛ 5.x (ФФД 1.2)</summary>
+          <p><strong>Подключение по USB.</strong> Установите <a href="https://fs.atol.ru/SitePages/%D0%A6%D0%B5%D0%BD%D1%82%D1%80%20%D0%B7%D0%B0%D0%B3%D1%80%D1%83%D0%B7%D0%BA%D0%B8.aspx?raz1=%D0%9F%D1%80%D0%BE%D0%B3%D1%80%D0%B0%D0%BC%D0%BC%D0%BD%D0%BE%D0%B5%20%D0%BE%D0%B1%D0%B5%D1%81%D0%BF%D0%B5%D1%87%D0%B5%D0%BD%D0%B8%D0%B5&amp;raz2=%D0%94%D0%A2%D0%9E&amp;raz3=10.x" target="_blank" rel="noopener">драйвер АТОЛ ДТО 10 x64</a>. Закройте тестовую утилиту драйвера, чтобы она освободила порт. На вкладке «Драйверы» проверьте, что OpenKKM видит ДТО. При ручном добавлении кассы АТОЛ оставьте поле «Подключение» пустым. Так включится режим <code>USB Auto</code>. На вкладке «Устройства» нажмите «Состояние» и сверьте данные кассы и фискального накопителя (ФН). Подробности подключения есть в <a href="https://integration.atol.ru/" target="_blank" rel="noopener">документации АТОЛ</a>.</p>
+          <p><strong>«Неотправленных документов: 1»</strong> означает, что один документ ещё ждёт подтверждения от оператора фискальных данных (ОФД). Сразу после продажи это возможно. Не пробивайте чек повторно. Нажмите «Статус ОФД» в карточке кассы и через несколько минут проверьте счётчик ещё раз.</p>
+          <p><strong>Очередь растёт.</strong> Проверьте интернет на кассовом компьютере. Если касса передаёт данные через USB, откройте <code>services.msc</code> и проверьте, работает ли служба АТОЛ Ethernet over USB (EoU). После восстановления связи убедитесь, что очередь уменьшается. Если число не меняется, сообщите администратору время первого неотправленного документа и результат проверки ОФД.</p>
+          <p><strong>Смена открыта больше 24 часов.</strong> Если касса отклоняет продажу, проверьте время открытия через «Состояние». Убедитесь, что нет незавершённых оплат и открытого чека. Закройте смену, дождитесь отчёта о закрытии и откройте новую смену в кассовой программе. X-отчёт смену не закрывает.</p>
+        </details>
+        <details class="card">
+          <summary>Банковские терминалы INPAS / PAX</summary>
+          <p><strong>Какой режим выбрать?</strong> Уточните у банка, как подключён терминал. В разделе «Устройства» выберите «+ Добавить вручную» и «Эквайринг INPAS». Для одного терминала используйте один режим.</p>
+          <ul>
+            <li><strong>USB с хост-прокси банка.</strong> Если терминал выходит в банк через компьютер, установите <a href="https://cloud.inpas.ru/index.php/s/Z466fTKq5rXYLNR" target="_blank" rel="noopener">DualConnector и USB-драйверы PAX</a>. Оставьте поле подключения пустым для автоматического выбора <code>DualConnector.dll</code>. Администратор должен сверить сертификат издателя с банком и записать его отпечаток (40 шестнадцатеричных знаков без пробелов) в системную переменную Windows OPENKKM_INPAS_SIGNER. Допускается только подписанная библиотека в папке INPAS\DualConnector внутри Program Files или Program Files (x86) с правами записи только у администраторов и системных служб. При смене сертификата проверьте его заново. Для переключения с COM укажите TerminalID действующего терминала. Служба DualConnector должна работать, она управляет портом терминала.</li>
+            <li><strong>DualConnector 2.0 по HTTP.</strong> Если банк настроил локальный HTTP-сервис, укажите <code>http://127.0.0.1:9015</code> или адрес из его настроек. Убедитесь, что сервис запущен на указанном компьютере.</li>
+            <li><strong>Прямое подключение по Ethernet (LAN).</strong> Если терминал принимает команды по сети, укажите его IP-адрес и порт, например <code>192.168.1.50:5555</code>. Возьмите фактические значения из настроек терминала.</li>
+          </ul>
+          <p><strong>Проверка связи.</strong> Дождитесь сообщения «Ожидание команды от ККМ» и нажмите «Проверить связь» в карточке терминала. Если не хватает компонентов, проверьте <a href="https://www.inpas.ru/software/dopolnitelnoe-po/" target="_blank" rel="noopener">дополнительное ПО INPAS</a>.</p>
+          <p><strong>Оплата по СБП.</strong> Если банк подключил СБП, выберите этот способ в кассовой программе. Покупатель сканирует QR-код. Дождитесь подтверждения оплаты на кассе. При потере связи сначала проверьте результат операции у банка, чтобы не списать деньги дважды.</p>
+          <p><strong>Сверка итогов.</strong> В конце дня завершите все оплаты. В карточке кассы нажмите «Закрыть смену + сверка». Эта команда также закрывает кассовую смену. Проверьте отдельно отчёт кассы и результат сверки терминала. При расхождении сохраните оба отчёта для администратора.</p>
+        </details>
+        <details class="card">
+          <summary>Другое оборудование</summary>
+          <p>В разделе «Устройства» нажмите «+ Добавить вручную», выберите тип оборудования и укажите параметры подключения. После сохранения проверьте устройство в его карточке.</p>
+          <ul>
+            <li><strong>Штрих-М / Ритейл-01Ф.</strong> Для последовательного подключения укажите COM-порт из диспетчера устройств Windows, для TCP — адрес кассы и порт. Нажмите «Состояние».</li>
+            <li><strong>Сбербанк.</strong> Установите комплект UPOS от банка с библиотекой <code>pilot_nt.dll</code>. Выберите «Эквайринг Сбербанк» и нажмите «Проверить связь».</li>
+            <li><strong>Весы.</strong> Выберите COM-порт весов, освободите платформу и проверьте ноль. Положите товар, нажмите «Взвесить (GetWeight)» и сравните результат с дисплеем.</li>
+            <li><strong>Сканер штрихкодов (ШК).</strong> Для сканера в режиме COM нажмите «Считать ШК» и отсканируйте этикетку. Если цифры попадают прямо в текстовое поле, проверьте режим клавиатуры в настройках сканера. Веб-касса может получать события сканирования через поток SSE по адресу <code>GET /api/events/stream</code>.</li>
+          </ul>
+        </details>
+        <details class="card">
+          <summary>Честный ЗНАК · Разрешительный режим и ЛМ ЧЗ</summary>
+          <p><strong>Настройка.</strong> На вкладке «Честный ЗНАК» включите разрешительный режим, укажите ключ <code>X-API-KEY</code> и, если используется, адрес шлюза ТС ПИоТ. Для работы без интернета установите <a href="https://xn--80ajghhoc2aj1c8b.xn--p1ai/local-module/" target="_blank" rel="noopener">локальный модуль Честного ЗНАКа</a>, включите резерв и укажите адрес <code>http://localhost:5995</code> и учётные данные модуля. Сохраните настройки.</p>
+          <p><strong>Как проходит проверка?</strong> Отсканируйте Data Matrix с упаковки. Порядок проверки — CDN → ТС ПИоТ → ЛМ ЧЗ. Сначала OpenKKM обращается к узлам Честного ЗНАКа, затем при недоступности — к настроенному шлюзу. Если онлайн-ответа нет, используется включённый локальный модуль. Явный запрет продажи завершает проверку.</p>
+          <p><strong>Если код не прошёл проверку.</strong> Сверьте товар и упаковку. Если код не читается, расправьте этикетку и повторите сканирование. При запрете отложите товар и передайте причину администратору. При ошибке связи проверьте доступность модуля на вкладке «Драйверы».</p>
+          <p><strong>Возврат маркированного товара.</strong> Найдите исходную продажу, выберите «Возврат прихода» в кассовой программе и считайте код с возвращаемой упаковки. При возврате сам по себе статус «уже продан» не мешает проверке. Заблокированный код по-прежнему не пройдёт. Сверьте позицию и сумму до подтверждения. Если код повреждён, обратитесь к администратору. Не подставляйте код другой упаковки.</p>
+        </details>
+        <details class="card">
+          <summary>HTTPS, браузеры и безопасность</summary>
+          <p><strong>Браузер предупреждает о сертификате.</strong> На кассовом компьютере откройте «Безопасность и HTTPS» и нажмите «Установить HTTPS-сертификат». OpenKKM добавит сертификат в доверенные для текущего пользователя Windows. Перезапустите браузер и откройте <code>https://localhost:5894</code>. Если порт меняли, подставьте свой. Проверьте, что страница открывается без предупреждения.</p>
+          <p><strong>Basic Auth.</strong> Задайте логин и пароль для API и укажите те же данные в учётной системе. Пустой логин отключает проверку пароля. Для передачи учётных данных используйте HTTPS. При ответе <code>401</code> сверьте логин и пароль на обеих сторонах.</p>
+          <p><strong>CORS.</strong> Внесите в список разрешённых источников адрес веб-кассы со схемой и портом, если он нестандартный, по одному адресу в строке. Например, для страницы <code>https://pos.example:8443/sale</code> укажите <code>https://pos.example:8443</code>. Пустой список разрешает любые источники. Сохраните настройки и обновите страницу веб-кассы. Если браузер всё ещё блокирует запрос, проверьте вкладку «Браузеры».</p>
+        </details>
+        <details class="card">
+          <summary>Решение частых проблем</summary>
+          <p><strong>Порт занят.</strong> Завершите текущую операцию. Откройте «Диагностика и починка» и проверьте, какая программа удерживает COM- или USB-порт. Закройте лишнюю тестовую утилиту или вторую копию программы. Если порт нужен банковской службе DualConnector, проверьте выбранный режим подключения перед остановкой службы. Повторите проверку связи.</p>
+          <p><strong>«Обновление отложено (HTTP 409)».</strong> При открытой смене OpenKKM откладывает установку обновления. Продолжайте работу. После последнего чека закройте смену, проверьте отчёт и повторите обновление до открытия следующей смены.</p>
+          <p><strong>Как отправить журнал в поддержку?</strong> На вкладке «Логи» выберите файл за день сбоя и нажмите «Скачать .log». Кнопка «Папка логов» открывает каталог журналов. Обычный путь — <code>%LOCALAPPDATA%\OpenKKM\data\logs</code>.</p>
+          <p>Скопируйте строки за несколько минут до и после ошибки. Удалите пароли, ключи, данные покупателей, реквизиты карт и полные коды маркировки. Отправьте фрагмент на <a href="mailto:d@mtkv.ru" target="_blank" rel="noopener">d@mtkv.ru</a>. Укажите время сбоя, версию OpenKKM, модель оборудования, действие и текст ошибки.</p>
+        </details>
+        <details class="card">
+          <summary>Для разработчиков и связь с поддержкой</summary>
+          <p><strong>Команды API.</strong> Откройте <a href="/swagger" target="_blank" rel="noopener">справочник Swagger</a>. Для проверки состояния первой кассы отправьте на <code>POST /Execute</code> запрос <code>{"Command":"GetDataKKT","NumDevice":1}</code>. Замените номер на номер устройства из настроек.</p>
+          <p><strong>Как избежать повторной оплаты?</strong> Для каждой новой операции формируйте уникальный UUID в <code>IdCommand</code>. Для долгой операции с <code>Timeout: 0</code> ответ <code>Status = 1</code> означает, что выполнение продолжается. Запросите результат командой <code>GetRezult</code> с тем же <code>IdCommand</code> до принятия решения о повторе.</p>
+          <p>Разработчик — Денис Матаков (<a href="https://mtkv.ru" target="_blank" rel="noopener">МТКВ</a>) · <a href="mailto:d@mtkv.ru" target="_blank" rel="noopener">d@mtkv.ru</a> · <a href="https://github.com/matacoder/openkkm" target="_blank" rel="noopener">Проект на GitHub</a>.</p>
+        </details>
       </div>
     </div>
   </section>
@@ -972,7 +1065,35 @@ function toast(msg) {
 function esc(s) {
   return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
 }
-function switchTab(id, btn) {
+(() => {
+  const search = document.getElementById("help-search");
+  const status = document.getElementById("help-status");
+  const normalize = text => text.toLowerCase().replace(/ё/g, "е");
+  const topics = Array.from(document.querySelectorAll("#help-topics details"), panel => ({
+    panel, text: normalize(panel.textContent)
+  }));
+  let filtering = false;
+  function filterHelp() {
+    const query = normalize(search.value.trim());
+    const words = query.split(/\s+/);
+    let count = 0;
+    for (const topic of topics) {
+      const panel = topic.panel;
+      if (!filtering) topic.wasOpen = panel.open;
+      panel.hidden = !words.every(word => topic.text.includes(word));
+      panel.open = query ? !panel.hidden : topic.wasOpen;
+      if (!panel.hidden) count++;
+    }
+    filtering = Boolean(query);
+    status.textContent = !query ? "" : count
+      ? "Найдено разделов: " + count + " из " + topics.length
+      : "Ничего не найдено. Попробуйте другое слово или очистите поиск.";
+  }
+  search.addEventListener("input", filterHelp);
+  filterHelp();
+})();
+
+function switchTab(id, btn = document.querySelector('[data-tab="' + id + '"]')) {
   document.querySelectorAll(".tab-pane").forEach(p => p.classList.remove("active"));
   document.querySelectorAll(".nav-item").forEach(n => n.classList.remove("active"));
   const pane = document.getElementById("tab-" + id);
@@ -1410,11 +1531,26 @@ function renderWizardTestCards() {
   document.getElementById("wiz-all-ok-banner").classList.toggle("hidden", !allChecked);
 }
 
+function commandState(data) {
+  switch (data?.Status) {
+    case 0: return {ok:true, label:"Выполнено", tone:"ok"};
+    case 5: return {ok:true, label:"Ранее выполнено", tone:"ok"};
+    case 1: return {pending:true, label:"Выполняется", tone:"warn"};
+    case 3: return {label:"Не найдено", tone:"err"};
+    default: return {label:"Ошибка", tone:"err"};
+  }
+}
+function commandNotice(data) {
+  const warning = data?.Warning ? `<div role="alert" class="alert-bar error"><b>Внимание!</b> ${esc(data.Warning)}</div>` : "";
+  return warning + (data?.Status === 1 ? `<div class="callout">Выполняется. Не повторяйте команду. Проверьте результат через GetRezult по IdCommand <code>${esc(data.IdCommand)}</code></div>` : "");
+}
+
 function buildDeviceResultHtml(isFiscal, cmd, data, terminal) {
-  const ok = data && (data.Status === 0 || data.Status === 5);
+  const {ok,pending} = commandState(data);
+  if (pending) return {ok:false, html:commandNotice(data)};
   if (!ok) {
     const errText = (data && data.Error) ? data.Error : "Устройство не ответило или вернуло ошибку.";
-    return { ok: false, html: `<div class="alert-bar error" style="margin:0;"><b>Не удалось проверить</b>${esc(errText)}</div>` };
+    return { ok: false, html: commandNotice(data) + `<div class="alert-bar error" style="margin:0;"><b>Не удалось проверить</b>${esc(errText)}</div>` };
   }
   const info = data.Info || {};
   const rows = [];
@@ -1448,7 +1584,7 @@ function buildDeviceResultHtml(isFiscal, cmd, data, terminal) {
   const details = rows.length
     ? `<div style="margin-top:6px;display:grid;gap:3px;font-size:13px;color:var(--ink);">${rows.join("")}</div>`
     : "";
-  return { ok: true, html: `<div class="callout ok" style="margin:0;"><b>${headline}</b>${details}</div>` };
+  return { ok: true, html: commandNotice(data) + `<div class="callout ok" style="margin:0;"><b>${headline}</b>${details}</div>` };
 }
 
 async function executeWithPoll(body, onProgress) {
@@ -1457,20 +1593,29 @@ async function executeWithPoll(body, onProgress) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body)
   })).json();
+  if (body.Command === "GetRezult" && data.Rezult) {
+    data = {...data.Rezult, Warning:data.Rezult.Warning || data.Warning, IdCommand:data.Rezult.IdCommand || data.IdCommand};
+  }
   const idCmd = data.IdCommand || body.IdCommand;
+  if (data.Status === 1) data.IdCommand = idCmd;
   let waited = 0;
   while (data.Status === 1 && idCmd && waited < 60) {
     if (onProgress) onProgress(waited, data);
     await new Promise(r => setTimeout(r, 1000));
     waited += 1;
-    const poll = await (await apiFetch("/Execute", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ Command: "GetRezult", IdCommand: idCmd })
-    })).json();
-    const inner = poll && poll.Rezult ? poll.Rezult : poll;
-    if (inner && inner.Status !== 1) {
-      data = inner;
+    let poll;
+    try {
+      poll = await (await apiFetch("/Execute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ Command: "GetRezult", IdCommand: idCmd })
+      })).json();
+    } catch { break; }
+    const inner = poll?.Rezult || poll;
+    if (typeof inner?.Status !== "number") break;
+    if (inner.Warning || poll.Warning) data.Warning = inner.Warning || poll.Warning;
+    if (inner.Status !== 1) {
+      data = {...inner, IdCommand: inner.IdCommand || idCmd, Warning: inner.Warning || poll.Warning || data.Warning};
       break;
     }
   }
@@ -1658,7 +1803,7 @@ function fmtTransDate(raw) {
   return s;
 }
 function renderParsedCommandResult(cmd, data, ms, closeOnClick) {
-  const ok = data && (data.Status === 0 || data.Status === 3);
+  const {ok,pending,label,tone} = commandState(data);
   const cmdTitles = {
     GetDataKKT: "Состояние кассы (ФН и ОФД)",
     XReport: "X-отчёт (без гашения)",
@@ -1675,9 +1820,7 @@ function renderParsedCommandResult(cmd, data, ms, closeOnClick) {
     List: "Список устройств"
   };
   const title = cmdTitles[cmd] || cmd || (data && data.Command) || "Ответ команды";
-  const badge = ok
-    ? `<span class="badge ok">Выполнено</span>`
-    : `<span class="badge err">Ошибка (Status ${esc(data ? data.Status : "?")})</span>`;
+  const badge = `<span class="badge ${tone}">${esc(label)}</span>`;
   const msBadge = typeof ms === "number" ? `<span class="meta">${ms} мс</span>` : "";
   const closeBtn = closeOnClick ? `<button class="btn sm" onclick="${closeOnClick}">Скрыть</button>` : "";
 
@@ -1687,8 +1830,8 @@ function renderParsedCommandResult(cmd, data, ms, closeOnClick) {
     kv.push(`<div class="kv-item"><div class="kv-label">${esc(label)}</div><div class="kv-val"${cls ? ` style="color:var(--${cls})"` : ""}>${esc(val)}</div></div>`);
   };
 
-  let bodyHtml = "";
-  if (!ok && data && (data.Error || data.Message)) {
+  let bodyHtml = commandNotice(data);
+  if (!ok && !pending && data && (data.Error || data.Message)) {
     bodyHtml += `<div class="alert-bar error" style="margin:0;">${esc(data.Error || data.Message)}</div>`;
   }
 
@@ -1705,7 +1848,7 @@ function renderParsedCommandResult(cmd, data, ms, closeOnClick) {
       ofdCnt === 0 ? "ok" : "warn"
     );
     if (data.CheckNumber) pushKv("Последний ФД", "#" + data.CheckNumber);
-    if (info.DateEndFN) pushKv("Срок ФН до", info.DateEndFN);
+    if (info.FN_DateEnd) pushKv("Срок ФН до", info.FN_DateEnd);
     if (info.FN_MemOverflowl === true) pushKv("Память ФН", "Переполнена!", "err");
     else if (info.FN_IsFiscal === true) pushKv("ФН", "Фискализирован", "ok");
     if (typeof info.PaperOver === "boolean") pushKv("Чековая лента", info.PaperOver ? "Закончилась!" : "В порядке", info.PaperOver ? "err" : "ok");
@@ -1713,7 +1856,7 @@ function renderParsedCommandResult(cmd, data, ms, closeOnClick) {
     if (info.FnNumber) pushKv("№ ФН", info.FnNumber);
     if (info.InnOrganization) pushKv("ИНН", info.InnOrganization);
     if (info.FFDVersion) pushKv("ФФД", info.FFDVersion);
-    if (info.Firmware_Version) pushKv("Прошивка", info.Firmware_Version);
+    if (info.FirmwareVersion) pushKv("Прошивка", info.FirmwareVersion);
   } else if (data) {
     if (data.TerminalID) pushKv("TerminalID", data.TerminalID);
     if (data.TransDate) pushKv("Время банка", fmtTransDate(data.TransDate));
@@ -1748,7 +1891,7 @@ function renderParsedCommandResult(cmd, data, ms, closeOnClick) {
 
   const rawJson = JSON.stringify(data, null, 2);
   return `
-    <div class="cmd-card ${ok ? "ok" : "err"}">
+    <div class="cmd-card ${tone}">
       <div class="cmd-card-head">
         <div class="cmd-card-title">${esc(title)} ${badge} ${msBadge}</div>
         ${closeBtn}
@@ -1879,7 +2022,7 @@ async function quickCmd(cmd, num) {
     deviceCardResults[num] = html;
     const targetEl = document.getElementById("dev-res-" + num);
     if (targetEl) targetEl.innerHTML = html;
-    toast(data.Status === 0 ? `${cmd}: выполнено` : `Ошибка: ${data.Error || data.Message || "см. карточку"}`);
+    toast(`${cmd} · ${commandState(data).label}`);
     refreshAll(true);
   } catch (e) {
     const errHtml = `<div class="cmd-card err"><div class="cmd-card-head"><div class="cmd-card-title">${esc(cmd)} <span class="badge err">Ошибка</span></div><button class="btn sm" onclick="clearDeviceCardResult(${num})">Скрыть</button></div><div class="alert-bar error" style="margin:0;">${esc(e.message)}</div></div>`;
@@ -2365,12 +2508,14 @@ async function execJson() {
     }
     const t0 = performance.now();
     const rawBody = document.getElementById("cmd-json").value;
-    let cmdName = "";
-    try { cmdName = JSON.parse(rawBody).Command || ""; } catch {}
-    const r = await apiFetch("/Execute", { method: "POST", headers: { "Content-Type": "application/json" }, body: rawBody });
+    const body = JSON.parse(rawBody);
+    const cmdName = body.Command;
+    const parsed = await executeWithPoll(body, (sec,d) => {
+      meta.textContent = "Выполняется · " + sec + " с · IdCommand " + d.IdCommand;
+      if (pretty) pretty.innerHTML = commandNotice(d);
+    });
     const ms = Math.round(performance.now() - t0);
-    meta.textContent = `HTTP ${r.status} · ${ms} мс`;
-    const parsed = await r.json();
+    meta.textContent = commandState(parsed).label + " · " + ms + " мс";
     if (pretty) {
       pretty.innerHTML = renderParsedCommandResult(cmdName || parsed.Command, parsed, ms, `document.getElementById('cmd-pretty').classList.add('hidden')`);
     } else {
@@ -2403,15 +2548,49 @@ function fmtSize(bytes) {
   return (bytes / 1048576).toFixed(2).replace(".", ",") + " МБ";
 }
 
+let logLines = [], logCount = 100, logRequest = 0;
+function logEvent(line) {
+  const match = line.match(/^\S+ (\d\d:\d\d:\d\d)(?:\.\d+)? \[(\w+)\s*\]\s+(\w+)\s*(.*)$/);
+  if (!match) return '<div class="log-row">' + esc(line) + '</div>';
+  const [,time,cat,level,details] = match;
+  const [name,color] = ({__proto__:null,CHECK:["Чек","info"],CARD:["Оплата","ok"],SHIFT:["Смена","warn"],ERROR:["Ошибка","err"]})[cat] || ["Система",""];
+  const error = cat==="ERROR" || /^(ERR|ERROR|NOT_FOUND|NOT_RUN|EGAIS_ERR)$/.test(level);
+  const success = /^(OK|CACHED)$/.test(level);
+  const head = details.match(/^dev=(.*?) cmd=(\S+)\s*(.*)$/);
+  const ms = head && head[3].match(/\bms=(\d+)\b/);
+  const labels = {type:"Тип",card:"Картой",cash:"Наличными",amount:"Сумма","check#":"Чек №","shift#":"Смена №",tid:"Терминал",rrn:"RRN",err:"Ошибка",warn:"Внимание",items:"Позиций",id:"ID"};
+  const commands = {__proto__:null,RegisterCheck:"Регистрация чека",PayByPaymentCard:"Оплата картой",ReturnPaymentByPaymentCard:"Возврат на карту",OpenShift:"Открытие смены",CloseShift:"Закрытие смены",DeviceTest:"Проверка связи",Settlement:"Сверка итогов"};
+  const desc = head ? head[3].replace(/\bms=\d+\b/,"").trim().split(/\s+(?=[\w#]+=)/).filter(Boolean).map(part=>{
+    const i=part.indexOf("="), key=part.slice(0,i);
+    return Object.hasOwn(labels,key) ? labels[key]+" "+part.slice(i+1).replace(/^"|"$/g,"") : part;
+  }).join(" · ") : details;
+  const title = head ? (commands[head[2]] || head[2])+" · "+head[1] : "";
+  return '<div class="log-row"><time>'+esc(time)+'</time><span class="badge '+esc(color)+'">'+esc(name)+'</span>'+
+    '<span class="badge '+(error?"err":success?"ok":"info")+'">'+(error?"ERR":success?"OK":"INFO")+'</span>'+
+    '<div class="log-body"><b>'+esc(title)+'</b>'+esc(desc)+'</div><small>'+esc(ms ? ms[1]+" мс":"")+'</small></div>';
+}
+function renderLogs(reset=false) {
+  if (reset) logCount=100;
+  const query=document.getElementById("log-search").value.trim().toLowerCase();
+  const raw=document.getElementById("log-raw").checked;
+  const box=document.getElementById("log-lines-box");
+  const matches=logLines.filter(line=>line.toLowerCase().includes(query));
+  const rows=matches.slice(0,logCount);
+  box.classList.toggle("raw",raw);
+  box.innerHTML=rows.length ? (raw ? esc(rows.join("\n")) : rows.map(logEvent).join("")) : "Нет подходящих записей.";
+  document.getElementById("log-more").hidden=matches.length<=logCount;
+}
 async function loadLogsPanel() {
   const sel = document.getElementById("log-file-select");
   const box = document.getElementById("log-lines-box");
   const meta = document.getElementById("log-dir-meta");
+  const request = ++logRequest;
   const chosen = sel && sel.value ? sel.value : activeLogFile;
-  const qs = new URLSearchParams({ filter: activeLogFilter, limit: "300" });
+  const qs = new URLSearchParams({ filter: activeLogFilter, limit: "2000" });
   if (chosen) qs.set("file", chosen);
   try {
     const d = await (await apiFetch("/api/logs?" + qs.toString())).json();
+    if (request !== logRequest) return;
     const files = d.files || [];
     activeLogFile = d.active_file || "";
     sel.innerHTML = files.length
@@ -2419,12 +2598,14 @@ async function loadLogsPanel() {
       : `<option value="">Файлов логов пока нет</option>`;
     document.getElementById("btn-log-download").disabled = !activeLogFile;
     meta.innerHTML = d.log_dir
-      ? `Папка логов: <code>${esc(d.log_dir)}</code> · Показано строк: ${(d.lines || []).length} (новые сверху)`
+      ? `Папка логов: <code>${esc(d.log_dir)}</code> · Загружено строк: ${(d.lines || []).length} (новые сверху)`
       : "Логи в памяти (data_dir не задан)";
-    box.textContent = (d.lines && d.lines.length)
-      ? d.lines.join("\n")
-      : "Записей по выбранному фильтру пока нет.";
+    logLines = d.lines || [];
+    renderLogs(true);
   } catch (e) {
+    if (request !== logRequest) return;
+    logLines=[];
+    renderLogs(true);
     box.textContent = "Не удалось загрузить логи: " + e;
   }
 }

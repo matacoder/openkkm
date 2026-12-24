@@ -257,17 +257,14 @@ pub fn parse_xml_response(raw_bytes: &[u8]) -> Result<SmartSaleMessage> {
     if let Some(err_code) = extract_simple_tag(&xml, "errorcode") {
         let trimmed = err_code.trim();
         if !trimmed.is_empty() && trimmed != "0" {
-            let err_text = extract_simple_tag(&xml, "errortext")
-                .or_else(|| extract_simple_tag(&xml, "errordescription"))
-                .unwrap_or_default();
+            let trimmed =
+                if trimmed.len() <= 5 && trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+                    trimmed
+                } else {
+                    "?"
+                };
             let desc = dualconnector_error_desc(trimmed);
-            let detail = if err_text.is_empty() {
-                format!("INPAS DualConnector вернул ошибку (errorcode={trimmed}): {desc}")
-            } else {
-                format!(
-                    "INPAS DualConnector вернул ошибку (errorcode={trimmed}): {err_text} ({desc})"
-                )
-            };
+            let detail = format!("INPAS DualConnector вернул ошибку (errorcode={trimmed}): {desc}");
             return Err(OpenKkmError::AcquiringDevice {
                 code: trimmed.to_string(),
                 message: detail,

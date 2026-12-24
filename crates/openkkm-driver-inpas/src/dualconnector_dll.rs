@@ -21,36 +21,31 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Locate an already-installed `DualConnector.dll` on Windows.
+const INSTALLATIONS: [&str; 2] = [
+    r"C:\Program Files (x86)\INPAS\DualConnector\DualConnector.dll",
+    r"C:\Program Files\INPAS\DualConnector\DualConnector.dll",
+];
+
+fn trusted_path(path: &str) -> Option<PathBuf> {
+    // Не обращаемся к UNC, относительным путям и пользовательским каталогам.
+    let fixed = INSTALLATIONS
+        .iter()
+        .find(|p| p.eq_ignore_ascii_case(path))?;
+    let file = PathBuf::from(fixed);
+    if !file.is_file()
+        || !file
+            .canonicalize()
+            .ok()?
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&format!(r"\\?\{fixed}"))
+    {
+        return None;
+    }
+    Some(file)
+}
+
 pub fn find_installed_dualconnector_dll() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        let candidates = [
-            r"C:\Program Files (x86)\INPAS\DualConnector\DualConnector.dll",
-            r"C:\Program Files\INPAS\DualConnector\DualConnector.dll",
-            r"C:\INPAS\DualConnector\DualConnector.dll",
-            r"C:\DualConnector\DualConnector.dll",
-        ];
-        for path in candidates {
-            let p = PathBuf::from(path);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let adjacent = dir.join("DualConnector.dll");
-                if adjacent.is_file() {
-                    return Some(adjacent);
-                }
-            }
-        }
-        None
-    }
-    #[cfg(not(windows))]
-    {
-        None
-    }
+    INSTALLATIONS.into_iter().find_map(trusted_path)
 }
 
 #[derive(Debug, Serialize)]
@@ -63,12 +58,9 @@ struct BridgeRequest {
 #[derive(Debug, Deserialize)]
 struct BridgeResponse {
     ok: bool,
-    #[serde(default)]
     code: i32,
     #[serde(default)]
     stage: String,
-    #[serde(default)]
-    error: String,
     #[serde(default)]
     bad_image_format: bool,
     #[serde(default)]
@@ -86,20 +78,41 @@ $ErrorActionPreference = 'Stop'
 
 $raw = [Console]::In.ReadToEnd()
 if ([string]::IsNullOrWhiteSpace($raw)) {
-    [Console]::Out.Write('{"ok":false,"stage":"input","error":"Пустой запрос к DualConnector.dll"}')
+    [Console]::Out.Write('{"ok":false,"stage":"input","code":-1}')
     exit 0
 }
 
 $req = $raw | ConvertFrom-Json
 $dllPath = [string]$req.dll_path
-if (-not (Test-Path -LiteralPath $dllPath)) {
-    $resp = @{ ok = $false; stage = 'load'; error = "Файл не найден: $dllPath" } | ConvertTo-Json -Compress
-    [Console]::Out.Write($resp)
+$dllDir = Split-Path -Parent $dllPath
+try {
+    $allowed = @(
+        'C:\Program Files (x86)\INPAS\DualConnector\DualConnector.dll',
+        'C:\Program Files\INPAS\DualConnector\DualConnector.dll'
+    )
+    if ($allowed -notcontains $dllPath) { throw 'path' }
+    # Проверяем отсутствие символических ссылок/junction на пути к официальной папке INPAS.
+    $item = Get-Item -LiteralPath $dllPath -Force
+    while ($item -and $item.FullName.Length -gt 3) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'link' }
+        if ($item.PSIsContainer) { $item = $item.Parent } else { $item = $item.Directory }
+    }
+    $lock = [IO.File]::Open($dllPath,'Open','Read','Read')
+    # Опциональная строгая проверка отпечатка сертификата издателя (если администратор задал OPENKKM_INPAS_SIGNER).
+    $pin = [Environment]::GetEnvironmentVariable('OPENKKM_INPAS_SIGNER','Machine')
+    if ([string]::IsNullOrWhiteSpace($pin)) { $pin = $env:OPENKKM_INPAS_SIGNER }
+    if (-not [string]::IsNullOrWhiteSpace($pin)) {
+        if ($pin -notmatch '^[0-9a-fA-F]{40}$') { throw 'pin' }
+        $sig = Get-AuthenticodeSignature -LiteralPath $dllPath
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne $pin) { throw 'signature' }
+    }
+} catch {
+    [Console]::Out.Write('{"ok":false,"stage":"trust","code":-1}')
     exit 0
 }
 
-$dllDir = Split-Path -Parent $dllPath
 Set-Location -LiteralPath $dllDir
+[Environment]::CurrentDirectory = $dllDir
 
 $cs = @'
 using System;
@@ -108,35 +121,22 @@ using System.IO;
 using System.Reflection;
 
 public static class OpenKkmDcBridge {
-    private static string _baseDir;
-
     public static Dictionary<string, object> Execute(string dllPath, int timeoutMs, Dictionary<string, string> inFields) {
         var result = new Dictionary<string, object>();
         var outFields = new Dictionary<string, string>();
         result["ok"] = false;
         result["code"] = -1;
         result["stage"] = "load";
-        result["error"] = "";
         result["bad_image_format"] = false;
         result["fields"] = outFields;
 
-        _baseDir = Path.GetDirectoryName(dllPath);
-        ResolveEventHandler resolver = delegate(object sender, ResolveEventArgs args) {
-            try {
-                string name = new AssemblyName(args.Name).Name + ".dll";
-                string candidate = Path.Combine(_baseDir, name);
-                if (File.Exists(candidate)) return Assembly.LoadFrom(candidate);
-            } catch {}
-            return null;
-        };
-        AppDomain.CurrentDomain.AssemblyResolve += resolver;
         try {
             Assembly asm;
             try {
                 asm = Assembly.LoadFrom(dllPath);
-            } catch (BadImageFormatException bife) {
+            } catch (BadImageFormatException) {
                 result["bad_image_format"] = true;
-                result["error"] = bife.Message;
+
                 return result;
             }
 
@@ -144,34 +144,27 @@ public static class OpenKkmDcBridge {
             Type packetType = asm.GetType("DualConnector.SAPacket", false);
             Type ipacketType = asm.GetType("DualConnector.ISAPacket", false) ?? packetType;
             if (linkType == null || packetType == null) {
-                result["error"] = "В DualConnector.dll не найдены классы DualConnector.DCLink / DualConnector.SAPacket";
                 return result;
             }
 
             object dclink = Activator.CreateInstance(linkType);
-            object query = Activator.CreateInstance(packetType);
-            object response = Activator.CreateInstance(packetType);
-
             result["stage"] = "init";
-            MethodInfo initMethod = linkType.GetMethod("InitResources");
-            int initCode = 0;
-            if (initMethod != null) {
-                object r = initMethod.Invoke(dclink, null);
-                if (r is int) initCode = (int)r;
-            }
-            if (initCode != 0) {
-                result["code"] = initCode;
-                result["error"] = ReadErrDesc(linkType, dclink, "InitResources вернул код " + initCode);
-                return result;
-            }
-
             try {
-                ApplyInputFields(packetType, query, inFields);
+                object query = Activator.CreateInstance(packetType);
+                object response = Activator.CreateInstance(packetType);
+                MethodInfo initMethod = linkType.GetMethod("InitResources");
+                if (initMethod == null) throw new MissingMethodException();
+                int initCode = Convert.ToInt32(initMethod.Invoke(dclink, null));
+                if (initCode != 0) {
+                    result["code"] = initCode;
+                    return result;
+                }
+                result["stage"] = "fields";
+                ApplyInputFields(ipacketType, query, inFields);
 
-                result["stage"] = "exchange";
+
                 MethodInfo exMethod = FindExchangeMethod(linkType);
                 if (exMethod == null) {
-                    result["error"] = "В DualConnector.DCLink не найден метод Exchange";
                     return result;
                 }
 
@@ -182,18 +175,17 @@ public static class OpenKkmDcBridge {
                 } else if (ps.Length == 2) {
                     invokeArgs = new object[] { query, response };
                 } else {
-                    result["error"] = "Неподдерживаемая сигнатура DCLink.Exchange (" + ps.Length + " параметров)";
                     return result;
                 }
 
+                result["stage"] = "exchange";
                 object exRes = exMethod.Invoke(dclink, invokeArgs);
-                int exCode = (exRes is int) ? (int)exRes : 0;
+                int exCode = Convert.ToInt32(exRes);
                 object outPacket = invokeArgs[1] ?? response;
 
                 ExtractOutputFields(ipacketType, outPacket, outFields);
                 result["code"] = exCode;
                 if (exCode != 0) {
-                    result["error"] = ReadErrDesc(linkType, dclink, "Exchange вернул код " + exCode);
                     result["ok"] = false;
                 } else {
                     result["ok"] = true;
@@ -209,18 +201,7 @@ public static class OpenKkmDcBridge {
                     if (disp != null) disp.Dispose();
                 } catch {}
             }
-        } catch (TargetInvocationException tie) {
-            Exception inner = tie.InnerException ?? tie;
-            if (inner is BadImageFormatException) result["bad_image_format"] = true;
-            result["error"] = inner.Message;
-            return result;
-        } catch (Exception ex) {
-            if (ex is BadImageFormatException) result["bad_image_format"] = true;
-            result["error"] = ex.Message;
-            return result;
-        } finally {
-            AppDomain.CurrentDomain.AssemblyResolve -= resolver;
-        }
+        } catch (Exception) { return result; }
     }
 
     private static MethodInfo FindExchangeMethod(Type linkType) {
@@ -234,34 +215,12 @@ public static class OpenKkmDcBridge {
         return fallback;
     }
 
-    private static string ReadErrDesc(Type t, object obj, string fallback) {
-        try {
-            PropertyInfo p = t.GetProperty("ErrorDescription");
-            if (p != null) {
-                object v = p.GetValue(obj, null);
-                if (v != null) {
-                    string s = v.ToString().Trim();
-                    if (!string.IsNullOrEmpty(s)) return s;
-                }
-            }
-        } catch {}
-        return fallback;
-    }
-
     private static void SetProp(Type t, object obj, string propName, string val) {
-        if (string.IsNullOrEmpty(val)) return;
         PropertyInfo p = t.GetProperty(propName);
-        if (p == null || !p.CanWrite) return;
+        if (p == null || !p.CanWrite) throw new MissingMemberException();
         Type pt = p.PropertyType;
-        if (pt == typeof(string)) {
-            p.SetValue(obj, val, null);
-        } else if (pt == typeof(int)) {
-            int n;
-            if (int.TryParse(val, out n)) p.SetValue(obj, n, null);
-        } else if (pt == typeof(long)) {
-            long n;
-            if (long.TryParse(val, out n)) p.SetValue(obj, n, null);
-        }
+        if (pt != typeof(string) && pt != typeof(int) && pt != typeof(long)) throw new InvalidCastException();
+        p.SetValue(obj, Convert.ChangeType(val, pt, System.Globalization.CultureInfo.InvariantCulture), null);
     }
 
     private static void ApplyInputFields(Type t, object q, Dictionary<string, string> f) {
@@ -271,6 +230,9 @@ public static class OpenKkmDcBridge {
             {"4", "CurrencyCode"},
             {"13", "AuthorizationCode"},
             {"14", "ReferenceNumber"},
+            {"21", "TerminalDateTime"},
+            {"89", "ModelNo"},
+            {"108", "ReceiptNumber"},
             {"25", "OperationCode"},
             {"26", "TerminalTrxID"},
             {"27", "TerminalID"},
@@ -278,34 +240,21 @@ public static class OpenKkmDcBridge {
             {"65", "CommandMode2"},
             {"86", "AdditionalData"}
         };
-        foreach (var kv in map) {
-            string val;
-            if (f.TryGetValue(kv.Key, out val)) {
-                SetProp(t, q, kv.Value, val);
-            }
-        }
+        foreach (var kv in f) SetProp(t, q, map[kv.Key], kv.Value);
     }
 
     private static void ReadProp(Type t, object obj, string propName, string tagKey, Dictionary<string, string> dst) {
-        try {
-            PropertyInfo p = t.GetProperty(propName);
-            if (p == null || !p.CanRead) return;
-            object v = p.GetValue(obj, null);
-            if (v == null) return;
-            if (v is int) {
-                int n = (int)v;
-                if (n == -1) return;
-                dst[tagKey] = n.ToString();
-            } else {
-                string s = v.ToString();
-                if (!string.IsNullOrEmpty(s)) dst[tagKey] = s;
-            }
-        } catch {}
+        PropertyInfo p = t.GetProperty(propName);
+        if (p == null || !p.CanRead) return;
+        object v = p.GetValue(obj, null);
+        if (v == null || (v is int && (int)v == -1)) return;
+        string s = Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture);
+        if (!string.IsNullOrEmpty(s)) dst[tagKey] = s;
     }
 
     private static void ExtractOutputFields(Type t, object resp, Dictionary<string, string> dst) {
         if (resp == null) return;
-        Type actual = resp.GetType();
+        Type actual = t;
         var map = new Dictionary<string, string> {
             {"0", "Amount"},
             {"1", "AdditionalAmount"},
@@ -338,6 +287,7 @@ public static class OpenKkmDcBridge {
             {"67", "CommandResult"},
             {"83", "Acquirer"},
             {"86", "AdditionalData"},
+            {"108", "ReceiptNumber"},
             {"90", "ReceiptData"}
         };
         foreach (var kv in map) {
@@ -360,7 +310,7 @@ try {
     $res = [OpenKkmDcBridge]::Execute($dllPath, [int]$req.timeout_ms, $inDict)
     [Console]::Out.Write(($res | ConvertTo-Json -Depth 4 -Compress))
 } catch {
-    $errResp = @{ ok = $false; stage = 'bridge'; error = $_.Exception.Message } | ConvertTo-Json -Compress
+    $errResp = @{ ok = $false; stage = 'bridge'; code = -1 } | ConvertTo-Json -Compress
     [Console]::Out.Write($errResp)
 }
 "#;
@@ -373,7 +323,7 @@ pub struct DualConnectorDllClient {
 impl DualConnectorDllClient {
     pub fn new(dll_path: Option<String>) -> Result<Self> {
         let resolved = match dll_path.filter(|s| !s.trim().is_empty()) {
-            Some(p) => PathBuf::from(p.trim()),
+            Some(p) => trusted_path(&p).ok_or_else(|| OpenKkmError::DeviceNotFound("Недоверенный путь DualConnector.dll".into()))?,
             None => find_installed_dualconnector_dll().ok_or_else(|| {
                 OpenKkmError::DeviceNotFound(
                     "Не найден установленный INPAS DualConnector.dll (проверены C:\\Program Files (x86)\\INPAS\\DualConnector\\DualConnector.dll и стандартные папки)".to_string(),
@@ -391,16 +341,27 @@ impl DualConnectorDllClient {
         format!("dualconnector-dll://{}", self.dll_path.display())
     }
 
-    /// Lightweight check that the configured `DualConnector.dll` exists on disk.
-    pub async fn probe_installed(&self) -> Result<()> {
-        if self.dll_path.is_file() {
-            Ok(())
-        } else {
-            Err(OpenKkmError::DeviceNotFound(format!(
-                "Библиотека INPAS DualConnector.dll не найдена по пути {}",
-                self.dll_path.display()
-            )))
+    pub async fn probe_terminal(&self, timeout: Duration) -> Result<String> {
+        let mut ping = SmartSaleMessage::new();
+        ping.set_str(tags::OPERATION_CODE, ops::TEST_LINK);
+        let reply = self.exchange(&ping, timeout).await?;
+        if [tags::STATUS, tags::COMMAND_RESULT, tags::RESPONSE_CODE_HOST]
+            .iter()
+            .any(|&tag| reply.get_str(tag).is_some_and(|s| !s.trim().is_empty()))
+            && crate::InpasDriver::is_reply_approved(ops::TEST_LINK, &reply)
+            && reply.get_str(tags::OPERATION_CODE).as_deref() == Some(ops::TEST_LINK)
+            && reply.get_str(tags::COMMAND_RESULT).is_none_or(|v| v == "0")
+        {
+            if let Some(tid) = reply
+                .get_str(tags::TERMINAL_ID)
+                .filter(|s| !s.trim().is_empty() && s != "00000001")
+            {
+                return Ok(tid);
+            }
         }
+        Err(OpenKkmError::DeviceNotFound(
+            "Не подтверждён TerminalID INPAS".into(),
+        ))
     }
 
     /// Encode a PowerShell script as UTF-16LE base64 for `-EncodedCommand`.
@@ -435,58 +396,73 @@ impl DualConnectorDllClient {
         resp: BridgeResponse,
         is_financial: bool,
     ) -> Result<SmartSaleMessage> {
-        if !resp.ok {
-            let err_msg = if resp.error.trim().is_empty() {
-                format!(
-                    "Ошибка INPAS DualConnector.dll (этап {}, код {})",
-                    resp.stage, resp.code
-                )
-            } else {
-                format!(
-                    "INPAS DualConnector.dll ({}, код {}): {}",
-                    resp.stage,
-                    resp.code,
-                    resp.error.trim()
-                )
+        let op = req.get_str(tags::OPERATION_CODE).unwrap_or_default();
+        let before = matches!(
+            resp.stage.as_str(),
+            "trust" | "load" | "init" | "fields" | "input"
+        );
+        let failure = || {
+            let stage = match resp.stage.as_str() {
+                "trust" => "доверие к DLL",
+                "load" => "загрузка",
+                "init" => "инициализация",
+                "fields" => "поля SAPacket",
+                "exchange" => "обмен",
+                _ => "мост",
             };
-            if is_financial && resp.stage == "exchange" && resp.code != 0 {
-                // If exchange failed ambiguously without a terminal decline status, flag indeterminate
-                let has_status = resp
-                    .fields
-                    .get("39")
-                    .is_some_and(|s| !s.trim().is_empty() && s.trim() != "0");
-                if !has_status {
-                    return Err(OpenKkmError::Indeterminate(format!(
-                        "{err_msg}. Проверьте итог на терминале перед повтором."
-                    )));
+            if is_financial && !before {
+                Self::uncertain(&op)
+            } else {
+                OpenKkmError::Protocol {
+                    protocol: "INPAS-DC-DLL".into(),
+                    message: format!("INPAS: {stage}, код {}", resp.code),
                 }
             }
-            return Err(OpenKkmError::Protocol {
-                protocol: "INPAS-DC-DLL".to_string(),
-                message: err_msg,
-            });
+        };
+        if !resp.ok || resp.code != 0 || resp.stage != "exchange" || resp.bad_image_format {
+            return Err(failure());
         }
-
         let mut out = SmartSaleMessage::new();
         for (k, v) in resp.fields {
-            if let Ok(tag) = k.parse::<u8>() {
-                out.set_str(tag, &v);
+            let tag = k.parse::<u8>().map_err(|_| failure())?;
+            if tag.to_string() != k {
+                return Err(failure());
             }
+            out.set_str(tag, &v);
         }
         if out.fields.is_empty() {
-            return Err(OpenKkmError::Protocol {
-                protocol: "INPAS-DC-DLL".to_string(),
-                message: "DualConnector.dll вернул пустой ответ ISAPacket".to_string(),
-            });
+            return Err(failure());
         }
         validate_reply(req, &out)?;
+        if is_financial {
+            let host = out.get_str(tags::RESPONSE_CODE_HOST);
+            let declined = out.get_str(tags::STATUS).as_deref() == Some("16")
+                && host.as_deref().is_none_or(|h| {
+                    matches!(h.len(), 2 | 3)
+                        && h.bytes().all(|b| b.is_ascii_digit())
+                        && h != "00"
+                        && h != "000"
+                });
+            if out.get_str(tags::COMMAND_RESULT).is_some_and(|s| s != "0")
+                || (!declined && !crate::InpasDriver::is_reply_approved(&op, &out))
+            {
+                return Err(failure());
+            }
+        }
         Ok(out)
+    }
+
+    fn uncertain(op: &str) -> OpenKkmError {
+        OpenKkmError::Indeterminate(format!("INPAS: результат операции {op} неизвестен. Не повторяйте операцию до сверки с терминалом."))
+    }
+
+    fn retry_load(resp: &BridgeResponse) -> bool {
+        !resp.ok && resp.bad_image_format && resp.stage == "load" && resp.fields.is_empty()
     }
 
     #[cfg(windows)]
     async fn run_ps_worker(
         ps_exe: &Path,
-        work_dir: &Path,
         payload_json: &[u8],
         hard_timeout: Duration,
     ) -> Result<BridgeResponse> {
@@ -494,7 +470,13 @@ impl DualConnectorDllClient {
         use tokio::process::Command;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        let encoded = Self::encode_ps_command(DC_BRIDGE_PS_SCRIPT);
+        let encoded = Self::encode_ps_command(
+            &DC_BRIDGE_PS_SCRIPT
+                .lines()
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
         let mut cmd = Command::new(ps_exe);
         cmd.args([
             "-NoProfile",
@@ -504,10 +486,10 @@ impl DualConnectorDllClient {
             "-EncodedCommand",
             &encoded,
         ])
-        .current_dir(work_dir)
+        .current_dir(r"C:\Windows\System32")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .creation_flags(CREATE_NO_WINDOW);
 
@@ -516,45 +498,37 @@ impl DualConnectorDllClient {
             message: format!("Не удалось запустить мост DualConnector.dll: {e}"),
         })?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(payload_json).await;
-            let _ = stdin.shutdown().await;
-        }
-
-        let output = tokio::time::timeout(hard_timeout, child.wait_with_output())
-            .await
-            .map_err(|_| OpenKkmError::Timeout {
-                timeout_ms: hard_timeout.as_millis() as u64,
-                context: "Тайм-аут вызова INPAS DualConnector.dll".to_string(),
-            })?
-            .map_err(|e| OpenKkmError::Transport {
-                endpoint: ps_exe.display().to_string(),
-                message: format!("Ошибка ожидания моста DualConnector.dll: {e}"),
-            })?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if stdout.is_empty() {
-            return Err(OpenKkmError::Protocol {
-                protocol: "INPAS-DC-DLL".to_string(),
-                message: if stderr.is_empty() {
-                    format!(
-                        "Мост DualConnector.dll завершился без ответа (код {:?})",
-                        output.status.code()
-                    )
-                } else {
-                    format!("Ошибка моста DualConnector.dll: {stderr}")
-                },
-            });
-        }
-
-        serde_json::from_str::<BridgeResponse>(&stdout).map_err(|e| OpenKkmError::Protocol {
-            protocol: "INPAS-DC-DLL".to_string(),
-            message: format!(
-                "Некорректный JSON-ответ моста DualConnector.dll ({e}): {}",
-                stdout.chars().take(180).collect::<String>()
-            ),
+        use tokio::io::AsyncReadExt;
+        let failed = || OpenKkmError::Protocol {
+            protocol: "INPAS-DC-DLL".into(),
+            message: "Сбой процесса или ответа моста INPAS".into(),
+        };
+        let result = tokio::time::timeout(hard_timeout, async {
+            let mut stdin = child.stdin.take().ok_or_else(failed)?;
+            stdin.write_all(payload_json).await.map_err(|_| failed())?;
+            stdin.shutdown().await.map_err(|_| failed())?;
+            drop(stdin);
+            let mut stdout = Vec::new();
+            child
+                .stdout
+                .take()
+                .ok_or_else(failed)?
+                .take(4 * 1024 * 1024)
+                .read_to_end(&mut stdout)
+                .await
+                .map_err(|_| failed())?;
+            if !child.wait().await.map_err(|_| failed())?.success() {
+                return Err(failed());
+            }
+            serde_json::from_slice(&stdout).map_err(|_| failed())
         })
+        .await;
+        if let Ok(Ok(response)) = result {
+            return Ok(response);
+        }
+        let _ = child.start_kill();
+        child.wait().await.map_err(|_| failed())?;
+        Err(failed())
     }
 
     #[cfg(windows)]
@@ -583,9 +557,6 @@ impl DualConnectorDllClient {
                 list.push(syswow);
             }
         }
-        if list.is_empty() {
-            list.push(PathBuf::from("powershell.exe"));
-        }
         list
     }
 
@@ -594,13 +565,8 @@ impl DualConnectorDllClient {
         msg: &SmartSaleMessage,
         timeout: Duration,
     ) -> Result<SmartSaleMessage> {
-        self.probe_installed().await?;
         let req_op = msg.get_str(tags::OPERATION_CODE).unwrap_or_default();
-        let is_financial = matches!(
-            req_op.as_str(),
-            ops::SALE | ops::RETURN | ops::CANCEL | ops::PRE_AUTH | ops::EMERGENCY_REVERSAL
-        );
-
+        let is_financial = !matches!(req_op.as_str(), ops::SERVICE | ops::TEST_LINK);
         #[cfg(not(windows))]
         {
             let _ = (timeout, is_financial);
@@ -612,30 +578,29 @@ impl DualConnectorDllClient {
         #[cfg(windows)]
         {
             let bridge_req = self.build_bridge_request(msg, timeout);
-            let payload_json =
-                serde_json::to_vec(&bridge_req).map_err(|e| OpenKkmError::Internal(e.to_string()))?;
-            let work_dir = self
-                .dll_path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."));
-            let hard_timeout = timeout + Duration::from_secs(12);
+            let payload_json = serde_json::to_vec(&bridge_req)
+                .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+            let hard_timeout =
+                Duration::from_millis(u64::from(bridge_req.timeout_ms)) + Duration::from_secs(12);
 
+            let deadline = tokio::time::Instant::now() + hard_timeout;
             let candidates = self.select_powershell_candidates();
             let mut last_resp: Option<BridgeResponse> = None;
             for (idx, ps_exe) in candidates.iter().enumerate() {
-                let resp = Self::run_ps_worker(ps_exe, &work_dir, &payload_json, hard_timeout)
-                    .await
-                    .map_err(|e| {
-                        if is_financial && matches!(e, OpenKkmError::Timeout { .. }) {
-                            OpenKkmError::Indeterminate(format!(
-                                "INPAS DualConnector.dll: истекло время ожидания ответа ({e}). Проверьте итог операции на терминале перед повтором."
-                            ))
-                        } else {
-                            e
-                        }
-                    })?;
-                if resp.bad_image_format && idx + 1 < candidates.len() {
+                let resp = Self::run_ps_worker(
+                    ps_exe,
+                    &payload_json,
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                )
+                .await
+                .map_err(|e| {
+                    if is_financial {
+                        Self::uncertain(&req_op)
+                    } else {
+                        e
+                    }
+                })?;
+                if Self::retry_load(&resp) && idx + 1 < candidates.len() {
                     tracing::info!(
                         ps = %ps_exe.display(),
                         "DualConnector.dll bitness mismatch; retrying with alternate PowerShell architecture"
@@ -661,9 +626,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_arbitrary_paths_and_post_exchange_retries() {
+        for p in [
+            r"C:\Temp\DualConnector.dll",
+            r"\\host\share\DualConnector.dll",
+            "DualConnector.dll",
+        ] {
+            assert!(DualConnectorDllClient::new(Some(p.into())).is_err());
+        }
+        let mut req = SmartSaleMessage::new();
+        req.set_str(tags::OPERATION_CODE, ops::SALE);
+        for (stage, status, host, ok) in [
+            ("exchange", "1", "00", false),
+            ("exchange", "17", "00", false),
+            ("exchange", "1", "51", true),
+            ("exchange", "16", "00", true),
+            ("bridge", "0", "", false),
+        ] {
+            let resp = BridgeResponse {
+                stage: stage.into(),
+                ok,
+                code: if ok { 0 } else { -1 },
+                bad_image_format: !ok,
+                fields: BTreeMap::from([
+                    ("25".into(), "1".into()),
+                    ("39".into(), status.into()),
+                    ("15".into(), host.into()),
+                    ("19".into(), "4276111122223333".into()),
+                ]),
+            };
+            assert!(!DualConnectorDllClient::retry_load(&resp));
+            assert!(
+                matches!(DualConnectorDllClient::parse_bridge_response(&req,resp,true),Err(OpenKkmError::Indeterminate(s)) if !s.contains("4276111122223333"))
+            );
+        }
+    }
+
+    #[test]
+    fn only_load_failure_can_retry_and_incomplete_success_is_invalid() {
+        let response = serde_json::from_str::<BridgeResponse>(
+            r#"{"stage":"load","bad_image_format":true,"ok":false,"code":-1}"#,
+        );
+        assert!(response
+            .as_ref()
+            .is_ok_and(DualConnectorDllClient::retry_load));
+        for json in [
+            "",
+            "broken",
+            r#"{"ok":true,"stage":"exchange","fields":{"39":"1"}}"#,
+        ] {
+            assert!(serde_json::from_str::<BridgeResponse>(json).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn worker_refuses_unsigned_file_before_loading() -> Result<()> {
+        let client = DualConnectorDllClient {
+            dll_path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
+        };
+        let payload = serde_json::to_vec(
+            &client.build_bridge_request(&SmartSaleMessage::new(), Duration::from_secs(5)),
+        )
+        .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let resp = DualConnectorDllClient::run_ps_worker(
+            Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            &payload,
+            Duration::from_secs(15),
+        )
+        .await?;
+        assert!(!resp.ok && !resp.bad_image_format && resp.stage == "trust");
+        Ok(())
+    }
+
+    #[test]
     fn builds_request_and_validates_approved_response() {
         let client = DualConnectorDllClient {
-            dll_path: PathBuf::from(r"C:\Program Files (x86)\INPAS\DualConnector\DualConnector.dll"),
+            dll_path: PathBuf::from(
+                r"C:\Program Files (x86)\INPAS\DualConnector\DualConnector.dll",
+            ),
         };
         let mut req = SmartSaleMessage::new();
         req.set_str(tags::OPERATION_CODE, ops::SALE);
@@ -690,7 +731,6 @@ mod tests {
                 ok: true,
                 code: 0,
                 stage: "exchange".to_string(),
-                error: String::new(),
                 bad_image_format: false,
                 fields: out_fields,
             },
@@ -708,8 +748,18 @@ mod tests {
 
     #[test]
     fn encodes_static_bridge_script_to_utf16le_base64() {
-        let encoded = DualConnectorDllClient::encode_ps_command(DC_BRIDGE_PS_SCRIPT);
-        assert!(!encoded.is_empty());
+        let encoded = DualConnectorDllClient::encode_ps_command(
+            &DC_BRIDGE_PS_SCRIPT
+                .lines()
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        assert!(
+            !encoded.is_empty() && encoded.len() < 32000,
+            "{}",
+            encoded.len()
+        );
         assert!(DC_BRIDGE_PS_SCRIPT.contains("DualConnector.DCLink"));
         assert!(DC_BRIDGE_PS_SCRIPT.contains("FreeResources"));
     }
@@ -726,7 +776,6 @@ mod tests {
                 ok: false,
                 code: -12,
                 stage: "exchange".to_string(),
-                error: "Timeout waiting for host".to_string(),
                 bad_image_format: false,
                 fields: BTreeMap::new(),
             },

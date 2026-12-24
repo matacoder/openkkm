@@ -26,6 +26,7 @@ const RELEASE_CACHE_TTL: Duration = Duration::from_secs(300);
 const LANDING_HTML: &str = include_str!("../assets/landing.html");
 const SWAGGER_HTML: &str = include_str!("../assets/swagger.html");
 const ROADMAP_HTML: &str = include_str!("../assets/roadmap.html");
+const HELP_HTML: &str = include_str!("../assets/help.html");
 const ICON_512: &[u8] = include_bytes!("../assets/icon-512.png");
 const ICON_192: &[u8] = include_bytes!("../assets/icon-192.png");
 const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../assets/apple-touch-icon.png");
@@ -356,6 +357,7 @@ async fn main() {
         .route("/api/v1/standards-audit", get(standards_audit_info))
         .route("/swagger", get(swagger_page))
         .route("/roadmap", get(roadmap_page))
+        .route("/help", get(help_page))
         .route("/openapi.json", get(openapi_json))
         .route("/", get(home))
         .route("/dashboard", get(dashboard_page))
@@ -654,6 +656,10 @@ async fn swagger_page() -> Html<&'static str> {
 
 async fn roadmap_page() -> Html<&'static str> {
     Html(ROADMAP_HTML)
+}
+
+async fn help_page() -> Html<&'static str> {
+    Html(HELP_HTML)
 }
 
 async fn standards_audit_info(State(st): State<Arc<CollectorState>>) -> impl IntoResponse {

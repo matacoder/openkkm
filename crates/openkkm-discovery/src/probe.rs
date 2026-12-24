@@ -152,6 +152,7 @@ pub async fn probe_inpas_transport(
 pub async fn probe_serial_candidate(
     cand: &SerialCandidate,
     bauds: &[u32],
+    allow_inpas: bool,
 ) -> Option<DiscoveredDevice> {
     // Never probe a COM port currently held by an active OpenKKM actor/probe!
     if openkkm_transport::serial::is_port_held_by_self(&cand.port_name) {
@@ -167,10 +168,13 @@ pub async fn probe_serial_candidate(
         cand.hint,
         UsbVendorHint::Atol | UsbVendorHint::GenericSerialAdapter | UsbVendorHint::Unknown
     );
-    let try_inpas = matches!(
-        cand.hint,
-        UsbVendorHint::InpasTerminal | UsbVendorHint::GenericSerialAdapter | UsbVendorHint::Unknown
-    );
+    let try_inpas = allow_inpas
+        && matches!(
+            cand.hint,
+            UsbVendorHint::InpasTerminal
+                | UsbVendorHint::GenericSerialAdapter
+                | UsbVendorHint::Unknown
+        );
 
     for &baud in bauds {
         let tr_cfg = TransportConfig::Serial {

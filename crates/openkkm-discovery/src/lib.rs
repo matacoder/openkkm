@@ -172,9 +172,11 @@ pub async fn scan_all(
     }
 
     // 0b. Fast local probe for INPAS DualConnector 2.0 (DC Service / DCProxy HTTP XML on 127.0.0.1:9015)
-    let mut inpas_managed_by_dc = busy_endpoints
-        .iter()
-        .any(|e| e.starts_with("dualconnector-dll://"));
+    let mut inpas_managed_by_dc = busy_endpoints.iter().any(|e| {
+        e.starts_with("dualconnector-dll://")
+            || e.starts_with("http://")
+            || e.starts_with("https://")
+    });
     let dc_probe = tokio::task::spawn_blocking(
         openkkm_driver_inpas::dualconnector::detect_local_dualconnector_port,
     )
@@ -205,31 +207,31 @@ pub async fn scan_all(
         }
     }
 
-    // 0c. If INPAS DualConnector.dll is installed on Windows, prefer it automatically over raw COM probing
-    // so USB terminals configured for PC Host-Proxy work in 1 click without touching COM ports directly!
     if !inpas_managed_by_dc {
-        if let Some(dll_path) =
-            openkkm_driver_inpas::dualconnector_dll::find_installed_dualconnector_dll()
-        {
-            inpas_managed_by_dc = true;
-            let path_str = dll_path.display().to_string();
-            let ep = format!("dualconnector-dll://{path_str}");
-            let hw_id = "inpas:dualconnector-dll".to_string();
-            if !busy_endpoints.contains(&ep) && seen_hw_ids.insert(hw_id.clone()) {
-                found.push(DiscoveredDevice {
-                    kind: DeviceKind::InpasSmartSale,
-                    display_name: "INPAS: DualConnector (ПО банка)".to_string(),
-                    hardware_id: hw_id,
-                    transport: TransportConfig::DualConnectorDll {
-                        dll_path: Some(path_str),
-                        timeout_ms: 60_000,
-                    },
-                    serial_number: None,
-                    terminal_id: None,
-                    mac_address: None,
-                    usb_vid_pid: None,
-                    firmware_version: Some("INPAS-DC-DLL".to_string()),
-                });
+        use openkkm_driver_inpas::dualconnector_dll::DualConnectorDllClient;
+        if let Ok(client) = DualConnectorDllClient::new(None) {
+            if let Ok(tid) = client
+                .probe_terminal(std::time::Duration::from_secs(10))
+                .await
+            {
+                inpas_managed_by_dc = true;
+                let hardware_id = format!("inpas:{tid}");
+                if seen_hw_ids.insert(hardware_id.clone()) {
+                    found.push(DiscoveredDevice {
+                        kind: DeviceKind::InpasSmartSale,
+                        display_name: format!("INPAS DualConnector №{tid}"),
+                        hardware_id,
+                        transport: TransportConfig::DualConnectorDll {
+                            dll_path: Some(client.dll_path().display().to_string()),
+                            timeout_ms: 60000,
+                        },
+                        serial_number: None,
+                        terminal_id: Some(tid),
+                        mac_address: None,
+                        usb_vid_pid: None,
+                        firmware_version: Some("INPAS-DC-DLL".into()),
+                    });
+                }
             }
         }
     }
@@ -239,7 +241,7 @@ pub async fn scan_all(
     let mut serial_tasks = Vec::new();
     for cand in serial_candidates {
         // Never touch PAX/INPAS USB-COM ports when DualConnector (HTTP or DLL) is installed on this PC
-        if inpas_managed_by_dc && cand.hint == usb::UsbVendorHint::InpasTerminal {
+        if inpas_managed_by_dc && cand.hint != usb::UsbVendorHint::Atol {
             continue;
         }
         let canonical = openkkm_transport::serial::canonical_port_name(&cand.port_name);
@@ -251,15 +253,12 @@ pub async fn scan_all(
         }
         let bauds = cfg.serial_baud_rates.clone();
         serial_tasks.push(tokio::spawn(async move {
-            probe::probe_serial_candidate(&cand, &bauds).await
+            probe::probe_serial_candidate(&cand, &bauds, !inpas_managed_by_dc).await
         }));
     }
 
     for task in serial_tasks {
         if let Ok(Some(dev)) = task.await {
-            if inpas_managed_by_dc && dev.kind == DeviceKind::InpasSmartSale {
-                continue;
-            }
             if seen_hw_ids.insert(dev.hardware_id.clone()) {
                 found.push(dev);
             }

@@ -421,6 +421,12 @@ pub(crate) fn validate_reply(request: &SmartSaleMessage, reply: &SmartSaleMessag
             return Err(mismatch("TerminalID"));
         }
     }
+    if financial
+        && request.fields.contains_key(&tags::AMOUNT)
+        && !reply.fields.contains_key(&tags::AMOUNT)
+    {
+        return Err(mismatch("нет суммы"));
+    }
     if let (Some(expected), Some(actual)) =
         (request.get_str(tags::AMOUNT), reply.get_str(tags::AMOUNT))
     {
@@ -497,7 +503,7 @@ mod tests {
             assert!(validate_reply(&sale, &reply).is_err());
         }
         reply.set_str(tags::OPERATION_CODE, ops::SALE);
-        assert!(validate_reply(&sale, &reply).is_ok());
+        assert!(validate_reply(&sale, &reply).is_err());
         reply.set_str(tags::AMOUNT, "101");
         assert!(validate_reply(&sale, &reply).is_err());
         reply.set_str(tags::AMOUNT, "0100");
@@ -523,6 +529,7 @@ mod tests {
             // Second attempt: ACK + valid approved response frame
             let mut resp = SmartSaleMessage::new();
             resp.set_str(tags::OPERATION_CODE, ops::SALE);
+            resp.set_str(tags::AMOUNT, "102");
             resp.set_str(tags::STATUS, "1");
             resp.set_str(tags::RESPONSE_CODE_HOST, "00");
             resp.set_str(tags::AUTHORIZATION_CODE, "A12345");

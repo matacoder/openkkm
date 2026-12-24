@@ -112,7 +112,7 @@ nav .wrap{display:flex;align-items:center;gap:24px;height:60px}
 .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:15px;color:var(--ink);letter-spacing:-.01em}
 .brand:hover{text-decoration:none}
 .brand img{width:26px;height:26px;border-radius:6px}
-.nav-links{display:flex;gap:22px;margin-left:auto;font-size:14px}
+.nav-links{display:flex;flex-wrap:wrap;gap:4px 18px;margin-left:auto;font-size:14px}
 .nav-links a{color:var(--muted);font-weight:500}
 .nav-links a:hover{color:var(--ink);text-decoration:none}
 .nav-cta{
@@ -342,6 +342,7 @@ footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between;
     <a href="#install">Установка</a>
     <a href="#drivers">Драйверы</a>
     <a href="/swagger">Swagger API</a>
+    <a href="/help">Справка</a>
     <a href="/roadmap">План развития</a>
     <a href="#faq">Вопросы</a>
     <a href="#mtkv">О проекте</a>
@@ -355,7 +356,7 @@ footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between;
 
 <header class="hero"><div class="wrap hero-grid">
   <div>
-    <div class="ver-chip"><span class="ver-dot"></span><span id="hero-meta">Windows 10/11 и Linux · открытый код · бесплатно</span></div>
+    <div class="ver-chip"><span class="ver-dot"></span><span id="hero-meta">Готовый бинарник для Windows x64; для Linux — сборка из исходников (cargo build --release)</span></div>
     <h1>Кассовый сервер для АТОЛ и INPAS, который настраивается за 2 минуты</h1>
     <p class="lead">Один файл без установщика и пароля администратора. Сам проверит драйверы, найдёт кассы по USB и терминалы в сети, пропишется в автозапуск и поможет напечатать контрольный X-отчёт.</p>
     <div class="hero-actions">
@@ -611,7 +612,7 @@ sc.exe start OpenKKM</pre>
 <footer><div class="wrap">
   <span>OpenKKM · MIT / Apache-2.0</span>
   <span class="credit">Поддержка и развитие <a href="https://mtkv.ru/?utm_source=openkkm&amp;utm_medium=footer" aria-label="МТКВ — основной сайт"><img src="/mtkv-192.png" alt=""><span>МТКВ</span></a></span>
-  <span><a href="/swagger">Swagger API</a> · <a href="/roadmap">План развития</a> · <a href="https://github.com/matacoder/openkkm">GitHub</a> · <a href="https://github.com/matacoder/openkkm/releases">Релизы</a> · <a href="https://github.com/matacoder/openkkm/blob/main/docs/guide.html">Инструкция</a></span>
+  <span><a href="/help">Справка</a> · <a href="/swagger">Swagger API</a> · <a href="/roadmap">План развития</a> · <a href="https://github.com/matacoder/openkkm">GitHub</a> · <a href="https://github.com/matacoder/openkkm/releases">Релизы</a> · <a href="https://github.com/matacoder/openkkm/blob/main/docs/guide.html">Инструкция</a></span>
 </div></footer>
 
 <div id="lightbox" class="lightbox" onclick="closeLightbox()"><img id="lightbox-img" src="" alt="Просмотр скриншота"></div>
@@ -677,8 +678,8 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') closeLightbo
       : '';
     const verMeta = date ? `Версия ${rel.tag_name} от ${date}` : `Версия ${rel.tag_name}`;
     document.getElementById('hero-meta').textContent = dateShort
-      ? `${rel.tag_name} · ${dateShort} · Windows / Linux · бесплатно`
-      : `${rel.tag_name} · Windows / Linux · бесплатно`;
+      ? `${rel.tag_name} · ${dateShort} · Готовый бинарник для Windows x64; для Linux — сборка из исходников (cargo build --release)`
+      : `${rel.tag_name} · Готовый бинарник для Windows x64; для Linux — сборка из исходников (cargo build --release)`;
     document.getElementById('dl-sub').textContent = `${verMeta}. Каждый файл сверяется по SHA-256.`;
     document.getElementById('dl-title').textContent = `OpenKKM ${rel.tag_name} для Windows (x64)`;
     document.getElementById('cta-main-label').textContent = `Скачать ${rel.tag_name} для Windows`;

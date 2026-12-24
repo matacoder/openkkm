@@ -174,15 +174,14 @@ enum ActorMsg {
 }
 
 async fn stop_actor_and_wait(tx: &mpsc::Sender<ActorMsg>) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(2), async {
-        let (done_tx, done_rx) = oneshot::channel();
-        if tx.send(ActorMsg::Shutdown(done_tx)).await.is_ok() {
-            let _ = done_rx.await;
-        }
-        tx.closed().await;
-    })
-    .await
-    .map_err(|_| OpenKkmError::DeviceInactive("Не удалось дождаться остановки устройства".into()))
+    let (done_tx, done_rx) = oneshot::channel();
+    if tx.send(ActorMsg::Shutdown(done_tx)).await.is_ok() {
+        done_rx
+            .await
+            .map_err(|_| OpenKkmError::DeviceInactive("Не подтверждено закрытие порта".into()))?;
+    }
+    tx.closed().await;
+    Ok(())
 }
 
 struct DeviceHandle {
@@ -317,7 +316,7 @@ impl DeviceManager {
             last_ok_at: None,
             total_commands: 0,
             failed_commands: 0,
-            unit_info: driver.list_item(cfg.enabled),
+            unit_info: driver.list_item(false),
         };
 
         let (tx, mut rx) = mpsc::channel::<ActorMsg>(256);
@@ -336,36 +335,9 @@ impl DeviceManager {
             let mut last_ok_at: Option<DateTime<Utc>> = None;
             let mut health = initial_health;
 
-            // Non-blocking initial hardware probe — cancellable if Shutdown arrives
-            // (e.g. Plug & Play rebinding a drifted COM port or DHCP IP while probing the old address)
-            let mut pending_msgs: std::collections::VecDeque<ActorMsg> =
-                std::collections::VecDeque::new();
+            // Открытие COM выполняется в блокирующей задаче. Дожидаемся его до Shutdown.
             if enabled {
-                let mut shutdown_done: Option<oneshot::Sender<()>> = None;
-                let init_outcome = {
-                    let mut init_fut = std::pin::pin!(driver.init());
-                    loop {
-                        tokio::select! {
-                            res = &mut init_fut => break Some(res),
-                            maybe = rx.recv() => match maybe {
-                                Some(ActorMsg::Shutdown(done)) => {
-                                    shutdown_done = Some(done);
-                                    break None;
-                                }
-                                Some(other) => pending_msgs.push_back(other),
-                                None => return,
-                            }
-                        }
-                    }
-                };
-                let Some(init_res) = init_outcome else {
-                    driver.reset_connection().await;
-                    drop(driver);
-                    if let Some(done) = shutdown_done {
-                        let _ = done.send(());
-                    }
-                    return;
-                };
+                let init_res = driver.init().await;
                 match init_res {
                     Ok(()) => {
                         health = DeviceHealth::Online;
@@ -402,9 +374,7 @@ impl DeviceManager {
             }
 
             loop {
-                let maybe_msg = if let Some(m) = pending_msgs.pop_front() {
-                    Some(m)
-                } else if idle_close_secs > 0 {
+                let maybe_msg = if idle_close_secs > 0 {
                     match tokio::time::timeout(Duration::from_secs(idle_close_secs), rx.recv())
                         .await
                     {
@@ -731,21 +701,8 @@ impl DeviceManager {
                 ));
             }
         }
-        let old_nums: Vec<u32> = self.actors.iter().map(|e| *e.key()).collect();
-        for num in old_nums {
-            self.stop_slot(num).await?;
-        }
-
-        for cfg in &new_configs {
-            self.spawn_device_actor(cfg.clone())?;
-        }
-
         let count = new_configs.len();
-        let mut app_cfg = self.config.write().await;
-        app_cfg.devices = new_configs;
-        if let Some(ref path) = self.config_path {
-            app_cfg.save(path)?;
-        }
+        self.replace_slots(new_configs, None).await?;
         Ok(count)
     }
 
@@ -997,17 +954,91 @@ impl DeviceManager {
 
     async fn upsert_locked(&self, cfg: DeviceConfig) -> Result<()> {
         let num = cfg.num_device;
-        self.stop_slot(num).await?;
-        self.spawn_device_actor(cfg.clone())?;
+        self.replace_slots(vec![cfg], Some(num)).await
+    }
 
-        let mut app_cfg = self.config.write().await;
-        app_cfg.devices.retain(|d| d.num_device != num);
-        app_cfg.devices.push(cfg);
-        app_cfg.devices.sort_by_key(|d| d.num_device);
-        if let Some(ref path) = self.config_path {
-            app_cfg.save(path)?;
+    async fn replace_slots(&self, mut devices: Vec<DeviceConfig>, slot: Option<u32>) -> Result<()> {
+        let previous = self.config.read().await.devices.clone();
+        let affected = |num: u32| slot.is_none_or(|n| n == num);
+        for cfg in &mut devices {
+            if let TransportConfig::DualConnectorDll { dll_path, .. } = &cfg.transport {
+                use openkkm_driver_inpas::dualconnector_dll::DualConnectorDllClient;
+                if cfg.kind != DeviceKind::InpasSmartSale {
+                    return Err(OpenKkmError::InvalidRequest(
+                        "DLL предназначена только для INPAS".into(),
+                    ));
+                }
+                DualConnectorDllClient::new(dll_path.clone())?;
+                if let Some(old) = previous.iter().find(|d| {
+                    d.num_device == cfg.num_device
+                        && d.kind == DeviceKind::InpasSmartSale
+                        && matches!(d.transport, TransportConfig::Serial { .. })
+                }) {
+                    let tid = Self::known_tid(old).ok_or_else(|| {
+                        OpenKkmError::InvalidRequest(
+                            "Для переключения укажите TerminalID в настройках COM-терминала".into(),
+                        )
+                    })?;
+                    if Self::known_tid(cfg).is_some_and(|id| id != tid) {
+                        return Err(OpenKkmError::Conflict("TerminalID не совпадает".into()));
+                    }
+                    cfg.inpas.get_or_insert_with(Default::default).terminal_id = tid.into();
+                    cfg.hardware_id = Some(format!("inpas:{tid}"));
+                }
+            }
         }
-        Ok(())
+        let old_nums: Vec<_> = self
+            .actors
+            .iter()
+            .map(|h| *h.key())
+            .filter(|n| affected(*n))
+            .collect();
+        for n in old_nums {
+            self.stop_slot(n).await?;
+        }
+        let result = async {
+            for cfg in &devices {
+                self.spawn_device_actor(cfg.clone())?;
+                if cfg.enabled && matches!(cfg.transport, TransportConfig::DualConnectorDll { .. })
+                {
+                    let invalid =
+                        || OpenKkmError::DeviceInactive("Нет ответа при проверке INPAS".into());
+                    let mut rx = self
+                        .actors
+                        .get(&cfg.num_device)
+                        .ok_or_else(invalid)?
+                        .status_rx
+                        .clone();
+                    let snap = rx
+                        .wait_for(|s| s.health == DeviceHealth::Online || s.last_error.is_some())
+                        .await
+                        .map_err(|_| invalid())?;
+                    if let Some(err) = &snap.last_error {
+                        return Err(OpenKkmError::DeviceInactive(err.clone()));
+                    }
+                }
+            }
+            let mut config = self.config.write().await;
+            let mut next = config.clone();
+            next.devices.retain(|d| !affected(d.num_device));
+            next.devices.extend(devices.iter().cloned());
+            next.devices.sort_by_key(|d| d.num_device);
+            if let Some(path) = &self.config_path {
+                next.save(path)?;
+            }
+            *config = next;
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            for d in devices {
+                self.stop_slot(d.num_device).await?;
+            }
+            for old in previous.into_iter().filter(|d| affected(d.num_device)) {
+                self.spawn_device_actor(old)?;
+            }
+        }
+        result
     }
 
     pub async fn remove_device(&self, num_device: u32) -> Result<bool> {
@@ -1098,29 +1129,31 @@ impl DeviceManager {
             .filter(|s| !s.trim().is_empty()))
     }
 
-    fn terminal_matches(d: &DeviceConfig, tid: Option<&str>) -> bool {
+    fn known_tid(d: &DeviceConfig) -> Option<&str> {
         d.inpas
             .as_ref()
-            .is_none_or(|i| i.terminal_id.trim().is_empty() || Some(i.terminal_id.trim()) == tid)
+            .map(|i| i.terminal_id.trim())
+            .filter(|s| !s.is_empty() && *s != "00000001")
+    }
+    fn terminal_matches(d: &DeviceConfig, tid: Option<&str>) -> bool {
+        tid.is_some() && Self::known_tid(d) == tid
+    }
+
+    fn unique_terminal(devices: &[DeviceConfig], tid: Option<&str>) -> Option<DeviceConfig> {
+        let mut candidates = devices
+            .iter()
+            .filter(|d| d.kind == DeviceKind::InpasSmartSale && Self::terminal_matches(d, tid));
+        let first = candidates.next()?;
+        candidates.next().is_none().then(|| first.clone())
     }
 
     pub async fn switch_inpas_to_dualconnector_http(&self, url: String) -> Result<u32> {
         let tid = Self::confirm_dc(&url).await?;
         let _guard = self.lock_devices().await?;
-        let mut dev = self
-            .config
-            .read()
-            .await
-            .devices
-            .iter()
-            .find(|d| {
-                d.enabled
-                    && d.auto_managed
-                    && d.kind == DeviceKind::InpasSmartSale
-                    && matches!(d.transport, TransportConfig::Serial { .. })
-                    && Self::terminal_matches(d, tid.as_deref())
+        let mut dev = Self::unique_terminal(&self.config.read().await.devices, tid.as_deref())
+            .filter(|d| {
+                d.enabled && d.auto_managed && matches!(d.transport, TransportConfig::Serial { .. })
             })
-            .cloned()
             .ok_or_else(|| {
                 OpenKkmError::DeviceNotFound(
                     "Нет подходящего автоматического слота INPAS с совпадающим TerminalID".into(),
@@ -1140,20 +1173,7 @@ impl DeviceManager {
 
     /// Switch an existing Serial INPAS slot to the installed official `DualConnector.dll`
     /// (releases COM port immediately and uses the bank-configured PC Host-Proxy automatically).
-    pub async fn switch_inpas_to_dualconnector_dll(
-        &self,
-        dll_path: Option<String>,
-    ) -> Result<u32> {
-        let resolved = match dll_path.filter(|s| !s.trim().is_empty()) {
-            Some(p) => p,
-            None => openkkm_driver_inpas::dualconnector_dll::find_installed_dualconnector_dll()
-                .map(|p| p.display().to_string())
-                .ok_or_else(|| {
-                    OpenKkmError::DeviceNotFound(
-                        "Установленный INPAS DualConnector.dll не найден".into(),
-                    )
-                })?,
-        };
+    pub async fn switch_inpas_to_dualconnector_dll(&self, num_device: u32) -> Result<u32> {
         let _guard = self.lock_devices().await?;
         let mut dev = self
             .config
@@ -1163,6 +1183,7 @@ impl DeviceManager {
             .iter()
             .find(|d| {
                 d.enabled
+                    && d.num_device == num_device
                     && d.kind == DeviceKind::InpasSmartSale
                     && matches!(d.transport, TransportConfig::Serial { .. })
             })
@@ -1172,9 +1193,9 @@ impl DeviceManager {
                     "Нет активного слота INPAS на COM-порте для переключения".into(),
                 )
             })?;
-        dev.hardware_id = Some("inpas:dualconnector-dll".to_string());
+
         dev.transport = TransportConfig::DualConnectorDll {
-            dll_path: Some(resolved),
+            dll_path: None,
             timeout_ms: 60_000,
         };
         let slot = dev.num_device;
@@ -1310,6 +1331,34 @@ impl DeviceManager {
             };
             let current_devices = self.config.read().await.devices.clone();
 
+            let connector = dc || matches!(dev.transport, TransportConfig::DualConnectorDll { .. });
+            if connector
+                && current_devices
+                    .iter()
+                    .any(|d| d.kind == DeviceKind::InpasSmartSale)
+            {
+                let Some(old) = Self::unique_terminal(&current_devices, dev.terminal_id.as_deref())
+                else {
+                    continue;
+                };
+                if !old.enabled
+                    || !old.auto_managed
+                    || !matches!(old.transport, TransportConfig::Serial { .. })
+                    || self.actors.get(&old.num_device).is_none_or(|h| {
+                        let snap = h.status_rx.borrow();
+                        snap.health != DeviceHealth::Offline || snap.last_error.is_none()
+                    })
+                {
+                    continue;
+                }
+                let mut replacement = old.clone();
+                replacement.transport = dev.transport.clone();
+                if self.upsert_locked(replacement).await.is_ok() {
+                    updated_slots.push(old.num_device);
+                }
+                continue;
+            }
+
             // Case 1: Match existing device by stable hardware_id (COM/IP drift self-healing!)
             if let Some(existing) = current_devices
                 .iter()
@@ -1355,59 +1404,6 @@ impl DeviceManager {
                 if self.upsert_locked(rebound.clone()).await.is_ok() {
                     updated_slots.push(rebound.num_device);
                 }
-                continue;
-            }
-
-            // Case 1b: DualConnector (HTTP 2.0 or installed DualConnector.dll) discovered while an
-            // existing INPAS slot is still configured on raw Serial COM (e.g. COM6) -> automatically
-            // upgrade that slot to DualConnector in-place so COM6 is released and Host-Proxy works in 1 click!
-            if dev.kind == DeviceKind::InpasSmartSale
-                && matches!(
-                    dev.transport,
-                    TransportConfig::Http { .. } | TransportConfig::DualConnectorDll { .. }
-                )
-            {
-                let is_dll = matches!(dev.transport, TransportConfig::DualConnectorDll { .. });
-                if let Some(existing_serial) = current_devices.iter().find(|d| {
-                    d.enabled
-                        && d.auto_managed
-                        && (is_dll || Self::terminal_matches(d, dev.terminal_id.as_deref()))
-                        && d.kind == DeviceKind::InpasSmartSale
-                        && matches!(d.transport, TransportConfig::Serial { .. })
-                        && (is_dll
-                            || self
-                                .actors
-                                .get(&d.num_device)
-                                .map(|h| h.status_rx.borrow().health != DeviceHealth::Online)
-                                .unwrap_or(true))
-                }) {
-                    let mut rebound = dev.to_device_config(
-                        existing_serial.num_device,
-                        Some(existing_serial.id_device.clone()),
-                    );
-                    if !existing_serial.name.trim().is_empty() {
-                        rebound.name = existing_serial.name.clone();
-                    }
-                    if existing_serial.inpas.is_some() {
-                        rebound.inpas = existing_serial.inpas.clone();
-                    }
-                    tracing::info!(
-                        num_device = rebound.num_device,
-                        transport = ?rebound.transport,
-                        "Plug-and-Play automatically upgraded Serial INPAS slot to installed DualConnector"
-                    );
-                    if self.upsert_locked(rebound.clone()).await.is_ok() {
-                        updated_slots.push(rebound.num_device);
-                    }
-                    continue;
-                }
-            }
-
-            if (dc || matches!(dev.transport, TransportConfig::DualConnectorDll { .. }))
-                && current_devices
-                    .iter()
-                    .any(|d| d.kind == DeviceKind::InpasSmartSale)
-            {
                 continue;
             }
 
@@ -2126,7 +2122,7 @@ impl DeviceManager {
             }
             if resp.status != ExecuteStatus::Ok {
                 resp.warning = format!(
-                    "ВНИМАНИЕ: Оплата по карте прошла (RRN: {}, UniversalID: {}), фискализация не подтверждена. Требуется сверка!",
+                    "ВНИМАНИЕ: Оплата по карте прошла (RRN: {}, UniversalID: {}), фискализация не подтверждена. Не повторяйте оплату до сверки с терминалом!",
                     proc_res.rrn_code, proc_res.universal_id
                 );
             } else if !proc_res.slip.trim().is_empty()
@@ -2829,5 +2825,62 @@ impl WizardDeviceCandidate {
 impl StatusExt for ExecuteStatus {
     fn InvalidRequest_or_NotFound() -> Self {
         ExecuteStatus::NotFound
+    }
+}
+
+#[cfg(test)]
+mod connector_tests {
+    use super::*;
+    #[test]
+    fn only_unique_non_placeholder_terminal_can_be_rebound() {
+        let mut devices = AppConfig::default().devices;
+        for dev in &mut devices {
+            dev.kind = DeviceKind::InpasSmartSale;
+            dev.inpas = Some(Default::default());
+        }
+        assert!(DeviceManager::unique_terminal(&devices, None).is_none());
+        assert!(DeviceManager::unique_terminal(&devices, Some("00000001")).is_none());
+        if let Some(last) = devices.last_mut() {
+            last.inpas.get_or_insert_with(Default::default).terminal_id = "123".into();
+        }
+        assert_eq!(
+            DeviceManager::unique_terminal(&devices, Some("123")).map(|d| d.num_device),
+            Some(2)
+        );
+        if let Some(first) = devices.first_mut() {
+            first.inpas.get_or_insert_with(Default::default).terminal_id = "123".into();
+        }
+        assert!(DeviceManager::unique_terminal(&devices, Some("123")).is_none());
+    }
+
+    #[tokio::test]
+    async fn untrusted_dll_does_not_replace_active_slot() -> Result<()> {
+        let mut cfg = AppConfig::default();
+        cfg.server.allow_emulator = true;
+        cfg.server.data_dir.clear();
+        let mut replacement = cfg
+            .devices
+            .last()
+            .cloned()
+            .ok_or_else(|| OpenKkmError::Internal("Нет тестового слота".into()))?;
+        let manager = DeviceManager::new(cfg, None)?;
+        replacement.kind = DeviceKind::InpasSmartSale;
+        replacement.transport = TransportConfig::DualConnectorDll {
+            dll_path: Some("untrusted.dll".into()),
+            timeout_ms: 5000,
+        };
+        assert!(manager.upsert_device(replacement).await.is_err());
+        assert!(manager
+            .actors
+            .get(&2)
+            .is_some_and(|h| h.config.kind == DeviceKind::GateEmulator && !h.tx.is_closed()));
+        assert!(manager
+            .config_snapshot()
+            .await
+            .devices
+            .iter()
+            .any(|d| d.num_device == 2 && d.kind == DeviceKind::GateEmulator));
+        manager.shutdown_all().await;
+        Ok(())
     }
 }

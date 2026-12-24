@@ -65,7 +65,7 @@ pub struct DiagnosticFixResponse {
 struct RunningProcessInfo {
     pid: u32,
     name: String,
-    cmd_hint: String,
+    exe_path: String,
 }
 
 #[derive(Debug, Clone)]
@@ -159,21 +159,10 @@ fn list_running_processes() -> Vec<RunningProcessInfo> {
             .exe()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
-        let args_str = proc_info
-            .cmd()
-            .iter()
-            .map(|s| s.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let cmd_hint = if args_str.is_empty() {
-            exe_str
-        } else {
-            format!("{exe_str} {args_str}")
-        };
         out.push(RunningProcessInfo {
             pid: pid_u32,
             name,
-            cmd_hint,
+            exe_path: exe_str,
         });
     }
     out
@@ -185,7 +174,7 @@ fn list_running_windows_services() -> Vec<WindowsServiceInfo> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let Ok(out) = std::process::Command::new("sc")
-        .args(["query", "type=", "service", "state=", "active"])
+        .args(["query", "type=", "service", "state=", "all"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     else {
@@ -295,6 +284,14 @@ fn is_com_port_access_denied(port_name: &str) -> Option<String> {
 /// DualConnector 2.0 availability, slot layout, and offline hardware.
 pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
     let cfg = manager.config_snapshot().await;
+    let uses_connector = cfg.devices.iter().any(|d| {
+        d.enabled
+            && d.kind == DeviceKind::InpasSmartSale
+            && matches!(
+                d.transport,
+                TransportConfig::Http { .. } | TransportConfig::DualConnectorDll { .. }
+            )
+    });
     let snaps = manager.snapshots();
     let busy_online = manager.busy_online_endpoints();
 
@@ -322,6 +319,11 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
             for cand in openkkm_discovery::usb::enumerate_serial_candidates() {
                 // Skip ATOL's own USB-COM ports (fiscal + EoU OFD) when ATOL UsbAuto is already Online!
                 if atol_usb_online && cand.hint == openkkm_discovery::usb::UsbVendorHint::Atol {
+                    continue;
+                }
+                if uses_connector
+                    && cand.hint == openkkm_discovery::usb::UsbVendorHint::InpasTerminal
+                {
                     continue;
                 }
                 if matches!(
@@ -353,15 +355,36 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
     let mut checks = Vec::new();
 
     // 1. Detect conflicting Windows services (ATOL Web-Server, DualConnector, WatchDog)
+    let cfg_now = manager.config_snapshot().await;
+    let dc_dll_path = openkkm_driver_inpas::dualconnector_dll::find_installed_dualconnector_dll();
+    let inpas_uses_dc = uses_connector;
     let mut seen_services = HashSet::new();
     for svc in &services {
-        if !svc.running {
-            continue;
-        }
         let Some(cat) = classify_process_or_service(&svc.name, &svc.display_name) else {
             continue;
         };
         if !seen_services.insert(svc.name.to_ascii_lowercase()) {
+            continue;
+        }
+        if cat == ConflictCategory::DualConnectorService && inpas_uses_dc {
+            if !svc.running || !dc_listening {
+                checks.push(DiagnosticCheck {
+                    id: format!("dc-used-{}", svc.name),
+                    title: "Служба DualConnector используется терминалом".into(),
+                    severity: "warn".into(),
+                    details: if svc.running {
+                        format!("HTTP-порт {dc_port} не отвечает.")
+                    } else {
+                        "Служба остановлена.".into()
+                    },
+                    recommendation: "Проверьте работу службы банка и повторите проверку связи."
+                        .into(),
+                    fix: None,
+                });
+            }
+            continue;
+        }
+        if !svc.running {
             continue;
         }
         let (id, title, details, rec, label) = match cat {
@@ -432,17 +455,6 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
         });
     }
 
-    let cfg_now = manager.config_snapshot().await;
-    let dc_dll_path = openkkm_driver_inpas::dualconnector_dll::find_installed_dualconnector_dll();
-    let inpas_uses_dc = cfg_now.devices.iter().any(|d| {
-        d.enabled
-            && d.kind == DeviceKind::InpasSmartSale
-            && matches!(
-                d.transport,
-                TransportConfig::Http { .. } | TransportConfig::DualConnectorDll { .. }
-            )
-    });
-
     // 2. Detect conflicting processes (extra openkkm-server, WEB Requests KKT, Software WatchDog, DualConnector)
     let mut java_procs = Vec::new();
     for p in &procs {
@@ -450,7 +462,7 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
         if low.starts_with("java") || low.contains("openjdk") {
             java_procs.push(format!("{} (PID {})", p.name, p.pid));
         }
-        let Some(cat) = classify_process_or_service(&p.name, &p.cmd_hint) else {
+        let Some(cat) = classify_process_or_service(&p.name, &p.exe_path) else {
             continue;
         };
         // Do not flag INPAS DualConnector companion processes (DC PosGUI.exe / DC Service) as conflicts
@@ -483,12 +495,12 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
             ),
             ConflictCategory::WatchDog => (
                 format!("Сторожевой процесс WatchDog ({}, PID {})", p.name, p.pid),
-                if p.cmd_hint.is_empty() {
+                if p.exe_path.is_empty() {
                     "Сторожевой процесс может автоматически перезапускать сторонний кассовый сервер.".to_string()
                 } else {
                     format!(
                         "Сторожевой процесс кассового ПО ({}) может автоматически перезапускать сторонний кассовый сервер.",
-                        p.cmd_hint
+                        p.exe_path
                     )
                 },
                 "Завершите WatchDog перед остановкой конфликтующих процессов.".to_string(),
@@ -517,11 +529,6 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
     }
 
     // 3. DualConnector (HTTP 2.0 or installed DualConnector.dll) switch suggestion
-    let has_serial_inpas = cfg_now.devices.iter().any(|d| {
-        d.enabled
-            && d.kind == DeviceKind::InpasSmartSale
-            && matches!(d.transport, TransportConfig::Serial { .. })
-    });
     let has_offline_serial_inpas = cfg_now.devices.iter().any(|d| {
         d.enabled
             && d.kind == DeviceKind::InpasSmartSale
@@ -549,9 +556,13 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
             }),
         });
     } else if let Some(ref dll_p) = dc_dll_path {
-        if has_serial_inpas {
+        for d in cfg_now.devices.iter().filter(|d| {
+            d.enabled
+                && d.kind == DeviceKind::InpasSmartSale
+                && matches!(d.transport, TransportConfig::Serial { .. })
+        }) {
             checks.push(DiagnosticCheck {
-                id: "dc-dll-switch".to_string(),
+                id: format!("dc-dll-switch-{}",d.num_device),
                 title: "На ПК установлен INPAS DualConnector.dll — переключите слот с COM-порта".to_string(),
                 severity: "warn".to_string(),
                 details: format!(
@@ -561,8 +572,8 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
                 recommendation: "Переключите слот INPAS на DualConnector.dll в 1 клик — OpenKKM освободит COM-порт и будет работать через установленное ПО банка автоматически.".to_string(),
                 fix: Some(DiagnosticFixAction {
                     action: "switch_inpas_dc_dll".to_string(),
-                    label: "Переключить на DualConnector.dll".to_string(),
-                    target: Some(dll_p.display().to_string()),
+                    label: format!("Переключить №{} на DualConnector.dll",d.num_device),
+                    target: Some(d.num_device.to_string()),
                     needs_admin: false,
                 }),
             });
@@ -717,7 +728,14 @@ pub async fn apply_diagnostic_fix(
     match req.action.as_str() {
         "stop_service" => {
             let svc = req.target.unwrap_or_default();
-            if !is_safe_service_name(&svc) {
+            if !is_safe_service_name(&svc)
+                || !run_diagnostics(manager)
+                    .await
+                    .checks
+                    .iter()
+                    .filter_map(|c| c.fix.as_ref())
+                    .any(|f| f.action == "stop_service" && f.target.as_deref() == Some(&svc))
+            {
                 ok = false;
                 steps.push("Некорректное имя службы Windows".to_string());
             } else {
@@ -756,14 +774,15 @@ pub async fn apply_diagnostic_fix(
                     report,
                 };
             };
-            // Verify PID is still a known conflicting process (never kill arbitrary processes!)
-            let allowed = tokio::task::spawn_blocking(move || {
-                list_running_processes().into_iter().any(|p| {
-                    p.pid == pid && classify_process_or_service(&p.name, &p.cmd_hint).is_some()
-                })
-            })
-            .await
-            .unwrap_or(false);
+            let allowed = run_diagnostics(manager)
+                .await
+                .checks
+                .iter()
+                .filter_map(|c| c.fix.as_ref())
+                .any(|f| {
+                    f.action == "kill_process"
+                        && f.target.as_deref().and_then(|v| v.parse::<u32>().ok()) == Some(pid)
+                });
             if !allowed {
                 ok = false;
                 steps.push(format!(
@@ -805,13 +824,20 @@ pub async fn apply_diagnostic_fix(
             }
         }
         "switch_inpas_dc_dll" => {
-            match manager.switch_inpas_to_dualconnector_dll(req.target).await {
+            match manager
+                .switch_inpas_to_dualconnector_dll(
+                    req.target.and_then(|t| t.parse().ok()).unwrap_or_default(),
+                )
+                .await
+            {
                 Ok(num) => steps.push(format!(
                     "Терминал INPAS №{num} переключён на установленный DualConnector.dll"
                 )),
                 Err(e) => {
                     ok = false;
-                    steps.push(format!("Не удалось переключить INPAS на DualConnector.dll: {e}"));
+                    steps.push(format!(
+                        "Не удалось переключить INPAS на DualConnector.dll: {e}"
+                    ));
                 }
             }
         }
@@ -835,7 +861,7 @@ pub async fn apply_diagnostic_fix(
             let mut svcs_to_stop = Vec::new();
             let mut pids_to_kill = Vec::new();
             let mut want_dc_switch: Option<String> = None;
-            let mut want_dc_dll_switch: Option<Option<String>> = None;
+
             let mut want_norm_slots = false;
 
             for c in &pre.checks {
@@ -859,9 +885,6 @@ pub async fn apply_diagnostic_fix(
                     }
                     "switch_inpas_dualconnector" => {
                         want_dc_switch = fix.target.clone();
-                    }
-                    "switch_inpas_dc_dll" => {
-                        want_dc_dll_switch = Some(fix.target.clone());
                     }
                     "normalize_slots" => {
                         want_norm_slots = true;
@@ -894,18 +917,6 @@ pub async fn apply_diagnostic_fix(
                     .await
                 {
                     steps.push(format!("INPAS №{num} переключён на DualConnector ({url})"));
-                }
-            } else if let Some(dll_opt) = want_dc_dll_switch {
-                match manager.switch_inpas_to_dualconnector_dll(dll_opt).await {
-                    Ok(num) => steps.push(format!(
-                        "INPAS №{num} переключён на установленный DualConnector.dll"
-                    )),
-                    Err(e) => {
-                        ok = false;
-                        steps.push(format!(
-                            "Не удалось переключить INPAS на DualConnector.dll: {e}"
-                        ));
-                    }
                 }
             }
             if want_norm_slots {
@@ -1081,7 +1092,7 @@ if ($p) {{
     for &pid in pids {
         if !list_running_processes()
             .iter()
-            .any(|p| p.pid == pid && classify_process_or_service(&p.name, &p.cmd_hint).is_some())
+            .any(|p| p.pid == pid && classify_process_or_service(&p.name, &p.exe_path).is_some())
         {
             continue;
         }

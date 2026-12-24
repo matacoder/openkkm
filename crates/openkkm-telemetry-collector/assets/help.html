@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Справка OpenKKM — установка, оборудование и решение проблем</title>
+<meta name="description" content="Как подключить кассу и терминал, проверить очередь ОФД, настроить маркировку и HTTPS, найти журнал и обратиться в поддержку." />
+<link rel="icon" type="image/png" href="/icon-192.png" />
+<script>
+(() => {
+  const KEY = 'openkkm-theme';
+  const mq = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
+  let saved = null;
+  try { saved = localStorage.getItem(KEY); } catch (_) {}
+  const theme = (saved === 'dark' || saved === 'light') ? saved : (mq && mq.matches ? 'dark' : 'light');
+  document.documentElement.dataset.theme = theme;
+})();
+</script>
+<style>
+  :root {
+    --bg: #fafaf8;
+    --surface: #ffffff;
+    --subtle: #f3f2ee;
+    --ink: #141518;
+    --muted: #5c606b;
+    --line: #e5e4df;
+    --line-strong: #d3d1c9;
+    --accent: #1d4ed8;
+    --accent-hover: #1e40af;
+    --link: #1d4ed8;
+    --accent-tint: rgba(29,78,216,.08);
+    --ok: #15803d;
+    --ok-tint: rgba(21,128,61,.10);
+    --warn: #b45309;
+    --warn-tint: rgba(180,83,9,.11);
+    --r: 12px;
+  }
+  :root[data-theme="dark"] {
+    --bg: #0d0e11;
+    --surface: #14161b;
+    --subtle: #1a1d24;
+    --ink: #f2f3f5;
+    --muted: #9aa0ad;
+    --line: #252832;
+    --line-strong: #353947;
+    --accent: #2563eb;
+    --accent-hover: #3b82f6;
+    --link: #60a5fa;
+    --accent-tint: rgba(37,99,235,.16);
+    --ok: #4ade80;
+    --ok-tint: rgba(74,222,128,.12);
+    --warn: #fbbf24;
+    --warn-tint: rgba(251,191,36,.14);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font: 15px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, system-ui, sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--link); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  header {
+    position: sticky; top: 0; z-index: 20;
+    background: color-mix(in srgb, var(--surface) 92%, transparent);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--line);
+    padding: 0 24px; height: 60px;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; color: var(--ink); font-weight: 700; font-size: 16px; }
+  .brand:hover { text-decoration: none; }
+  .brand img { width: 28px; height: 28px; border-radius: 7px; }
+  .nav-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 7px 13px; border-radius: 8px; border: 1px solid var(--line-strong);
+    background: var(--surface); color: var(--ink);
+    font: 600 13px/1.2 system-ui; cursor: pointer; text-decoration: none;
+  }
+  .btn:hover { border-color: var(--ink); text-decoration: none; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: #fff; }
+
+  main { max-width: 1080px; margin: 32px auto 64px; padding: 0 22px; }
+  .kicker {
+    font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em;
+    color: var(--link); margin-bottom: 8px;
+  }
+  h1 { margin: 0 0 10px; font-size: clamp(26px, 3.6vw, 36px); line-height: 1.15; letter-spacing: -.025em; }
+  .lead { margin: 0 0 22px; color: var(--muted); font-size: 16px; max-width: 760px; }
+
+  code {
+    font: 12.5px/1.4 ui-monospace, Consolas, monospace;
+    background: var(--subtle); border: 1px solid var(--line); padding: 1px 6px; border-radius: 5px;
+  }
+  .card {
+    min-width: 0; padding: 18px 20px; margin-bottom: 14px; background: var(--surface);
+    border: 1px solid var(--line); border-radius: var(--r);
+  }
+  @media (max-width: 720px) {
+    header { position: static; height: auto; flex-wrap: wrap; padding: 14px 18px; }
+    main { padding: 0 14px; margin-top: 22px; }
+    .card { padding: 14px; }
+  }
+  #help-search {
+    min-width: 0; width: 100%; padding: 11px 12px; font: inherit;
+    border: 1px solid var(--line-strong); border-radius: 8px; background: var(--bg); color: var(--ink);
+  }
+  #help-search:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #help-status { color: var(--muted); font-size: 14px; margin: 8px 0 0; }
+  #help-status:empty { margin: 0; }
+  #help-topics { min-width: 0; overflow-wrap: anywhere; }
+  #help-topics summary { cursor: pointer; font-size: 16px; font-weight: 600; }
+  #help-topics summary::marker { color: var(--link); }
+  #help-topics p, #help-topics ul { margin: 12px 0 0; line-height: 1.6; }
+  #help-topics ul { padding-left: 20px; }
+  #help-topics li + li { margin-top: 8px; }
+  #help-topics code { white-space: normal; }
+  footer {
+    margin-top: 40px; padding-top: 18px; border-top: 1px solid var(--line);
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+    color: var(--muted); font-size: 13.5px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <a class="brand" href="/"><img src="/icon-192.png" alt="OpenKKM" />OpenKKM · Справка</a>
+  <div class="nav-actions">
+    <a class="btn" href="/">← На главную</a>
+    <a class="btn" href="/swagger">Swagger API</a>
+    <a class="btn" href="/roadmap">План развития</a>
+    <a class="btn primary" href="https://github.com/matacoder/openkkm/releases/latest">Скачать</a>
+  </div>
+</header>
+
+<main>
+  <div class="kicker">Помощь кассиру и администратору</div>
+  <h1>Справка OpenKKM</h1>
+  <p class="lead">Выберите тему или введите часть сообщения об ошибке. Названия вкладок и кнопок относятся к настройкам OpenKKM на кассовом компьютере.</p>
+  <div class="card">
+    <input type="search" placeholder="Поиск по справке (например: ОФД, DualConnector, смена, HTTPS)…" id="help-search" aria-label="Поиск по справке" aria-controls="help-topics">
+    <p id="help-status" role="status"></p>
+  </div>
+  <div id="help-topics">
+    <details class="card" open>
+      <summary>Быстрый старт и установка</summary>
+      <p>Готовый бинарник для Windows x64; для Linux — сборка из исходников (<code>cargo build --release</code>).</p>
+      <p><strong>Первый запуск.</strong> Скачайте <a href="https://github.com/matacoder/openkkm/releases/latest" target="_blank" rel="noopener">последний выпуск OpenKKM</a> для Windows и запустите установщик под учётной записью кассира. Программа устанавливается в <code>%LOCALAPPDATA%\OpenKKM</code>. Чтобы открыть папку, нажмите <strong>Win + R</strong>, вставьте путь и нажмите <strong>Enter</strong>.</p>
+      <p><strong>Перед первой продажей.</strong> В мастере включите автозапуск при входе в Windows. Для этого права администратора не нужны. Включите кассу и терминал, подключите их к компьютеру или сети. На вкладке «Устройства» нажмите «Обновить». Проверьте модель и номер каждого устройства. Если нужного устройства нет, выберите «+ Добавить вручную».</p>
+      <p><strong>Как вернуться к настройкам?</strong> Откройте ярлык OpenKKM на рабочем столе или в меню «Пуск». Повторный запуск открывает настройки уже работающей программы. Текущая смена остаётся открытой.</p>
+    </details>
+    <details class="card">
+      <summary>Кассы АТОЛ 5.x (ФФД 1.2)</summary>
+      <p><strong>Подключение по USB.</strong> Установите <a href="https://fs.atol.ru/SitePages/%D0%A6%D0%B5%D0%BD%D1%82%D1%80%20%D0%B7%D0%B0%D0%B3%D1%80%D1%83%D0%B7%D0%BA%D0%B8.aspx?raz1=%D0%9F%D1%80%D0%BE%D0%B3%D1%80%D0%B0%D0%BC%D0%BC%D0%BD%D0%BE%D0%B5%20%D0%BE%D0%B1%D0%B5%D1%81%D0%BF%D0%B5%D1%87%D0%B5%D0%BD%D0%B8%D0%B5&amp;raz2=%D0%94%D0%A2%D0%9E&amp;raz3=10.x" target="_blank" rel="noopener">драйвер АТОЛ ДТО 10 x64</a>. Закройте тестовую утилиту драйвера, чтобы она освободила порт. На вкладке «Драйверы» проверьте, что OpenKKM видит ДТО. При ручном добавлении кассы АТОЛ оставьте поле «Подключение» пустым. Так включится режим <code>USB Auto</code>. На вкладке «Устройства» нажмите «Состояние» и сверьте данные кассы и фискального накопителя (ФН). Подробности подключения есть в <a href="https://integration.atol.ru/" target="_blank" rel="noopener">документации АТОЛ</a>.</p>
+      <p><strong>«Неотправленных документов: 1»</strong> означает, что один документ ещё ждёт подтверждения от оператора фискальных данных (ОФД). Сразу после продажи это возможно. Не пробивайте чек повторно. Нажмите «Статус ОФД» в карточке кассы и через несколько минут проверьте счётчик ещё раз.</p>
+      <p><strong>Очередь растёт.</strong> Проверьте интернет на кассовом компьютере. Если касса передаёт данные через USB, откройте <code>services.msc</code> и проверьте, работает ли служба АТОЛ Ethernet over USB (EoU). После восстановления связи убедитесь, что очередь уменьшается. Если число не меняется, сообщите администратору время первого неотправленного документа и результат проверки ОФД.</p>
+      <p><strong>Смена открыта больше 24 часов.</strong> Если касса отклоняет продажу, проверьте время открытия через «Состояние». Убедитесь, что нет незавершённых оплат и открытого чека. Закройте смену, дождитесь отчёта о закрытии и откройте новую смену в кассовой программе. X-отчёт смену не закрывает.</p>
+    </details>
+    <details class="card">
+      <summary>Банковские терминалы INPAS / PAX</summary>
+      <p><strong>Какой режим выбрать?</strong> Уточните у банка, как подключён терминал. В разделе «Устройства» выберите «+ Добавить вручную» и «Эквайринг INPAS». Для одного терминала используйте один режим.</p>
+      <ul>
+        <li><strong>USB с хост-прокси банка.</strong> Если терминал выходит в банк через компьютер, установите <a href="https://cloud.inpas.ru/index.php/s/Z466fTKq5rXYLNR" target="_blank" rel="noopener">DualConnector и USB-драйверы PAX</a>. Оставьте поле подключения пустым для автоматического выбора <code>DualConnector.dll</code>. Администратор должен сверить сертификат издателя с банком и записать его отпечаток (40 шестнадцатеричных знаков без пробелов) в системную переменную Windows OPENKKM_INPAS_SIGNER. Допускается только подписанная библиотека в папке INPAS\DualConnector внутри Program Files или Program Files (x86) с правами записи только у администраторов и системных служб. При смене сертификата проверьте его заново. Для переключения с COM укажите TerminalID действующего терминала. Служба DualConnector должна работать, она управляет портом терминала.</li>
+        <li><strong>DualConnector 2.0 по HTTP.</strong> Если банк настроил локальный HTTP-сервис, укажите <code>http://127.0.0.1:9015</code> или адрес из его настроек. Убедитесь, что сервис запущен на указанном компьютере.</li>
+        <li><strong>Прямое подключение по Ethernet (LAN).</strong> Если терминал принимает команды по сети, укажите его IP-адрес и порт, например <code>192.168.1.50:5555</code>. Возьмите фактические значения из настроек терминала.</li>
+      </ul>
+      <p><strong>Проверка связи.</strong> Дождитесь сообщения «Ожидание команды от ККМ» и нажмите «Проверить связь» в карточке терминала. Если не хватает компонентов, проверьте <a href="https://www.inpas.ru/software/dopolnitelnoe-po/" target="_blank" rel="noopener">дополнительное ПО INPAS</a>.</p>
+      <p><strong>Оплата по СБП.</strong> Если банк подключил СБП, выберите этот способ в кассовой программе. Покупатель сканирует QR-код. Дождитесь подтверждения оплаты на кассе. При потере связи сначала проверьте результат операции у банка, чтобы не списать деньги дважды.</p>
+      <p><strong>Сверка итогов.</strong> В конце дня завершите все оплаты. В карточке кассы нажмите «Закрыть смену + сверка». Эта команда также закрывает кассовую смену. Проверьте отдельно отчёт кассы и результат сверки терминала. При расхождении сохраните оба отчёта для администратора.</p>
+    </details>
+    <details class="card">
+      <summary>Другое оборудование</summary>
+      <p>В разделе «Устройства» нажмите «+ Добавить вручную», выберите тип оборудования и укажите параметры подключения. После сохранения проверьте устройство в его карточке.</p>
+      <ul>
+        <li><strong>Штрих-М / Ритейл-01Ф.</strong> Для последовательного подключения укажите COM-порт из диспетчера устройств Windows, для TCP — адрес кассы и порт. Нажмите «Состояние».</li>
+        <li><strong>Сбербанк.</strong> Установите комплект UPOS от банка с библиотекой <code>pilot_nt.dll</code>. Выберите «Эквайринг Сбербанк» и нажмите «Проверить связь».</li>
+        <li><strong>Весы.</strong> Выберите COM-порт весов, освободите платформу и проверьте ноль. Положите товар, нажмите «Взвесить (GetWeight)» и сравните результат с дисплеем.</li>
+        <li><strong>Сканер штрихкодов (ШК).</strong> Для сканера в режиме COM нажмите «Считать ШК» и отсканируйте этикетку. Если цифры попадают прямо в текстовое поле, проверьте режим клавиатуры в настройках сканера. Веб-касса может получать события сканирования через поток SSE по адресу <code>GET /api/events/stream</code>.</li>
+      </ul>
+    </details>
+    <details class="card">
+      <summary>Честный ЗНАК · Разрешительный режим и ЛМ ЧЗ</summary>
+      <p><strong>Настройка.</strong> На вкладке «Честный ЗНАК» включите разрешительный режим, укажите ключ <code>X-API-KEY</code> и, если используется, адрес шлюза ТС ПИоТ. Для работы без интернета установите <a href="https://xn--80ajghhoc2aj1c8b.xn--p1ai/local-module/" target="_blank" rel="noopener">локальный модуль Честного ЗНАКа</a>, включите резерв и укажите адрес <code>http://localhost:5995</code> и учётные данные модуля. Сохраните настройки.</p>
+      <p><strong>Как проходит проверка?</strong> Отсканируйте Data Matrix с упаковки. Порядок проверки — CDN → ТС ПИоТ → ЛМ ЧЗ. Сначала OpenKKM обращается к узлам Честного ЗНАКа, затем при недоступности — к настроенному шлюзу. Если онлайн-ответа нет, используется включённый локальный модуль. Явный запрет продажи завершает проверку.</p>
+      <p><strong>Если код не прошёл проверку.</strong> Сверьте товар и упаковку. Если код не читается, расправьте этикетку и повторите сканирование. При запрете отложите товар и передайте причину администратору. При ошибке связи проверьте доступность модуля на вкладке «Драйверы».</p>
+      <p><strong>Возврат маркированного товара.</strong> Найдите исходную продажу, выберите «Возврат прихода» в кассовой программе и считайте код с возвращаемой упаковки. При возврате сам по себе статус «уже продан» не мешает проверке. Заблокированный код по-прежнему не пройдёт. Сверьте позицию и сумму до подтверждения. Если код повреждён, обратитесь к администратору. Не подставляйте код другой упаковки.</p>
+    </details>
+    <details class="card">
+      <summary>HTTPS, браузеры и безопасность</summary>
+      <p><strong>Браузер предупреждает о сертификате.</strong> На кассовом компьютере откройте «Безопасность и HTTPS» и нажмите «Установить HTTPS-сертификат». OpenKKM добавит сертификат в доверенные для текущего пользователя Windows. Перезапустите браузер и откройте <code>https://localhost:5894</code>. Если порт меняли, подставьте свой. Проверьте, что страница открывается без предупреждения.</p>
+      <p><strong>Basic Auth.</strong> Задайте логин и пароль для API и укажите те же данные в учётной системе. Пустой логин отключает проверку пароля. Для передачи учётных данных используйте HTTPS. При ответе <code>401</code> сверьте логин и пароль на обеих сторонах.</p>
+      <p><strong>CORS.</strong> Внесите в список разрешённых источников адрес веб-кассы со схемой и портом, если он нестандартный, по одному адресу в строке. Например, для страницы <code>https://pos.example:8443/sale</code> укажите <code>https://pos.example:8443</code>. Пустой список разрешает любые источники. Сохраните настройки и обновите страницу веб-кассы. Если браузер всё ещё блокирует запрос, проверьте вкладку «Браузеры».</p>
+    </details>
+    <details class="card">
+      <summary>Решение частых проблем</summary>
+      <p><strong>Порт занят.</strong> Завершите текущую операцию. Откройте «Диагностика и починка» и проверьте, какая программа удерживает COM- или USB-порт. Закройте лишнюю тестовую утилиту или вторую копию программы. Если порт нужен банковской службе DualConnector, проверьте выбранный режим подключения перед остановкой службы. Повторите проверку связи.</p>
+      <p><strong>«Обновление отложено (HTTP 409)».</strong> При открытой смене OpenKKM откладывает установку обновления. Продолжайте работу. После последнего чека закройте смену, проверьте отчёт и повторите обновление до открытия следующей смены.</p>
+      <p><strong>Как отправить журнал в поддержку?</strong> На вкладке «Логи» выберите файл за день сбоя и нажмите «Скачать .log». Кнопка «Папка логов» открывает каталог журналов. Обычный путь — <code>%LOCALAPPDATA%\OpenKKM\data\logs</code>.</p>
+      <p>Скопируйте строки за несколько минут до и после ошибки. Удалите пароли, ключи, данные покупателей, реквизиты карт и полные коды маркировки. Отправьте фрагмент на <a href="mailto:d@mtkv.ru" target="_blank" rel="noopener">d@mtkv.ru</a>. Укажите время сбоя, версию OpenKKM, модель оборудования, действие и текст ошибки.</p>
+    </details>
+    <details class="card">
+      <summary>Для разработчиков и связь с поддержкой</summary>
+      <p><strong>Команды API.</strong> Откройте <a href="/swagger" target="_blank" rel="noopener">справочник Swagger</a>. Для проверки состояния первой кассы отправьте на <code>POST /Execute</code> запрос <code>{"Command":"GetDataKKT","NumDevice":1}</code>. Замените номер на номер устройства из настроек.</p>
+      <p><strong>Как избежать повторной оплаты?</strong> Для каждой новой операции формируйте уникальный UUID в <code>IdCommand</code>. Для долгой операции с <code>Timeout: 0</code> ответ <code>Status = 1</code> означает, что выполнение продолжается. Запросите результат командой <code>GetRezult</code> с тем же <code>IdCommand</code> до принятия решения о повторе.</p>
+      <p>Разработчик — Денис Матаков (<a href="https://mtkv.ru" target="_blank" rel="noopener">МТКВ</a>) · <a href="mailto:d@mtkv.ru" target="_blank" rel="noopener">d@mtkv.ru</a> · <a href="https://github.com/matacoder/openkkm" target="_blank" rel="noopener">Проект на GitHub</a>.</p>
+    </details>
+  </div>
+  <footer>
+    <span>OpenKKM · <a href="https://github.com/matacoder/openkkm/blob/main/docs/HELP.md" target="_blank">HELP.md</a> · <a href="https://github.com/matacoder/openkkm/blob/main/docs/STANDARDS.md" target="_blank">STANDARDS.md</a></span>
+    <span>Поддержка и развитие: <a href="https://mtkv.ru/?utm_source=openkkm&amp;utm_medium=help">МТКВ</a> · Денис Матаков (<a href="mailto:d@mtkv.ru">d@mtkv.ru</a>)</span>
+  </footer>
+</main>
+<script>
+(() => {
+  const search = document.getElementById("help-search");
+  const status = document.getElementById("help-status");
+  const normalize = text => text.toLowerCase().replace(/ё/g, "е");
+  const topics = Array.from(document.querySelectorAll("#help-topics details"), panel => ({
+    panel, text: normalize(panel.textContent)
+  }));
+  let filtering = false;
+  function filterHelp() {
+    const query = normalize(search.value.trim());
+    const words = query.split(/\s+/);
+    let count = 0;
+    for (const topic of topics) {
+      const panel = topic.panel;
+      if (!filtering) topic.wasOpen = panel.open;
+      panel.hidden = !words.every(word => topic.text.includes(word));
+      panel.open = query ? !panel.hidden : topic.wasOpen;
+      if (!panel.hidden) count++;
+    }
+    filtering = Boolean(query);
+    status.textContent = !query ? "" : count
+      ? "Найдено разделов: " + count + " из " + topics.length
+      : "Ничего не найдено. Попробуйте другое слово или очистите поиск.";
+  }
+  search.addEventListener("input", filterHelp);
+  filterHelp();
+})();
+</script>
+</body>
+</html>
