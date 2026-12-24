@@ -448,7 +448,9 @@ impl AtolDto10Session {
                 self.set_setting("IPAddress", host);
                 self.set_setting("IPPort", &port.to_string());
             }
-            TransportConfig::Http { .. } | TransportConfig::Virtual => {}
+            TransportConfig::Http { .. }
+            | TransportConfig::DualConnectorDll { .. }
+            | TransportConfig::Virtual => {}
         }
         unsafe {
             (self.lib.apply_single_settings)(self.handle);

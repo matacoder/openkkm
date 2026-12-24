@@ -172,13 +172,19 @@ pub async fn scan_all(
     }
 
     // 0b. Fast local probe for INPAS DualConnector 2.0 (DC Service / DCProxy HTTP XML on 127.0.0.1:9015)
+    let mut inpas_managed_by_dc = busy_endpoints
+        .iter()
+        .any(|e| e.starts_with("dualconnector-dll://"));
     let dc_probe = tokio::task::spawn_blocking(
         openkkm_driver_inpas::dualconnector::detect_local_dualconnector_port,
     )
     .await;
     if let Ok(dc_port) = dc_probe {
         let http_url = format!("http://127.0.0.1:{dc_port}");
-        if !busy_endpoints.contains(&http_url) && confirm_dualconnector(&http_url).await {
+        if busy_endpoints.contains(&http_url) {
+            inpas_managed_by_dc = true;
+        } else if confirm_dualconnector(&http_url).await {
+            inpas_managed_by_dc = true;
             let hw_id = format!("inpas:dualconnector-http-{dc_port}");
             if seen_hw_ids.insert(hw_id.clone()) {
                 found.push(DiscoveredDevice {
@@ -199,10 +205,43 @@ pub async fn scan_all(
         }
     }
 
+    // 0c. If INPAS DualConnector.dll is installed on Windows, prefer it automatically over raw COM probing
+    // so USB terminals configured for PC Host-Proxy work in 1 click without touching COM ports directly!
+    if !inpas_managed_by_dc {
+        if let Some(dll_path) =
+            openkkm_driver_inpas::dualconnector_dll::find_installed_dualconnector_dll()
+        {
+            inpas_managed_by_dc = true;
+            let path_str = dll_path.display().to_string();
+            let ep = format!("dualconnector-dll://{path_str}");
+            let hw_id = "inpas:dualconnector-dll".to_string();
+            if !busy_endpoints.contains(&ep) && seen_hw_ids.insert(hw_id.clone()) {
+                found.push(DiscoveredDevice {
+                    kind: DeviceKind::InpasSmartSale,
+                    display_name: "INPAS: DualConnector (ПО банка)".to_string(),
+                    hardware_id: hw_id,
+                    transport: TransportConfig::DualConnectorDll {
+                        dll_path: Some(path_str),
+                        timeout_ms: 60_000,
+                    },
+                    serial_number: None,
+                    terminal_id: None,
+                    mac_address: None,
+                    usb_vid_pid: None,
+                    firmware_version: Some("INPAS-DC-DLL".to_string()),
+                });
+            }
+        }
+    }
+
     // 1. Scan USB / Serial ports in parallel
     let serial_candidates = usb::enumerate_serial_candidates();
     let mut serial_tasks = Vec::new();
     for cand in serial_candidates {
+        // Never touch PAX/INPAS USB-COM ports when DualConnector (HTTP or DLL) is installed on this PC
+        if inpas_managed_by_dc && cand.hint == usb::UsbVendorHint::InpasTerminal {
+            continue;
+        }
         let canonical = openkkm_transport::serial::canonical_port_name(&cand.port_name);
         let ep_key = format!("serial://{canonical}");
         if busy_endpoints.contains(&ep_key)
@@ -218,6 +257,9 @@ pub async fn scan_all(
 
     for task in serial_tasks {
         if let Ok(Some(dev)) = task.await {
+            if inpas_managed_by_dc && dev.kind == DeviceKind::InpasSmartSale {
+                continue;
+            }
             if seen_hw_ids.insert(dev.hardware_id.clone()) {
                 found.push(dev);
             }

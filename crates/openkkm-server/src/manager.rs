@@ -269,6 +269,12 @@ impl DeviceManager {
                         cfg, url_clone,
                     )?))
                 }
+                TransportConfig::DualConnectorDll { dll_path, .. } => {
+                    let path_clone = dll_path.clone();
+                    Ok(Box::new(InpasDriver::new_dualconnector_dll(
+                        cfg, path_clone,
+                    )?))
+                }
                 _ => {
                     let transport = build_transport(&cfg.transport)?;
                     Ok(Box::new(InpasDriver::new(cfg, transport)))
@@ -1132,6 +1138,50 @@ impl DeviceManager {
         Ok(slot)
     }
 
+    /// Switch an existing Serial INPAS slot to the installed official `DualConnector.dll`
+    /// (releases COM port immediately and uses the bank-configured PC Host-Proxy automatically).
+    pub async fn switch_inpas_to_dualconnector_dll(
+        &self,
+        dll_path: Option<String>,
+    ) -> Result<u32> {
+        let resolved = match dll_path.filter(|s| !s.trim().is_empty()) {
+            Some(p) => p,
+            None => openkkm_driver_inpas::dualconnector_dll::find_installed_dualconnector_dll()
+                .map(|p| p.display().to_string())
+                .ok_or_else(|| {
+                    OpenKkmError::DeviceNotFound(
+                        "Установленный INPAS DualConnector.dll не найден".into(),
+                    )
+                })?,
+        };
+        let _guard = self.lock_devices().await?;
+        let mut dev = self
+            .config
+            .read()
+            .await
+            .devices
+            .iter()
+            .find(|d| {
+                d.enabled
+                    && d.kind == DeviceKind::InpasSmartSale
+                    && matches!(d.transport, TransportConfig::Serial { .. })
+            })
+            .cloned()
+            .ok_or_else(|| {
+                OpenKkmError::DeviceNotFound(
+                    "Нет активного слота INPAS на COM-порте для переключения".into(),
+                )
+            })?;
+        dev.hardware_id = Some("inpas:dualconnector-dll".to_string());
+        dev.transport = TransportConfig::DualConnectorDll {
+            dll_path: Some(resolved),
+            timeout_ms: 60_000,
+        };
+        let slot = dev.num_device;
+        self.upsert_locked(dev).await?;
+        Ok(slot)
+    }
+
     /// Normalize standard POS slot numbers when a sole real KKT drifted off slot 1
     /// or a sole real acquiring terminal drifted off slot 2 (e.g. onto slot 3).
     pub async fn normalize_standard_slots(&self) -> usize {
@@ -1198,6 +1248,10 @@ impl DeviceManager {
             )),
             TransportConfig::Tcp { host, port, .. } => Some(format!("tcp://{host}:{port}")),
             TransportConfig::Http { url, .. } => Some(url.trim_end_matches('/').to_owned()),
+            TransportConfig::DualConnectorDll { dll_path, .. } => Some(format!(
+                "dualconnector-dll://{}",
+                dll_path.as_deref().unwrap_or("auto")
+            )),
             TransportConfig::Virtual => None,
         }
     }
@@ -1304,22 +1358,28 @@ impl DeviceManager {
                 continue;
             }
 
-            // Case 1b: DualConnector 2.0 HTTP proxy discovered while an existing Serial INPAS slot is Offline
-            // (e.g. DC Service owns COM6 now) -> seamlessly switch that slot to DualConnector HTTP!
+            // Case 1b: DualConnector (HTTP 2.0 or installed DualConnector.dll) discovered while an
+            // existing INPAS slot is still configured on raw Serial COM (e.g. COM6) -> automatically
+            // upgrade that slot to DualConnector in-place so COM6 is released and Host-Proxy works in 1 click!
             if dev.kind == DeviceKind::InpasSmartSale
-                && matches!(dev.transport, TransportConfig::Http { .. })
+                && matches!(
+                    dev.transport,
+                    TransportConfig::Http { .. } | TransportConfig::DualConnectorDll { .. }
+                )
             {
+                let is_dll = matches!(dev.transport, TransportConfig::DualConnectorDll { .. });
                 if let Some(existing_serial) = current_devices.iter().find(|d| {
                     d.enabled
                         && d.auto_managed
-                        && Self::terminal_matches(d, dev.terminal_id.as_deref())
+                        && (is_dll || Self::terminal_matches(d, dev.terminal_id.as_deref()))
                         && d.kind == DeviceKind::InpasSmartSale
                         && matches!(d.transport, TransportConfig::Serial { .. })
-                        && self
-                            .actors
-                            .get(&d.num_device)
-                            .map(|h| h.status_rx.borrow().health != DeviceHealth::Online)
-                            .unwrap_or(true)
+                        && (is_dll
+                            || self
+                                .actors
+                                .get(&d.num_device)
+                                .map(|h| h.status_rx.borrow().health != DeviceHealth::Online)
+                                .unwrap_or(true))
                 }) {
                     let mut rebound = dev.to_device_config(
                         existing_serial.num_device,
@@ -1334,7 +1394,7 @@ impl DeviceManager {
                     tracing::info!(
                         num_device = rebound.num_device,
                         transport = ?rebound.transport,
-                        "Plug-and-Play switched offline Serial INPAS slot to local DualConnector 2.0 HTTP proxy"
+                        "Plug-and-Play automatically upgraded Serial INPAS slot to installed DualConnector"
                     );
                     if self.upsert_locked(rebound.clone()).await.is_ok() {
                         updated_slots.push(rebound.num_device);
@@ -1343,7 +1403,7 @@ impl DeviceManager {
                 }
             }
 
-            if dc
+            if (dc || matches!(dev.transport, TransportConfig::DualConnectorDll { .. }))
                 && current_devices
                     .iter()
                     .any(|d| d.kind == DeviceKind::InpasSmartSale)
@@ -2727,6 +2787,13 @@ impl WizardDeviceCandidate {
             } => (false, format!("{port} @ {baud_rate}")),
             TransportConfig::Tcp { host, port, .. } => (true, format!("TCP {host}:{port}")),
             TransportConfig::Http { url, .. } => (false, format!("DualConnector HTTP ({url})")),
+            TransportConfig::DualConnectorDll { dll_path, .. } => (
+                false,
+                format!(
+                    "INPAS DualConnector.dll ({})",
+                    dll_path.as_deref().unwrap_or("авто")
+                ),
+            ),
             TransportConfig::Virtual => (false, "Виртуальный драйвер".to_string()),
         };
         let mut details_parts = Vec::new();

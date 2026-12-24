@@ -337,6 +337,15 @@ pub enum TransportConfig {
         #[serde(default = "default_http_timeout")]
         timeout_ms: u64,
     },
+    /// Official installed INPAS DualConnector .NET/COM library (`DualConnector.dll`) on Windows.
+    /// Automatically uses the bank-configured COM port and built-in PC Host-Proxy tunnel.
+    #[serde(rename = "dualconnector_dll")]
+    DualConnectorDll {
+        #[serde(default)]
+        dll_path: Option<String>,
+        #[serde(default = "default_http_timeout")]
+        timeout_ms: u64,
+    },
     Virtual,
 }
 

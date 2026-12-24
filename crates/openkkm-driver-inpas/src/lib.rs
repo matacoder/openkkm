@@ -1,4 +1,5 @@
 pub mod dualconnector;
+pub mod dualconnector_dll;
 pub mod protocol;
 
 use async_trait::async_trait;
@@ -16,6 +17,8 @@ enum InpasBackend {
     DirectSa(Box<dyn ByteTransport>),
     /// Official INPAS DualConnector 2.0 (`DC Service` / `DCProxy`) HTTP XML gateway (`http://127.0.0.1:9015`).
     DualConnectorHttp(dualconnector::DualConnectorHttpClient),
+    /// Official installed INPAS `DualConnector.dll` (.NET/COM library with built-in host-proxy).
+    DualConnectorDll(dualconnector_dll::DualConnectorDllClient),
 }
 
 /// INPAS SmartSale acquiring terminal driver supporting both:
@@ -45,6 +48,16 @@ impl InpasDriver {
             config,
             settings,
             backend: InpasBackend::DualConnectorHttp(client),
+        })
+    }
+
+    pub fn new_dualconnector_dll(config: DeviceConfig, dll_path: Option<String>) -> Result<Self> {
+        let settings = config.inpas.clone().unwrap_or_default();
+        let client = dualconnector_dll::DualConnectorDllClient::new(dll_path)?;
+        Ok(Self {
+            config,
+            settings,
+            backend: InpasBackend::DualConnectorDll(client),
         })
     }
 
@@ -212,6 +225,16 @@ impl InpasDriver {
 
         match &mut self.backend {
             InpasBackend::DualConnectorHttp(client) => {
+                let mut reply = client.exchange(msg, cmd_timeout).await?;
+                if let Some(s) = reply.get_str(tags::RECEIPT_DATA_90) {
+                    let clean = Self::sanitize_receipt_slip(&s);
+                    if !clean.is_empty() {
+                        reply.set_str(tags::RECEIPT_DATA_90, &clean);
+                    }
+                }
+                return Ok(reply);
+            }
+            InpasBackend::DualConnectorDll(client) => {
                 let mut reply = client.exchange(msg, cmd_timeout).await?;
                 if let Some(s) = reply.get_str(tags::RECEIPT_DATA_90) {
                     let clean = Self::sanitize_receipt_slip(&s);
@@ -627,6 +650,7 @@ impl DeviceDriver for InpasDriver {
                 .await
                 .map_err(Self::enrich_direct_transport_error),
             InpasBackend::DualConnectorHttp(client) => client.check_reachable().await,
+            InpasBackend::DualConnectorDll(client) => client.probe_installed().await,
         }
     }
 
@@ -790,6 +814,12 @@ impl DeviceDriver for InpasDriver {
             openkkm_core::TransportConfig::Http { url, .. } => {
                 (url.clone(), "DualConnector-HTTP".to_string())
             }
+            openkkm_core::TransportConfig::DualConnectorDll { dll_path, .. } => (
+                dll_path
+                    .clone()
+                    .unwrap_or_else(|| "DualConnector.dll".to_string()),
+                "DualConnector-DLL".to_string(),
+            ),
             openkkm_core::TransportConfig::Virtual => (String::new(), "virtual".to_string()),
         };
         UnitListItem {
@@ -802,6 +832,7 @@ impl DeviceDriver for InpasDriver {
             firmware_version: match &self.backend {
                 InpasBackend::DirectSa(_) => "INPAS-SA-2.2".to_string(),
                 InpasBackend::DualConnectorHttp(_) => "INPAS-DC-2.0-HTTP".to_string(),
+                InpasBackend::DualConnectorDll(_) => "INPAS-DC-DLL".to_string(),
             },
             ip,
             port,

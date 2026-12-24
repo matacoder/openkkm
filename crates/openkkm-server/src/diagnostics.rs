@@ -428,6 +428,17 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
         });
     }
 
+    let cfg_now = manager.config_snapshot().await;
+    let dc_dll_path = openkkm_driver_inpas::dualconnector_dll::find_installed_dualconnector_dll();
+    let inpas_uses_dc = cfg_now.devices.iter().any(|d| {
+        d.enabled
+            && d.kind == DeviceKind::InpasSmartSale
+            && matches!(
+                d.transport,
+                TransportConfig::Http { .. } | TransportConfig::DualConnectorDll { .. }
+            )
+    });
+
     // 2. Detect conflicting processes (extra openkkm-server, WEB Requests KKT, Software WatchDog, DualConnector)
     let mut java_procs = Vec::new();
     for p in &procs {
@@ -438,6 +449,12 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
         let Some(cat) = classify_process_or_service(&p.name, &p.cmd_hint) else {
             continue;
         };
+        // Do not flag INPAS DualConnector companion processes (DC PosGUI.exe / DC Service) as conflicts
+        // when DualConnector.dll or DualConnector HTTP is installed/used by OpenKKM!
+        if cat == ConflictCategory::DualConnectorService && (dc_dll_path.is_some() || inpas_uses_dc)
+        {
+            continue;
+        }
         let (title, details, rec, label, needs_admin) = match cat {
             ConflictCategory::DuplicateOpenKkm => (
                 format!("Обнаружена вторая копия OpenKKM ({}, PID {})", p.name, p.pid),
@@ -488,8 +505,12 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
         });
     }
 
-    // 3. DualConnector 2.0 HTTP proxy switch suggestion if listening while Serial INPAS is Offline
-    let cfg_now = manager.config_snapshot().await;
+    // 3. DualConnector (HTTP 2.0 or installed DualConnector.dll) switch suggestion
+    let has_serial_inpas = cfg_now.devices.iter().any(|d| {
+        d.enabled
+            && d.kind == DeviceKind::InpasSmartSale
+            && matches!(d.transport, TransportConfig::Serial { .. })
+    });
     let has_offline_serial_inpas = cfg_now.devices.iter().any(|d| {
         d.enabled
             && d.kind == DeviceKind::InpasSmartSale
@@ -516,6 +537,25 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
                 needs_admin: false,
             }),
         });
+    } else if let Some(ref dll_p) = dc_dll_path {
+        if has_serial_inpas {
+            checks.push(DiagnosticCheck {
+                id: "dc-dll-switch".to_string(),
+                title: "На ПК установлен INPAS DualConnector.dll — переключите слот с COM-порта".to_string(),
+                severity: "warn".to_string(),
+                details: format!(
+                    "Обнаружен официальный ПО-модуль INPAS ({}), но терминал в OpenKKM сейчас настроен напрямую на COM-порт (без хост-прокси банка).",
+                    dll_p.display()
+                ),
+                recommendation: "Переключите слот INPAS на DualConnector.dll в 1 клик — OpenKKM освободит COM-порт и будет работать через установленное ПО банка автоматически.".to_string(),
+                fix: Some(DiagnosticFixAction {
+                    action: "switch_inpas_dc_dll".to_string(),
+                    label: "Переключить на DualConnector.dll".to_string(),
+                    target: Some(dll_p.display().to_string()),
+                    needs_admin: false,
+                }),
+            });
+        }
     }
 
     // 4. Busy / Access-Denied COM ports
@@ -753,6 +793,17 @@ pub async fn apply_diagnostic_fix(
                 }
             }
         }
+        "switch_inpas_dc_dll" => {
+            match manager.switch_inpas_to_dualconnector_dll(req.target).await {
+                Ok(num) => steps.push(format!(
+                    "Терминал INPAS №{num} переключён на установленный DualConnector.dll"
+                )),
+                Err(e) => {
+                    ok = false;
+                    steps.push(format!("Не удалось переключить INPAS на DualConnector.dll: {e}"));
+                }
+            }
+        }
         "normalize_slots" => {
             let moved = manager.normalize_standard_slots().await;
             steps.push(if moved == 0 {
@@ -773,6 +824,7 @@ pub async fn apply_diagnostic_fix(
             let mut svcs_to_stop = Vec::new();
             let mut pids_to_kill = Vec::new();
             let mut want_dc_switch: Option<String> = None;
+            let mut want_dc_dll_switch: Option<Option<String>> = None;
             let mut want_norm_slots = false;
 
             for c in &pre.checks {
@@ -796,6 +848,9 @@ pub async fn apply_diagnostic_fix(
                     }
                     "switch_inpas_dualconnector" => {
                         want_dc_switch = fix.target.clone();
+                    }
+                    "switch_inpas_dc_dll" => {
+                        want_dc_dll_switch = Some(fix.target.clone());
                     }
                     "normalize_slots" => {
                         want_norm_slots = true;
@@ -828,6 +883,18 @@ pub async fn apply_diagnostic_fix(
                     .await
                 {
                     steps.push(format!("INPAS №{num} переключён на DualConnector ({url})"));
+                }
+            } else if let Some(dll_opt) = want_dc_dll_switch {
+                match manager.switch_inpas_to_dualconnector_dll(dll_opt).await {
+                    Ok(num) => steps.push(format!(
+                        "INPAS №{num} переключён на установленный DualConnector.dll"
+                    )),
+                    Err(e) => {
+                        ok = false;
+                        steps.push(format!(
+                            "Не удалось переключить INPAS на DualConnector.dll: {e}"
+                        ));
+                    }
                 }
             }
             if want_norm_slots {

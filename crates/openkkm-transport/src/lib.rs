@@ -124,6 +124,10 @@ pub fn build_transport(cfg: &TransportConfig) -> Result<Box<dyn ByteTransport>> 
         TransportConfig::Http { url, .. } => Err(OpenKkmError::InvalidRequest(format!(
             "HTTP transport ({url}) is handled directly by HTTP-capable drivers (e.g. INPAS DualConnector 2.0)"
         ))),
+        TransportConfig::DualConnectorDll { .. } => Err(OpenKkmError::InvalidRequest(
+            "DualConnectorDll transport is handled directly by the INPAS DualConnector driver"
+                .to_string(),
+        )),
         TransportConfig::Virtual => Err(OpenKkmError::InvalidRequest(
             "Virtual transport is only valid for emulator devices".to_string(),
         )),

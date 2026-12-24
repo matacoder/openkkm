@@ -1612,7 +1612,10 @@ impl DeviceDriver for Atol5Driver {
             } => (String::new(), format!("{port}@{baud_rate}")),
             openkkm_core::TransportConfig::UsbAuto => (String::new(), "USB (auto)".to_string()),
             openkkm_core::TransportConfig::Http { url, .. } => (url.clone(), "HTTP".to_string()),
-            openkkm_core::TransportConfig::Virtual => (String::new(), "virtual".to_string()),
+            openkkm_core::TransportConfig::Virtual
+            | openkkm_core::TransportConfig::DualConnectorDll { .. } => {
+                (String::new(), "virtual".to_string())
+            }
         };
         UnitListItem {
             num_device: self.config.num_device,

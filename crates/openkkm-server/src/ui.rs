@@ -309,7 +309,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <div class="brand">
     <div class="mark">KKM</div>
     <div>
-      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.6.8</span></div>
+      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.6.9</span></div>
       <div class="brand-sub">АТОЛ · Штрих-М · ФФД 1.2 · Честный ЗНАК · INPAS · Сбербанк</div>
     </div>
   </div>
@@ -1610,7 +1610,7 @@ function onNewDevKindChange() {
     conn.placeholder = "COM7";
     extra.placeholder = "Не требуется";
   } else if (kind === "InpasSmartSale") {
-    conn.placeholder = "http://127.0.0.1:9015 (DualConnector 2.0), COM6 или 192.168.1.50:5555";
+    conn.placeholder = "Пусто (DualConnector.dll авто), http://127.0.0.1:9015, COM6 или 192.168.1.50:5555";
     extra.placeholder = "Опционально";
   } else {
     conn.placeholder = "COM4, 192.168.1.50:7778 или пусто (USB Auto)";
@@ -1627,6 +1627,8 @@ async function addManualDevice() {
     let transport = { type: "usbauto" };
     if (kind === "SberbankPilot") {
       transport = { type: "virtual" };
+    } else if (kind === "InpasSmartSale" && (!conn || /\.dll$/i.test(conn))) {
+      transport = { type: "dualconnector_dll", dll_path: conn || null, timeout_ms: 60000 };
     } else if (/^https?:\/\//i.test(conn)) {
       transport = { type: "http", url: conn, timeout_ms: 60000 };
     } else if (conn.includes(":")) {
