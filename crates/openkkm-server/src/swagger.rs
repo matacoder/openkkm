@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 
 /// Build the complete Russian OpenAPI 3.1 specification for OpenKKM.
 pub fn openapi_spec(port: u16) -> Value {
-    json!({
+    let mut spec = json!({
+        "components": {"securitySchemes": {"basicAuth": {"type":"http","scheme":"basic","description":"Логин и пароль, если авторизация включена в настройках сервера"}}},
         "openapi": "3.1.0",
         "info": {
             "title": "OpenKKM API — Кассовый и эквайринговый сервер на Rust",
@@ -45,7 +46,7 @@ pub fn openapi_spec(port: u16) -> Value {
                     "responses": { "200": { "description": "0 = Ок, 1 = Выполняется (Run), 5 = AlreadyDone из WAL, 2 = Ошибка" } }
                 }
             },
-            "/health": { "get": { "summary": "Статус сервера, устройств и алерты ОФД/ФН", "responses": { "200": { "description": "OK" } } } },
+            "/health": { "get": { "summary": "Доступность и версия сервера", "responses": { "200": { "description": "OK" } } } },
             "/api/alerts": { "get": { "summary": "Предупреждения по ОФД, сроку/памяти ФН и ленте", "responses": { "200": { "description": "Список алертов" } } } },
             "/api/drivers": { "get": { "summary": "Проверка драйверов АТОЛ ДТО 10 (точная версия) и INPAS", "responses": { "200": { "description": "Отчёт диагностики" } } } },
             "/api/devices": { "get": { "summary": "Список настроенных устройств", "responses": { "200": { "description": "OK" } } } },
@@ -65,7 +66,167 @@ pub fn openapi_spec(port: u16) -> Value {
             "/api/telemetry": { "get": { "summary": "Статус анонимной отправки ошибок (Opt-Out)", "responses": { "200": { "description": "OK" } } } },
             "/api/update/status": { "get": { "summary": "Статус автообновления (GitHub Releases + SHA-256)", "responses": { "200": { "description": "OK" } } } }
         }
-    })
+    });
+    let paths = &mut spec["paths"];
+    for (path, method, summary) in [
+        (
+            "/api/devices",
+            "post",
+            "Добавить устройство или изменить его настройки",
+        ),
+        (
+            "/api/devices/{num}",
+            "delete",
+            "Удалить устройство по номеру",
+        ),
+        (
+            "/api/diagnostics",
+            "get",
+            "Проверить службы, процессы и порты",
+        ),
+        (
+            "/api/diagnostics/fix",
+            "post",
+            "Выполнить исправление и получить новый отчёт",
+        ),
+        ("/api/shortcuts", "get", "Проверить ярлыки"),
+        ("/api/shortcuts", "post", "Создать или обновить ярлыки"),
+        ("/api/logs", "get", "Просмотреть журнал с фильтром"),
+        ("/api/logs/download/{file}", "get", "Скачать файл журнала"),
+        ("/api/logs/open-folder", "post", "Открыть папку журналов"),
+        (
+            "/api/events/stream",
+            "get",
+            "Получать события openkkm по SSE",
+        ),
+        (
+            "/api/wizard/status",
+            "get",
+            "Получить текущее состояние мастера",
+        ),
+        ("/api/wizard/scan", "post", "Найти устройства для настройки"),
+        (
+            "/api/wizard/apply-devices",
+            "post",
+            "Сохранить выбранные устройства",
+        ),
+        (
+            "/api/wizard/apply-system",
+            "post",
+            "Сохранить системные параметры мастера",
+        ),
+        (
+            "/api/wizard/complete",
+            "post",
+            "Завершить первичную настройку",
+        ),
+        (
+            "/api/update/config",
+            "post",
+            "Изменить параметры автообновления",
+        ),
+        ("/api/update/check", "post", "Проверить наличие обновлений"),
+        ("/api/update/apply", "post", "Установить обновление"),
+        (
+            "/api/browsers/open-folder",
+            "post",
+            "Открыть папку расширения",
+        ),
+        (
+            "/api/browsers/open-page/{id}",
+            "post",
+            "Открыть страницу расширений браузера",
+        ),
+        (
+            "/api/permit-regim/init-lm",
+            "post",
+            "Инициализировать локальный модуль",
+        ),
+        ("/api/ports", "get", "Перечислить порты"),
+        ("/api/history", "get", "Получить историю команд"),
+        ("/api/autostart", "post", "Изменить автозапуск"),
+        ("/api/telemetry", "post", "Изменить настройку телеметрии"),
+        (
+            "/api/shutdown",
+            "post",
+            "Остановить сервер локальным запросом без заголовка Origin",
+        ),
+    ] {
+        paths[path][method] =
+            json!({"summary":summary,"responses":{"200":{"description":"Результат операции"}}});
+    }
+    for path in ["/execute", "/Execute/sync", "/Execute/async"] {
+        paths[path] = paths["/Execute"].clone();
+    }
+    paths["/Execute/async"]["post"]["summary"] =
+        json!("Запустить команду асинхронно при наличии IdCommand");
+    for (path, method, name, kind) in [
+        ("/api/devices/{num}", "delete", "num", "integer"),
+        ("/api/logs/download/{file}", "get", "file", "string"),
+        ("/api/browsers/open-page/{id}", "post", "id", "string"),
+    ] {
+        paths[path][method]["parameters"] =
+            json!([{"name":name,"in":"path","required":true,"schema":{"type":kind}}]);
+    }
+    paths["/api/logs"]["get"]["parameters"] = json!([
+        {"name":"file","in":"query","schema":{"type":"string"}},
+        {"name":"filter","in":"query","schema":{"type":"string"}},
+        {"name":"limit","in":"query","schema":{"type":"integer","minimum":0}}
+    ]);
+    for (path, mime) in [
+        ("/api/events/stream", "text/event-stream"),
+        ("/api/logs/download/{file}", "text/plain"),
+    ] {
+        paths[path]["get"]["responses"]["200"]["content"][mime] =
+            json!({"schema":{"type":"string"}});
+    }
+    for (path, required, properties) in [
+        (
+            "/api/diagnostics/fix",
+            vec!["action"],
+            json!({"action":{"type":"string","example":"fix_all"},"target":{"type":["string","null"]}}),
+        ),
+        (
+            "/api/wizard/apply-devices",
+            vec!["devices"],
+            json!({"devices":{"type":"array","items":{"type":"object"}}}),
+        ),
+        (
+            "/api/wizard/apply-system",
+            vec!["auto_start", "updater_enabled", "telemetry_enabled"],
+            json!({"auto_start":{"type":"boolean"},"updater_enabled":{"type":"boolean"},"telemetry_enabled":{"type":"boolean"}}),
+        ),
+        (
+            "/api/update/config",
+            vec!["auto_apply"],
+            json!({"auto_apply":{"type":"boolean"},"auto_apply_only_when_shift_closed":{"type":"boolean"},"check_interval_hours":{"type":"integer","minimum":0}}),
+        ),
+        (
+            "/api/autostart",
+            vec!["enabled"],
+            json!({"enabled":{"type":"boolean"}}),
+        ),
+        (
+            "/api/telemetry",
+            vec!["enabled"],
+            json!({"enabled":{"type":"boolean"}}),
+        ),
+    ] {
+        paths[path]["post"]["requestBody"] = json!({"required":true,"content":{"application/json":{"schema":{"type":"object","required":required,"properties":properties}}}});
+    }
+    if let Some(routes) = paths.as_object_mut() {
+        for (path, item) in routes {
+            if let Some(operations) = item.as_object_mut() {
+                for op in operations.values_mut() {
+                    if path != "/health" {
+                        op["security"] = json!([{"basicAuth":[]}]);
+                        op["responses"]["401"] = json!({"description":"Требуется авторизация"});
+                    }
+                }
+            }
+        }
+    }
+    spec
 }
 
 /// Self-contained offline interactive Swagger UI (`/swagger`), matching the clean editorial palette.
@@ -452,8 +613,8 @@ const OPS = [
   },
   {
     id: "health", cat: "sys", method: "GET", path: "/health", cmd: "",
-    title: "GET /health — Живой статус сервера, устройств и алертов",
-    why: "Проверка доступности OpenKKM, статуса каждого устройства и активных предупреждений.",
+    title: "GET /health — Доступность сервера",
+    why: "Проверка доступности и версии OpenKKM.",
     tip: "Подходит для healthcheck вашей кассовой программы.",
     body: null
   },
@@ -567,3 +728,43 @@ renderList();
 </body>
 </html>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn documents_http_routes_and_authentication() {
+        let spec = openapi_spec(5893);
+        assert_eq!(
+            spec["components"]["securitySchemes"]["basicAuth"]["scheme"],
+            "basic"
+        );
+        for line in include_str!("http.rs").lines() {
+            let Some(route) = line.trim().strip_prefix(".route(\"") else {
+                continue;
+            };
+            let Some((path, handlers)) = route.split_once('"') else {
+                continue;
+            };
+            if !path.starts_with("/api/")
+                && !path.to_ascii_lowercase().starts_with("/execute")
+                && path != "/health"
+            {
+                continue;
+            }
+            for method in ["get", "post", "delete"] {
+                if handlers.contains(&format!("{method}(")) {
+                    assert!(
+                        spec["paths"][path][method]["responses"].is_object(),
+                        "{method} {path}"
+                    );
+                }
+            }
+        }
+        assert!(
+            spec["paths"]["/api/diagnostics/fix"]["post"]["security"][0]["basicAuth"].is_array()
+        );
+        assert!(spec["paths"]["/api/wizard/status"]["get"]["security"][0]["basicAuth"].is_array());
+    }
+}

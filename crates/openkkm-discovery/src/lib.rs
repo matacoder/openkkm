@@ -8,6 +8,33 @@ use openkkm_core::config::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::time::Duration;
+
+async fn confirm_dualconnector(url: &str) -> bool {
+    use openkkm_driver_inpas::{
+        dualconnector::DualConnectorHttpClient,
+        protocol::{ops, tags, SmartSaleMessage},
+    };
+    let Ok(client) = DualConnectorHttpClient::new(url.to_owned()) else {
+        return false;
+    };
+    let mut ping = SmartSaleMessage::new();
+    ping.set_str(tags::OPERATION_CODE, ops::SERVICE);
+    ping.set_str(tags::COMMAND_MODE, "1");
+    let limit = Duration::from_secs(3);
+    let Ok(Ok(reply)) = tokio::time::timeout(limit, client.exchange(&ping, limit)).await else {
+        return false;
+    };
+    reply.get_str(tags::OPERATION_CODE).as_deref() == Some(ops::SERVICE)
+        && [
+            tags::TERMINAL_ID,
+            tags::STATUS,
+            tags::COMMAND_RESULT,
+            tags::DEVICE_SER_NUMBER,
+        ]
+        .iter()
+        .any(|&tag| reply.get_str(tag).is_some_and(|v| !v.trim().is_empty()))
+}
 
 /// A physical device detected via USB/COM or LAN Plug-and-Play probing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,12 +116,20 @@ pub async fn scan_all(
     let mut seen_hw_ids = HashSet::new();
 
     // 0. Fast USB Auto-Probe for ATOL via installed ATOL Driver v10 (fptr10.dll / libfptr10.so)
-    if !busy_endpoints.contains("usb://atol") {
-        let dto_probe = tokio::task::spawn_blocking(|| {
-            openkkm_driver_atol::dto10::probe_usb_atol_dto10(None)
-        })
+    static USB_PROBE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    if let Some(guard) = (!busy_endpoints.contains("usb://atol"))
+        .then(|| USB_PROBE.try_lock().ok())
+        .flatten()
+    {
+        let dto_probe = tokio::time::timeout(
+            Duration::from_secs(4),
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                openkkm_driver_atol::dto10::probe_usb_atol_dto10(None)
+            }),
+        )
         .await;
-        if let Ok(Some(info)) = dto_probe {
+        if let Ok(Ok(Some(info))) = dto_probe {
             let root = info.get("deviceInfo").unwrap_or(&info);
             let sn = root
                 .get("serialNumber")
@@ -137,18 +172,13 @@ pub async fn scan_all(
     }
 
     // 0b. Fast local probe for INPAS DualConnector 2.0 (DC Service / DCProxy HTTP XML on 127.0.0.1:9015)
-    let dc_probe = tokio::task::spawn_blocking(|| {
-        let port = openkkm_driver_inpas::dualconnector::detect_local_dualconnector_port();
-        if openkkm_driver_inpas::dualconnector::is_local_dualconnector_listening(port) {
-            Some(port)
-        } else {
-            None
-        }
-    })
+    let dc_probe = tokio::task::spawn_blocking(
+        openkkm_driver_inpas::dualconnector::detect_local_dualconnector_port,
+    )
     .await;
-    if let Ok(Some(dc_port)) = dc_probe {
+    if let Ok(dc_port) = dc_probe {
         let http_url = format!("http://127.0.0.1:{dc_port}");
-        if !busy_endpoints.contains(&http_url) {
+        if !busy_endpoints.contains(&http_url) && confirm_dualconnector(&http_url).await {
             let hw_id = format!("inpas:dualconnector-http-{dc_port}");
             if seen_hw_ids.insert(hw_id.clone()) {
                 found.push(DiscoveredDevice {
@@ -217,4 +247,42 @@ pub async fn scan_all(
 
     tracing::info!(discovered = found.len(), "Plug-and-Play scan finished");
     found
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    #[tokio::test]
+    async fn only_service_xml_confirms_dc() -> std::io::Result<()> {
+        for (body, confirmed) in [
+            ("<html>OK</html>", false),
+            (
+                r#"<response><field id="25">1</field><field id="39">1</field></response>"#,
+                false,
+            ),
+            (
+                r#"<response><field id="25">63</field><field id="27">123</field></response>"#,
+                true,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}", listener.local_addr()?);
+            let serve = async {
+                let (mut socket, _) = listener.accept().await?;
+                let mut buf = [0; 4096];
+                let n = socket.read(&mut buf).await?;
+                assert!(buf[..n].starts_with(b"POST "));
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await
+            };
+            let (response, found) = tokio::join!(serve, confirm_dualconnector(&url));
+            response?;
+            assert_eq!(found, confirmed);
+        }
+        Ok(())
+    }
 }

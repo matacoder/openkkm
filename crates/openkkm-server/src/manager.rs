@@ -9,8 +9,8 @@ use openkkm_core::api::{
 };
 use openkkm_core::config::{AppConfig, DeviceConfig, DeviceKind, TransportConfig, UpdateConfig};
 use openkkm_core::driver::{DeviceDriver, DeviceHealth, DeviceStatusSnapshot};
-use openkkm_core::idempotency::{CommandRecord, CommandStore};
-use openkkm_core::marking::{parse_marking_code, PermitRegimClient};
+use openkkm_core::idempotency::{command_fingerprint, CommandRecord, CommandStage, CommandStore};
+use openkkm_core::marking::{extract_unified_marking_code, parse_marking_code, PermitRegimClient};
 use openkkm_core::{OpenKkmError, Result};
 use openkkm_discovery::DiscoveredDevice;
 use openkkm_driver_atol::Atol5Driver;
@@ -20,10 +20,144 @@ use openkkm_driver_sberbank::SberbankDriver;
 use openkkm_driver_shtrih::ShtrihDriver;
 use openkkm_transport::build_transport;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 use std::time::Duration;
 use sysinfo::System;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, RwLock};
+
+fn kopecks(value: f64) -> Result<i64> {
+    let cents = (value * 100.0).round();
+    if value < 0.0 || !cents.is_finite() || cents >= i64::MAX as f64 {
+        return Err(OpenKkmError::InvalidRequest(
+            "Недопустимая денежная сумма".into(),
+        ));
+    }
+    Ok(cents as i64)
+}
+
+fn add_amount(a: i64, b: i64) -> Result<i64> {
+    a.checked_add(b)
+        .ok_or_else(|| OpenKkmError::InvalidRequest("Переполнение суммы чека".into()))
+}
+
+fn sum_amounts(values: &[Option<f64>]) -> Result<i64> {
+    values
+        .iter()
+        .flatten()
+        .try_fold(0, |sum, &v| add_amount(sum, kopecks(v)?))
+}
+
+/// Возвращает общую безналичную сумму для ККТ. Терминал проводит только ElectronicPayment.
+fn validate_receipt(req: &mut CommandRequest) -> Result<f64> {
+    let kind = req.type_check.unwrap_or_default();
+    if !matches!(kind, 0..=3 | 10..=13) {
+        return Err(OpenKkmError::InvalidRequest("Неизвестный TypeCheck".into()));
+    }
+    if req
+        .check_props
+        .iter()
+        .flatten()
+        .any(|p| p.teg == 1125 && matches!(p.prop.trim(), "1" | "true"))
+    {
+        req.internet_mode = Some(true);
+    }
+    if req.internet_mode == Some(true)
+        && [&req.place_market, &req.client_address]
+            .iter()
+            .any(|v| v.as_deref().is_none_or(|s| s.trim().is_empty()))
+    {
+        return Err(OpenKkmError::InvalidRequest(
+            "Для интернет-чека обязательны PlaceMarket (1187) и ClientAddress (1008)".into(),
+        ));
+    }
+    let mut total = 0;
+    let mut has_items = false;
+    for item in req
+        .check_strings
+        .iter_mut()
+        .flatten()
+        .filter_map(|line| line.register.as_mut())
+    {
+        has_items = true;
+        if !item.quantity.is_finite() || item.quantity <= 0.0 {
+            return Err(OpenKkmError::InvalidRequest(
+                "Количество должно быть положительным".into(),
+            ));
+        }
+        if !matches!(
+            item.tax.unwrap_or(-1),
+            -1 | 0 | 5 | 7 | 10 | 18 | 20 | 22 | 105 | 107 | 110 | 118 | 120 | 122
+        ) {
+            return Err(OpenKkmError::InvalidRequest(
+                "Неизвестная ставка НДС".into(),
+            ));
+        }
+        kopecks(item.price)?;
+        let amount = if item.amount == 0.0 {
+            let gross = kopecks(item.quantity * item.price)?;
+            let discount = kopecks(item.skidka.unwrap_or_default())?;
+            if discount > gross {
+                return Err(OpenKkmError::InvalidRequest(
+                    "Скидка превышает сумму позиции".into(),
+                ));
+            }
+            gross - discount
+        } else {
+            kopecks(item.amount)?
+        };
+        item.amount = amount as f64 / 100.0;
+        total = add_amount(total, amount)?;
+    }
+    if !has_items {
+        if matches!(kind, 2 | 3 | 12 | 13) {
+            total = sum_amounts(&[
+                req.sum_tax_none,
+                req.sum_tax0,
+                req.sum_tax5,
+                req.sum_tax7,
+                req.sum_tax10,
+                req.sum_tax18,
+                req.sum_tax20,
+                req.sum_tax22,
+                req.sum_tax105,
+                req.sum_tax107,
+                req.sum_tax110,
+                req.sum_tax118,
+                req.sum_tax120,
+                req.sum_tax122,
+            ])?;
+        }
+        if total == 0 {
+            return Err(OpenKkmError::InvalidRequest(
+                "Нет позиций чека или сумм коррекции".into(),
+            ));
+        }
+    }
+    let electronic = sum_amounts(&[
+        req.electronic_payment,
+        req.cash_less_type1,
+        req.cash_less_type2,
+        req.cash_less_type3,
+    ])?;
+    let non_cash = add_amount(
+        electronic,
+        sum_amounts(&[req.advance_payment, req.credit, req.cash_provision])?,
+    )?;
+    if non_cash > total {
+        return Err(OpenKkmError::InvalidRequest(
+            "Сумма безналичных оплат и зачётов превышает сумму чека".into(),
+        ));
+    }
+    if add_amount(non_cash, kopecks(req.cash.unwrap_or_default())?)? < total {
+        return Err(OpenKkmError::InvalidRequest(
+            "Недостаточная сумма оплаты".into(),
+        ));
+    }
+    if let Some(value) = &mut req.electronic_payment {
+        *value = kopecks(*value)? as f64 / 100.0;
+    }
+    Ok(electronic as f64 / 100.0)
+}
 
 enum ActorMsg {
     Execute {
@@ -39,16 +173,22 @@ enum ActorMsg {
     Shutdown(oneshot::Sender<()>),
 }
 
-async fn stop_actor_and_wait(tx: &mpsc::Sender<ActorMsg>) {
-    let (done_tx, done_rx) = oneshot::channel();
-    if tx.send(ActorMsg::Shutdown(done_tx)).await.is_ok() {
-        let _ = tokio::time::timeout(Duration::from_secs(2), done_rx).await;
-    }
+async fn stop_actor_and_wait(tx: &mpsc::Sender<ActorMsg>) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let (done_tx, done_rx) = oneshot::channel();
+        if tx.send(ActorMsg::Shutdown(done_tx)).await.is_ok() {
+            let _ = done_rx.await;
+        }
+        tx.closed().await;
+    })
+    .await
+    .map_err(|_| OpenKkmError::DeviceInactive("Не удалось дождаться остановки устройства".into()))
 }
 
 struct DeviceHandle {
     config: DeviceConfig,
     tx: mpsc::Sender<ActorMsg>,
+    shift_closed: Arc<std::sync::atomic::AtomicBool>,
     status_rx: watch::Receiver<DeviceStatusSnapshot>,
 }
 
@@ -57,6 +197,8 @@ struct DeviceHandle {
 pub struct DeviceManager {
     config_path: Option<PathBuf>,
     config: RwLock<AppConfig>,
+    lifecycle: Arc<RwLock<()>>,
+    allow_emulator: bool,
     actors: DashMap<u32, DeviceHandle>,
     store: Arc<CommandStore>,
     permit_client: PermitRegimClient,
@@ -74,7 +216,10 @@ impl DeviceManager {
         } else {
             Some(PathBuf::from(&config.server.data_dir).join("commands_wal.jsonl"))
         };
-        let store = Arc::new(CommandStore::open(wal_path, config.server.max_command_history)?);
+        let store = Arc::new(CommandStore::open(
+            wal_path,
+            config.server.max_command_history,
+        )?);
         let permit_client = PermitRegimClient::new(config.permit_regim.clone());
         let telemetry = TelemetryReporter::start(&config.telemetry);
         let audit = Arc::new(AuditLogger::open(&config.server.data_dir));
@@ -83,6 +228,8 @@ impl DeviceManager {
         let mgr = Arc::new(Self {
             config_path,
             config: RwLock::new(config.clone()),
+            lifecycle: Arc::new(RwLock::new(())),
+            allow_emulator: config.server.allow_emulator,
             actors: DashMap::new(),
             store,
             permit_client,
@@ -143,7 +290,12 @@ impl DeviceManager {
         }
     }
 
-    pub fn spawn_device_actor(&self, cfg: DeviceConfig) -> Result<()> {
+    fn spawn_device_actor(&self, cfg: DeviceConfig) -> Result<()> {
+        if self.actors.contains_key(&cfg.num_device) {
+            return Err(OpenKkmError::Conflict("Номер устройства уже занят".into()));
+        }
+        let shift_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closed = shift_closed.clone();
         let mut driver = self.build_driver(cfg.clone())?;
         let initial_health = if cfg.enabled {
             DeviceHealth::Offline
@@ -167,11 +319,7 @@ impl DeviceManager {
 
         let num = cfg.num_device;
         let kind_label = format!("{:?}", cfg.kind);
-        let idle_close_secs = cfg
-            .atol
-            .as_ref()
-            .map(|a| a.idle_close_secs)
-            .unwrap_or(0);
+        let idle_close_secs = cfg.atol.as_ref().map(|a| a.idle_close_secs).unwrap_or(0);
         let mut enabled = cfg.enabled;
         let telemetry = self.telemetry.clone();
 
@@ -182,9 +330,37 @@ impl DeviceManager {
             let mut last_ok_at: Option<DateTime<Utc>> = None;
             let mut health = initial_health;
 
-            // Non-blocking initial hardware probe
+            // Non-blocking initial hardware probe — cancellable if Shutdown arrives
+            // (e.g. Plug & Play rebinding a drifted COM port or DHCP IP while probing the old address)
+            let mut pending_msgs: std::collections::VecDeque<ActorMsg> =
+                std::collections::VecDeque::new();
             if enabled {
-                match driver.init().await {
+                let mut shutdown_done: Option<oneshot::Sender<()>> = None;
+                let init_outcome = {
+                    let mut init_fut = std::pin::pin!(driver.init());
+                    loop {
+                        tokio::select! {
+                            res = &mut init_fut => break Some(res),
+                            maybe = rx.recv() => match maybe {
+                                Some(ActorMsg::Shutdown(done)) => {
+                                    shutdown_done = Some(done);
+                                    break None;
+                                }
+                                Some(other) => pending_msgs.push_back(other),
+                                None => return,
+                            }
+                        }
+                    }
+                };
+                let Some(init_res) = init_outcome else {
+                    driver.reset_connection().await;
+                    drop(driver);
+                    if let Some(done) = shutdown_done {
+                        let _ = done.send(());
+                    }
+                    return;
+                };
+                match init_res {
                     Ok(()) => {
                         health = DeviceHealth::Online;
                         last_ok_at = Some(Utc::now());
@@ -220,7 +396,9 @@ impl DeviceManager {
             }
 
             loop {
-                let maybe_msg = if idle_close_secs > 0 {
+                let maybe_msg = if let Some(m) = pending_msgs.pop_front() {
+                    Some(m)
+                } else if idle_close_secs > 0 {
                     match tokio::time::timeout(Duration::from_secs(idle_close_secs), rx.recv())
                         .await
                     {
@@ -239,10 +417,12 @@ impl DeviceManager {
                 match msg {
                     ActorMsg::Shutdown(done) => {
                         driver.reset_connection().await;
+                        drop(driver);
                         let _ = done.send(());
                         break;
                     }
                     ActorMsg::Reconnect(reply) => {
+                        closed.store(false, Ordering::Release);
                         if !enabled {
                             let _ = reply.send(Err(OpenKkmError::DeviceInactive(format!(
                                 "Устройство №{num} отключено"
@@ -275,7 +455,11 @@ impl DeviceManager {
                         });
                         let _ = reply.send(init_res);
                     }
-                    ActorMsg::SetEnabled { enabled: flag, reply } => {
+                    ActorMsg::SetEnabled {
+                        enabled: flag,
+                        reply,
+                    } => {
+                        closed.store(false, Ordering::Release);
                         enabled = flag;
                         if !enabled {
                             driver.reset_connection().await;
@@ -317,9 +501,26 @@ impl DeviceManager {
                         total_commands += 1;
                         let is_read_only = matches!(
                             request.command.as_str(),
-                            "DeviceTest" | "GetDataKKT" | "GetLineLength" | "GetCounters" | "GetDataCheck" | "PrintSlipOnTerminal"
+                            "DeviceTest"
+                                | "GetDataKKT"
+                                | "GetLineLength"
+                                | "GetCounters"
+                                | "GetDataCheck"
                         );
 
+                        if matches!(
+                            request.command.as_str(),
+                            "OpenShift"
+                                | "CloseShift"
+                                | "GetDataKKT"
+                                | "RegisterCheck"
+                                | "CorrectionCheck"
+                                | "RestartKKT"
+                                | "DepositingCash"
+                                | "PaymentCash"
+                        ) {
+                            closed.store(false, Ordering::Release);
+                        }
                         let mut res = driver.execute(&request).await;
                         // Automatic single reconnect + retry ONLY for safe read-only probes
                         if let Err(ref err) = res {
@@ -337,6 +538,14 @@ impl DeviceManager {
 
                         match &res {
                             Ok(resp) if resp.status == ExecuteStatus::Ok => {
+                                match request.command.as_str() {
+                                    "CloseShift" => closed.store(true, Ordering::Release),
+                                    "GetDataKKT" => closed.store(
+                                        resp.info.as_ref().is_some_and(|i| i.session_state == 1),
+                                        Ordering::Release,
+                                    ),
+                                    _ => {}
+                                }
                                 health = DeviceHealth::Online;
                                 last_ok_at = Some(Utc::now());
                                 last_error = None;
@@ -369,6 +578,9 @@ impl DeviceManager {
                             unit_info: driver.list_item(enabled && health == DeviceHealth::Online),
                         });
 
+                        if !matches!(&res, Ok(r) if r.status == ExecuteStatus::Ok) {
+                            closed.store(false, Ordering::Release);
+                        }
                         let _ = reply.send(res);
                     }
                 }
@@ -381,16 +593,16 @@ impl DeviceManager {
                 config: cfg,
                 tx,
                 status_rx,
+                shift_closed,
             },
         );
         Ok(())
     }
 
     pub async fn shutdown_all(&self) {
-        let txs: Vec<mpsc::Sender<ActorMsg>> =
-            self.actors.iter().map(|e| e.tx.clone()).collect();
+        let txs: Vec<mpsc::Sender<ActorMsg>> = self.actors.iter().map(|e| e.tx.clone()).collect();
         for tx in txs {
-            stop_actor_and_wait(&tx).await;
+            let _ = stop_actor_and_wait(&tx).await;
         }
     }
 
@@ -504,12 +716,18 @@ impl DeviceManager {
             new_configs.push(cfg);
         }
 
-        // Shutdown all existing actors cleanly before spawning the chosen set
+        let _guard = self.lock_devices().await?;
+        let mut slots = std::collections::HashSet::new();
+        for cfg in &new_configs {
+            if !slots.insert(cfg.num_device) {
+                return Err(OpenKkmError::InvalidRequest(
+                    "Повтор номера устройства".into(),
+                ));
+            }
+        }
         let old_nums: Vec<u32> = self.actors.iter().map(|e| *e.key()).collect();
         for num in old_nums {
-            if let Some((_, old)) = self.actors.remove(&num) {
-                stop_actor_and_wait(&old.tx).await;
-            }
+            self.stop_slot(num).await?;
         }
 
         for cfg in &new_configs {
@@ -709,7 +927,8 @@ impl DeviceManager {
                 }
                 let fw = u.firmware_version.trim();
                 if let Some(rest) = fw.strip_prefix("5.") {
-                    if let Some(minor) = rest.split('.').next().and_then(|s| s.parse::<u32>().ok()) {
+                    if let Some(minor) = rest.split('.').next().and_then(|s| s.parse::<u32>().ok())
+                    {
                         if minor < 16 {
                             alerts.push(DeviceAlert {
                                 num_device: snap.num_device,
@@ -746,11 +965,33 @@ impl DeviceManager {
         self.store.recent(limit)
     }
 
+    async fn lock_devices(&self) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        tokio::time::timeout(Duration::from_secs(2), self.lifecycle.write())
+            .await
+            .map_err(|_| {
+                OpenKkmError::DeviceInactive(
+                    "Выполняется команда, замена устройства отложена".into(),
+                )
+            })
+    }
+
+    async fn stop_slot(&self, num: u32) -> Result<bool> {
+        let Some(tx) = self.actors.get(&num).map(|h| h.tx.clone()) else {
+            return Ok(false);
+        };
+        stop_actor_and_wait(&tx).await?;
+        self.actors.remove(&num);
+        Ok(true)
+    }
+
     pub async fn upsert_device(&self, cfg: DeviceConfig) -> Result<()> {
+        let _guard = self.lock_devices().await?;
+        self.upsert_locked(cfg).await
+    }
+
+    async fn upsert_locked(&self, cfg: DeviceConfig) -> Result<()> {
         let num = cfg.num_device;
-        if let Some((_, old)) = self.actors.remove(&num) {
-            stop_actor_and_wait(&old.tx).await;
-        }
+        self.stop_slot(num).await?;
         self.spawn_device_actor(cfg.clone())?;
 
         let mut app_cfg = self.config.write().await;
@@ -764,12 +1005,12 @@ impl DeviceManager {
     }
 
     pub async fn remove_device(&self, num_device: u32) -> Result<bool> {
-        let existed = if let Some((_, old)) = self.actors.remove(&num_device) {
-            stop_actor_and_wait(&old.tx).await;
-            true
-        } else {
-            false
-        };
+        let _guard = self.lock_devices().await?;
+        self.remove_locked(num_device).await
+    }
+
+    async fn remove_locked(&self, num_device: u32) -> Result<bool> {
+        let existed = self.stop_slot(num_device).await?;
         let mut app_cfg = self.config.write().await;
         app_cfg.devices.retain(|d| d.num_device != num_device);
         if let Some(ref path) = self.config_path {
@@ -820,49 +1061,83 @@ impl DeviceManager {
         (ok_count, total)
     }
 
-    /// Switch an existing (or new slot 2) INPAS terminal to the local DualConnector 2.0 HTTP proxy.
+    async fn confirm_dc(url: &str) -> Result<Option<String>> {
+        use openkkm_driver_inpas::{
+            dualconnector::DualConnectorHttpClient,
+            protocol::{ops, tags, SmartSaleMessage},
+        };
+        let client = DualConnectorHttpClient::new(url.into())?;
+        let mut ping = SmartSaleMessage::new();
+        ping.set_str(tags::OPERATION_CODE, ops::SERVICE);
+        ping.set_str(tags::COMMAND_MODE, "1");
+        let limit = Duration::from_secs(3);
+        let invalid = || OpenKkmError::DeviceNotFound("Сервис DualConnector не подтверждён".into());
+        let reply = tokio::time::timeout(limit, client.exchange(&ping, limit))
+            .await
+            .map_err(|_| invalid())??;
+        if reply.get_str(tags::OPERATION_CODE).as_deref() != Some(ops::SERVICE)
+            || ![
+                tags::TERMINAL_ID,
+                tags::STATUS,
+                tags::COMMAND_RESULT,
+                tags::DEVICE_SER_NUMBER,
+            ]
+            .iter()
+            .any(|&tag| reply.get_str(tag).is_some_and(|s| !s.trim().is_empty()))
+        {
+            return Err(invalid());
+        }
+        Ok(reply
+            .get_str(tags::TERMINAL_ID)
+            .filter(|s| !s.trim().is_empty()))
+    }
+
+    fn terminal_matches(d: &DeviceConfig, tid: Option<&str>) -> bool {
+        d.inpas
+            .as_ref()
+            .is_none_or(|i| i.terminal_id.trim().is_empty() || Some(i.terminal_id.trim()) == tid)
+    }
+
     pub async fn switch_inpas_to_dualconnector_http(&self, url: String) -> Result<u32> {
-        let cfg = self.config.read().await.clone();
-        let existing = cfg
+        let tid = Self::confirm_dc(&url).await?;
+        let _guard = self.lock_devices().await?;
+        let mut dev = self
+            .config
+            .read()
+            .await
             .devices
             .iter()
-            .find(|d| d.kind == DeviceKind::InpasSmartSale)
-            .cloned();
-        let new_cfg = if let Some(mut dev) = existing {
-            dev.transport = TransportConfig::Http {
-                url,
-                timeout_ms: 60_000,
-            };
-            dev.enabled = true;
-            dev
-        } else {
-            DeviceConfig {
-                num_device: 2,
-                id_device: uuid::Uuid::new_v4().to_string(),
-                name: "INPAS DualConnector 2.0".to_string(),
-                kind: DeviceKind::InpasSmartSale,
-                enabled: true,
-                hardware_id: Some("inpas:dualconnector-http".to_string()),
-                auto_managed: true,
-                transport: TransportConfig::Http {
-                    url,
-                    timeout_ms: 60_000,
-                },
-                atol: None,
-                shtrih: None,
-                inpas: Some(Default::default()),
-                sberbank: None,
-                scale: None,
-            }
+            .find(|d| {
+                d.enabled
+                    && d.auto_managed
+                    && d.kind == DeviceKind::InpasSmartSale
+                    && matches!(d.transport, TransportConfig::Serial { .. })
+                    && Self::terminal_matches(d, tid.as_deref())
+            })
+            .cloned()
+            .ok_or_else(|| {
+                OpenKkmError::DeviceNotFound(
+                    "Нет подходящего автоматического слота INPAS с совпадающим TerminalID".into(),
+                )
+            })?;
+        dev.transport = TransportConfig::Http {
+            url,
+            timeout_ms: 60_000,
         };
-        let slot = new_cfg.num_device;
-        self.upsert_device(new_cfg).await?;
+        if let Some(id) = tid {
+            dev.inpas.get_or_insert_with(Default::default).terminal_id = id;
+        }
+        let slot = dev.num_device;
+        self.upsert_locked(dev).await?;
         Ok(slot)
     }
 
     /// Normalize standard POS slot numbers when a sole real KKT drifted off slot 1
     /// or a sole real acquiring terminal drifted off slot 2 (e.g. onto slot 3).
     pub async fn normalize_standard_slots(&self) -> usize {
+        let Ok(_guard) = self.lock_devices().await else {
+            return 0;
+        };
         let mut moved = 0usize;
         let snapshot = self.config.read().await.devices.clone();
 
@@ -876,8 +1151,8 @@ impl DeviceManager {
                 let old_num = real_fiscals[0].num_device;
                 let mut moved_cfg = real_fiscals[0].clone();
                 moved_cfg.num_device = 1;
-                if self.remove_device(old_num).await.is_ok()
-                    && self.upsert_device(moved_cfg).await.is_ok()
+                if self.remove_locked(old_num).await.is_ok()
+                    && self.upsert_locked(moved_cfg).await.is_ok()
                 {
                     moved += 1;
                 }
@@ -895,8 +1170,8 @@ impl DeviceManager {
                 let old_num = real_acqs[0].num_device;
                 let mut moved_cfg = real_acqs[0].clone();
                 moved_cfg.num_device = 2;
-                if self.remove_device(old_num).await.is_ok()
-                    && self.upsert_device(moved_cfg).await.is_ok()
+                if self.remove_locked(old_num).await.is_ok()
+                    && self.upsert_locked(moved_cfg).await.is_ok()
                 {
                     moved += 1;
                 }
@@ -907,46 +1182,43 @@ impl DeviceManager {
 
     /// Collect transport endpoints currently held by `Online` devices.
     pub fn busy_online_endpoints(&self) -> std::collections::HashSet<String> {
-        let mut set = std::collections::HashSet::new();
-        for entry in self.actors.iter() {
-            let snap = entry.status_rx.borrow();
-            if snap.health == DeviceHealth::Online {
-                match &entry.config.transport {
-                    TransportConfig::UsbAuto => {
-                        set.insert("usb://atol".to_string());
-                    }
-                    TransportConfig::Serial { port, .. } => {
-                        let c = openkkm_transport::serial::canonical_port_name(port);
-                        set.insert(format!("serial://{c}"));
-                    }
-                    TransportConfig::Tcp { host, port, .. } => {
-                        set.insert(format!("tcp://{host}:{port}"));
-                    }
-                    TransportConfig::Http { url, .. } => {
-                        set.insert(url.clone());
-                    }
-                    TransportConfig::Virtual => {}
-                }
-            }
-        }
-        set
+        self.actors
+            .iter()
+            .filter(|h| h.config.enabled && h.status_rx.borrow().health == DeviceHealth::Online)
+            .filter_map(|h| Self::endpoint(&h.config.transport))
+            .collect()
     }
 
-    /// Endpoints Plug-and-Play discovery must NEVER probe concurrently:
-    /// all Online devices PLUS every enabled Serial device (its actor owns that COM port even
-    /// while initializing or Offline; reconnection is performed directly by the actor itself).
-    pub fn discovery_busy_endpoints(&self) -> std::collections::HashSet<String> {
-        let mut set = self.busy_online_endpoints();
-        for entry in self.actors.iter() {
-            if !entry.config.enabled {
-                continue;
-            }
-            if let TransportConfig::Serial { port, .. } = &entry.config.transport {
-                let c = openkkm_transport::serial::canonical_port_name(port);
-                set.insert(format!("serial://{c}"));
-            }
+    fn endpoint(transport: &TransportConfig) -> Option<String> {
+        match transport {
+            TransportConfig::UsbAuto => Some("usb://atol".into()),
+            TransportConfig::Serial { port, .. } => Some(format!(
+                "serial://{}",
+                openkkm_transport::serial::canonical_port_name(port)
+            )),
+            TransportConfig::Tcp { host, port, .. } => Some(format!("tcp://{host}:{port}")),
+            TransportConfig::Http { url, .. } => Some(url.trim_end_matches('/').to_owned()),
+            TransportConfig::Virtual => None,
         }
-        set
+    }
+
+    /// Порт остаётся за устройством даже при неудачном создании драйвера.
+    pub fn discovery_busy_endpoints(&self) -> std::collections::HashSet<String> {
+        let mut busy: std::collections::HashSet<_> = self
+            .actors
+            .iter()
+            .filter(|h| h.config.enabled)
+            .filter_map(|h| Self::endpoint(&h.config.transport))
+            .collect();
+        if let Ok(cfg) = self.config.try_read() {
+            busy.extend(
+                cfg.devices
+                    .iter()
+                    .filter(|d| d.enabled)
+                    .filter_map(|d| Self::endpoint(&d.transport)),
+            );
+        }
+        busy
     }
 
     /// Apply a list of discovered physical devices using true Plug-and-Play rules:
@@ -956,9 +1228,32 @@ impl DeviceManager {
     ///    for the first real acquiring terminal (replacing auto-managed emulators if enabled).
     pub async fn apply_discovered_devices(&self, discovered: &[DiscoveredDevice]) -> Vec<u32> {
         let mut updated_slots = Vec::new();
-        let replace_emu = self.config.read().await.discovery.replace_emulators_with_real;
+        let replace_emu = self
+            .config
+            .read()
+            .await
+            .discovery
+            .replace_emulators_with_real;
 
-        for dev in discovered {
+        for discovered_device in discovered {
+            let mut candidate = discovered_device.clone();
+            let dc = candidate.kind == DeviceKind::InpasSmartSale
+                && matches!(candidate.transport, TransportConfig::Http { .. });
+            if dc {
+                if let TransportConfig::Http { url, .. } = &candidate.transport {
+                    let Ok(tid) = Self::confirm_dc(url).await else {
+                        continue;
+                    };
+                    if candidate.terminal_id.is_some() && candidate.terminal_id != tid {
+                        continue;
+                    }
+                    candidate.terminal_id = tid;
+                }
+            }
+            let dev = &candidate;
+            let Ok(_guard) = self.lock_devices().await else {
+                continue;
+            };
             let current_devices = self.config.read().await.devices.clone();
 
             // Case 1: Match existing device by stable hardware_id (COM/IP drift self-healing!)
@@ -966,6 +1261,12 @@ impl DeviceManager {
                 .iter()
                 .find(|d| d.hardware_id.as_deref() == Some(dev.hardware_id.as_str()))
             {
+                if !existing.enabled
+                    || !existing.auto_managed
+                    || (dc && !Self::terminal_matches(existing, dev.terminal_id.as_deref()))
+                {
+                    continue;
+                }
                 let same_transport = serde_json::to_string(&existing.transport).ok()
                     == serde_json::to_string(&dev.transport).ok();
                 if same_transport {
@@ -973,10 +1274,8 @@ impl DeviceManager {
                     // reconnecting an Offline actor is handled directly via ActorMsg::Reconnect.
                     continue;
                 }
-                let mut rebound = dev.to_device_config(
-                    existing.num_device,
-                    Some(existing.id_device.clone()),
-                );
+                let mut rebound =
+                    dev.to_device_config(existing.num_device, Some(existing.id_device.clone()));
                 // Preserve user custom label and device settings while updating transport
                 if !existing.name.trim().is_empty() {
                     rebound.name = existing.name.clone();
@@ -999,7 +1298,7 @@ impl DeviceManager {
                     transport = ?rebound.transport,
                     "Plug-and-Play auto-rebound existing device to new port/IP"
                 );
-                if self.upsert_device(rebound.clone()).await.is_ok() {
+                if self.upsert_locked(rebound.clone()).await.is_ok() {
                     updated_slots.push(rebound.num_device);
                 }
                 continue;
@@ -1011,7 +1310,10 @@ impl DeviceManager {
                 && matches!(dev.transport, TransportConfig::Http { .. })
             {
                 if let Some(existing_serial) = current_devices.iter().find(|d| {
-                    d.kind == DeviceKind::InpasSmartSale
+                    d.enabled
+                        && d.auto_managed
+                        && Self::terminal_matches(d, dev.terminal_id.as_deref())
+                        && d.kind == DeviceKind::InpasSmartSale
                         && matches!(d.transport, TransportConfig::Serial { .. })
                         && self
                             .actors
@@ -1034,11 +1336,19 @@ impl DeviceManager {
                         transport = ?rebound.transport,
                         "Plug-and-Play switched offline Serial INPAS slot to local DualConnector 2.0 HTTP proxy"
                     );
-                    if self.upsert_device(rebound.clone()).await.is_ok() {
+                    if self.upsert_locked(rebound.clone()).await.is_ok() {
                         updated_slots.push(rebound.num_device);
                     }
                     continue;
                 }
+            }
+
+            if dc
+                && current_devices
+                    .iter()
+                    .any(|d| d.kind == DeviceKind::InpasSmartSale)
+            {
+                continue;
             }
 
             // Case 1c: Match existing device of the SAME kind on the SAME transport (e.g. COM6 upgraded
@@ -1058,6 +1368,9 @@ impl DeviceManager {
                                 .map(|h| h.status_rx.borrow().health != DeviceHealth::Online)
                                 .unwrap_or(true)))
             }) {
+                if !existing_same.enabled || !existing_same.auto_managed {
+                    continue;
+                }
                 let mut rebound = dev.to_device_config(
                     existing_same.num_device,
                     Some(existing_same.id_device.clone()),
@@ -1083,7 +1396,7 @@ impl DeviceManager {
                     new_hw_id = %dev.hardware_id,
                     "Plug-and-Play upgraded existing slot in-place without creating duplicate"
                 );
-                if self.upsert_device(rebound.clone()).await.is_ok() {
+                if self.upsert_locked(rebound.clone()).await.is_ok() {
                     updated_slots.push(rebound.num_device);
                 }
                 continue;
@@ -1091,12 +1404,18 @@ impl DeviceManager {
 
             // Case 2: Brand-new physical device — pick preferred default slot
             // Slot 1 = first KKT, Slot 2 = first Acquiring terminal
-            let target_slot = match current_devices.iter().find(|d| d.num_device == preferred_slot) {
+            let target_slot = match current_devices
+                .iter()
+                .find(|d| d.num_device == preferred_slot)
+            {
                 None => preferred_slot,
                 Some(occ)
                     if replace_emu
                         && occ.auto_managed
-                        && matches!(occ.kind, DeviceKind::KktEmulator | DeviceKind::GateEmulator) =>
+                        && matches!(
+                            occ.kind,
+                            DeviceKind::KktEmulator | DeviceKind::GateEmulator
+                        ) =>
                 {
                     preferred_slot
                 }
@@ -1118,7 +1437,7 @@ impl DeviceManager {
                 transport = ?new_cfg.transport,
                 "Plug-and-Play auto-provisioned new device"
             );
-            if self.upsert_device(new_cfg).await.is_ok() {
+            if self.upsert_locked(new_cfg).await.is_ok() {
                 updated_slots.push(target_slot);
             }
         }
@@ -1151,10 +1470,7 @@ impl DeviceManager {
     }
 
     /// Spawn continuous background Plug-and-Play hot-plug watcher (USB/COM + LAN self-healing).
-    pub fn spawn_plug_and_play_watcher(
-        self: &Arc<Self>,
-        mut shutdown_rx: watch::Receiver<bool>,
-    ) {
+    pub fn spawn_plug_and_play_watcher(self: &Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
             let disc_cfg = mgr.config.read().await.discovery.clone();
@@ -1216,18 +1532,28 @@ impl DeviceManager {
         self.events_tx.subscribe()
     }
 
-    /// Returns `true` if any enabled fiscal KKT currently reports an open shift (`session_state == 2`
-    /// or `3`). Used by the safe background auto-updater so it never interrupts a cashier mid-shift.
+    /// Обновление безопасно только при подтверждённом закрытии всех смен.
     pub fn is_any_shift_open(&self) -> bool {
-        self.snapshots().iter().any(|s| {
-            let is_fiscal = self
-                .actors
-                .get(&s.num_device)
-                .is_some_and(|h| h.config.enabled && h.config.kind.is_fiscal());
-            // Check cached shift state via unit_info active + online (real KKT sets session_state via GetDataKKT;
-            // conservatively check if an active fiscal device processed commands recently or has open shift).
-            is_fiscal && s.health == DeviceHealth::Online && s.total_commands > 0
+        let Ok(_idle) = self.lifecycle.try_write() else {
+            return true;
+        };
+        let Ok(config) = self.config.try_read() else {
+            return true;
+        };
+        config.devices.iter().any(|d| {
+            d.enabled
+                && d.kind.is_fiscal()
+                && self.permitted(d)
+                && self.actors.get(&d.num_device).is_none_or(|h| {
+                    h.tx.is_closed()
+                        || h.status_rx.borrow().health != DeviceHealth::Online
+                        || !h.shift_closed.load(Ordering::Acquire)
+                })
         })
+    }
+
+    fn permitted(&self, d: &DeviceConfig) -> bool {
+        self.allow_emulator || !matches!(d.kind, DeviceKind::KktEmulator | DeviceKind::GateEmulator)
     }
 
     pub async fn update_updater_config(&self, next: UpdateConfig) -> Result<()> {
@@ -1242,14 +1568,18 @@ impl DeviceManager {
     /// Main entry point for `POST /Execute` and Native Messaging AddIn commands.
     pub async fn execute_command(self: &Arc<Self>, mut req: CommandRequest) -> CommandResponse {
         let cmd_name = req.command.clone();
-        // If caller requested immediate async execution (`WaitTimeout == 0`) without providing an
-        // `IdCommand`, generate a UUID so the client can poll `GetRezult(IdCommand)`.
-        if req.wait_timeout == Some(0)
-            && req
-                .id_command
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
-            && !matches!(cmd_name.as_str(), "List" | "GetServerData" | "GetRezult")
+        if req
+            .id_command
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+            && !matches!(
+                cmd_name.as_str(),
+                "List"
+                    | "GetServerData"
+                    | "GetRezult"
+                    | "GetGoodCodeData"
+                    | "ValidationMarkingCode"
+            )
         {
             req.id_command = Some(uuid::Uuid::new_v4().to_string());
         }
@@ -1266,14 +1596,16 @@ impl DeviceManager {
             }
             "GetGoodCodeData" => return self.handle_get_good_code_data(&req).await,
             "ValidationMarkingCode" => return self.handle_validation_marking_code(&req).await,
-            "OnOffUnut" => return self.handle_on_off_unit(&req).await,
-            "CloseShiftWithSettlement" => return self.handle_close_shift_with_settlement(&req).await,
-            "PrintSlip" => return self.handle_print_slip(&req).await,
-            "PrintSbpQr" => return self.handle_print_sbp_qr(&req).await,
             _ => {}
         }
 
-        // 2. Resolve target device
+        // Слот не может сменить владельца между списанием и фискализацией.
+        let exclusive = cmd_name == "OnOffUnut";
+        let lease = if exclusive {
+            (Some(self.lifecycle.clone().write_owned().await), None)
+        } else {
+            (None, Some(self.lifecycle.clone().read_owned().await))
+        };
         let Some(target_num) = self.resolve_device(&req) else {
             let err_msg = format!(
                 "Подходящее устройство не найдено (NumDevice={}, InnKkm={:?}, KktNumber={:?})",
@@ -1292,54 +1624,44 @@ impl DeviceManager {
             return resp;
         };
 
-        // 3. Idempotency check via crash-safe CommandStore:
-        //    return the exact stored response (preserving Status 0/1/2/4) so clients never mistake
-        //    an idempotent retry for an error.
-        if !id_cmd.is_empty() {
-            match self.store.try_begin(&id_cmd, &cmd_name, target_num).await {
-                Ok(Some(existing)) => {
-                    if !existing.response.command.is_empty()
-                        && existing.response.command != cmd_name
-                    {
-                        return CommandResponse::error(
-                            cmd_name,
-                            id_cmd,
-                            target_num,
-                            ExecuteStatus::Error,
-                            format!(
-                                "Конфликт IdCommand: идентификатор уже использован для команды '{}'",
-                                existing.response.command
-                            ),
-                        );
-                    }
-                    return existing.response;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::error!(id_command = %id_cmd, error = %e, "CommandStore WAL error");
-                    // Fail closed for financial operations if WAL cannot persist idempotency record
-                    if matches!(
-                        cmd_name.as_str(),
-                        "RegisterCheck"
-                            | "PayByPaymentCard"
-                            | "ReturnPaymentByPaymentCard"
-                            | "CancelPaymentByPaymentCard"
-                    ) {
-                        return CommandResponse::error(
-                            cmd_name,
-                            id_cmd,
-                            target_num,
-                            ExecuteStatus::Error,
-                            format!("Ошибка журнала идемпотентности (WAL): {e}"),
-                        );
-                    }
-                }
+        let fingerprint = serde_json::to_value(&req)
+            .map_err(|e| OpenKkmError::InvalidRequest(e.to_string()))
+            .and_then(|body| {
+                command_fingerprint(&body, target_num, |bytes| {
+                    let mut hash = [0; 32];
+                    hash.copy_from_slice(
+                        ring::digest::digest(&ring::digest::SHA256, bytes).as_ref(),
+                    );
+                    hash
+                })
+            });
+        let begin = match fingerprint {
+            Ok(hash) => {
+                self.store
+                    .try_begin_with_fingerprint(&id_cmd, &cmd_name, target_num, Some(hash))
+                    .await
             }
+            Err(e) => Err(e),
+        };
+        match begin {
+            Ok(Some(record)) => return record.response,
+            Err(e) => {
+                return CommandResponse::error(
+                    cmd_name,
+                    id_cmd,
+                    target_num,
+                    ExecuteStatus::Error,
+                    e.to_string(),
+                )
+            }
+            Ok(None) => {}
         }
 
-        // 4. Mark running & execute inside background task so async timeout (`Status = 1`)
-        //    never cancels a mid-flight fiscal receipt or card payment!
-        let wait_secs = req.timeout.unwrap_or(60);
+        let wait_secs = req
+            .timeout
+            .filter(|v| *v > 0)
+            .unwrap_or(self.config.read().await.server.default_timeout_secs);
+        req.timeout = Some(wait_secs);
         let mgr = Arc::clone(self);
         let req_clone = req.clone();
         let id_for_task = id_cmd.clone();
@@ -1348,10 +1670,17 @@ impl DeviceManager {
         let (done_tx, done_rx) = oneshot::channel::<CommandResponse>();
 
         tokio::spawn(async move {
-            if !id_for_task.is_empty() {
-                let mut running = CommandResponse::ok(&cmd_for_task, &id_for_task, target_num);
-                running.status = ExecuteStatus::Run;
-                let _ = mgr.store.update(&id_for_task, running).await;
+            let mut running = CommandResponse::ok(&cmd_for_task, &id_for_task, target_num);
+            running.status = ExecuteStatus::Run;
+            if let Err(e) = mgr.store.update(&id_for_task, running).await {
+                let _ = done_tx.send(CommandResponse::error(
+                    cmd_for_task,
+                    id_for_task,
+                    target_num,
+                    ExecuteStatus::Error,
+                    e.to_string(),
+                ));
+                return;
             }
 
             let t0 = std::time::Instant::now();
@@ -1360,24 +1689,28 @@ impl DeviceManager {
                 .get(&target_num)
                 .map(|h| h.config.name.clone())
                 .unwrap_or_else(|| format!("Устройство №{target_num}"));
-            let resp = mgr.execute_on_device(target_num, req_clone.clone()).await;
+            let mut resp = mgr.execute_on_device(target_num, req_clone.clone()).await;
+            resp.id_command.clone_from(&id_for_task);
             let elapsed_ms = t0.elapsed().as_millis() as u64;
-            mgr.audit.log_command(&dev_name, &req_clone, &resp, elapsed_ms);
+            mgr.audit
+                .log_command(&dev_name, &req_clone, &resp, elapsed_ms);
 
-            if !id_for_task.is_empty() {
-                let _ = mgr.store.update(&id_for_task, resp.clone()).await;
+            if let Err(e) = mgr.store.update(&id_for_task, resp.clone()).await {
+                resp.status = ExecuteStatus::Error;
+                resp.error =
+                    format!("Не удалось сохранить результат в журнале. Требуется сверка: {e}");
+                tracing::error!("{}", resp.error);
             }
+            drop(lease);
             let _ = done_tx.send(resp);
         });
 
-        // Only explicit `WaitTimeout = 0` (or `/Execute/async`) triggers immediate async return (`Status = 1 / Run`).
-        // `Timeout = 0` (including coerced `-1 -> 0`) keeps the standard synchronous 60s wait.
-        let effective_wait = match req.wait_timeout {
-            Some(0) => Duration::from_millis(10),
-            Some(w) => Duration::from_secs(w),
-            None => Duration::from_secs(if wait_secs == 0 { 60 } else { wait_secs }),
-        };
-
+        let effective_wait = Duration::from_secs(req.wait_timeout.unwrap_or(wait_secs));
+        if effective_wait.is_zero() {
+            let mut running = CommandResponse::ok(cmd_name, id_cmd, target_num);
+            running.status = ExecuteStatus::Run;
+            return running;
+        }
         match tokio::time::timeout(effective_wait, done_rx).await {
             Ok(Ok(resp)) => resp,
             Ok(Err(_)) => CommandResponse::error(
@@ -1402,44 +1735,66 @@ impl DeviceManager {
     async fn execute_on_device(&self, target_num: u32, mut req: CommandRequest) -> CommandResponse {
         let id_cmd = req.id_command.clone().unwrap_or_default();
 
-        // Optional Permit Mode (Разрешительный режим ЧЗ) pre-validation for RegisterCheck
-        // Automatically injects FFD 1.2 tag 1265 (`UUID=...&Time=...`) into each marked item!
+        req.num_device = target_num;
+        match req.command.as_str() {
+            "PrintDocument" => req.is_fiscal_check = Some(false),
+            "CloseShiftWithSettlement" => {
+                return self.handle_close_shift_with_settlement(&req).await
+            }
+            "PrintSlip" => return self.handle_print_slip(&req).await,
+            "PrintSbpQr" => return self.handle_print_sbp_qr(&req).await,
+            "OnOffUnut" => return self.handle_on_off_unit(&req).await,
+            _ => {}
+        }
+        let fiscal = req.command == "RegisterCheck" && req.is_fiscal_check.unwrap_or(true);
+        let electronic_total = if fiscal {
+            match validate_receipt(&mut req) {
+                Ok(sum) => sum,
+                Err(e) => {
+                    return CommandResponse::error(
+                        &req.command,
+                        &id_cmd,
+                        target_num,
+                        ExecuteStatus::Error,
+                        e.to_string(),
+                    )
+                }
+            }
+        } else {
+            0.0
+        };
+        let is_return = matches!(req.type_check, Some(1 | 3 | 11 | 13));
         let mut pr_results = Vec::new();
-        if req.command == "RegisterCheck" && req.is_fiscal_check.unwrap_or(true) {
+        if fiscal {
             if let Some(ref mut lines) = req.check_strings {
                 for line in lines.iter_mut() {
                     if let Some(ref mut reg) = line.register {
                         if let Some(ref mut gc) = reg.good_code_data {
-                            let raw = gc
-                                .try_bar_code
-                                .as_deref()
-                                .filter(|s| !s.trim().is_empty())
-                                .or_else(|| gc.bar_code.as_deref().filter(|s| !s.trim().is_empty()))
-                                .map(ToString::to_string)
-                                .or_else(|| {
-                                    gc.marking_code_base64
-                                        .as_deref()
-                                        .filter(|s| !s.trim().is_empty())
-                                        .and_then(|b64| {
-                                            use base64::Engine;
-                                            base64::engine::general_purpose::STANDARD
-                                                .decode(b64.trim())
-                                                .ok()
-                                                .and_then(|bytes| String::from_utf8(bytes).ok())
-                                        })
-                                })
-                                .unwrap_or_default();
-                            if !raw.is_empty() {
-                                let parsed = parse_marking_code(&raw);
-                                let pr = self.permit_client.validate_code(&parsed).await;
-                                if gc.industry_props.as_deref().unwrap_or("").is_empty() {
-                                    if let Some(ref ind) = pr.industry_props {
-                                        gc.industry_props = Some(ind.clone());
-                                    }
+                            let code = match extract_unified_marking_code(gc) {
+                                Ok(code) => code,
+                                Err(e) => {
+                                    return CommandResponse::error(
+                                        &req.command,
+                                        &id_cmd,
+                                        target_num,
+                                        ExecuteStatus::Error,
+                                        e.to_string(),
+                                    )
                                 }
-                                let blocked = !pr.validation_disabled
-                                    && !pr.validation_result
-                                    && !gc.accept_on_bad.unwrap_or(false);
+                            };
+                            if let Some(raw) = code {
+                                gc.try_bar_code = Some(raw.clone());
+                                gc.bar_code = Some(raw.clone());
+                                gc.marking_code_base64 = None;
+                                let parsed = parse_marking_code(&raw);
+                                let pr = self
+                                    .permit_client
+                                    .check_code_for_operation(&parsed, is_return)
+                                    .await;
+                                if !pr.validation_disabled && pr.validation_result {
+                                    gc.industry_props.clone_from(&pr.industry_props);
+                                }
+                                let blocked = !pr.validation_disabled && !pr.validation_result;
                                 pr_results.push((reg.name.clone(), raw, pr.clone()));
                                 if blocked {
                                     let err_msg = format!(
@@ -1478,8 +1833,7 @@ impl DeviceManager {
             1 => Some("ReturnPaymentByPaymentCard"),
             _ => None,
         };
-        if req.command == "RegisterCheck"
-            && req.is_fiscal_check.unwrap_or(true)
+        if fiscal
             && req.pay_by_processing.unwrap_or(false)
             && req.electronic_payment.unwrap_or(0.0) > 0.0
             && acq_cmd_for_type.is_some()
@@ -1513,9 +1867,14 @@ impl DeviceManager {
             };
             let acq_resp = self.send_to_actor(acq_num, acq_req).await;
             if acq_resp.status != ExecuteStatus::Ok {
-                let err_msg = format!("Отказ эквайринга перед печатью чека: {}", acq_resp.error);
-                self.telemetry
-                    .report_error(Some("Acquiring".to_string()), &req.command, "acquiring_declined", &err_msg, 0);
+                let err_msg = format!("Эквайринг перед печатью чека: {}", acq_resp.error);
+                self.telemetry.report_error(
+                    Some("Acquiring".to_string()),
+                    &req.command,
+                    "acquiring_error",
+                    &err_msg,
+                    0,
+                );
                 let mut err = CommandResponse::error(
                     &req.command,
                     id_cmd,
@@ -1546,7 +1905,10 @@ impl DeviceManager {
                 status: ExecuteStatus::Ok,
                 error: String::new(),
                 universal_id: acq_resp.universal_id.unwrap_or_default(),
-                amount: acq_resp.amount.unwrap_or(0.0),
+                amount: acq_resp
+                    .amount
+                    .or(req.electronic_payment)
+                    .unwrap_or_default(),
                 card_number: acq_resp.card_number.unwrap_or_default(),
                 receipt_number: acq_resp.receipt_number.unwrap_or_default(),
                 rrn_code: acq_resp.rrn_code.unwrap_or_default(),
@@ -1557,6 +1919,29 @@ impl DeviceManager {
                 terminal_id: acq_resp.terminal_id.unwrap_or_default(),
                 trans_date: acq_resp.trans_date.unwrap_or_default(),
             };
+            let stage =
+                serde_json::to_value(&proc_res).map_err(|e| OpenKkmError::Storage(e.to_string()));
+            let saved = match stage {
+                Ok(value) => {
+                    self.store
+                        .record_stage(&id_cmd, CommandStage::AcquiringApproved(value))
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = saved {
+                let mut resp = CommandResponse::error(&req.command, id_cmd, target_num, ExecuteStatus::Error,
+                    format!("Оплата одобрена, запись в журнал не удалась. Чек не отправлен, требуется сверка: {e}"));
+                resp.rezult_processing = Some(Box::new(proc_res));
+                return resp;
+            }
+            if kopecks(proc_res.amount).ok() != req.electronic_payment.and_then(|v| kopecks(v).ok())
+            {
+                let mut resp = CommandResponse::error(&req.command, id_cmd, target_num, ExecuteStatus::Error,
+                    "Сумма одобрения терминала отличается от запрошенной. Чек не отправлен, требуется сверка");
+                resp.rezult_processing = Some(Box::new(proc_res));
+                return resp;
+            }
             // STD-02 (FNS Order ЕД-7-20/236@): automatically populate non-cash payment tags 1234-1238
             // from the approved acquiring transaction (bank card = 1, SBP = 2, RRN in tag 1237).
             let nc_list = req.non_cash_payments.get_or_insert_with(Vec::new);
@@ -1578,27 +1963,12 @@ impl DeviceManager {
             processing_result = Some(proc_res);
         }
 
-        // STD-01 (FNS Order ЕД-7-20/236@): validate internet receipt mandatory fields (tags 1187 & 1008)
-        let mut internet_warning: Option<String> = None;
-        if req.command == "RegisterCheck"
-            && req.is_fiscal_check.unwrap_or(true)
-            && req.internet_mode == Some(true)
-        {
-            let mut missing = Vec::new();
-            if req.place_market.as_deref().map(str::trim).unwrap_or("").is_empty() {
-                missing.push("PlaceMarket (тег 1187 — адрес сайта)");
-            }
-            if req.client_address.as_deref().map(str::trim).unwrap_or("").is_empty() {
-                missing.push("ClientAddress (тег 1008 — email/телефон покупателя)");
-            }
-            if !missing.is_empty() {
-                let warn_txt = format!(
-                    "Приказ ФНС ЕД-7-20/236@: для интернет-чека (тег 1125) не заполнены обязательные реквизиты: {}",
-                    missing.join(", ")
-                );
-                self.audit.log_system("WARN", &warn_txt);
-                internet_warning = Some(warn_txt);
-            }
+        if fiscal {
+            // Для ККТ объединяем все безналичные оплаты ровно один раз.
+            req.electronic_payment = Some(electronic_total);
+            req.cash_less_type1 = None;
+            req.cash_less_type2 = None;
+            req.cash_less_type3 = None;
         }
 
         let started = std::time::Instant::now();
@@ -1662,7 +2032,9 @@ impl DeviceManager {
         if !pr_results.is_empty() {
             if let Some(ref mut list) = resp.marking_code_validation {
                 for item in list.iter_mut() {
-                    if let Some((_, _, pr)) = pr_results.iter().find(|(_, bc, _)| *bc == item.bar_code) {
+                    if let Some((_, _, pr)) =
+                        pr_results.iter().find(|(_, bc, _)| *bc == item.bar_code)
+                    {
                         item.validation_pr = Some(pr.clone());
                     }
                 }
@@ -1694,7 +2066,7 @@ impl DeviceManager {
             }
             if resp.status != ExecuteStatus::Ok {
                 resp.warning = format!(
-                    "ВНИМАНИЕ: Оплата по карте прошла (RRN: {}, UniversalID: {}), но фискализация чека не удалась!",
+                    "ВНИМАНИЕ: Оплата по карте прошла (RRN: {}, UniversalID: {}), фискализация не подтверждена. Требуется сверка!",
                     proc_res.rrn_code, proc_res.universal_id
                 );
             } else if !proc_res.slip.trim().is_empty()
@@ -1704,24 +2076,22 @@ impl DeviceManager {
                 let copies = req_copies
                     .unwrap_or(if want_cashier_slip { 2 } else { 1 })
                     .clamp(1, 3);
-                self.print_slip_on_kkt(target_num, &proc_res.slip, copies).await;
+                self.print_slip_on_kkt(target_num, &proc_res.slip, copies)
+                    .await;
             }
             resp.rezult_processing = Some(Box::new(proc_res));
         }
 
-        if let Some(w) = internet_warning {
-            if resp.warning.is_empty() {
-                resp.warning = w;
-            } else {
-                resp.warning.push_str("; ");
-                resp.warning.push_str(&w);
-            }
+        if fiscal && resp.status == ExecuteStatus::Ok {
+            resp.electronic_payment = Some(electronic_total);
         }
-
         resp
     }
 
-    async fn send_to_actor(&self, num_device: u32, req: CommandRequest) -> CommandResponse {
+    async fn send_to_actor(&self, num_device: u32, mut req: CommandRequest) -> CommandResponse {
+        if req.timeout.is_none() {
+            req.timeout = Some(self.config.read().await.server.default_timeout_secs);
+        }
         let cmd = req.command.clone();
         let id_cmd = req.id_command.clone().unwrap_or_default();
         let Some(handle) = self.actors.get(&num_device) else {
@@ -1757,14 +2127,26 @@ impl DeviceManager {
         match reply_rx.await {
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) => {
-                CommandResponse::error(cmd, id_cmd, num_device, e.to_execute_status(), e.to_string())
+                let e = if e.is_retryable_transport() || matches!(e, OpenKkmError::Indeterminate(_))
+                {
+                    OpenKkmError::Indeterminate(format!("требуется сверка перед повтором. {e}"))
+                } else {
+                    e
+                };
+                CommandResponse::error(
+                    cmd,
+                    id_cmd,
+                    num_device,
+                    e.to_execute_status(),
+                    e.to_string(),
+                )
             }
             Err(_) => CommandResponse::error(
                 cmd,
                 id_cmd,
                 num_device,
                 ExecuteStatus::Error,
-                "Актор устройства не вернул ответ",
+                "Исход операции неизвестен, требуется сверка: устройство не вернуло ответ",
             ),
         }
     }
@@ -1787,102 +2169,50 @@ impl DeviceManager {
                 | "PrintSlipOnTerminal"
         );
 
-        let mut matching: Vec<u32> = self
-            .actors
+        self.actors
             .iter()
             .filter(|e| {
-                e.config.enabled
-                    && if wants_scale {
-                        e.config.kind == DeviceKind::Scale
-                    } else if wants_scanner {
-                        e.config.kind == DeviceKind::BarcodeScanner
-                    } else if wants_acquiring {
-                        e.config.kind.is_acquiring()
-                    } else {
-                        e.config.kind.is_fiscal()
+                let d = &e.config;
+                let snap = e.status_rx.borrow();
+                let matches_id = |expected: &Option<String>, actual: &str| {
+                    expected
+                        .as_deref()
+                        .is_none_or(|v| v.is_empty() || v == actual)
+                };
+                self.permitted(d)
+                    && (req.num_device == 0 || req.num_device == d.num_device)
+                    && matches_id(&req.id_device, &d.id_device)
+                    && matches_id(&req.inn_kkm, &snap.unit_info.inn)
+                    && matches_id(&req.kkt_number, &snap.unit_info.kkt_number)
+                    && match req.command.as_str() {
+                        "OnOffUnut" => req.num_device > 0,
+                        _ if !d.enabled => false,
+                        "DeviceTest"
+                            if req.num_device > 0
+                                || req.id_device.as_ref().is_some_and(|v| !v.is_empty()) =>
+                        {
+                            true
+                        }
+                        _ if wants_scale => d.kind == DeviceKind::Scale,
+                        _ if wants_scanner => d.kind == DeviceKind::BarcodeScanner,
+                        _ if wants_acquiring => d.kind.is_acquiring(),
+                        _ => d.kind.is_fiscal(),
                     }
             })
             .map(|e| e.config.num_device)
-            .collect();
-        matching.sort_unstable();
-
-        if req.num_device > 0 {
-            if self.actors.contains_key(&req.num_device) {
-                return Some(req.num_device);
-            }
-            // Smart single-device slot fallback for standard POS slots (1..=4):
-            // If CRM asks for NumDevice=2 (or 1), that slot was deleted/renumbered, and there is
-            // EXACTLY ONE enabled device of the requested category (e.g. sole INPAS terminal on №3),
-            // route transparently to that device so slot drift never breaks live checkout!
-            if req.num_device <= 4 && matching.len() == 1 {
-                let sole = matching[0];
-                tracing::warn!(
-                    requested_num = req.num_device,
-                    routed_num = sole,
-                    command = %req.command,
-                    "Requested slot not found; auto-routing to sole active device of matching category"
-                );
-                return Some(sole);
-            }
-            return None;
-        }
-        // Search by IdDevice, InnKkm, or KktNumber
-        let snaps = self.snapshots();
-        if let Some(id_dev) = req.id_device.as_ref().filter(|s| !s.is_empty()) {
-            if let Some(s) = snaps.iter().find(|s| s.id_device == *id_dev) {
-                return Some(s.num_device);
-            }
-        }
-        if let Some(inn) = req.inn_kkm.as_ref().filter(|s| !s.is_empty()) {
-            if let Some(s) = snaps.iter().find(|s| s.unit_info.inn == *inn) {
-                return Some(s.num_device);
-            }
-        }
-        if let Some(sn) = req.kkt_number.as_ref().filter(|s| !s.is_empty()) {
-            if let Some(s) = snaps.iter().find(|s| s.unit_info.kkt_number == *sn) {
-                return Some(s.num_device);
-            }
-        }
-
-        // Default: first enabled device matching command category
-        matching.first().copied()
+            .min()
     }
 
     fn resolve_acquiring_slot(&self, requested: Option<u32>) -> Option<u32> {
-        let mut list: Vec<u32> = self
-            .actors
-            .iter()
-            .filter(|e| e.config.enabled && e.config.kind.is_acquiring())
-            .map(|e| e.config.num_device)
-            .collect();
-        list.sort_unstable();
-
-        if let Some(n) = requested.filter(|&n| n > 0) {
-            if self.actors.contains_key(&n) {
-                return Some(n);
-            }
-            if n <= 4 && list.len() == 1 {
-                tracing::warn!(
-                    requested_num = n,
-                    routed_num = list[0],
-                    "Requested acquiring slot not found; auto-routing to sole active acquiring terminal"
-                );
-                return Some(list[0]);
-            }
-            return None;
-        }
-        list.first().copied()
+        self.resolve_device(&CommandRequest {
+            command: "PayByPaymentCard".into(),
+            num_device: requested.unwrap_or_default(),
+            ..Default::default()
+        })
     }
 
     fn find_first_fiscal(&self) -> Option<u32> {
-        let mut list: Vec<u32> = self
-            .actors
-            .iter()
-            .filter(|e| e.config.enabled && e.config.kind.is_fiscal())
-            .map(|e| e.config.num_device)
-            .collect();
-        list.sort_unstable();
-        list.first().copied()
+        self.resolve_device(&CommandRequest::default())
     }
 
     /// Print a banking/settlement slip text on the specified fiscal printer as a non-fiscal receipt.
@@ -1922,20 +2252,7 @@ impl DeviceManager {
 
     async fn handle_print_sbp_qr(&self, req: &CommandRequest) -> CommandResponse {
         let id_cmd = req.id_command.clone().unwrap_or_default();
-        let kkt_num = if req.num_device > 0 {
-            Some(req.num_device)
-        } else {
-            self.find_first_fiscal()
-        };
-        let Some(kkt_num) = kkt_num else {
-            return CommandResponse::error(
-                "PrintSbpQr",
-                id_cmd,
-                0,
-                ExecuteStatus::NotFound,
-                "Не найдена фискальная касса для печати QR-кода СБП",
-            );
-        };
+        let kkt_num = req.num_device;
         let qr = req.code_qr.as_deref().unwrap_or("").trim();
         if qr.is_empty() {
             return CommandResponse::error(
@@ -2014,20 +2331,7 @@ impl DeviceManager {
 
     async fn handle_print_slip(&self, req: &CommandRequest) -> CommandResponse {
         let id_cmd = req.id_command.clone().unwrap_or_default();
-        let kkt_num = if req.num_device > 0 {
-            Some(req.num_device)
-        } else {
-            self.find_first_fiscal()
-        };
-        let Some(kkt_num) = kkt_num else {
-            return CommandResponse::error(
-                "PrintSlip",
-                id_cmd,
-                0,
-                ExecuteStatus::NotFound,
-                "Не найдена фискальная касса для печати слипа",
-            );
-        };
+        let kkt_num = req.num_device;
         let text = req
             .top_string
             .as_deref()
@@ -2062,20 +2366,7 @@ impl DeviceManager {
     /// acquiring `Settlement` on INPAS, printing the settlement slip on KKT if needed.
     async fn handle_close_shift_with_settlement(&self, req: &CommandRequest) -> CommandResponse {
         let id_cmd = req.id_command.clone().unwrap_or_default();
-        let kkt_num = if req.num_device > 0 {
-            Some(req.num_device)
-        } else {
-            self.find_first_fiscal()
-        };
-        let Some(kkt_num) = kkt_num else {
-            return CommandResponse::error(
-                "CloseShiftWithSettlement",
-                id_cmd,
-                0,
-                ExecuteStatus::NotFound,
-                "Не найдена фискальная касса для закрытия смены",
-            );
-        };
+        let kkt_num = req.num_device;
 
         let t0 = std::time::Instant::now();
         let close_req = CommandRequest {
@@ -2093,8 +2384,12 @@ impl DeviceManager {
             .get(&kkt_num)
             .map(|h| h.config.name.clone())
             .unwrap_or_else(|| format!("Устройство №{kkt_num}"));
-        self.audit
-            .log_command(&kkt_name, &close_req, &kkt_resp, t0.elapsed().as_millis() as u64);
+        self.audit.log_command(
+            &kkt_name,
+            &close_req,
+            &kkt_resp,
+            t0.elapsed().as_millis() as u64,
+        );
 
         let acq_num = self.resolve_acquiring_slot(req.num_device_by_processing);
 
@@ -2123,8 +2418,12 @@ impl DeviceManager {
             .get(&acq_num)
             .map(|h| h.config.name.clone())
             .unwrap_or_else(|| format!("Устройство №{acq_num}"));
-        self.audit
-            .log_command(&acq_name, &set_req, &set_resp, t1.elapsed().as_millis() as u64);
+        self.audit.log_command(
+            &acq_name,
+            &set_req,
+            &set_resp,
+            t1.elapsed().as_millis() as u64,
+        );
 
         if set_resp.status == ExecuteStatus::Ok {
             if let Some(ref slip) = set_resp.slip {
@@ -2169,9 +2468,10 @@ impl DeviceManager {
 
     fn handle_list(&self, req: &CommandRequest) -> CommandResponse {
         let mut units: Vec<UnitListItem> = self
-            .snapshots()
-            .into_iter()
-            .map(|s| s.unit_info)
+            .actors
+            .iter()
+            .filter(|h| self.permitted(&h.config))
+            .map(|h| h.status_rx.borrow().unit_info.clone())
             .filter(|u| req.num_device == 0 || u.num_device == req.num_device)
             .filter(|u| {
                 req.inn_kkm
@@ -2277,19 +2577,50 @@ impl DeviceManager {
         let mut results = Vec::new();
         if let Some(ref list) = req.good_code_datas {
             for item in list {
-                let raw = item
-                    .try_bar_code
-                    .as_deref()
-                    .or(item.bar_code.as_deref())
-                    .unwrap_or("");
-                let parsed = parse_marking_code(raw);
-                let pr = self.permit_client.validate_code(&parsed).await;
+                let good = openkkm_core::api::GoodCodeData {
+                    try_bar_code: item.try_bar_code.clone(),
+                    bar_code: item.bar_code.clone(),
+                    marking_code_base64: item.marking_code_base64.clone(),
+                    ..Default::default()
+                };
+                let raw = match extract_unified_marking_code(&good) {
+                    Ok(Some(code)) => code,
+                    Ok(None) => {
+                        return CommandResponse::error(
+                            &req.command,
+                            id_cmd,
+                            req.num_device,
+                            ExecuteStatus::Error,
+                            "Не указан код маркировки",
+                        )
+                    }
+                    Err(e) => {
+                        return CommandResponse::error(
+                            &req.command,
+                            id_cmd,
+                            req.num_device,
+                            ExecuteStatus::Error,
+                            e.to_string(),
+                        )
+                    }
+                };
+                let parsed = parse_marking_code(&raw);
+                let pr = self
+                    .permit_client
+                    .check_code_for_operation(
+                        &parsed,
+                        matches!(req.type_check, Some(1 | 3 | 11 | 13)),
+                    )
+                    .await;
                 results.push(openkkm_core::api::MarkingCodeValidationItem {
                     name: item.name.clone().unwrap_or_default(),
                     bar_code: raw.to_string(),
                     try_bar_code: parsed.try_bar_code.clone(),
                     cis: parsed.cis.clone(),
-                    industry_props: pr.industry_props.clone().or_else(|| item.industry_props.clone()),
+                    industry_props: pr
+                        .industry_props
+                        .clone()
+                        .or_else(|| item.industry_props.clone()),
                     validation_pr: Some(pr),
                     validation_kkt: None,
                 });
@@ -2323,7 +2654,18 @@ impl DeviceManager {
                 reply: reply_tx,
             })
             .await;
-        let _ = reply_rx.await;
+        if reply_rx.await.is_err() {
+            return CommandResponse::error(
+                "OnOffUnut",
+                id_cmd,
+                num,
+                ExecuteStatus::Error,
+                "Устройство не подтвердило смену состояния",
+            );
+        }
+        if let Some(mut handle) = self.actors.get_mut(&num) {
+            handle.config.enabled = enabled;
+        }
 
         let mut app_cfg = self.config.write().await;
         if let Some(d) = app_cfg.devices.iter_mut().find(|d| d.num_device == num) {
@@ -2380,9 +2722,9 @@ impl WizardDeviceCandidate {
         };
         let (is_network, transport_summary) = match &cfg.transport {
             TransportConfig::UsbAuto => (false, "USB Auto (ДТО 10)".to_string()),
-            TransportConfig::Serial { port, baud_rate, .. } => {
-                (false, format!("{port} @ {baud_rate}"))
-            }
+            TransportConfig::Serial {
+                port, baud_rate, ..
+            } => (false, format!("{port} @ {baud_rate}")),
             TransportConfig::Tcp { host, port, .. } => (true, format!("TCP {host}:{port}")),
             TransportConfig::Http { url, .. } => (false, format!("DualConnector HTTP ({url})")),
             TransportConfig::Virtual => (false, "Виртуальный драйвер".to_string()),

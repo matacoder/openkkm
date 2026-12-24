@@ -46,10 +46,7 @@ pub fn host_manifest_dir() -> PathBuf {
 fn find_addin_exe() -> Option<PathBuf> {
     let dir = exe_base_dir();
     #[cfg(windows)]
-    let names = [
-        "openkkm-addin.exe",
-        "openkkm-addin-windows-x86_64.exe",
-    ];
+    let names = ["openkkm-addin.exe", "openkkm-addin-windows-x86_64.exe"];
     #[cfg(not(windows))]
     let names = ["openkkm-addin", "openkkm-addin-linux-x86_64"];
 
@@ -124,19 +121,32 @@ pub fn install_browser_integration(port: u16) -> Result<BrowserIntegrationStatus
     let chrome_manifest_path = manifest_dir.join("openkkm_chrome_host.json");
     let firefox_manifest_path = manifest_dir.join("openkkm_firefox_host.json");
 
-    let chrome_json = serde_json::to_string_pretty(&chrome_manifest)
-        .map_err(|e| OpenKkmError::Internal(format!("Ошибка сериализации манифеста Chrome: {e}")))?;
-    let firefox_json = serde_json::to_string_pretty(&firefox_manifest)
-        .map_err(|e| OpenKkmError::Internal(format!("Ошибка сериализации манифеста Firefox: {e}")))?;
+    let chrome_json = serde_json::to_string_pretty(&chrome_manifest).map_err(|e| {
+        OpenKkmError::Internal(format!("Ошибка сериализации манифеста Chrome: {e}"))
+    })?;
+    let firefox_json = serde_json::to_string_pretty(&firefox_manifest).map_err(|e| {
+        OpenKkmError::Internal(format!("Ошибка сериализации манифеста Firefox: {e}"))
+    })?;
 
     std::fs::write(&chrome_manifest_path, chrome_json)
         .map_err(|e| OpenKkmError::Storage(format!("Не удалось записать манифест Chrome: {e}")))?;
     std::fs::write(&firefox_manifest_path, firefox_json)
         .map_err(|e| OpenKkmError::Storage(format!("Не удалось записать манифест Firefox: {e}")))?;
 
-    register_native_hosts(&chrome_manifest_path, &firefox_manifest_path);
-
-    Ok(inspect_browsers())
+    #[cfg(windows)]
+    {
+        let failed = register_native_hosts(&chrome_manifest_path, &firefox_manifest_path);
+        let mut status = inspect_browsers();
+        for browser in &mut status.browsers {
+            browser.host_registered &= !failed.contains(&browser.id.as_str());
+        }
+        Ok(status)
+    }
+    #[cfg(not(windows))]
+    {
+        register_native_hosts(&chrome_manifest_path, &firefox_manifest_path);
+        Ok(inspect_browsers())
+    }
 }
 
 /// Write a clean, self-contained Manifest V3 extension compatible with Chrome, Yandex Browser, Edge, Opera, and Brave.
@@ -331,7 +341,10 @@ pub fn open_settings_window(url: &str) {
 /// Open a specific browser's extensions page (e.g. `chrome://extensions` or `browser://extensions`).
 pub fn open_browser_extensions_page(browser_id: &str) -> Result<()> {
     let browsers = detect_os_browsers();
-    let Some(b) = browsers.into_iter().find(|x| x.id == browser_id && x.installed) else {
+    let Some(b) = browsers
+        .into_iter()
+        .find(|x| x.id == browser_id && x.installed)
+    else {
         return Err(OpenKkmError::InvalidRequest(format!(
             "Браузер '{browser_id}' не найден на этом компьютере"
         )));
@@ -349,8 +362,8 @@ pub fn open_browser_extensions_page(browser_id: &str) -> Result<()> {
 fn detect_os_browsers() -> Vec<BrowserStatus> {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
     let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
-    let pf86 =
-        std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
+    let pf86 = std::env::var("ProgramFiles(x86)")
+        .unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
 
     let defs: &[(&str, &str, &str, &str, Vec<String>)] = &[
         (
@@ -424,7 +437,14 @@ fn detect_os_browsers() -> Vec<BrowserStatus> {
                 id: (*id).to_string(),
                 name: (*name).to_string(),
                 installed: found.is_some(),
-                host_registered: reg_key_exists(reg_key),
+                host_registered: reg_key_exists(
+                    reg_key,
+                    &host_manifest_dir().join(if *id == "firefox" {
+                        "openkkm_firefox_host.json"
+                    } else {
+                        "openkkm_chrome_host.json"
+                    }),
+                ),
                 extensions_url: (*ext_url).to_string(),
                 exe_path: found,
             }
@@ -433,48 +453,57 @@ fn detect_os_browsers() -> Vec<BrowserStatus> {
 }
 
 #[cfg(windows)]
-fn reg_key_exists(key: &str) -> bool {
+fn reg_key_exists(key: &str, manifest: &Path) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    std::process::Command::new("reg")
-        .args(["query", key])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    manifest.is_file()
+        && std::process::Command::new("reg")
+            .args(["query", key, "/f", &manifest.to_string_lossy(), "/d", "/e"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
 }
 
 #[cfg(windows)]
-fn register_native_hosts(chrome_manifest: &Path, firefox_manifest: &Path) {
+fn register_native_hosts(chrome_manifest: &Path, firefox_manifest: &Path) -> Vec<&'static str> {
     use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let chrome_val = chrome_manifest.display().to_string();
-    let firefox_val = firefox_manifest.display().to_string();
-    let chrome_keys = [
-        r"HKCU\Software\Google\Chrome\NativeMessagingHosts\org.openkkm.bridge",
-        r"HKCU\Software\Yandex\YandexBrowser\NativeMessagingHosts\org.openkkm.bridge",
-        r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\org.openkkm.bridge",
-        r"HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\org.openkkm.bridge",
-    ];
-    for key in chrome_keys {
-        let _ = std::process::Command::new("reg")
-            .args(["add", key, "/ve", "/t", "REG_SZ", "/d", &chrome_val, "/f"])
-            .creation_flags(CREATE_NO_WINDOW)
+    let mut failed = Vec::new();
+    for (id, subkey) in [
+        ("chrome", r"Google\Chrome"),
+        ("yandex", r"Yandex\YandexBrowser"),
+        ("edge", r"Microsoft\Edge"),
+        ("brave", r"BraveSoftware\Brave-Browser"),
+        ("firefox", "Mozilla"),
+    ] {
+        let key = format!(r"HKCU\Software\{subkey}\NativeMessagingHosts\{NATIVE_HOST_NAME}");
+        let manifest = if id == "firefox" {
+            firefox_manifest
+        } else {
+            chrome_manifest
+        };
+        let result = std::process::Command::new("reg.exe")
+            .args([
+                "add",
+                &key,
+                "/ve",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &manifest.to_string_lossy(),
+                "/f",
+            ])
+            .creation_flags(0x0800_0000)
             .output();
+        if !result.is_ok_and(|out| out.status.success()) {
+            tracing::warn!(browser = id, "Не удалось зарегистрировать нативный хост");
+            failed.push(id);
+            if id == "chrome" {
+                failed.push("opera");
+            }
+        }
     }
-    let _ = std::process::Command::new("reg")
-        .args([
-            "add",
-            r"HKCU\Software\Mozilla\NativeMessagingHosts\org.openkkm.bridge",
-            "/ve",
-            "/t",
-            "REG_SZ",
-            "/d",
-            &firefox_val,
-            "/f",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    failed
 }
 
 #[cfg(not(windows))]
@@ -513,7 +542,10 @@ fn detect_os_browsers() -> Vec<BrowserStatus> {
 
     defs.iter()
         .map(|(id, name, ext_url, rel_manifest, bins)| {
-            let found = bins.iter().find(|p| Path::new(p).exists()).map(|s| (*s).to_string());
+            let found = bins
+                .iter()
+                .find(|p| Path::new(p).exists())
+                .map(|s| (*s).to_string());
             let registered = PathBuf::from(&home).join(rel_manifest).exists();
             BrowserStatus {
                 id: (*id).to_string(),
@@ -533,9 +565,15 @@ fn register_native_hosts(chrome_manifest: &Path, firefox_manifest: &Path) {
         return;
     };
     let targets = [
-        (".config/google-chrome/NativeMessagingHosts", chrome_manifest),
+        (
+            ".config/google-chrome/NativeMessagingHosts",
+            chrome_manifest,
+        ),
         (".config/chromium/NativeMessagingHosts", chrome_manifest),
-        (".config/yandex-browser/NativeMessagingHosts", chrome_manifest),
+        (
+            ".config/yandex-browser/NativeMessagingHosts",
+            chrome_manifest,
+        ),
         (".mozilla/native-messaging-hosts", firefox_manifest),
     ];
     for (dir_rel, src) in targets {

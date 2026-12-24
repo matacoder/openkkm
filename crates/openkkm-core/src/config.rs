@@ -157,6 +157,8 @@ pub struct ServerConfig {
     pub auth_password: String,
     pub data_dir: String,
     pub default_timeout_secs: u64,
+    /// Явное разрешение обработки команд эмуляторами.
+    pub allow_emulator: bool,
     pub max_command_history: usize,
     /// Automatically register OpenKKM in current-user autostart (no admin rights required).
     pub auto_start: bool,
@@ -180,6 +182,7 @@ impl Default for ServerConfig {
             auth_password: String::new(),
             data_dir: "data".to_string(),
             default_timeout_secs: 60,
+            allow_emulator: false,
             max_command_history: 10_000,
             auto_start: true,
             onboarding_completed: false,
@@ -242,9 +245,9 @@ impl DeviceKind {
             DeviceKind::Atol5 | DeviceKind::ShtrihM | DeviceKind::KktEmulator => {
                 "Фискальный регистратор"
             }
-            DeviceKind::InpasSmartSale
-            | DeviceKind::SberbankPilot
-            | DeviceKind::GateEmulator => "Эквайринговый терминал",
+            DeviceKind::InpasSmartSale | DeviceKind::SberbankPilot | DeviceKind::GateEmulator => {
+                "Эквайринговый терминал"
+            }
             DeviceKind::Scale => "Электронные весы",
             DeviceKind::BarcodeScanner => "Сканер штрихкодов",
         }
@@ -484,7 +487,10 @@ impl AppConfig {
             return Ok(Self::default());
         }
         let raw = std::fs::read_to_string(path).map_err(|e| {
-            crate::OpenKkmError::Storage(format!("Не удалось прочитать конфиг {}: {e}", path.display()))
+            crate::OpenKkmError::Storage(format!(
+                "Не удалось прочитать конфиг {}: {e}",
+                path.display()
+            ))
         })?;
         toml::from_str(&raw).map_err(|e| {
             crate::OpenKkmError::Storage(format!("Ошибка парсинга конфига {}: {e}", path.display()))
@@ -506,9 +512,24 @@ impl AppConfig {
         std::fs::write(&tmp_path, body).map_err(|e| {
             crate::OpenKkmError::Storage(format!("Ошибка записи временного конфига: {e}"))
         })?;
-        std::fs::rename(&tmp_path, path).map_err(|e| {
-            crate::OpenKkmError::Storage(format!("Ошибка сохранения конфига: {e}"))
-        })?;
+        std::fs::rename(&tmp_path, path)
+            .map_err(|e| crate::OpenKkmError::Storage(format!("Ошибка сохранения конфига: {e}")))?;
         Ok(())
     }
+}
+
+#[test]
+fn emulator_requires_explicit_permission() -> Result<(), toml::de::Error> {
+    assert!(!AppConfig::default().server.allow_emulator);
+    assert!(
+        !toml::from_str::<AppConfig>("[server]")?
+            .server
+            .allow_emulator
+    );
+    assert!(
+        toml::from_str::<AppConfig>("[server]\nallow_emulator = true")?
+            .server
+            .allow_emulator
+    );
+    Ok(())
 }

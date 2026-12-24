@@ -37,13 +37,10 @@ fn is_local_origin(origin: &str) -> bool {
     let Some(rest) = rest else {
         return false;
     };
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = if let Some(v6) = host_port.strip_prefix('[') {
-        v6.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+    !rest.contains(['/', '@', '?', '#'])
+        && rest.parse::<axum::http::uri::Authority>().is_ok_and(|a| {
+            a.host().eq_ignore_ascii_case("localhost") || matches!(a.host(), "127.0.0.1" | "[::1]")
+        })
 }
 
 impl AppState {
@@ -51,15 +48,19 @@ impl AppState {
         let cfg = self.manager.config_snapshot().await;
         // Always take (user, pass) pair from the same source so a CLI/env password is never
         // shadowed by an empty config password.
-        let (user, pass) = if !cfg.server.auth_user.is_empty() || !cfg.server.auth_password.is_empty() {
-            (cfg.server.auth_user, cfg.server.auth_password)
-        } else {
-            (self.auth_user.clone(), self.auth_password.clone())
-        };
+        let (user, pass) =
+            if !cfg.server.auth_user.is_empty() || !cfg.server.auth_password.is_empty() {
+                (cfg.server.auth_user, cfg.server.auth_password)
+            } else {
+                (self.auth_user.clone(), self.auth_password.clone())
+            };
 
         // Also enforce optional CORS origin allowlist when configured (always allowing exact localhost UI)
         if !cfg.server.allowed_origins.is_empty() {
-            if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+            for value in headers.get_all(header::ORIGIN) {
+                let Ok(origin) = value.to_str() else {
+                    return false;
+                };
                 let allowed = is_local_origin(origin)
                     || cfg
                         .server
@@ -75,7 +76,10 @@ impl AppState {
         if user.is_empty() && pass.is_empty() {
             return true;
         }
-        let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+        let Some(auth) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        else {
             return false;
         };
         let (scheme, b64) = match auth.split_once(' ') {
@@ -95,6 +99,32 @@ impl AppState {
     }
 }
 
+async fn authorize(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !state.check_basic_auth(request.headers()).await {
+        state.manager.audit().log_system(
+            "WARN",
+            "Запрос отклонён при проверке авторизации или Origin",
+        );
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Basic realm=\"OpenKKM\"")],
+            Json(CommandResponse::error(
+                "",
+                "",
+                0,
+                ExecuteStatus::Error,
+                "Ошибка авторизации или недопустимый Origin",
+            )),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
 pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::mirror_request())
@@ -111,8 +141,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/Execute", post(execute_handler))
         .route("/execute", post(execute_handler))
         .route("/Execute/sync", post(execute_handler))
-        .route("/Execute/async", post(execute_async_handler))
-        .route("/health", get(health_handler))
+        .route("/Execute/async", post(execute_handler))
         .route("/api/devices", get(list_devices).post(upsert_device))
         .route("/api/devices/{num}", delete(delete_device))
         .route("/api/discover", post(discover_now))
@@ -135,7 +164,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/logs/open-folder", post(open_logs_folder))
         .route("/api/events/stream", get(events_sse_stream))
         .route("/api/alerts", get(list_alerts))
-        .route("/api/permit-regim", get(get_permit_regim).post(set_permit_regim))
+        .route(
+            "/api/permit-regim",
+            get(get_permit_regim).post(set_permit_regim),
+        )
         .route("/api/permit-regim/init-lm", post(init_lm_chz_handler))
         .route("/api/security", get(get_security).post(set_security))
         .route("/api/tls/install-cert", post(install_tls_cert))
@@ -147,6 +179,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/update/check", post(update_check))
         .route("/api/update/apply", post(update_apply))
         .route("/api/shutdown", post(graceful_shutdown_handler))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            authorize,
+        ))
+        .route("/health", get(health_handler))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .layer(TimeoutLayer::with_status_code(
@@ -183,10 +220,7 @@ async fn get_browsers() -> impl IntoResponse {
     Json(status)
 }
 
-async fn install_browsers(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn install_browsers(State(state): State<AppState>) -> Response {
     let port = state.manager.config_snapshot().await.server.port;
     match crate::browsers::install_browser_integration(port) {
         Ok(st) => Json(json!({ "ok": true, "status": st })).into_response(),
@@ -198,10 +232,7 @@ async fn install_browsers(State(state): State<AppState>, headers: HeaderMap) -> 
     }
 }
 
-async fn open_browser_folder(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn open_browser_folder(State(_): State<AppState>) -> Response {
     match crate::browsers::open_extension_folder() {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (
@@ -212,14 +243,7 @@ async fn open_browser_folder(State(state): State<AppState>, headers: HeaderMap) 
     }
 }
 
-async fn open_browser_page(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn open_browser_page(State(_): State<AppState>, Path(id): Path<String>) -> Response {
     match crate::browsers::open_browser_extensions_page(&id) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (
@@ -242,10 +266,7 @@ async fn wizard_status(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
-async fn wizard_scan(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn wizard_scan(State(state): State<AppState>) -> Response {
     let candidates = state.manager.scan_wizard_candidates().await;
     Json(json!({ "ok": true, "candidates": candidates })).into_response()
 }
@@ -257,12 +278,8 @@ struct WizardApplyDevicesBody {
 
 async fn wizard_apply_devices(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(body): Json<WizardApplyDevicesBody>,
 ) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     match state.manager.apply_wizard_devices(body.devices).await {
         Ok(count) => Json(json!({ "ok": true, "count": count })).into_response(),
         Err(e) => (
@@ -282,15 +299,15 @@ struct WizardApplySystemBody {
 
 async fn wizard_apply_system(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(body): Json<WizardApplySystemBody>,
 ) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     match state
         .manager
-        .apply_wizard_system(body.auto_start, body.updater_enabled, body.telemetry_enabled)
+        .apply_wizard_system(
+            body.auto_start,
+            body.updater_enabled,
+            body.telemetry_enabled,
+        )
         .await
     {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
@@ -302,10 +319,7 @@ async fn wizard_apply_system(
     }
 }
 
-async fn wizard_complete(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn wizard_complete(State(state): State<AppState>) -> Response {
     match state.manager.mark_onboarding_completed().await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (
@@ -398,6 +412,7 @@ fn coerce_field_value(key: &str, v: &mut serde_json::Value) {
         "CancelOpenedCheck",
         "RunAsAddIn",
         "InternetMode",
+        "IsInternet",
         "Detailed",
         "PayByProcessing",
         "PrintSlipAfterCheck",
@@ -414,33 +429,24 @@ fn coerce_field_value(key: &str, v: &mut serde_json::Value) {
         "Sound",
     ];
 
-    if UNSIGNED_CLAMP_FIELDS.contains(&key) {
-        if let Some(s) = v.as_str() {
-            if let Ok(n) = s.trim().replace(',', ".").parse::<f64>() {
-                *v = json!(if n <= 0.0 { 0u64 } else { n.round() as u64 });
+    let timeout = UNSIGNED_CLAMP_FIELDS.contains(&key);
+    if timeout || INT_FIELDS.contains(&key) || (key == "TaxVariant" && v.is_number()) {
+        let raw = v
+            .as_str()
+            .map(|s| s.trim().replace(',', "."))
+            .unwrap_or_else(|| v.to_string());
+        let integer = match raw.split_once('.') {
+            Some((whole, fraction))
+                if !fraction.is_empty() && fraction.bytes().all(|b| b == b'0') =>
+            {
+                whole
             }
-        } else if let Some(n) = v.as_i64() {
-            if n < 0 {
-                *v = json!(0u64);
-            }
-        } else if let Some(n) = v.as_f64() {
-            *v = json!(if n <= 0.0 { 0u64 } else { n.round() as u64 });
-        }
-        return;
-    }
-
-    if INT_FIELDS.contains(&key) {
-        if let Some(s) = v.as_str() {
-            let trimmed = s.trim().replace(',', ".");
-            if let Ok(i) = trimmed.parse::<i64>() {
-                *v = json!(i);
-            } else if let Ok(f) = trimmed.parse::<f64>() {
-                *v = json!(f.round() as i64);
-            }
-        } else if let Some(f) = v.as_f64() {
-            if v.as_i64().is_none() && v.as_u64().is_none() {
-                *v = json!(f.round() as i64);
-            }
+            _ => &raw,
+        };
+        if let Ok(n) = integer.parse::<i64>() {
+            *v = json!(if timeout { n.max(0) } else { n });
+        } else if let Ok(n) = integer.parse::<u64>() {
+            *v = json!(n);
         }
         return;
     }
@@ -448,7 +454,9 @@ fn coerce_field_value(key: &str, v: &mut serde_json::Value) {
     if FLOAT_FIELDS.contains(&key) {
         if let Some(s) = v.as_str() {
             if let Ok(f) = s.trim().replace(',', ".").parse::<f64>() {
-                *v = json!(f);
+                if f.is_finite() {
+                    *v = json!(f);
+                }
             }
         }
         return;
@@ -467,55 +475,47 @@ fn coerce_field_value(key: &str, v: &mut serde_json::Value) {
     }
 }
 
-fn parse_execute_request(raw_body: &str) -> std::result::Result<CommandRequest, (String, String)> {
+fn parse_execute_request(
+    raw_body: &str,
+) -> std::result::Result<CommandRequest, (String, String, String)> {
     let cleaned = raw_body.trim_start_matches('\u{feff}').trim();
-    let mut val: serde_json::Value = serde_json::from_str(cleaned)
-        .map_err(|e| ("Execute".to_string(), format!("Некорректный JSON команды: {e}")))?;
+    let mut val: serde_json::Value = serde_json::from_str(cleaned).map_err(|e| {
+        (
+            "Execute".to_string(),
+            String::new(),
+            format!("Некорректный JSON команды: {e}"),
+        )
+    })?;
     let cmd_hint = val
         .get("Command")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("Execute")
         .to_string();
+    let cmd_hint = crate::telemetry::sanitize_command_name(&cmd_hint);
+    let id = val
+        .get("IdCommand")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
     normalize_execute_json(&mut val);
+    if let Some(flag) = val.get("IsInternet").cloned() {
+        if flag != false || val.get("InternetMode").is_none() {
+            val["InternetMode"] = flag;
+        }
+    }
     serde_json::from_value::<CommandRequest>(val)
-        .map_err(|e| (cmd_hint, format!("Некорректный формат команды: {e}")))
+        .map_err(|e| (cmd_hint, id, format!("Некорректный формат команды: {e}")))
 }
 
 async fn execute_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    uri: axum::http::Uri,
     body: String,
 ) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        state
-            .manager
-            .audit()
-            .log_system("WARN", "POST /Execute отклонён: 401 Basic Auth / CORS origin");
-        state.manager.telemetry().report_error(
-            None,
-            "Execute",
-            "http_auth",
-            "HTTP 401 Basic Auth or AllowedOrigin rejected on POST /Execute",
-            0,
-        );
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Basic realm=\"OpenKKM\"")],
-            Json(CommandResponse::error(
-                "",
-                "",
-                0,
-                ExecuteStatus::Error,
-                "Ошибка авторизации (HTTP Basic Auth)",
-            )),
-        )
-            .into_response();
-    }
-
-    let req: CommandRequest = match parse_execute_request(&body) {
+    let mut req: CommandRequest = match parse_execute_request(&body) {
         Ok(r) => r,
-        Err((cmd_hint, err_msg)) => {
+        Err((cmd_hint, id, err_msg)) => {
             state
                 .manager
                 .audit()
@@ -528,7 +528,7 @@ async fn execute_handler(
                 StatusCode::OK,
                 Json(CommandResponse::error(
                     cmd_hint,
-                    "",
+                    id,
                     0,
                     ExecuteStatus::Error,
                     err_msg,
@@ -538,73 +538,24 @@ async fn execute_handler(
         }
     };
 
-    let resp = state.manager.execute_command(req).await;
-    (StatusCode::OK, Json(resp)).into_response()
-}
-
-async fn execute_async_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: String,
-) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let mut req: CommandRequest = match parse_execute_request(&body) {
-        Ok(r) => r,
-        Err((cmd_hint, err_msg)) => {
-            return (
-                StatusCode::OK,
-                Json(CommandResponse::error(
-                    cmd_hint,
-                    "",
-                    0,
-                    ExecuteStatus::Error,
-                    err_msg,
-                )),
-            )
-                .into_response();
-        }
-    };
-    if req
-        .id_command
-        .as_deref()
-        .is_some_and(|id| !id.trim().is_empty())
-    {
+    if uri.path() == "/Execute/async" {
         req.wait_timeout = Some(0);
     }
     let resp = state.manager.execute_command(req).await;
     (StatusCode::OK, Json(resp)).into_response()
 }
 
-async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let snapshots = state.manager.snapshots();
-    Json(json!({
-        "status": "ok",
-        "server": "OpenKKM",
-        "version": env!("CARGO_PKG_VERSION"),
-        "devices": snapshots,
-        "alerts": state.manager.ofd_fn_alerts(),
-    }))
+async fn health_handler() -> impl IntoResponse {
+    Json(json!({"status":"ok","server":"OpenKKM","version":env!("CARGO_PKG_VERSION")}))
 }
 
-async fn list_devices(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn list_devices(State(state): State<AppState>) -> Response {
     let cfg = state.manager.config_snapshot().await;
     let snaps = state.manager.snapshots();
     Json(json!({ "configs": cfg.devices, "snapshots": snaps })).into_response()
 }
 
-async fn upsert_device(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(cfg): Json<DeviceConfig>,
-) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn upsert_device(State(state): State<AppState>, Json(cfg): Json<DeviceConfig>) -> Response {
     match state.manager.upsert_device(cfg).await {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
         Err(e) => (
@@ -615,16 +566,13 @@ async fn upsert_device(
     }
 }
 
-async fn delete_device(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(num): Path<u32>,
-) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn delete_device(State(state): State<AppState>, Path(num): Path<u32>) -> Response {
     match state.manager.remove_device(num).await {
-        Ok(existed) => (StatusCode::OK, Json(json!({ "ok": true, "removed": existed }))).into_response(),
+        Ok(existed) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "removed": existed })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e.to_string() })),
@@ -633,10 +581,7 @@ async fn delete_device(
     }
 }
 
-async fn discover_now(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn discover_now(State(state): State<AppState>) -> Response {
     let found = state.manager.run_discovery_once().await;
     Json(json!({ "ok": true, "discovered": found })).into_response()
 }
@@ -646,10 +591,7 @@ async fn list_ports() -> impl IntoResponse {
     Json(json!({ "ports": ports }))
 }
 
-async fn list_history(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn list_history(State(state): State<AppState>) -> Response {
     let records = state.manager.recent_commands(50);
     Json(json!({ "records": records })).into_response()
 }
@@ -661,14 +603,7 @@ struct LogsQuery {
     limit: Option<usize>,
 }
 
-async fn get_logs(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<LogsQuery>,
-) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn get_logs(State(state): State<AppState>, Query(q): Query<LogsQuery>) -> Response {
     let snap = state.manager.audit().read_snapshot(
         q.file.as_deref(),
         q.filter.as_deref().unwrap_or("all"),
@@ -677,18 +612,14 @@ async fn get_logs(
     Json(snap).into_response()
 }
 
-async fn download_log_file(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(file): Path<String>,
-) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn download_log_file(State(state): State<AppState>, Path(file): Path<String>) -> Response {
     match state.manager.audit().read_file_bytes(&file) {
         Ok(bytes) => (
             [
-                (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),
+                (
+                    header::CONTENT_TYPE,
+                    "text/plain; charset=utf-8".to_string(),
+                ),
                 (
                     header::CONTENT_DISPOSITION,
                     format!("attachment; filename=\"{file}\""),
@@ -705,10 +636,7 @@ async fn download_log_file(
     }
 }
 
-async fn open_logs_folder(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn open_logs_folder(State(state): State<AppState>) -> Response {
     match state.manager.audit().open_folder() {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (
@@ -719,22 +647,15 @@ async fn open_logs_folder(State(state): State<AppState>, headers: HeaderMap) -> 
     }
 }
 
-async fn get_diagnostics(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn get_diagnostics(State(state): State<AppState>) -> Response {
     let report = crate::diagnostics::run_diagnostics(&state.manager).await;
     Json(report).into_response()
 }
 
 async fn fix_diagnostics(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<crate::diagnostics::DiagnosticFixRequest>,
 ) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     let res = crate::diagnostics::apply_diagnostic_fix(&state.manager, req).await;
     Json(res).into_response()
 }
@@ -755,12 +676,8 @@ async fn get_telemetry(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn set_telemetry(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(body): Json<TelemetryToggleBody>,
 ) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     match state.manager.set_telemetry_enabled(body.enabled).await {
         Ok(()) => Json(json!({ "ok": true, "enabled": body.enabled })).into_response(),
         Err(e) => (
@@ -777,12 +694,8 @@ async fn get_autostart() -> impl IntoResponse {
 
 async fn set_autostart(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(body): Json<TelemetryToggleBody>,
 ) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     match state.manager.set_autostart_enabled(body.enabled).await {
         Ok(st) => Json(json!({ "ok": true, "status": st })).into_response(),
         Err(e) => (
@@ -806,12 +719,8 @@ struct UpdateConfigBody {
 
 async fn update_config(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(body): Json<UpdateConfigBody>,
 ) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     let mut cfg = state.updater.config_snapshot().await;
     cfg.auto_apply = body.auto_apply;
     if let Some(only_closed) = body.auto_apply_only_when_shift_closed {
@@ -822,7 +731,9 @@ async fn update_config(
     }
     state.updater.update_config(cfg.clone()).await;
     match state.manager.update_updater_config(cfg).await {
-        Ok(()) => Json(json!({ "ok": true, "status": state.updater.status().await })).into_response(),
+        Ok(()) => {
+            Json(json!({ "ok": true, "status": state.updater.status().await })).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e.to_string() })),
@@ -848,19 +759,23 @@ async fn events_sse_stream(
             }
         }
     });
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    )
 }
 
-async fn update_check(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn update_check(State(state): State<AppState>) -> Response {
     Json(state.updater.check_now().await).into_response()
 }
 
-async fn update_apply(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
+async fn update_apply(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
+    let force = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .is_some_and(|v| v["force"] == true);
+    if !force && state.manager.is_any_shift_open() {
+        return (StatusCode::CONFLICT, Json(json!({"ok":false,"error":"Смена открыта или её состояние неизвестно. Проверьте ККТ перед обновлением."}))).into_response();
     }
     match state.updater.apply_update().await {
         Ok(st) => {
@@ -897,17 +812,8 @@ async fn update_apply(State(state): State<AppState>, headers: HeaderMap) -> Resp
 }
 
 async fn graceful_shutdown_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    // Allow same-machine takeover requests (from a newly launched OpenKKM executable)
-    // or authenticated admin requests; reject cross-origin browser calls.
     if headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
-    }
-    let is_takeover = headers
-        .get("x-openkkm-takeover")
-        .and_then(|v| v.to_str().ok())
-        == Some("1");
-    if !is_takeover && !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
     }
     if let Some(tx) = state.shutdown_tx.clone() {
         tokio::spawn(async move {
@@ -957,12 +863,8 @@ struct PermitRegimUpdateBody {
 
 async fn set_permit_regim(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(body): Json<PermitRegimUpdateBody>,
 ) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     let current = state.manager.permit_regim_config().await;
     let api_key = match body.api_key {
         Some(ref k) if k == "••••••••" => current.api_key,
@@ -994,7 +896,10 @@ async fn set_permit_regim(
             .filter(|s| !s.is_empty())
             .unwrap_or(current.lm_chz_user),
         lm_chz_password,
-        timeout_ms: body.timeout_ms.unwrap_or(current.timeout_ms).clamp(500, 10000),
+        timeout_ms: body
+            .timeout_ms
+            .unwrap_or(current.timeout_ms)
+            .clamp(500, 10000),
     };
     match state.manager.update_permit_regim(next).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
@@ -1006,10 +911,7 @@ async fn set_permit_regim(
     }
 }
 
-async fn init_lm_chz_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn init_lm_chz_handler(State(state): State<AppState>) -> Response {
     match state.manager.init_lm_chz().await {
         Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
         Err(e) => (
@@ -1041,12 +943,8 @@ struct SecurityUpdateBody {
 
 async fn set_security(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(body): Json<SecurityUpdateBody>,
 ) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     let current = state.manager.config_snapshot().await;
     let pass = match body.auth_password {
         Some(ref p) if p == "••••••••" => current.server.auth_password,
@@ -1061,7 +959,12 @@ async fn set_security(
         .collect();
     match state
         .manager
-        .update_security(body.auth_user.trim().to_string(), pass, origins, body.https_port)
+        .update_security(
+            body.auth_user.trim().to_string(),
+            pass,
+            origins,
+            body.https_port,
+        )
         .await
     {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
@@ -1080,10 +983,7 @@ async fn get_shortcuts() -> impl IntoResponse {
     Json(st)
 }
 
-async fn create_shortcuts(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn create_shortcuts(State(_): State<AppState>) -> Response {
     let res = tokio::task::spawn_blocking(crate::autostart::ensure_desktop_shortcuts).await;
     match res {
         Ok(Ok(st)) => Json(json!({ "ok": true, "status": st })).into_response(),
@@ -1107,12 +1007,8 @@ struct TlsInstallBody {
 
 async fn install_tls_cert(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(body): Json<TlsInstallBody>,
 ) -> Response {
-    if !state.check_basic_auth(&headers).await {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     let port = body.https_port.unwrap_or(5894);
     match state.manager.install_trusted_https_cert(port).await {
         Ok(res) => Json(json!({ "ok": true, "result": res })).into_response(),

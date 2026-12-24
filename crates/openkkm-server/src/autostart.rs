@@ -9,7 +9,9 @@
 //!     and registers it in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OpenKKM`.
 //! - **Linux**: creates `~/.config/autostart/openkkm.desktop` and `~/.local/share/applications/openkkm.desktop`.
 
-use openkkm_core::{AppConfig, OpenKkmError, Result};
+#[cfg(any(windows, test))]
+use openkkm_core::AppConfig;
+use openkkm_core::{OpenKkmError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -235,79 +237,125 @@ pub async fn try_focus_running_same_version(port: u16) -> bool {
     false
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
         let dst_path = dst.join(entry.file_name());
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if entry.metadata()?.file_attributes() & 0x400 != 0 {
+                return Err(std::io::Error::other(
+                    "Точка повторной обработки в каталоге данных",
+                ));
+            }
+        }
         if ty.is_dir() {
             copy_dir_recursive(&entry.path(), &dst_path)?;
-        } else if ty.is_file() && !dst_path.exists() {
-            let _ = std::fs::copy(entry.path(), dst_path);
+        } else if ty.is_file() {
+            let len = entry.metadata()?.len();
+            if std::fs::copy(entry.path(), &dst_path)? != len {
+                return Err(std::io::Error::other("Неполная копия файла данных"));
+            }
+        } else {
+            return Err(std::io::Error::other("Неподдерживаемый тип файла данных"));
         }
     }
     Ok(())
 }
 
-#[cfg(windows)]
-fn migrate_config_and_data_if_needed(src_dir: &Path, dst_dir: &Path) {
-    let dst_cfg_path = dst_dir.join("openkkm.toml");
-    if dst_cfg_path.exists() || src_dir == dst_dir {
-        return;
+#[cfg(any(windows, test))]
+fn migrate_config_and_data_if_needed(config: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::{fs, io};
+    let final_config = dst.join("openkkm.toml");
+    if final_config.try_exists()? {
+        return Ok(());
     }
-
-    let src_data = src_dir.join("data");
-    let dst_data = dst_dir.join("data");
-    if src_data.is_dir() && !dst_data.exists() {
-        if let Err(e) = copy_dir_recursive(&src_data, &dst_data) {
-            tracing::warn!(error = %e, "Could not migrate existing data/ directory into LocalAppData");
+    let base = config
+        .parent()
+        .ok_or_else(|| io::Error::other("Нет каталога конфигурации"))?;
+    let has_config = config.try_exists()?;
+    let mut cfg = AppConfig::load_or_default(config).map_err(io::Error::other)?;
+    let source = base.join(&cfg.server.data_dir);
+    let data = dst.join("data");
+    let copy_data = !cfg.server.data_dir.is_empty() && source.try_exists()?;
+    if copy_data {
+        let src = source.canonicalize()?;
+        if dst.canonicalize()?.starts_with(&src) || data.try_exists()? {
+            return Err(io::Error::other(
+                "Каталоги данных пересекаются или назначение уже существует",
+            ));
         }
     }
-
-    let src_cfg_path = src_dir.join("openkkm.toml");
-    if src_cfg_path.is_file() {
-        if let Ok(mut cfg) = AppConfig::load_or_default(&src_cfg_path) {
-            let src_prefix = src_dir.to_string_lossy().to_string();
-            let dst_prefix = dst_dir.to_string_lossy().to_string();
-            let rewrite = |val: &str| -> String {
-                if val.to_lowercase().starts_with(&src_prefix.to_lowercase()) {
-                    format!("{dst_prefix}{}", &val[src_prefix.len()..])
-                } else {
-                    val.to_string()
-                }
-            };
-            if !cfg.server.data_dir.is_empty() {
-                cfg.server.data_dir = rewrite(&cfg.server.data_dir);
-            }
-            if let Some(ref c) = cfg.server.tls_cert_path {
-                cfg.server.tls_cert_path = Some(rewrite(c));
-            }
-            if let Some(ref k) = cfg.server.tls_key_path {
-                cfg.server.tls_key_path = Some(rewrite(k));
-            }
-            if let Err(e) = cfg.save(&dst_cfg_path) {
-                tracing::warn!(error = %e, "Could not save migrated openkkm.toml into LocalAppData");
+    if !has_config && !copy_data {
+        return Ok(());
+    }
+    for path in [&mut cfg.server.tls_cert_path, &mut cfg.server.tls_key_path]
+        .into_iter()
+        .flatten()
+    {
+        let absolute = base.join(&*path);
+        let rewritten = if copy_data {
+            let normalized = if absolute.try_exists()? {
+                absolute.canonicalize()?
             } else {
-                tracing::info!(
-                    from = %src_cfg_path.display(),
-                    to = %dst_cfg_path.display(),
-                    "Migrated existing OpenKKM configuration into LocalAppData"
-                );
-            }
-        }
+                absolute.clone()
+            };
+            normalized
+                .strip_prefix(source.canonicalize()?)
+                .or_else(|_| absolute.strip_prefix(&source))
+                .map(|tail| data.join(tail))
+                .unwrap_or(absolute)
+        } else {
+            absolute
+        };
+        *path = rewritten.display().to_string();
     }
+    if !cfg.server.data_dir.is_empty() {
+        cfg.server.data_dir = data.display().to_string();
+    }
+    let stage = dst.join("data.migrating");
+    fs::create_dir(&stage)?;
+    let pending = stage.join("data");
+    let staged_config = stage.join("openkkm.toml");
+    let result = (|| {
+        if copy_data {
+            copy_dir_recursive(&source, &pending)?;
+        }
+        cfg.save(&staged_config).map_err(io::Error::other)?;
+        if copy_data {
+            fs::rename(&pending, &data)?;
+        }
+        if let Err(e) = fs::rename(&staged_config, &final_config) {
+            if copy_data {
+                fs::rename(&data, &pending)?;
+            }
+            return Err(e);
+        }
+        Ok(())
+    })();
+    if let Err(e) = fs::remove_dir_all(&stage) {
+        tracing::warn!(error=%e,"Не удалось удалить временный каталог миграции");
+    }
+    result
 }
 
 /// On Windows, when launched from a transient folder (Downloads / Desktop / Temp) or under a
 /// release download filename (`openkkm-server-windows-x86_64 (3).exe`), automatically install into
 /// `%LOCALAPPDATA%\OpenKKM\openkkm-server.exe`, create Desktop & Start Menu shortcuts, launch the
 /// installed copy, and return `true` so the temporary downloader binary exits cleanly.
-pub async fn maybe_relocate_to_install_dir(port: u16, forward_args: &[String]) -> bool {
+pub async fn maybe_relocate_to_install_dir(
+    config_path: &Path,
+    bind: &str,
+    port: u16,
+    forward_args: &[String],
+) -> bool {
     #[cfg(not(windows))]
     {
-        let _ = (port, forward_args);
+        let _ = (config_path, bind, port, forward_args);
         false
     }
 
@@ -333,23 +381,20 @@ pub async fn maybe_relocate_to_install_dir(port: u16, forward_args: &[String]) -
             return false;
         }
 
-        if let Some(src_dir) = current_exe.parent() {
-            migrate_config_and_data_if_needed(src_dir, &install_dir);
+        let Ok(addr) = crate::service::server_addr(bind, port) else {
+            return false;
+        };
+        let Ok((listener, replaced)) = crate::service::graceful_bind(addr).await else {
+            tracing::warn!(%addr,"Порт занят, перенос данных отменён");
+            return false;
+        };
+        if replaced {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
-
-        // Ask any running OpenKKM instance to shut down gracefully so we can replace the binary cleanly
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_millis(1200))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        let _ = client
-            .post(format!("http://127.0.0.1:{port}/api/shutdown"))
-            .header("X-OpenKKM-Takeover", "1")
-            .send()
-            .await;
-
-        // Brief wait for previous instance to release files & ports
-        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        if let Err(e) = migrate_config_and_data_if_needed(config_path, &install_dir) {
+            tracing::error!(error=%e,"Не удалось перенести данные, запуск из исходного каталога");
+            return false;
+        }
 
         let pid = std::process::id();
         let staging = install_dir.join(format!("openkkm-server.{pid}.exe.new"));
@@ -361,69 +406,54 @@ pub async fn maybe_relocate_to_install_dir(port: u16, forward_args: &[String]) -
             return false;
         }
 
-        let old_backup = install_dir.join(format!("openkkm-server.old.{pid}.exe"));
-        let mut installed = false;
-        for attempt in 0..8 {
-            if attempt == 2 {
-                let _ = crate::service::terminate_other_openkkm_instances_windows();
-            }
-            if target_exe.exists() {
-                let _ = std::fs::remove_file(&old_backup);
-                // Windows allows renaming an executable even if a stale handle exists
-                if std::fs::rename(&target_exe, &old_backup).is_err() {
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    continue;
-                }
-            }
-            match std::fs::rename(&staging, &target_exe) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&old_backup);
-                    installed = true;
-                    break;
-                }
-                Err(_) => {
-                    // Roll back backup if rename failed
-                    if old_backup.exists() && !target_exe.exists() {
-                        let _ = std::fs::rename(&old_backup, &target_exe);
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                }
-            }
-        }
-
-        if !installed {
+        // Резервная копия защищена от очистки обновлений дочерним процессом.
+        let old_backup = install_dir.join(format!("openkkm-server.{pid}.old"));
+        let had_old = target_exe.exists();
+        if had_old && std::fs::rename(&target_exe, &old_backup).is_err() {
             let _ = std::fs::remove_file(&staging);
-            tracing::warn!(
-                target = %target_exe.display(),
-                "Could not replace installed openkkm-server.exe; running in place"
-            );
             return false;
         }
-
-        // Write .ico and create Desktop + Start Menu shortcuts pointing to the permanent binary
-        let _ = ensure_desktop_shortcuts_for(&target_exe);
-
-        tracing::info!(
-            from = %current_exe.display(),
-            to = %target_exe.display(),
-            "Installed OpenKKM into LocalAppData and launching permanent copy"
-        );
-
-        let mut cmd = std::process::Command::new(&target_exe);
-        cmd.current_dir(&install_dir)
-            .args(forward_args)
-            .env("OPENKKM_RELOCATED", "1");
-        match cmd.spawn() {
-            Ok(_) => true,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    target = %target_exe.display(),
-                    "Failed to spawn installed OpenKKM binary; running in place"
-                );
-                false
+        drop(listener);
+        let launch = std::fs::rename(&staging, &target_exe).and_then(|_| {
+            std::process::Command::new(&target_exe)
+                .current_dir(&install_dir)
+                .args(forward_args)
+                .env("OPENKKM_RELOCATED", "1")
+                .spawn()
+        });
+        let result = match launch {
+            Ok(mut child) => {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                match child.try_wait() {
+                    Ok(None) => Ok(()),
+                    Ok(Some(status)) => Err(std::io::Error::other(format!(
+                        "Процесс завершился с кодом {status}"
+                    ))),
+                    Err(e) => {
+                        tracing::warn!(error=%e,"Не удалось проверить запущенный процесс");
+                        return true;
+                    }
+                }
             }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            tracing::error!(error=%e,"Не удалось запустить установленную копию OpenKKM");
+            if had_old {
+                if let Err(e) = std::fs::rename(&old_backup, &target_exe) {
+                    tracing::error!(error=%e,backup=%old_backup.display(),"Не удалось восстановить резервную копию");
+                }
+            } else if !staging.exists() {
+                let _ = std::fs::remove_file(&target_exe);
+            }
+            let _ = std::fs::remove_file(&staging);
+            return false;
         }
+        if had_old {
+            let _ = std::fs::remove_file(old_backup);
+        }
+        let _ = ensure_desktop_shortcuts_for(&target_exe);
+        true
     }
 }
 
@@ -480,19 +510,20 @@ pub fn check_shortcuts() -> ShortcutStatus {
                     .join("OpenKKM.lnk")
             })
             .unwrap_or_default();
-        // Also check OneDrive Desktop if standard Desktop doesn't have the shortcut
-        let desktop_exists = desktop_path.exists()
-            || std::env::var_os("OneDrive")
-                .map(|od| PathBuf::from(od).join("Desktop").join("OpenKKM.lnk").exists())
-                .unwrap_or(false)
-            || std::env::var_os("OneDrive")
-                .map(|od| {
-                    PathBuf::from(od)
-                        .join("Рабочий стол")
-                        .join("OpenKKM.lnk")
-                        .exists()
-                })
-                .unwrap_or(false);
+        let desktop_path = std::iter::once(desktop_path.clone())
+            .chain(
+                ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
+                    .into_iter()
+                    .filter_map(std::env::var_os)
+                    .filter(|s| !s.is_empty())
+                    .flat_map(|od| {
+                        ["Desktop", "Рабочий стол"]
+                            .map(|d| PathBuf::from(&od).join(d).join("OpenKKM.lnk"))
+                    }),
+            )
+            .find(|p| p.is_file())
+            .unwrap_or(desktop_path);
+        let desktop_exists = desktop_path.is_file();
         ShortcutStatus {
             exe_path: exe.display().to_string(),
             install_dir: install_dir.display().to_string(),
@@ -804,6 +835,39 @@ pub fn check_autostart() -> AutostartStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_retries_and_respects_path_components(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dst = root.join("installed");
+        std::fs::create_dir_all(&dst)?;
+        let config = root.join("openkkm.toml");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = "store".into();
+        cfg.server.tls_cert_path = Some("store/tls/cert".into());
+        cfg.server.tls_key_path = Some("store2/key".into());
+        cfg.save(&config)?;
+        std::fs::write(root.join("store"), "ошибка")?;
+        assert!(migrate_config_and_data_if_needed(&config, &dst).is_err());
+        assert!(!dst.join("data.migrating").exists() && !dst.join("openkkm.toml").exists());
+        std::fs::remove_file(root.join("store"))?;
+        std::fs::create_dir(root.join("store"))?;
+        std::fs::write(root.join("store/wal"), "123")?;
+        migrate_config_and_data_if_needed(&config, &dst)?;
+        let migrated = AppConfig::load_or_default(&dst.join("openkkm.toml"))?;
+        assert_eq!(std::fs::read(dst.join("data/wal"))?, b"123");
+        assert_eq!(
+            migrated.server.tls_cert_path.map(PathBuf::from),
+            Some(dst.join("data/tls/cert"))
+        );
+        assert_eq!(
+            migrated.server.tls_key_path.map(PathBuf::from),
+            Some(root.join("store2/key"))
+        );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn generates_valid_windows_hidden_vbs() {

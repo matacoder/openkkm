@@ -39,9 +39,8 @@ pub async fn run_server_with_desktop(
         tracing::warn!(error = %e, "Could not create/update Desktop shortcut");
     }
 
-    let http_addr: SocketAddr = format!("{}:{}", config.server.bind_addr, config.server.port)
-        .parse()
-        .map_err(|e| OpenKkmError::InvalidRequest(format!("Некорректный адрес привязки: {e}")))?;
+    let http_addr = server_addr(&config.server.bind_addr, config.server.port)?;
+    let local_addr = desktop_addr(http_addr);
 
     // Take over HTTP port and stop any previous OpenKKM instance BEFORE initializing hardware actors,
     // so the new instance never races with the outgoing process over ATOL USB or INPAS COM handles!
@@ -81,13 +80,12 @@ pub async fn run_server_with_desktop(
 
     // Spawn native OS tray icon (Windows taskbar) and optionally open the Settings/Wizard window
     if let Some(stx) = tray_shutdown_tx {
-        tray::spawn_tray(config.server.port, manager.clone(), stx, shutdown_rx.clone());
+        tray::spawn_tray(local_addr, manager.clone(), stx, shutdown_rx.clone());
         if !silent && config.server.open_ui_on_start {
-            let port = config.server.port;
             let url = if config.server.onboarding_completed {
-                format!("http://127.0.0.1:{port}/")
+                format!("http://{local_addr}/")
             } else {
-                format!("http://127.0.0.1:{port}/setup")
+                format!("http://{local_addr}/setup")
             };
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(350)).await;
@@ -99,11 +97,7 @@ pub async fn run_server_with_desktop(
     // Optional HTTPS server with rustls (uses configured cert/key or auto-generated self-signed localhost cert)
     let mut https_handle = None;
     if let Some(https_port) = config.server.https_port {
-        let https_addr: SocketAddr = format!("{}:{}", config.server.bind_addr, https_port)
-            .parse()
-            .map_err(|e| {
-                OpenKkmError::InvalidRequest(format!("Некорректный HTTPS адрес: {e}"))
-            })?;
+        let https_addr = SocketAddr::new(http_addr.ip(), https_port);
         match load_or_generate_tls_config(
             config.server.tls_cert_path.as_deref(),
             config.server.tls_key_path.as_deref(),
@@ -112,13 +106,6 @@ pub async fn run_server_with_desktop(
         .await
         {
             Ok(tls_config) => {
-                // Brief wait if previous instance is still releasing the HTTPS port
-                for _ in 0..10 {
-                    if tokio::net::TcpListener::bind(https_addr).await.is_ok() {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                }
                 let https_router = router.clone();
                 let handle = axum_server::Handle::new();
                 let handle_for_stop = handle.clone();
@@ -128,12 +115,39 @@ pub async fn run_server_with_desktop(
                     handle_for_stop.graceful_shutdown(Some(std::time::Duration::from_secs(5)));
                 });
                 let mgr_https = manager.clone();
-                tracing::info!("OpenKKM HTTPS server listening on https://{https_addr}");
-                manager
-                    .audit()
-                    .log_system("INFO", &format!("HTTPS сервер запущен на https://{https_addr}"));
                 https_handle = Some(tokio::spawn(async move {
-                    if let Err(e) = axum_server::bind_rustls(https_addr, tls_config)
+                    let mut attempts = 0;
+                    let socket = loop {
+                        match tokio::net::TcpListener::bind(https_addr)
+                            .await
+                            .and_then(|l| l.into_std())
+                        {
+                            Ok(l) => break l,
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::AddrInUse && attempts < 10 =>
+                            {
+                                attempts += 1;
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            }
+                            Err(e) => {
+                                let msg = format!("Не удалось открыть HTTPS на {https_addr}: {e}");
+                                tracing::error!("{msg}");
+                                mgr_https.audit().log_system("ERROR", &msg);
+                                mgr_https.telemetry().report_error(
+                                    None,
+                                    "HttpsServer",
+                                    "tls_bind",
+                                    &msg,
+                                    0,
+                                );
+                                return;
+                            }
+                        }
+                    };
+                    let msg = format!("HTTPS сервер запущен на https://{https_addr}");
+                    tracing::info!("{msg}");
+                    mgr_https.audit().log_system("INFO", &msg);
+                    if let Err(e) = axum_server::from_tcp_rustls(socket, tls_config)
                         .handle(handle)
                         .serve(https_router.into_make_service())
                         .await
@@ -141,9 +155,13 @@ pub async fn run_server_with_desktop(
                         let msg = format!("HTTPS сервер ({https_addr}) остановлен с ошибкой: {e}");
                         tracing::error!(error = %e, "HTTPS server exited with error");
                         mgr_https.audit().log_system("ERROR", &msg);
-                        mgr_https
-                            .telemetry()
-                            .report_error(None, "HttpsServer", "tls_bind", &msg, 0);
+                        mgr_https.telemetry().report_error(
+                            None,
+                            "HttpsServer",
+                            "tls_bind",
+                            &msg,
+                            0,
+                        );
                     }
                 }));
             }
@@ -169,129 +187,122 @@ pub async fn run_server_with_desktop(
     }
 
     tracing::info!("Shutting down device actors and releasing COM/TCP ports...");
-    manager.audit().log_system("INFO", "OpenKKM завершает работу");
+    manager
+        .audit()
+        .log_system("INFO", "OpenKKM завершает работу");
     manager.shutdown_all().await;
 
     http_res.map_err(|e| OpenKkmError::Internal(format!("HTTP server error: {e}")))
 }
 
-/// Bind `http_addr`; if another OpenKKM instance is already running on the same port,
-/// ask it to shut down gracefully (and on Windows, stop older `openkkm-server*.exe` instances
-/// cleanly without flashing any console window) so launching a newly downloaded `.exe` seamlessly
-/// replaces the previous version.
-async fn bind_or_replace_previous_instance(
-    http_addr: SocketAddr,
-) -> Result<(tokio::net::TcpListener, bool)> {
-    let mut replaced_any = false;
-    match tokio::net::TcpListener::bind(http_addr).await {
-        Ok(l) => {
-            // Even when port 5893 is free, an older zombie OpenKKM instance (e.g. v0.2) may
-            // still be alive holding COM6 / ATOL USB. Clean it up before opening hardware!
-            #[cfg(windows)]
-            {
-                if terminate_other_openkkm_instances_windows() > 0 {
-                    replaced_any = true;
-                }
-            }
-            return Ok((l, replaced_any));
-        }
-        Err(e) if e.kind() != std::io::ErrorKind::AddrInUse => {
-            return Err(OpenKkmError::Internal(format!(
-                "Не удалось открыть HTTP порт {http_addr}: {e}"
-            )));
-        }
+pub(crate) fn server_addr(bind: &str, port: u16) -> Result<SocketAddr> {
+    bind.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse()
+        .map(|ip| SocketAddr::new(ip, port))
+        .map_err(|e| OpenKkmError::InvalidRequest(format!("Некорректный адрес привязки: {e}")))
+}
+
+fn desktop_addr(mut addr: SocketAddr) -> SocketAddr {
+    if addr.ip().is_unspecified() {
+        addr.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+    }
+    addr
+}
+
+pub(crate) async fn graceful_bind(
+    addr: SocketAddr,
+) -> std::io::Result<(tokio::net::TcpListener, bool)> {
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    match TcpListener::bind(addr).await {
+        Ok(listener) => return Ok((listener, false)),
+        Err(e) if e.kind() != std::io::ErrorKind::AddrInUse => return Err(e),
         Err(_) => {}
     }
-
-    tracing::info!(
-        addr = %http_addr,
-        "Port already in use — asking previous OpenKKM instance to shut down"
-    );
-
-    // 1. Polite HTTP takeover request (works for v0.3.2+)
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(1200))
+    let endpoint = if addr.ip() == std::net::Ipv6Addr::UNSPECIFIED {
+        SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), addr.port())
+    } else {
+        desktop_addr(addr)
+    };
+    if let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(1200))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    let _ = client
-        .post(format!("http://127.0.0.1:{}/api/shutdown", http_addr.port()))
-        .header("X-OpenKKM-Takeover", "1")
-        .send()
-        .await;
-
-    for _ in 0..8 {
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        if let Ok(l) = tokio::net::TcpListener::bind(http_addr).await {
-            #[cfg(windows)]
-            {
-                let _ = terminate_other_openkkm_instances_windows();
-            }
-            return Ok((l, true));
-        }
-    }
-
-    // 2. On Windows, cleanly terminate any older openkkm*.exe (e.g. v0.2.0 / v0.3.0 / v0.3.1)
-    //    with CREATE_NO_WINDOW so upgrading by double-clicking a new .exe works in 1 click.
-    #[cfg(windows)]
     {
-        let _ = terminate_other_openkkm_instances_windows();
-        for _ in 0..10 {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            if let Ok(l) = tokio::net::TcpListener::bind(http_addr).await {
-                return Ok((l, true));
-            }
+        let _ = client
+            .post(format!("http://{endpoint}/api/shutdown"))
+            .header("X-OpenKKM-Takeover", "1")
+            .send()
+            .await;
+    }
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        match TcpListener::bind(addr).await {
+            Ok(l) => return Ok((l, true)),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(e) => return Err(e),
         }
     }
+    TcpListener::bind(addr).await.map(|l| (l, true))
+}
 
-    let _ = replaced_any;
-    tokio::net::TcpListener::bind(http_addr)
-        .await
-        .map(|l| (l, true))
-        .map_err(|e| {
-            OpenKkmError::Internal(format!(
-                "Порт {http_addr} занят другой программой: {e}"
-            ))
-        })
+async fn bind_or_replace_previous_instance(
+    addr: SocketAddr,
+) -> Result<(tokio::net::TcpListener, bool)> {
+    let result = graceful_bind(addr).await;
+    #[cfg(windows)]
+    if result
+        .as_ref()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+        && tokio::task::spawn_blocking(move || terminate_port_owner(addr))
+            .await
+            .unwrap_or(false)
+    {
+        return graceful_bind(addr)
+            .await
+            .map(|(l, _)| (l, true))
+            .map_err(|e| OpenKkmError::Internal(format!("Порт {addr} не освобождён: {e}")));
+    }
+    result.map_err(|e| OpenKkmError::Internal(format!("Не удалось открыть HTTP-порт {addr}: {e}")))
 }
 
 #[cfg(windows)]
-pub(crate) fn terminate_other_openkkm_instances_windows() -> usize {
+fn terminate_port_owner(addr: SocketAddr) -> bool {
     use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let my_pid = std::process::id();
-    let Ok(out) = std::process::Command::new("tasklist")
-        .args(["/FO", "CSV", "/NH"])
-        .creation_flags(CREATE_NO_WINDOW)
+    // Повторно проверяем владельца после открытия дескриптора процесса.
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+function Get-ListenerOwner {
+    Get-NetTCPConnection -State Listen -LocalPort $env:OPENKKM_PORT |
+        Where-Object { $_.LocalAddress -eq $env:OPENKKM_IP -or
+            ($env:OPENKKM_IP -eq '127.0.0.1' -and $_.LocalAddress -eq '0.0.0.0') } |
+        Select-Object -ExpandProperty OwningProcess -Unique
+}
+$owners = @(Get-ListenerOwner)
+if ($owners.Count -ne 1 -or $owners[0] -eq [int]$env:OPENKKM_SELF) { exit 1 }
+$p = Get-Process -Id $owners[0]
+$null = $p.Handle
+$name = [IO.Path]::GetFileName($p.Path)
+if ($name -notlike 'openkkm*.exe' -or $name -like '*addin*') { exit 1 }
+if ($p.Id -notin @(Get-ListenerOwner) -or $p.HasExited) { exit 1 }
+$p.Kill()
+if (-not $p.WaitForExit(3000)) { exit 1 }
+exit 0
+"#;
+    let ok = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("OPENKKM_PORT", addr.port().to_string())
+        .env("OPENKKM_IP", addr.ip().to_string())
+        .env("OPENKKM_SELF", std::process::id().to_string())
+        .creation_flags(0x0800_0000)
         .output()
-    else {
-        return 0;
-    };
-
-    let mut killed = 0usize;
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        let mut cols = line.split("\",\"");
-        let Some(img_raw) = cols.next() else { continue };
-        let Some(pid_raw) = cols.next() else { continue };
-        let img = img_raw.trim_matches('"').to_ascii_lowercase();
-        let Ok(pid) = pid_raw.trim_matches('"').parse::<u32>() else {
-            continue;
-        };
-        if pid != my_pid
-            && img.starts_with("openkkm")
-            && !img.contains("addin")
-            && img.ends_with(".exe")
-        {
-            tracing::info!(pid, image = %img, "Stopping previous OpenKKM instance for takeover");
-            let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/F"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-            killed += 1;
-        }
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        tracing::warn!(%addr,"Не удалось подтвердить или завершить процесс OpenKKM на занятом порту");
     }
-    killed
+    ok
 }
 
 fn resolve_existing_tls_pair(
@@ -340,11 +351,11 @@ async fn load_or_generate_tls_config(
             .map_err(|e| OpenKkmError::Internal(format!("TLS cert load failed: {e}")));
     }
 
-    let cert = rcgen::generate_simple_self_signed(vec![
-        "localhost".to_string(),
-        "127.0.0.1".to_string(),
-    ])
-    .map_err(|e| OpenKkmError::Internal(format!("Failed to generate self-signed TLS cert: {e}")))?;
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .map_err(|e| {
+                OpenKkmError::Internal(format!("Failed to generate self-signed TLS cert: {e}"))
+            })?;
 
     let cert_pem = cert.cert.pem().into_bytes();
     let key_pem = cert.key_pair.serialize_pem().into_bytes();
@@ -377,9 +388,7 @@ pub mod win_service {
     pub fn dispatch(config_path: PathBuf) -> openkkm_core::Result<()> {
         let _ = SERVICE_CFG_PATH.set(config_path);
         service_dispatcher::start(SERVICE_NAME, ffi_service_main).map_err(|e| {
-            openkkm_core::OpenKkmError::Internal(format!(
-                "Windows Service dispatcher error: {e}"
-            ))
+            openkkm_core::OpenKkmError::Internal(format!("Windows Service dispatcher error: {e}"))
         })
     }
 
@@ -392,15 +401,17 @@ pub mod win_service {
     fn run_windows_service() -> openkkm_core::Result<()> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let status_handle =
-            service_control_handler::register(SERVICE_NAME, move |control_event| match control_event
-            {
-                ServiceControl::Stop | ServiceControl::Shutdown => {
-                    let _ = shutdown_tx.send(true);
-                    ServiceControlHandlerResult::NoError
-                }
-                ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-                _ => ServiceControlHandlerResult::NotImplemented,
-            })
+            service_control_handler::register(
+                SERVICE_NAME,
+                move |control_event| match control_event {
+                    ServiceControl::Stop | ServiceControl::Shutdown => {
+                        let _ = shutdown_tx.send(true);
+                        ServiceControlHandlerResult::NoError
+                    }
+                    ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+                    _ => ServiceControlHandlerResult::NotImplemented,
+                },
+            )
             .map_err(|e| {
                 openkkm_core::OpenKkmError::Internal(format!("SCM handler register failed: {e}"))
             })?;
@@ -420,11 +431,17 @@ pub mod win_service {
             .cloned()
             .unwrap_or_else(|| PathBuf::from("openkkm.toml"));
         let mut config = AppConfig::load_or_default(&cfg_path)?;
+        if !config.server.data_dir.is_empty() {
+            if let Some(dir) = cfg_path.parent() {
+                config.server.data_dir = dir.join(&config.server.data_dir).display().to_string();
+            }
+        }
         // Already managed by Windows Service Control Manager, skip per-user HKCU Run.
         config.server.auto_start = false;
 
-        let rt = tokio::runtime::Runtime::new()
-            .map_err(|e| openkkm_core::OpenKkmError::Internal(format!("Tokio runtime error: {e}")))?;
+        let rt = tokio::runtime::Runtime::new().map_err(|e| {
+            openkkm_core::OpenKkmError::Internal(format!("Tokio runtime error: {e}"))
+        })?;
         let res = rt.block_on(run_server(config, Some(cfg_path), shutdown_rx));
 
         let _ = status_handle.set_service_status(ServiceStatus {
@@ -441,5 +458,43 @@ pub mod win_service {
             process_id: None,
         });
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn graceful_takeover_targets_only_the_bound_socket(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (previous, replaced) = graceful_bind("127.0.0.1:0".parse()?).await?;
+        assert!(!replaced);
+        let addr = previous.local_addr()?;
+        let neighbour = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let server = tokio::spawn(async move {
+            let (socket, _) = previous.accept().await?;
+            let mut reader = BufReader::new(socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                if reader.read_line(&mut headers).await? == 0 {
+                    break;
+                }
+            }
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await?;
+            Ok::<_, std::io::Error>(headers)
+        });
+        let (listener, replaced) = graceful_bind(addr).await?;
+        let headers = server.await??.to_ascii_lowercase();
+        assert!(headers.starts_with("post /api/shutdown "));
+        assert!(headers.contains("\r\nx-openkkm-takeover: 1\r\n"));
+        assert!(replaced);
+        assert_eq!(listener.local_addr()?, addr);
+        assert_ne!(neighbour.local_addr()?, addr);
+        Ok(())
     }
 }

@@ -2,7 +2,7 @@ use crate::ByteTransport;
 use async_trait::async_trait;
 use openkkm_core::{OpenKkmError, Result};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
@@ -30,28 +30,31 @@ pub fn canonical_port_name(port_name: &str) -> String {
     }
 }
 
-fn port_lock_registry() -> &'static StdMutex<HashMap<String, Arc<AsyncMutex<()>>>> {
-    static REGISTRY: OnceLock<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| StdMutex::new(HashMap::new()))
+type PortRegistry = HashMap<String, Weak<AsyncMutex<()>>>;
+
+fn port_mutex(port_name: &str, create: bool) -> Option<Arc<AsyncMutex<()>>> {
+    static REGISTRY: OnceLock<StdMutex<PortRegistry>> = OnceLock::new();
+    let key = canonical_port_name(port_name);
+    let mut registry = REGISTRY
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    registry.retain(|_, entry| entry.strong_count() > 0);
+    registry.get(&key).and_then(Weak::upgrade).or_else(|| {
+        create.then(|| {
+            let mutex = Arc::new(AsyncMutex::new(()));
+            registry.insert(key, Arc::downgrade(&mutex));
+            mutex
+        })
+    })
 }
 
 fn get_port_mutex(port_name: &str) -> Arc<AsyncMutex<()>> {
-    let key = canonical_port_name(port_name);
-    let mut guard = port_lock_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    Arc::clone(
-        guard
-            .entry(key)
-            .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-    )
+    port_mutex(port_name, true).unwrap_or_default()
 }
 
-/// Returns `true` if another OpenKKM actor/probe inside THIS process currently owns `port_name`.
 pub fn is_port_held_by_self(port_name: &str) -> bool {
-    let mtx = get_port_mutex(port_name);
-    let held = mtx.try_lock().is_err();
-    held
+    port_mutex(port_name, false).is_some_and(|mtx| mtx.try_lock().is_err())
 }
 
 /// Try to acquire an exclusive in-process guard for `port_name` without blocking.
@@ -105,14 +108,15 @@ impl SerialTransport {
 #[async_trait]
 impl ByteTransport for SerialTransport {
     fn endpoint(&self) -> String {
-        format!("serial://{}@{}", self.normalized_port_name(), self.baud_rate)
+        format!(
+            "serial://{}@{}",
+            self.normalized_port_name(),
+            self.baud_rate
+        )
     }
 
     fn is_connected(&self) -> bool {
-        self.port
-            .lock()
-            .map(|g| g.is_some())
-            .unwrap_or(false)
+        self._port_guard.is_some()
     }
 
     async fn connect(&mut self) -> Result<()> {
@@ -148,13 +152,11 @@ impl ByteTransport for SerialTransport {
                 Ok::<Box<dyn serialport::SerialPort>, serialport::Error>(sp)
             })
             .await
-            .map_err(|e| OpenKkmError::Internal(format!("Serial open join error: {e}")))?;
+            .map_err(|e| OpenKkmError::Internal(format!("Сбой задачи открытия COM-порта: {e}")))?;
 
             match open_res {
                 Ok(sp) => {
-                    if let Ok(mut slot) = self.port.lock() {
-                        *slot = Some(sp);
-                    }
+                    self.port = Arc::new(StdMutex::new(Some(sp)));
                     self._port_guard = Some(guard);
                     tracing::info!(endpoint = %ep, attempt, "Serial port opened (native Win32)");
                     return Ok(());
@@ -189,13 +191,15 @@ impl ByteTransport for SerialTransport {
     }
 
     async fn disconnect(&mut self) {
-        let taken = self.port.lock().ok().and_then(|mut g| g.take());
-        if let Some(sp) = taken {
-            // Synchronous Win32 CloseHandle inside spawn_blocking — handle is guaranteed closed on return!
-            let _ = tokio::task::spawn_blocking(move || drop(sp)).await;
-            tracing::debug!(endpoint = %self.endpoint(), "Serial port closed (native Win32)");
+        let port = std::mem::take(&mut self.port);
+        if let Some(guard) = self._port_guard.take() {
+            // До завершения последнего ввода-вывода порт остаётся занят.
+            tokio::task::spawn_blocking(move || {
+                let handle = port.lock().unwrap_or_else(|e| e.into_inner()).take();
+                drop(handle);
+                drop(guard);
+            });
         }
-        self._port_guard.take();
     }
 
     async fn purge_rx(&mut self) {
@@ -226,9 +230,9 @@ impl ByteTransport for SerialTransport {
         let task_res = tokio::time::timeout(
             effective_to + Duration::from_millis(250),
             tokio::task::spawn_blocking(move || {
-                let mut guard = port_arc.lock().map_err(|_| OpenKkmError::Internal(
-                    "Poisoned serial port lock".to_string(),
-                ))?;
+                let mut guard = port_arc.lock().map_err(|_| {
+                    OpenKkmError::Internal("Повреждена блокировка COM-порта".to_string())
+                })?;
                 let sp = guard.as_mut().ok_or_else(|| OpenKkmError::Transport {
                     endpoint: ep_c.clone(),
                     message: "COM-порт не открыт".to_string(),
@@ -255,13 +259,15 @@ impl ByteTransport for SerialTransport {
             }
             Ok(Err(e)) => {
                 self.disconnect().await;
-                Err(OpenKkmError::Internal(format!("Serial write join error: {e}")))
+                Err(OpenKkmError::Internal(format!(
+                    "Сбой задачи записи в COM-порт: {e}"
+                )))
             }
             Err(_) => {
                 self.disconnect().await;
                 Err(OpenKkmError::Timeout {
                     timeout_ms: timeout.as_millis() as u64,
-                    context: format!("Serial write to {ep}"),
+                    context: format!("Запись в {ep}"),
                 })
             }
         }
@@ -282,9 +288,9 @@ impl ByteTransport for SerialTransport {
         let read_res = tokio::task::spawn_blocking(move || {
             let deadline = std::time::Instant::now() + timeout;
             let mut tmp = vec![0u8; req_len];
-            let mut guard = port_arc.lock().map_err(|_| OpenKkmError::Internal(
-                "Poisoned serial port lock".to_string(),
-            ))?;
+            let mut guard = port_arc.lock().map_err(|_| {
+                OpenKkmError::Internal("Повреждена блокировка COM-порта".to_string())
+            })?;
             let sp = guard.as_mut().ok_or_else(|| OpenKkmError::Transport {
                 endpoint: ep_c.clone(),
                 message: "COM-порт не открыт".to_string(),
@@ -295,10 +301,12 @@ impl ByteTransport for SerialTransport {
                 if now >= deadline {
                     return Err(OpenKkmError::Timeout {
                         timeout_ms: timeout.as_millis() as u64,
-                        context: format!("Serial read from {ep_c}"),
+                        context: format!("Чтение из COM-порта {ep_c}"),
                     });
                 }
-                let slice_to = (deadline - now).min(Duration::from_millis(50)).max(Duration::from_millis(5));
+                let slice_to = (deadline - now)
+                    .min(Duration::from_millis(50))
+                    .max(Duration::from_millis(5));
                 let _ = sp.set_timeout(slice_to);
 
                 match std::io::Read::read(sp, &mut tmp) {
@@ -318,7 +326,7 @@ impl ByteTransport for SerialTransport {
             }
         })
         .await
-        .map_err(|e| OpenKkmError::Internal(format!("Serial read join error: {e}")))?;
+        .map_err(|e| OpenKkmError::Internal(format!("Сбой задачи чтения COM-порта: {e}")))?;
 
         match read_res {
             Ok(data) => {
@@ -339,7 +347,11 @@ impl ByteTransport for SerialTransport {
 #[async_trait]
 impl ByteTransport for SerialTransport {
     fn endpoint(&self) -> String {
-        format!("serial://{}@{}", self.normalized_port_name(), self.baud_rate)
+        format!(
+            "serial://{}@{}",
+            self.normalized_port_name(),
+            self.baud_rate
+        )
     }
 
     fn is_connected(&self) -> bool {
@@ -367,10 +379,12 @@ impl ByteTransport for SerialTransport {
             .flow_control(FlowControl::None)
             .timeout(self.default_timeout);
 
-        let stream = builder.open_native_async().map_err(|e| OpenKkmError::Transport {
-            endpoint: self.endpoint(),
-            message: format!("Не удалось открыть COM-порт {path}: {e}"),
-        })?;
+        let stream = builder
+            .open_native_async()
+            .map_err(|e| OpenKkmError::Transport {
+                endpoint: self.endpoint(),
+                message: format!("Не удалось открыть COM-порт {path}: {e}"),
+            })?;
         self._port_guard = Some(guard);
         self.stream = Some(stream);
         tracing::info!(endpoint = %self.endpoint(), "Serial port opened");
@@ -404,10 +418,13 @@ impl ByteTransport for SerialTransport {
 
     async fn write_all(&mut self, data: &[u8], timeout: Duration) -> Result<()> {
         let endpoint = self.endpoint();
-        let stream = self.stream.as_mut().ok_or_else(|| OpenKkmError::Transport {
-            endpoint: endpoint.clone(),
-            message: "COM-порт не открыт".to_string(),
-        })?;
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| OpenKkmError::Transport {
+                endpoint: endpoint.clone(),
+                message: "COM-порт не открыт".to_string(),
+            })?;
         let res = tokio::time::timeout(timeout, async {
             stream.write_all(data).await?;
             stream.flush().await
@@ -426,7 +443,7 @@ impl ByteTransport for SerialTransport {
                 self.disconnect().await;
                 Err(OpenKkmError::Timeout {
                     timeout_ms: timeout.as_millis() as u64,
-                    context: format!("Serial write to {endpoint}"),
+                    context: format!("Запись в {endpoint}"),
                 })
             }
         }
@@ -434,10 +451,13 @@ impl ByteTransport for SerialTransport {
 
     async fn read_some(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize> {
         let endpoint = self.endpoint();
-        let stream = self.stream.as_mut().ok_or_else(|| OpenKkmError::Transport {
-            endpoint: endpoint.clone(),
-            message: "COM-порт не открыт".to_string(),
-        })?;
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| OpenKkmError::Transport {
+                endpoint: endpoint.clone(),
+                message: "COM-порт не открыт".to_string(),
+            })?;
         match tokio::time::timeout(timeout, stream.read(buf)).await {
             Ok(Ok(n)) => Ok(n),
             Ok(Err(e)) => {
@@ -449,8 +469,48 @@ impl ByteTransport for SerialTransport {
             }
             Err(_) => Err(OpenKkmError::Timeout {
                 timeout_ms: timeout.as_millis() as u64,
-                context: format!("Serial read from {endpoint}"),
+                context: format!("Чтение из COM-порта {endpoint}"),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn disconnect_returns_while_port_is_busy() {
+        let mut transport =
+            SerialTransport::new("COM_TEST_BUSY".into(), 9600, Duration::from_secs(1));
+        transport._port_guard = try_acquire_port_guard(&transport.port_name);
+        let port = Arc::clone(&transport.port);
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _locked = port.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = ready.send(());
+            let _ = wait.recv_timeout(Duration::from_secs(2));
+        });
+        assert!(started.await.is_ok());
+        transport.disconnect().await;
+        assert!(!transport.is_connected());
+        assert!(is_port_held_by_self(&transport.port_name));
+        assert!(release.send(()).is_ok());
+        assert!(worker.await.is_ok());
+    }
+
+    #[test]
+    fn registry_does_not_keep_dead_ports() {
+        let name = "COM_TEST_WEAK";
+        assert!(!is_port_held_by_self(name));
+        let guard = try_acquire_port_guard(name);
+        assert!(guard.is_some());
+        assert!(is_port_held_by_self(name));
+        assert!(try_acquire_port_guard(name).is_none());
+        drop(guard);
+        assert!(port_mutex(name, false).is_none());
+        assert!(!is_port_held_by_self(name));
     }
 }

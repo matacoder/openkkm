@@ -187,7 +187,8 @@ fn probe_single_library(path: &std::path::Path) -> Option<(Option<String>, Strin
 
     let version = unsafe {
         GetProcAddress(module, c"libfptr_get_version_string".as_ptr().cast()).and_then(|f| {
-            let func = std::mem::transmute::<unsafe extern "system" fn() -> isize, FnGetVersionString>(f);
+            let func =
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, FnGetVersionString>(f);
             let ptr = func();
             if ptr.is_null() {
                 None
@@ -258,8 +259,12 @@ pub fn candidate_library_paths(custom_path: Option<&str>) -> Vec<PathBuf> {
             }
         }
         paths.push(PathBuf::from("fptr10.dll"));
-        paths.push(PathBuf::from(r"C:\Program Files\ATOL\Drivers10\KKT\bin\fptr10.dll"));
-        paths.push(PathBuf::from(r"C:\Program Files (x86)\ATOL\Drivers10\KKT\bin\fptr10.dll"));
+        paths.push(PathBuf::from(
+            r"C:\Program Files\ATOL\Drivers10\KKT\bin\fptr10.dll",
+        ));
+        paths.push(PathBuf::from(
+            r"C:\Program Files (x86)\ATOL\Drivers10\KKT\bin\fptr10.dll",
+        ));
     }
     #[cfg(unix)]
     {
@@ -477,7 +482,7 @@ impl AtolDto10Session {
             let (code, desc) = self.last_error();
             return Err(OpenKkmError::Transport {
                 endpoint: format!("{:?}", self.transport_cfg),
-                message: format!("ATOL DTO10 open failed (код {code}): {desc}"),
+                message: format!("Не удалось открыть АТОЛ DTO10 (код {code}): {desc}"),
             });
         }
         Ok(())
@@ -529,7 +534,7 @@ impl AtolDto10Session {
             return Err(OpenKkmError::FiscalDevice {
                 code,
                 message: if desc.is_empty() {
-                    format!("ATOL DTO10 error rc={rc}")
+                    format!("Ошибка АТОЛ DTO10, код {rc}")
                 } else {
                     desc
                 },
@@ -540,17 +545,35 @@ impl AtolDto10Session {
             return Ok(serde_json::json!({ "status": "ok" }));
         }
 
-        serde_json::from_str(&resp_str).map_err(|e| OpenKkmError::Protocol {
-            protocol: "ATOL-DTO10".to_string(),
-            message: format!("Невалидный JSON от fptr10: {e}"),
-        })
+        let response: Value =
+            serde_json::from_str(&resp_str).map_err(|e| OpenKkmError::Protocol {
+                protocol: "ATOL-DTO10".to_string(),
+                message: format!("Невалидный JSON от fptr10: {e}"),
+            })?;
+        if let Some(code) = response
+            .get("errorCode")
+            .and_then(Value::as_i64)
+            .filter(|code| *code != 0)
+        {
+            return Err(OpenKkmError::FiscalDevice {
+                code: code as i32,
+                message: response
+                    .get("errorDescription")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Ошибка задания АТОЛ DTO10")
+                    .to_owned(),
+            });
+        }
+        Ok(response)
     }
 }
 
 /// Quick check whether ATOL DTO10 is installed and can auto-connect to a USB ATOL KKT.
 pub fn probe_usb_atol_dto10(custom_lib_path: Option<&str>) -> Option<Value> {
     let session = AtolDto10Session::try_create(TransportConfig::UsbAuto, custom_lib_path)?;
-    let info = session.process_json(&serde_json::json!({ "type": "getDeviceInfo" })).ok()?;
+    let info = session
+        .process_json(&serde_json::json!({ "type": "getDeviceInfo" }))
+        .ok()?;
     session.close();
     Some(info)
 }

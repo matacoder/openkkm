@@ -309,7 +309,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <div class="brand">
     <div class="mark">KKM</div>
     <div>
-      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.6.7</span></div>
+      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.6.8</span></div>
       <div class="brand-sub">АТОЛ · Штрих-М · ФФД 1.2 · Честный ЗНАК · INPAS · Сбербанк</div>
     </div>
   </div>
@@ -374,7 +374,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           <h4>Автозапуск при входе в систему (без прав администратора)</h4>
           <p>Тихий запуск в системный трей при старте Windows/Linux через пользовательскую ветку HKCU / XDG Autostart.</p>
         </div>
-        <span class="switch"><input type="checkbox" id="wiz-autostart" checked /><span class="slider"></span></span>
+        <span class="switch"><input type="checkbox" id="wiz-autostart" /><span class="slider"></span></span>
       </label>
 
       <label class="toggle-row">
@@ -382,7 +382,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           <h4>Проверка обновлений с контрольной суммой SHA-256</h4>
           <p>Автоматическая проверка свежих релизов на GitHub и безопасная замена бинарника с откатом при ошибке.</p>
         </div>
-        <span class="switch"><input type="checkbox" id="wiz-updater" checked /><span class="slider"></span></span>
+        <span class="switch"><input type="checkbox" id="wiz-updater" /><span class="slider"></span></span>
       </label>
 
       <label class="toggle-row">
@@ -390,7 +390,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           <h4>Анонимная отправка ошибок оборудования</h4>
           <p>Передаются только обезличенные коды ошибок. ИНН, карты, ФИО, суммы и товары вырезаются до отправки.</p>
         </div>
-        <span class="switch"><input type="checkbox" id="wiz-telemetry" checked /><span class="slider"></span></span>
+        <span class="switch"><input type="checkbox" id="wiz-telemetry" /><span class="slider"></span></span>
       </label>
 
       <div class="wiz-footer">
@@ -580,7 +580,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             <p class="sub">Проверка занятых COM/USB портов, служб АТОЛ Web-сервера, DualConnector, WatchDog, лишних копий OpenKKM и слотов №1/№2</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button class="btn primary" id="btn-diag-fix-all" onclick="runDiagnosticFix('fix_all', null)">Починить всё автоматически</button>
+            <button class="btn primary" id="btn-diag-fix-all" disabled onclick="runDiagnosticFix('fix_all', null)">Починить всё автоматически</button>
             <button class="btn" id="btn-diag-scan" onclick="loadDiagnosticsPanel()">Проверить снова</button>
           </div>
         </div>
@@ -904,6 +904,26 @@ function toggleTheme() {
   document.documentElement.setAttribute("data-theme", next);
   localStorage.setItem("openkkm_theme", next);
 }
+async function apiFetch(url, options = {}) {
+  let r;
+  try { r = await fetch(url, options); }
+  catch (e) {
+    if (e.name === "AbortError") throw e;
+    if (e.name === "TimeoutError") throw new Error("Сервер не ответил вовремя. Повторите попытку.");
+    throw new Error("Нет связи с сервером OpenKKM");
+  }
+  if (r.status === 401) throw new Error("Требуется авторизация (HTTP 401). Проверьте логин и пароль.");
+  if (!r.ok) throw new Error("Запрос не выполнен (HTTP " + r.status + "). Проверьте журнал сервера.");
+  return r;
+}
+async function apiJson(url, options) {
+  const d = await (await apiFetch(url, options)).json();
+  if (d.ok === false) throw new Error(d.error || d.message || "Операция не выполнена");
+  return d;
+}
+function showFailure(e) {
+  toast(e instanceof SyntaxError ? "Сервер вернул некорректный ответ" : e.message);
+}
 function toast(msg) {
   const el = document.getElementById("toast");
   el.textContent = msg;
@@ -929,7 +949,16 @@ function switchTab(id, btn) {
 }
 
 /* ==================== WIZARD ==================== */
-function openWizard(step = 1) {
+let wizardOptions;
+function setWizardOptions(st) {
+  wizardOptions = st;
+  document.getElementById("wiz-autostart").checked = !!st.auto_start;
+  document.getElementById("wiz-updater").checked = !!st.updater_enabled;
+  document.getElementById("wiz-telemetry").checked = !!st.telemetry_enabled;
+}
+async function openWizard(step = 1, status = null) {
+  try { setWizardOptions(status || await apiJson("/api/wizard/status", {cache:"no-store"})); }
+  catch (e) { showFailure(e); return; }
   document.getElementById("settings-view").classList.add("hidden");
   document.getElementById("wizard-view").classList.remove("hidden");
   goStep(step);
@@ -1082,10 +1111,13 @@ async function loadWizardDrivers(silent = false) {
     el.innerHTML = `<div class="wiz-ok-row"><div class="wiz-ok-left"><span class="spinner"></span>Проверка установленных драйверов…</div></div>`;
   }
   try {
-    const r = await fetch("/api/drivers");
+    const r = await apiFetch("/api/drivers", {signal: AbortSignal.timeout(15000)});
     const report = await r.json();
     el.innerHTML = renderWizardDriversHtml(report);
-  } catch (_) {}
+  } catch (e) {
+    stopDriverAutoPoll();
+    el.innerHTML = `<div class="callout warn">Не удалось проверить драйверы. ${esc(e.message)} <button class="btn" onclick="loadWizardDrivers()">Повторить</button></div>`;
+  }
 }
 
 async function scanWizardDevices() {
@@ -1132,7 +1164,7 @@ async function scanWizardDevices() {
   }, 500);
 
   try {
-    const r = await fetch("/api/wizard/scan", { method: "POST" });
+    const r = await apiFetch("/api/wizard/scan", { method: "POST" });
     const data = await r.json();
     wizardCandidates = data.candidates || [];
     const elapsedSec = ((performance.now() - t0) / 1000).toFixed(1).replace(".", ",");
@@ -1184,30 +1216,37 @@ function toggleCand(idx, checked) {
 }
 
 async function applyWizardDevicesAndNext() {
-  const selected = wizardCandidates.filter(c => c.selected);
-  const r = await fetch("/api/wizard/apply-devices", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ devices: selected })
-  });
-  const data = await r.json();
-  if (!data.ok) { toast("Ошибка: " + (data.error || "")); return; }
-  toast(`Сохранено устройств: ${selected.length}`);
-  goStep(3);
+  try {
+    const selected = wizardCandidates.filter(c => c.selected);
+    const r = await apiFetch("/api/wizard/apply-devices", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ devices: selected })
+    });
+    const data = await r.json();
+    if (!data.ok) { toast("Ошибка: " + (data.error || "")); return; }
+    toast(`Сохранено устройств: ${selected.length}`);
+    goStep(3);
+  } catch (e) { showFailure(e); }
 }
 
 async function applyWizardSystemAndNext() {
-  await fetch("/api/wizard/apply-system", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      auto_start: document.getElementById("wiz-autostart").checked,
-      updater_enabled: document.getElementById("wiz-updater").checked,
-      telemetry_enabled: document.getElementById("wiz-telemetry").checked
-    })
-  });
-  toast("Системные параметры применены");
-  goStep(4);
+  try {
+    await apiJson("/api/wizard/apply-system", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        auto_start: document.getElementById("wiz-autostart").checked,
+        updater_enabled: document.getElementById("wiz-updater").checked,
+        telemetry_enabled: document.getElementById("wiz-telemetry").checked
+      })
+    });
+    const wanted = document.getElementById("wiz-telemetry").checked;
+    const status = await apiJson("/api/wizard/status", {cache:"no-store"});
+    setWizardOptions(status);
+    toast(wanted && !status.telemetry_enabled ? "Телеметрия осталась отключена настройками сервера" : "Системные параметры применены");
+    goStep(4);
+  } catch (e) { setWizardOptions(wizardOptions); showFailure(e); }
 }
 
 function renderBrowsersHtml(st, compact = false) {
@@ -1243,42 +1282,58 @@ function renderBrowsersHtml(st, compact = false) {
 }
 
 async function loadWizardBrowsers() {
-  const st = await (await fetch("/api/browsers")).json();
-  document.getElementById("wiz-browsers-box").innerHTML = renderBrowsersHtml(st, true);
-  document.getElementById("wiz-browser-howto").classList.toggle("hidden", !st.extension_ready);
+  try {
+    const st = await (await apiFetch("/api/browsers")).json();
+    document.getElementById("wiz-browsers-box").innerHTML = renderBrowsersHtml(st, true);
+    document.getElementById("wiz-browser-howto").classList.toggle("hidden", !st.extension_ready);
+  } catch (e) { showFailure(e); }
 }
 
 async function installBrowsersNow(inWizard) {
-  const data = await (await fetch("/api/browsers/install", { method: "POST" })).json();
-  if (!data.ok) { toast("Ошибка: " + (data.error || "")); return; }
-  toast("Расширение и мост браузеров настроены");
-  if (inWizard) {
-    document.getElementById("wiz-browsers-box").innerHTML = renderBrowsersHtml(data.status, true);
-    document.getElementById("wiz-browser-howto").classList.remove("hidden");
-  } else {
-    document.getElementById("browsers-panel").innerHTML = renderBrowsersHtml(data.status, false);
-  }
+  try {
+    const data = await (await apiFetch("/api/browsers/install", { method: "POST" })).json();
+    if (!data.ok) { toast("Ошибка: " + (data.error || "")); return; }
+    toast("Расширение и мост браузеров настроены");
+    if (inWizard) {
+      document.getElementById("wiz-browsers-box").innerHTML = renderBrowsersHtml(data.status, true);
+      document.getElementById("wiz-browser-howto").classList.remove("hidden");
+    } else {
+      document.getElementById("browsers-panel").innerHTML = renderBrowsersHtml(data.status, false);
+    }
+  } catch (e) { showFailure(e); }
 }
 
 async function openExtFolder() {
-  const data = await (await fetch("/api/browsers/open-folder", { method: "POST" })).json();
-  if (!data.ok) toast(data.error || "Сначала нажмите «Настроить в 1 клик»");
+  try {
+    const data = await (await apiFetch("/api/browsers/open-folder", { method: "POST" })).json();
+    if (!data.ok) toast(data.error || "Сначала нажмите «Настроить в 1 клик»");
+  } catch (e) { showFailure(e); }
 }
 async function openBrowserExt(id) {
-  await fetch("/api/browsers/open-page/" + encodeURIComponent(id), { method: "POST" });
-  toast("Открыта страница расширений браузера");
+  try {
+    await apiJson("/api/browsers/open-page/" + encodeURIComponent(id), { method: "POST" });
+    toast("Открыта страница расширений браузера");
+  } catch (e) { showFailure(e); }
 }
 let wizardTestDevices = [];
 let wizardTestResults = {};
 
 async function loadWizardTestDevices() {
-  const data = await (await fetch("/api/devices")).json();
-  wizardTestDevices = data.configs || [];
-  wizardTestResults = {};
-  document.getElementById("wiz-all-ok-banner").classList.add("hidden");
-  renderWizardTestCards();
+  try {
+    const data = await (await apiFetch("/api/devices")).json();
+    wizardTestDevices = data.configs || [];
+    wizardTestResults = {};
+    document.getElementById("wiz-all-ok-banner").classList.add("hidden");
+    renderWizardTestCards();
+  } catch (e) { showFailure(e); }
 }
 
+function isWizardFiscal(kind) {
+  return ["Atol5", "ShtrihM", "KktEmulator"].includes(kind);
+}
+function isWizardTerminal(kind) {
+  return ["InpasSmartSale", "SberbankPilot", "GateEmulator"].includes(kind);
+}
 function renderWizardTestCards() {
   const listEl = document.getElementById("wiz-test-devices-list");
   if (!wizardTestDevices.length) {
@@ -1286,7 +1341,7 @@ function renderWizardTestCards() {
     return;
   }
   listEl.innerHTML = wizardTestDevices.map(d => {
-    const isFiscal = d.kind === "Atol5" || d.kind === "KktEmulator";
+    const isFiscal = isWizardFiscal(d.kind);
     const res = wizardTestResults[d.num_device];
     const badge = !res
       ? `<span class="badge">Не проверено</span>`
@@ -1296,14 +1351,14 @@ function renderWizardTestCards() {
     const actions = isFiscal
       ? `<button class="btn sm ok" onclick="runWizardDeviceCheck(${d.num_device}, 'XReport')">Напечатать X-отчёт</button>
          <button class="btn sm" onclick="runWizardDeviceCheck(${d.num_device}, 'GetDataKKT')">Проверить состояние</button>`
-      : `<button class="btn sm ok" onclick="runWizardDeviceCheck(${d.num_device}, 'DeviceTest')">Проверить связь с терминалом</button>`;
+      : `<button class="btn sm ok" onclick="runWizardDeviceCheck(${d.num_device}, 'DeviceTest')">Проверить связь${isWizardTerminal(d.kind) ? " с терминалом" : " с устройством"}</button>`;
     const detailHtml = res && res.html ? `<div style="margin-top:6px;">${res.html}</div>` : "";
     return `
       <div class="item-card">
         <div class="item-row">
           <div>
             <div class="item-title"><span class="badge info">№${d.num_device}</span> ${esc(d.name)}</div>
-            <div class="meta">${isFiscal ? "Контрольно-кассовая техника (X-отчёт смену не закрывает)" : "Банковский терминал (безопасная проверка связи без оплаты)"}</div>
+            <div class="meta">${isFiscal ? "Контрольно-кассовая техника (X-отчёт смену не закрывает)" : isWizardTerminal(d.kind) ? "Банковский терминал (проверка без оплаты)" : d.kind === "Scale" ? "Электронные весы" : d.kind === "BarcodeScanner" ? "Сканер штрихкодов" : "Периферийное устройство"}</div>
           </div>
           ${badge}
         </div>
@@ -1316,7 +1371,7 @@ function renderWizardTestCards() {
   document.getElementById("wiz-all-ok-banner").classList.toggle("hidden", !allChecked);
 }
 
-function buildDeviceResultHtml(isFiscal, cmd, data) {
+function buildDeviceResultHtml(isFiscal, cmd, data, terminal) {
   const ok = data && (data.Status === 0 || data.Status === 5);
   if (!ok) {
     const errText = (data && data.Error) ? data.Error : "Устройство не ответило или вернуло ошибку.";
@@ -1350,7 +1405,7 @@ function buildDeviceResultHtml(isFiscal, cmd, data) {
   }
   const headline = isFiscal
     ? (cmd === "XReport" ? "Успешно — X-отчёт отправлен на печать, касса работает отлично" : "Успешно — касса на связи и готова к работе")
-    : "Успешно — банковский терминал на связи и готов принимать оплаты";
+    : terminal ? "Банковский терминал на связи" : "Устройство на связи";
   const details = rows.length
     ? `<div style="margin-top:6px;display:grid;gap:3px;font-size:13px;color:var(--ink);">${rows.join("")}</div>`
     : "";
@@ -1358,7 +1413,7 @@ function buildDeviceResultHtml(isFiscal, cmd, data) {
 }
 
 async function executeWithPoll(body, onProgress) {
-  let data = await (await fetch("/Execute", {
+  let data = await (await apiFetch("/Execute", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body)
@@ -1369,7 +1424,7 @@ async function executeWithPoll(body, onProgress) {
     if (onProgress) onProgress(waited, data);
     await new Promise(r => setTimeout(r, 1000));
     waited += 1;
-    const poll = await (await fetch("/Execute", {
+    const poll = await (await apiFetch("/Execute", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ Command: "GetRezult", IdCommand: idCmd })
@@ -1385,7 +1440,7 @@ async function executeWithPoll(body, onProgress) {
 
 async function runWizardDeviceCheck(num, cmd) {
   const dev = wizardTestDevices.find(d => d.num_device === num);
-  const isFiscal = !dev || dev.kind === "Atol5" || dev.kind === "KktEmulator";
+  const isFiscal = isWizardFiscal(dev?.kind);
   wizardTestResults[num] = {
     loading: true,
     ok: false,
@@ -1410,7 +1465,7 @@ async function runWizardDeviceCheck(num, cmd) {
     });
     document.getElementById("wiz-test-raw-wrap").classList.remove("hidden");
     document.getElementById("wiz-test-out").textContent = JSON.stringify(data, null, 2);
-    const parsed = buildDeviceResultHtml(isFiscal, cmd, data);
+    const parsed = buildDeviceResultHtml(isFiscal, cmd, data, isWizardTerminal(dev?.kind));
     wizardTestResults[num] = { loading: false, ok: parsed.ok, html: parsed.html };
   } catch (e) {
     wizardTestResults[num] = {
@@ -1427,7 +1482,7 @@ async function runWizardCheckAll() {
   btn.disabled = true;
   try {
     for (const d of wizardTestDevices) {
-      const isFiscal = d.kind === "Atol5" || d.kind === "KktEmulator";
+      const isFiscal = isWizardFiscal(d.kind);
       await runWizardDeviceCheck(d.num_device, isFiscal ? "GetDataKKT" : "DeviceTest");
     }
     const allOk = wizardTestDevices.length > 0 && wizardTestDevices.every(d => wizardTestResults[d.num_device] && wizardTestResults[d.num_device].ok);
@@ -1437,10 +1492,12 @@ async function runWizardCheckAll() {
   }
 }
 async function finishWizard() {
-  await fetch("/api/wizard/complete", { method: "POST" });
-  toast("Настройка завершена");
-  if (location.pathname === "/setup") history.replaceState(null, "", "/");
-  closeWizard();
+  try {
+    await apiJson("/api/wizard/complete", { method: "POST" });
+    toast("Настройка завершена");
+    if (location.pathname === "/setup") history.replaceState(null, "", "/");
+    closeWizard();
+  } catch (e) { showFailure(e); }
 }
 
 let lastDevicesSig = "";
@@ -1448,26 +1505,24 @@ let devicesPollId = null;
 
 function startDevicesAutoPoll() {
   if (devicesPollId) return;
-  devicesPollId = setInterval(() => {
-    const settingsOpen = !document.getElementById("settings-view").classList.contains("hidden");
-    const tabActive = document.getElementById("tab-devices").classList.contains("active");
-    if (!settingsOpen || !tabActive) return;
-    // Never interrupt while user is editing a device label input
-    const active = document.activeElement;
-    if (active && active.tagName === "INPUT" && active.id && active.id.startsWith("dev-name-")) return;
-    refreshAll(true);
-  }, 3000);
+  async function poll() {
+    try {
+      if (document.hidden || document.getElementById("settings-view").classList.contains("hidden") ||
+          !document.getElementById("tab-devices").classList.contains("active") ||
+          document.activeElement?.id?.startsWith("dev-name-")) return;
+      await refreshAll(true);
+    } finally { devicesPollId = setTimeout(poll, 3000); }
+  }
+  devicesPollId = setTimeout(poll, 3000);
 }
 
 /* ==================== MAIN SETTINGS ==================== */
 async function refreshAll(quiet = false) {
   let data, alData;
   try {
-    const [devRes, alRes] = await Promise.all([fetch("/api/devices", { cache: "no-store" }), fetch("/api/alerts", { cache: "no-store" })]);
-    if (!devRes.ok) return;
-    data = await devRes.json();
-    alData = alRes.ok ? await alRes.json() : { alerts: [] };
-  } catch (_) {
+    [data, alData] = await Promise.all([apiJson("/api/devices", {cache:"no-store"}), apiJson("/api/alerts", {cache:"no-store"})]);
+  } catch (e) {
+    if (!quiet) showFailure(e);
     return;
   }
   const sig = JSON.stringify({ c: data.configs || [], s: data.snapshots || [], a: alData.alerts || [] });
@@ -1563,64 +1618,69 @@ function onNewDevKindChange() {
   }
 }
 async function addManualDevice() {
-  const kind = document.getElementById("new-dev-kind").value;
-  const name = document.getElementById("new-dev-name").value.trim() || kind;
-  const conn = document.getElementById("new-dev-conn").value.trim();
-  const extra = document.getElementById("new-dev-extra").value.trim();
+  try {
+    const kind = document.getElementById("new-dev-kind").value;
+    const name = document.getElementById("new-dev-name").value.trim() || kind;
+    const conn = document.getElementById("new-dev-conn").value.trim();
+    const extra = document.getElementById("new-dev-extra").value.trim();
 
-  let transport = { type: "usbauto" };
-  if (kind === "SberbankPilot") {
-    transport = { type: "virtual" };
-  } else if (/^https?:\/\//i.test(conn)) {
-    transport = { type: "http", url: conn, timeout_ms: 60000 };
-  } else if (conn.includes(":")) {
-    const [host, portStr] = conn.split(":");
-    transport = { type: "tcp", host: host.trim(), port: Number(portStr) || 5555, timeout_ms: 5000 };
-  } else if (conn) {
-    transport = { type: "serial", port: conn, baud_rate: kind === "Scale" || kind === "BarcodeScanner" ? 9600 : 115200, timeout_ms: 5000 };
-  }
+    let transport = { type: "usbauto" };
+    if (kind === "SberbankPilot") {
+      transport = { type: "virtual" };
+    } else if (/^https?:\/\//i.test(conn)) {
+      transport = { type: "http", url: conn, timeout_ms: 60000 };
+    } else if (conn.includes(":")) {
+      const [host, portStr] = conn.split(":");
+      transport = { type: "tcp", host: host.trim(), port: Number(portStr) || 5555, timeout_ms: 5000 };
+    } else if (conn) {
+      transport = { type: "serial", port: conn, baud_rate: kind === "Scale" || kind === "BarcodeScanner" ? 9600 : 115200, timeout_ms: 5000 };
+    }
 
-  const maxNum = currentDevices.reduce((m, d) => Math.max(m, d.num_device || 0), 0);
-  const cfg = {
-    num_device: maxNum + 1,
-    id_device: "manual-" + Date.now(),
-    name,
-    kind,
-    enabled: true,
-    auto_managed: false,
-    transport
-  };
-  if (kind === "SberbankPilot" && extra) cfg.sberbank = { pilot_library_path: extra };
-  if (kind === "Scale") cfg.scale = { protocol: extra || "massa_k", password: 30 };
+    const maxNum = currentDevices.reduce((m, d) => Math.max(m, d.num_device || 0), 0);
+    const cfg = {
+      num_device: maxNum + 1,
+      id_device: "manual-" + Date.now(),
+      name,
+      kind,
+      enabled: true,
+      auto_managed: false,
+      transport
+    };
+    if (kind === "SberbankPilot" && extra) cfg.sberbank = { pilot_library_path: extra };
+    if (kind === "Scale") cfg.scale = { protocol: extra || "massa_k", password: 30 };
 
-  const d = await (await fetch("/api/devices", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(cfg)
-  })).json();
-  if (d.ok) {
-    toast("Устройство добавлено: " + name);
-    document.getElementById("add-device-form").classList.add("hidden");
-    refreshAll();
-  } else {
-    toast("Ошибка: " + (d.error || ""));
-  }
+    const d = await (await apiFetch("/api/devices", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cfg)
+    })).json();
+    if (d.ok) {
+      toast("Устройство добавлено: " + name);
+      document.getElementById("add-device-form").classList.add("hidden");
+      refreshAll();
+    } else {
+      toast("Ошибка: " + (d.error || ""));
+    }
+  } catch (e) { showFailure(e); }
 }
 
 async function renameDevice(num) {
-  const cfg = currentDevices.find(d => d.num_device === num);
-  if (!cfg) return;
-  const name = document.getElementById("dev-name-" + num).value.trim();
-  if (!name) return;
-  cfg.name = name;
-  await fetch("/api/devices", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(cfg) });
-  toast("Название сохранено");
-  refreshAll();
+  try {
+    const cfg = currentDevices.find(d => d.num_device === num);
+    if (!cfg) return;
+    const name = document.getElementById("dev-name-" + num).value.trim();
+    if (!name) return;
+    await apiJson("/api/devices", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({...cfg, name}) });
+    toast("Название сохранено");
+    refreshAll();
+  } catch (e) { showFailure(e); }
 }
 async function removeDevice(num) {
-  await fetch("/api/devices/" + num, { method: "DELETE" });
-  toast("Устройство №" + num + " удалено");
-  refreshAll();
+  try {
+    await apiJson("/api/devices/" + num, { method: "DELETE" });
+    toast("Устройство №" + num + " удалено");
+    refreshAll();
+  } catch (e) { showFailure(e); }
 }
 async function closeShiftAndSettle(num) {
   if (!confirm("Закрыть кассовую смену (Z-отчёт) и выполнить сверку итогов на банковском терминале?")) return;
@@ -1628,52 +1688,59 @@ async function closeShiftAndSettle(num) {
   refreshAll();
 }
 async function quickCmd(cmd, num) {
-  const body = { Command: cmd, NumDevice: num };
-  if (cmd !== "GetDataKKT") body.IdCommand = "ui-" + cmd.toLowerCase() + "-" + Date.now();
-  if (cmd === "DeviceTest") body.Timeout = 45;
-  const out = document.getElementById("cmd-out");
-  out.classList.remove("hidden");
-  out.textContent = `Выполняем ${cmd} на устройстве №${num}…`;
-  const data = await executeWithPoll(body, (sec) => {
-    out.textContent = `Выполняем ${cmd} на устройстве №${num}… ожидание ответа терминала (${sec} сек)`;
-  });
-  out.textContent = JSON.stringify(data, null, 2);
-  toast(data.Status === 0 ? `${cmd}: выполнено` : `Ошибка: ${data.Error || data.Message || "см. вывод"}`);
-  refreshAll();
+  try {
+    const body = { Command: cmd, NumDevice: num };
+    if (cmd !== "GetDataKKT") body.IdCommand = "ui-" + cmd.toLowerCase() + "-" + Date.now();
+    if (cmd === "DeviceTest") body.Timeout = 45;
+    const out = document.getElementById("cmd-out");
+    out.classList.remove("hidden");
+    out.textContent = `Выполняем ${cmd} на устройстве №${num}…`;
+    const data = await executeWithPoll(body, (sec) => {
+      out.textContent = `Выполняем ${cmd} на устройстве №${num}… ожидание ответа терминала (${sec} сек)`;
+    });
+    out.textContent = JSON.stringify(data, null, 2);
+    toast(data.Status === 0 ? `${cmd}: выполнено` : `Ошибка: ${data.Error || data.Message || "см. вывод"}`);
+    refreshAll();
+  } catch (e) { document.getElementById("cmd-out").textContent = e.message; showFailure(e); }
 }
 async function discoverNow() {
   const btn = document.getElementById("btn-discover");
   btn.disabled = true;
   try {
-    const data = await (await fetch("/api/discover", { method: "POST" })).json();
+    const data = await (await apiFetch("/api/discover", { method: "POST" })).json();
     toast("Найдено устройств: " + (data.discovered || []).length);
     refreshAll();
-  } finally { btn.disabled = false; }
+  } catch (e) { showFailure(e); }
+  finally { btn.disabled = false; }
 }
 function openDiagnosticsTab() {
   const btn = document.querySelector('[data-tab="diagnostics"]');
   switchTab("diagnostics", btn);
 }
 
+let diagnosticsBusy = false;
+let lastDiagnosticsReport = null;
+function setDiagnosticsBusy(busy) {
+  diagnosticsBusy = busy;
+  document.getElementById("btn-diag-scan").disabled = busy;
+  document.getElementById("btn-diag-fix-all").disabled = busy || !(lastDiagnosticsReport?.fixable_count > 0);
+  document.querySelectorAll("#diag-checks-list button").forEach(btn => { btn.disabled = busy; });
+}
 function renderDiagnosticsReport(report) {
   const sumEl = document.getElementById("diag-summary-box");
   const listEl = document.getElementById("diag-checks-list");
-  const fixAllBtn = document.getElementById("btn-diag-fix-all");
   if (!report) return;
+  lastDiagnosticsReport = report;
 
   const cls = report.overall === "ok" ? "ok" : (report.overall === "warn" ? "warn" : "err");
   const calloutCls = report.overall === "ok" ? "callout ok" : (report.overall === "warn" ? "callout warn" : "alert-bar error");
   sumEl.innerHTML = `<div class="${calloutCls}" style="margin:0;"><b>${esc(report.summary)}</b></div>`;
-  if (fixAllBtn) {
-    fixAllBtn.disabled = !(report.fixable_count > 0);
-  }
-
   const checks = report.checks || [];
-  listEl.innerHTML = checks.map(c => {
+  listEl.innerHTML = checks.map((c, i) => {
     const bCls = c.severity === "ok" ? "ok" : (c.severity === "warn" ? "warn" : "err");
     const bTxt = c.severity === "ok" ? "В порядке" : (c.severity === "warn" ? "Внимание" : "Конфликт");
     const fixBtn = c.fix
-      ? `<button class="btn primary sm" onclick='runDiagnosticFix(${JSON.stringify(c.fix.action)}, ${JSON.stringify(c.fix.target || null)})'>${esc(c.fix.label)}${c.fix.needs_admin ? " (UAC)" : ""}</button>`
+      ? `<button class="btn primary sm" onclick="runReportedFix(${i})">${esc(c.fix.label)}${c.fix.needs_admin ? " (UAC)" : ""}</button>`
       : "";
     return `
       <div class="item-card">
@@ -1688,46 +1755,43 @@ function renderDiagnosticsReport(report) {
   }).join("");
 }
 
+function runReportedFix(index) {
+  const fix = lastDiagnosticsReport?.checks?.[index]?.fix;
+  if (fix) runDiagnosticFix(fix.action, fix.target || null);
+}
 async function loadDiagnosticsPanel() {
-  const btn = document.getElementById("btn-diag-scan");
+  if (diagnosticsBusy) return;
+  setDiagnosticsBusy(true);
   const listEl = document.getElementById("diag-checks-list");
-  if (btn) btn.disabled = true;
   if (listEl) listEl.innerHTML = `<div class="meta"><span class="spinner"></span>Сканируем службы Windows, процессы, COM-порты и слоты…</div>`;
   try {
-    const resp = await fetch("/api/diagnostics", { cache: "no-store" });
-    if (!resp.ok) {
-      listEl.innerHTML = `<div class="alert-bar error">Не удалось выполнить диагностику (HTTP ${resp.status})</div>`;
-      return;
-    }
-    const report = await resp.json();
+    const report = await apiJson("/api/diagnostics", { cache: "no-store", signal: AbortSignal.timeout(35000) });
     renderDiagnosticsReport(report);
   } catch (e) {
     listEl.innerHTML = `<div class="alert-bar error">Ошибка диагностики: ${esc(e)}</div>`;
   } finally {
-    if (btn) btn.disabled = false;
+    setDiagnosticsBusy(false);
   }
 }
 
 async function runDiagnosticFix(action, target) {
-  const fixAllBtn = document.getElementById("btn-diag-fix-all");
-  const scanBtn = document.getElementById("btn-diag-scan");
+  if (diagnosticsBusy) return;
+  setDiagnosticsBusy(true);
   const resEl = document.getElementById("diag-last-result");
-  if (fixAllBtn) fixAllBtn.disabled = true;
-  if (scanBtn) scanBtn.disabled = true;
+  let timer;
   if (resEl) {
     resEl.classList.remove("hidden");
     resEl.innerHTML = `<div class="callout" style="margin:0;"><span class="spinner"></span>Выполняем починку… Если Windows покажет окно UAC («Разрешить этому приложению вносить изменения»), нажмите «Да».</div>`;
   }
   try {
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 35000);
-    const resp = await fetch("/api/diagnostics/fix", {
+    timer = setTimeout(() => ac.abort(), 35000);
+    const resp = await apiFetch("/api/diagnostics/fix", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action, target }),
       signal: ac.signal
     });
-    clearTimeout(timer);
     const data = await resp.json();
     if (resEl) {
       const boxCls = data.ok ? "callout ok" : "alert-bar error";
@@ -1740,62 +1804,88 @@ async function runDiagnosticFix(action, target) {
   } catch (e) {
     if (resEl) resEl.innerHTML = `<div class="alert-bar error" style="margin:0;">${e && e.name === "AbortError" ? "Истекло время ожидания ответа (35 сек). Нажмите «Проверить снова»." : ("Ошибка починки: " + esc(e))}</div>`;
   } finally {
-    if (scanBtn) scanBtn.disabled = false;
-    if (fixAllBtn) fixAllBtn.disabled = false;
+    clearTimeout(timer);
+    setDiagnosticsBusy(false);
   }
 }
 
 async function loadDriversPanel() {
-  const data = await (await fetch("/api/drivers")).json();
-  document.getElementById("drivers-panel").innerHTML = renderDriversHtml(data);
-  const ports = data.usb_ports || [];
-  document.getElementById("usb-ports-panel").innerHTML = ports.length
-    ? ports.map(p => `• <code>${esc(p.port_name)}</code> — ${esc(p.vendor_guess)} ${p.vid ? `(VID ${esc(p.vid)} PID ${esc(p.pid || "")})` : ""} ${p.product ? esc(p.product) : ""}`).join("<br>")
-    : "Активные USB-COM порты сейчас не обнаружены.";
+  try {
+    const data = await (await apiFetch("/api/drivers")).json();
+    document.getElementById("drivers-panel").innerHTML = renderDriversHtml(data);
+    const ports = data.usb_ports || [];
+    document.getElementById("usb-ports-panel").innerHTML = ports.length
+      ? ports.map(p => `• <code>${esc(p.port_name)}</code> — ${esc(p.vendor_guess)} ${p.vid ? `(VID ${esc(p.vid)} PID ${esc(p.pid || "")})` : ""} ${p.product ? esc(p.product) : ""}`).join("<br>")
+      : "Активные USB-COM порты сейчас не обнаружены.";
+  } catch (e) { showFailure(e); }
+}
+const permitSwitches = ["pr-enabled", "pr-sandbox", "pr-lmchz-en"];
+function rememberPermitSwitches() {
+  for (const id of permitSwitches) {
+    const cb = document.getElementById(id);
+    cb.defaultChecked = cb.checked;
+  }
 }
 async function loadPermitRegim() {
-  const data = await (await fetch("/api/permit-regim")).json();
-  const c = data.config || {};
-  document.getElementById("pr-enabled").checked = !!c.enabled;
-  document.getElementById("pr-sandbox").checked = !!c.sandbox;
-  document.getElementById("pr-key").value = c.api_key || "";
-  document.getElementById("pr-lm").value = c.local_module_url || "";
-  const lmEn = document.getElementById("pr-lmchz-en");
-  if (lmEn) lmEn.checked = c.lm_chz_enabled !== false;
-  const lmUrl = document.getElementById("pr-lmchz-url");
-  if (lmUrl) lmUrl.value = c.lm_chz_url || "http://127.0.0.1:5995";
-  const lmUser = document.getElementById("pr-lmchz-user");
-  if (lmUser) lmUser.value = c.lm_chz_user || "admin";
-  const lmPass = document.getElementById("pr-lmchz-pass");
-  if (lmPass) lmPass.value = c.lm_chz_password || "";
+  try {
+    const data = await (await apiFetch("/api/permit-regim")).json();
+    const c = data.config || {};
+    document.getElementById("pr-enabled").checked = !!c.enabled;
+    document.getElementById("pr-sandbox").checked = !!c.sandbox;
+    document.getElementById("pr-key").value = c.api_key || "";
+    document.getElementById("pr-lm").value = c.local_module_url || "";
+    const lmEn = document.getElementById("pr-lmchz-en");
+    if (lmEn) lmEn.checked = c.lm_chz_enabled !== false;
+    const lmUrl = document.getElementById("pr-lmchz-url");
+    if (lmUrl) lmUrl.value = c.lm_chz_url || "http://127.0.0.1:5995";
+    const lmUser = document.getElementById("pr-lmchz-user");
+    if (lmUser) lmUser.value = c.lm_chz_user || "admin";
+    const lmPass = document.getElementById("pr-lmchz-pass");
+    if (lmPass) lmPass.value = c.lm_chz_password || "";
+    rememberPermitSwitches();
+  } catch (e) { showFailure(e); }
 }
 async function savePermitRegim() {
-  const r = await fetch("/api/permit-regim", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      enabled: document.getElementById("pr-enabled").checked,
-      sandbox: document.getElementById("pr-sandbox").checked,
-      api_key: document.getElementById("pr-key").value,
-      local_module_url: document.getElementById("pr-lm").value,
-      lm_chz_enabled: document.getElementById("pr-lmchz-en").checked,
-      lm_chz_url: document.getElementById("pr-lmchz-url").value,
-      lm_chz_user: document.getElementById("pr-lmchz-user").value,
-      lm_chz_password: document.getElementById("pr-lmchz-pass").value
-    })
-  });
-  const d = await r.json();
-  toast(d.ok ? "Настройки Честного ЗНАКа сохранены" : ("Ошибка: " + d.error));
+  try {
+    await apiJson("/api/permit-regim", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        enabled: document.getElementById("pr-enabled").checked,
+        sandbox: document.getElementById("pr-sandbox").checked,
+        api_key: document.getElementById("pr-key").value,
+        local_module_url: document.getElementById("pr-lm").value,
+        lm_chz_enabled: document.getElementById("pr-lmchz-en").checked,
+        lm_chz_url: document.getElementById("pr-lmchz-url").value,
+        lm_chz_user: document.getElementById("pr-lmchz-user").value,
+        lm_chz_password: document.getElementById("pr-lmchz-pass").value
+      })
+    });
+    rememberPermitSwitches();
+    toast("Настройки Честного ЗНАКа сохранены");
+    return true;
+  } catch (e) {
+    for (const id of permitSwitches) {
+      const cb = document.getElementById(id);
+      cb.checked = cb.defaultChecked;
+    }
+    showFailure(e);
+    return false;
+  }
 }
 async function initLmChzNow() {
-  await savePermitRegim();
-  const r = await fetch("/api/permit-regim/init-lm", { method: "POST" });
-  const d = await r.json();
-  toast(d.ok ? (d.message || "Локальный модуль ЧЗ инициализирован") : ("Ошибка ЛМ ЧЗ: " + (d.error || "")));
+  try {
+    if (!await savePermitRegim()) return;
+    const r = await apiFetch("/api/permit-regim/init-lm", { method: "POST" });
+    const d = await r.json();
+    toast(d.ok ? (d.message || "Локальный модуль ЧЗ инициализирован") : ("Ошибка ЛМ ЧЗ: " + (d.error || "")));
+  } catch (e) { showFailure(e); }
 }
 async function loadBrowsersPanel() {
-  const st = await (await fetch("/api/browsers")).json();
-  document.getElementById("browsers-panel").innerHTML = renderBrowsersHtml(st);
+  try {
+    const st = await (await apiFetch("/api/browsers")).json();
+    document.getElementById("browsers-panel").innerHTML = renderBrowsersHtml(st);
+  } catch (e) { showFailure(e); }
 }
 function setTlsUiState(installed, statusText) {
   const badge = document.getElementById("tls-badge");
@@ -1814,32 +1904,36 @@ function setTlsUiState(installed, statusText) {
   }
 }
 async function loadSecurityPanel() {
-  const d = await (await fetch("/api/security")).json();
-  document.getElementById("sec-user").value = d.auth_user || "";
-  document.getElementById("sec-pass").value = d.has_password ? "••••••••" : "";
-  document.getElementById("sec-origins").value = (d.allowed_origins || []).join("\n");
-  document.getElementById("sec-https-port").value = d.https_port || "";
-  if (d.https_port) document.getElementById("tls-port-label").textContent = String(d.https_port);
-  if (d.tls_cert_path) {
-    setTlsUiState(true, `Доверенный сертификат установлен (${d.tls_cert_path}).`);
-  } else {
-    setTlsUiState(false, "Нажмите кнопку, чтобы сгенерировать сертификат и установить его в хранилище текущего пользователя Windows.");
-  }
+  try {
+    const d = await (await apiFetch("/api/security")).json();
+    document.getElementById("sec-user").value = d.auth_user || "";
+    document.getElementById("sec-pass").value = d.has_password ? "••••••••" : "";
+    document.getElementById("sec-origins").value = (d.allowed_origins || []).join("\n");
+    document.getElementById("sec-https-port").value = d.https_port || "";
+    if (d.https_port) document.getElementById("tls-port-label").textContent = String(d.https_port);
+    if (d.tls_cert_path) {
+      setTlsUiState(true, `Доверенный сертификат установлен (${d.tls_cert_path}).`);
+    } else {
+      setTlsUiState(false, "Нажмите кнопку, чтобы сгенерировать сертификат и установить его в хранилище текущего пользователя Windows.");
+    }
+  } catch (e) { showFailure(e); }
 }
 async function saveSecurity() {
-  const portVal = document.getElementById("sec-https-port").value.trim();
-  const origins = document.getElementById("sec-origins").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-  const d = await (await fetch("/api/security", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      auth_user: document.getElementById("sec-user").value,
-      auth_password: document.getElementById("sec-pass").value,
-      allowed_origins: origins,
-      https_port: portVal ? Number(portVal) : null
-    })
-  })).json();
-  toast(d.ok ? "Настройки безопасности сохранены" : ("Ошибка: " + d.error));
+  try {
+    const portVal = document.getElementById("sec-https-port").value.trim();
+    const origins = document.getElementById("sec-origins").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    const d = await (await apiFetch("/api/security", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        auth_user: document.getElementById("sec-user").value,
+        auth_password: document.getElementById("sec-pass").value,
+        allowed_origins: origins,
+        https_port: portVal ? Number(portVal) : null
+      })
+    })).json();
+    toast(d.ok ? "Настройки безопасности сохранены" : ("Ошибка: " + d.error));
+  } catch (e) { showFailure(e); }
 }
 async function installTrustedHttps() {
   const btn = document.getElementById("btn-install-tls");
@@ -1847,7 +1941,7 @@ async function installTrustedHttps() {
   btn.textContent = "Установка сертификата…";
   try {
     const portVal = Number(document.getElementById("sec-https-port").value || 5894);
-    const d = await (await fetch("/api/tls/install-cert", {
+    const d = await (await apiFetch("/api/tls/install-cert", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ https_port: portVal })
@@ -1866,46 +1960,55 @@ async function installTrustedHttps() {
   }
 }
 async function loadSystemPanel() {
-  const [asD, scD, telD, updD] = await Promise.all([
-    fetch("/api/autostart").then(r => r.json()),
-    fetch("/api/shortcuts").then(r => r.json()).catch(() => null),
-    fetch("/api/telemetry").then(r => r.json()),
-    fetch("/api/update/status").then(r => r.json())
-  ]);
-  document.getElementById("sys-autostart").checked = !!asD.enabled;
-  document.getElementById("sys-autostart-desc").textContent = (asD.enabled ? "Включён · " : "Отключён · ") + (asD.method || "");
-  if (scD) {
-    const scEl = document.getElementById("sys-shortcuts-desc");
-    const scBtn = document.getElementById("btn-create-shortcut");
-    if (scEl) {
-      scEl.textContent = (scD.desktop_exists ? "Ярлык OpenKKM создан · " : "Ярлык не найден · ") + (scD.exe_path || "");
+  try {
+    const [asD, scD, telD, updD] = await Promise.all([
+      apiFetch("/api/autostart").then(r => r.json()),
+      apiFetch("/api/shortcuts").then(r => r.json()).catch(() => null),
+      apiFetch("/api/telemetry").then(r => r.json()),
+      apiFetch("/api/update/status").then(r => r.json())
+    ]);
+    document.getElementById("sys-autostart").checked = !!asD.enabled;
+    document.getElementById("sys-autostart-desc").textContent = (asD.enabled ? "Включён · " : "Отключён · ") + (asD.method || "");
+    if (scD) {
+      const scEl = document.getElementById("sys-shortcuts-desc");
+      const scBtn = document.getElementById("btn-create-shortcut");
+      if (scEl) {
+        scEl.textContent = (scD.desktop_exists ? "Ярлык OpenKKM создан · " : "Ярлык не найден · ") + (scD.exe_path || "");
+      }
+      if (scBtn) {
+        scBtn.textContent = scD.desktop_exists ? "Обновить ярлык" : "Создать ярлык";
+      }
     }
-    if (scBtn) {
-      scBtn.textContent = scD.desktop_exists ? "Обновить ярлык" : "Создать ярлык";
-    }
-  }
-  document.getElementById("sys-telemetry").checked = !!telD.enabled;
-  document.getElementById("sys-telemetry-desc").textContent = telD.enabled
-    ? `Включена (отправка обезличенных ошибок на ${telD.endpoint})`
-    : "Отключена пользователем";
-  renderUpdateStatus(updD);
+    document.getElementById("sys-telemetry").checked = !!telD.enabled;
+    document.getElementById("sys-telemetry-desc").textContent = telD.enabled
+      ? `Включена (отправка обезличенных ошибок на ${telD.endpoint})`
+      : "Отключена пользователем";
+    renderUpdateStatus(updD);
+  } catch (e) { showFailure(e); }
 }
 async function createShortcutsNow() {
   const btn = document.getElementById("btn-create-shortcut");
+  const label = btn?.textContent;
   if (btn) { btn.disabled = true; btn.textContent = "Создаём…"; }
   try {
-    const d = await (await fetch("/api/shortcuts", { method: "POST" })).json();
+    const d = await (await apiFetch("/api/shortcuts", { method: "POST" })).json();
     toast(d.ok ? "Ярлык OpenKKM создан на Рабочем столе и в меню «Пуск»" : ("Ошибка: " + (d.error || "")));
     await loadSystemPanel();
-  } finally {
-    if (btn) btn.disabled = false;
+  } catch (e) { showFailure(e); }
+  finally {
+    if (btn) {
+      btn.disabled = false;
+      if (btn.textContent === "Создаём…") btn.textContent = label;
+    }
   }
 }
 function fmtVer(v) {
   const s = String(v || "").trim().replace(/^v+/i, "");
   return s ? ("v" + s) : "";
 }
+let lastUpdateStatus;
 function renderUpdateStatus(st) {
+  lastUpdateStatus = st;
   const txt = document.getElementById("sys-update-text");
   const btn = document.getElementById("btn-apply-update");
   const autoCb = document.getElementById("sys-upd-auto");
@@ -1922,33 +2025,48 @@ function renderUpdateStatus(st) {
   }
 }
 async function saveUpdaterPolicy() {
-  const auto_apply = document.getElementById("sys-upd-auto").checked;
-  const auto_apply_only_when_shift_closed = document.getElementById("sys-upd-shift").checked;
-  const d = await (await fetch("/api/update/config", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ auto_apply, auto_apply_only_when_shift_closed })
-  })).json();
-  toast(d.ok ? (auto_apply ? "Фоновое автообновление включено" : "Фоновое автообновление отключено") : ("Ошибка: " + d.error));
+  try {
+    const auto_apply = document.getElementById("sys-upd-auto").checked;
+    const auto_apply_only_when_shift_closed = document.getElementById("sys-upd-shift").checked;
+    const d = await apiJson("/api/update/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ auto_apply, auto_apply_only_when_shift_closed })
+    });
+    if (d.status) renderUpdateStatus(d.status);
+    toast(auto_apply ? "Фоновое автообновление включено" : "Фоновое автообновление отключено");
+  } catch (e) {
+    if (lastUpdateStatus) renderUpdateStatus(lastUpdateStatus);
+    showFailure(e);
+  }
 }
-async function toggleAutostart(enabled) {
-  await fetch("/api/autostart", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }) });
-  toast(enabled ? "Автозапуск включён" : "Автозапуск отключён");
-  loadSystemPanel();
+async function toggleSystemOption(key, enabled, label) {
+  const cb = document.getElementById("sys-" + key);
+  cb.disabled = true;
+  try {
+    const url = "/api/" + key;
+    await apiJson(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }) });
+    const status = await apiJson(url, {cache:"no-store"});
+    cb.checked = !!status.enabled;
+    toast(cb.checked === enabled ? label + (enabled ? " — включено" : " — отключено") : "Сервер не применил выбранное значение");
+  } catch (e) {
+    cb.checked = !enabled;
+    showFailure(e);
+    return;
+  } finally { cb.disabled = false; }
+  await loadSystemPanel();
 }
-async function toggleTelemetry(enabled) {
-  await fetch("/api/telemetry", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }) });
-  toast(enabled ? "Анонимная диагностика включена" : "Анонимная диагностика отключена");
-  loadSystemPanel();
-}
+function toggleAutostart(enabled) { return toggleSystemOption("autostart", enabled, "Автозапуск"); }
+function toggleTelemetry(enabled) { return toggleSystemOption("telemetry", enabled, "Анонимная диагностика"); }
 async function checkUpdates() {
   const btn = document.getElementById("btn-check-update");
   if (btn) { btn.disabled = true; btn.textContent = "Проверяем…"; }
   try {
-    const st = await (await fetch("/api/update/check", { method: "POST" })).json();
+    const st = await (await apiFetch("/api/update/check", { method: "POST" })).json();
     renderUpdateStatus(st);
     toast(st.update_available ? ("Доступна версия " + fmtVer(st.latest_version)) : "Установлена актуальная версия");
-  } finally {
+  } catch (e) { showFailure(e); }
+  finally {
     if (btn) { btn.disabled = false; btn.textContent = "Проверить обновления"; }
   }
 }
@@ -1981,16 +2099,8 @@ async function applyUpdate() {
   }, 400);
 
   try {
-    const d = await (await fetch("/api/update/apply", { method: "POST" })).json();
+    const d = await apiJson("/api/update/apply", { method: "POST", signal: AbortSignal.timeout(60000) });
     clearInterval(updTimer);
-    if (!d.ok) {
-      progBox.innerHTML = `<div class="alert-bar error" style="margin:0;"><b>Не удалось установить обновление</b>${esc(d.error || "Повторите попытку позже.")}</div>`;
-      toast("Ошибка обновления");
-      btn.disabled = false;
-      if (checkBtn) checkBtn.disabled = false;
-      btn.textContent = "Установить обновление";
-      return;
-    }
     const barEl = document.getElementById("upd-bar");
     const stageEl = document.getElementById("upd-stage");
     if (barEl) barEl.style.width = "100%";
@@ -2001,33 +2111,33 @@ async function applyUpdate() {
       if (stageEl) stageEl.textContent = "Обновление установлено — перезапускаем OpenKKM и обновляем страницу…";
       txt.textContent = "Перезапуск на новую версию…";
       btn.textContent = "Перезапуск…";
-      const poll = setInterval(async () => {
+      const deadline = performance.now() + 60000;
+      while (performance.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, Math.min(900, deadline - performance.now())));
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) break;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), Math.min(4000, remaining));
         try {
-          const r = await fetch("/api/wizard/status?t=" + Date.now(), { cache: "no-store" });
-          if (r.ok) {
-            const st = await r.json();
-            const curVer = fmtVer(st.version);
-            if (seenDown || (curVer && curVer !== prevVer)) {
-              clearInterval(poll);
-              location.reload();
-            }
-          } else {
-            seenDown = true;
+          const st = await apiJson("/api/wizard/status", {cache:"no-store", signal:controller.signal});
+          if (st.version && (seenDown || fmtVer(st.version) !== prevVer)) {
+            location.reload();
+            return;
           }
-        } catch (_) {
-          seenDown = true;
-        }
-      }, 900);
+        } catch { seenDown = true; }
+        finally { clearTimeout(timer); }
+      }
+      txt.textContent = "Не удалось подтвердить перезапуск за 60 секунд. Проверьте состояние сервера.";
+      throw new Error(txt.textContent);
     } else {
-      if (stageEl) stageEl.textContent = d.message || "Обновление установлено.";
-      btn.disabled = false;
-      if (checkBtn) checkBtn.disabled = false;
-      btn.textContent = "Установить обновление";
+      progBox.textContent = d.message || "Обновление установлено.";
     }
   } catch (e) {
-    clearInterval(updTimer);
-    progBox.innerHTML = `<div class="alert-bar error" style="margin:0;"><b>Ошибка соединения при обновлении</b>${esc(e)}</div>`;
+    const message = e.message;
+    progBox.innerHTML = `<div class="alert-bar error" style="margin:0;">${esc(message)}</div>`;
     toast("Ошибка обновления");
+  } finally {
+    clearInterval(updTimer);
     btn.disabled = false;
     if (checkBtn) checkBtn.disabled = false;
     btn.textContent = "Установить обновление";
@@ -2045,15 +2155,17 @@ function preset(name) {
   document.getElementById("cmd-json").value = JSON.stringify(map[name] || { Command: "List" }, null, 2);
 }
 async function execJson() {
-  const out = document.getElementById("cmd-out");
-  const meta = document.getElementById("exec-meta");
-  out.classList.remove("hidden");
-  out.textContent = "Выполнение...";
-  const t0 = performance.now();
-  const r = await fetch("/Execute", { method: "POST", headers: { "Content-Type": "application/json" }, body: document.getElementById("cmd-json").value });
-  const ms = Math.round(performance.now() - t0);
-  meta.textContent = `HTTP ${r.status} · ${ms} мс`;
-  out.textContent = JSON.stringify(await r.json(), null, 2);
+  try {
+    const out = document.getElementById("cmd-out");
+    const meta = document.getElementById("exec-meta");
+    out.classList.remove("hidden");
+    out.textContent = "Выполнение...";
+    const t0 = performance.now();
+    const r = await apiFetch("/Execute", { method: "POST", headers: { "Content-Type": "application/json" }, body: document.getElementById("cmd-json").value });
+    const ms = Math.round(performance.now() - t0);
+    meta.textContent = `HTTP ${r.status} · ${ms} мс`;
+    out.textContent = JSON.stringify(await r.json(), null, 2);
+  } catch (e) { document.getElementById("cmd-out").textContent = e.message; showFailure(e); }
 }
 
 let activeLogFilter = "all";
@@ -2080,7 +2192,7 @@ async function loadLogsPanel() {
   const qs = new URLSearchParams({ filter: activeLogFilter, limit: "300" });
   if (chosen) qs.set("file", chosen);
   try {
-    const d = await (await fetch("/api/logs?" + qs.toString())).json();
+    const d = await (await apiFetch("/api/logs?" + qs.toString())).json();
     const files = d.files || [];
     activeLogFile = d.active_file || "";
     sel.innerHTML = files.length
@@ -2104,18 +2216,21 @@ function downloadActiveLog() {
 }
 
 async function openLogsFolder() {
-  const d = await (await fetch("/api/logs/open-folder", { method: "POST" })).json();
-  if (!d.ok) toast("Ошибка: " + (d.error || ""));
+  try {
+    const d = await (await apiFetch("/api/logs/open-folder", { method: "POST" })).json();
+    if (!d.ok) toast("Ошибка: " + (d.error || ""));
+  } catch (e) { showFailure(e); }
 }
 
 async function bootstrap() {
   initTheme();
   try {
-    const st = await (await fetch("/api/wizard/status")).json();
+    const st = await apiJson("/api/wizard/status", {cache:"no-store"});
+    setWizardOptions(st);
     if (st.version) document.getElementById("ver-pill").textContent = "v" + st.version;
     const forceSetup = location.pathname === "/setup";
     if (forceSetup || !st.onboarding_completed) {
-      openWizard(1);
+      openWizard(1, st);
     } else {
       document.getElementById("settings-view").classList.remove("hidden");
       refreshAll();
@@ -2131,7 +2246,8 @@ async function bootstrap() {
         if (b) switchTab("security", b);
       }
     }
-  } catch {
+  } catch (e) {
+    showFailure(e);
     document.getElementById("settings-view").classList.remove("hidden");
     refreshAll();
   }

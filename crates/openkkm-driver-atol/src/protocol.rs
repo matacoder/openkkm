@@ -240,85 +240,63 @@ pub async fn execute_task_buffer(
     io_timeout: Duration,
     total_timeout: Duration,
 ) -> Result<Vec<u8>> {
-    transport.purge_rx().await;
+    tokio::time::timeout(total_timeout, async {
+        transport.purge_rx().await;
+        // Build ADD frame body: [CMD_ADD, flags(0x00), payload...]
+        let mut add_body = Vec::with_capacity(2 + payload.len());
+        add_body.push(CMD_ADD);
+        add_body.push(0x00);
+        add_body.extend_from_slice(payload);
+        let add_frame = encode_frame(task_id, &add_body)?;
 
-    // Build ADD frame body: [CMD_ADD, flags(0x00), payload...]
-    let mut add_body = Vec::with_capacity(2 + payload.len());
-    add_body.push(CMD_ADD);
-    add_body.push(0x00);
-    add_body.extend_from_slice(payload);
-    let add_frame = encode_frame(task_id, &add_body)?;
-
-    // Retry ADD up to 3 times on transient CRC/timeout before giving up
-    let mut add_resp = None;
-    let mut last_err = None;
-    for attempt in 1..=3 {
-        if let Err(e) = transport.write_all(&add_frame, io_timeout).await {
-            last_err = Some(e);
-            continue;
-        }
-        match read_frame(transport, io_timeout).await {
-            Ok(frame) if frame.tid == task_id => {
-                add_resp = Some(frame);
-                break;
-            }
-            Ok(other) => {
-                tracing::debug!(
-                    expected_tid = task_id,
-                    got_tid = other.tid,
-                    attempt,
-                    "Atol5 TID mismatch on ADD"
-                );
-                last_err = Some(OpenKkmError::Protocol {
-                    protocol: "Atol5".to_string(),
-                    message: format!("Несовпадение TID: ожидался {task_id}, получен {}", other.tid),
-                });
-            }
-            Err(e) => {
-                tracing::debug!(attempt, error = %e, "Atol5 ADD read failed");
-                last_err = Some(e);
-            }
-        }
-    }
-
-    let first = add_resp.ok_or_else(|| {
-        last_err.unwrap_or_else(|| OpenKkmError::Protocol {
-            protocol: "Atol5".to_string(),
-            message: "ККТ АТОЛ не ответила на команду ADD (0xC1)".to_string(),
+        // Потеря ответа не означает, что касса не приняла задание.
+        let req_frame = encode_frame(task_id, &[CMD_REQ])?;
+        let add_timeout = io_timeout.min(total_timeout / 2);
+        let first = tokio::time::timeout(add_timeout, async {
+            transport.write_all(&add_frame, add_timeout).await?;
+            read_frame(transport, add_timeout).await
         })
-    })?;
-
-    // Check immediate response from ADD
-    if let Some(result) = interpret_task_response(transport, task_id, &first.body, io_timeout).await? {
-        return Ok(result);
-    }
-
-    // Poll with REQ (0xC3) until finished or total_timeout expires
-    let deadline = tokio::time::Instant::now() + total_timeout;
-    let req_frame = encode_frame(task_id, &[CMD_REQ])?;
-
-    loop {
-        if tokio::time::Instant::now() >= deadline {
-            // Attempt ABORT to avoid leaving a stuck task in KKT buffer
-            if let Ok(abort_frame) = encode_frame(task_id, &[CMD_ABORT]) {
-                let _ = transport.write_all(&abort_frame, Duration::from_millis(500)).await;
+        .await;
+        if let Ok(Ok(frame)) = first {
+            if frame.tid == task_id {
+                match interpret_task_response(transport, task_id, &frame.body, io_timeout).await {
+                    Ok(Some(result)) => return Ok(result),
+                    Ok(None) | Err(OpenKkmError::Protocol { .. }) => (),
+                    Err(e) => return Err(e),
+                }
             }
-            return Err(OpenKkmError::Timeout {
-                timeout_ms: total_timeout.as_millis() as u64,
-                context: format!("ККТ АТОЛ не завершила задачу TID={task_id} за отведённое время"),
-            });
         }
-
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        transport.write_all(&req_frame, io_timeout).await?;
-        let resp = read_frame(transport, io_timeout).await?;
-        if resp.tid != task_id {
-            continue;
+        loop {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            transport.ensure_connected(1).await?;
+            transport.write_all(&req_frame, io_timeout).await?;
+            let resp = match read_frame(transport, io_timeout).await {
+                Ok(frame) if frame.tid == task_id => frame,
+                Ok(_) | Err(OpenKkmError::Timeout { .. } | OpenKkmError::Protocol { .. }) => {
+                    continue
+                }
+                Err(e) => return Err(e),
+            };
+            if matches!(
+                resp.body.as_slice(),
+                [ERR_NOT_FOUND, ..] | [STATE_ERROR, ERR_NOT_FOUND, ..]
+            ) {
+                return Err(OpenKkmError::Indeterminate(format!(
+                    "АТОЛ: задание TID={task_id} отсутствует в буфере, требуется сверка"
+                )));
+            }
+            if let Some(result) =
+                interpret_task_response(transport, task_id, &resp.body, io_timeout).await?
+            {
+                return Ok(result);
+            }
         }
-        if let Some(result) = interpret_task_response(transport, task_id, &resp.body, io_timeout).await? {
-            return Ok(result);
-        }
-    }
+    })
+    .await
+    .map_err(|_| OpenKkmError::Timeout {
+        timeout_ms: total_timeout.as_millis() as u64,
+        context: format!("Исход задания АТОЛ TID={task_id} не определён, требуется сверка"),
+    })?
 }
 
 async fn interpret_task_response(
@@ -342,13 +320,18 @@ async fn interpret_task_response(
             let _ = transport.write_all(&ack, io_timeout).await;
             Ok(Some(body[1..].to_vec()))
         }
+        ERR_ALREADY_EXISTS => Ok(None),
+        STATE_ERROR if body.get(1) == Some(&ERR_ALREADY_EXISTS) => Ok(None),
+        STATE_ERROR if body.len() < 2 => Err(OpenKkmError::Protocol {
+            protocol: "Atol5".into(),
+            message: "Отсутствует код ошибки задания АТОЛ".into(),
+        }),
         STATE_ERROR => {
             let ack = encode_frame(task_id, &[CMD_ACK])?;
             let _ = transport.write_all(&ack, io_timeout).await;
             let code = body.get(1).copied().unwrap_or(0);
             let msg = match code {
                 ERR_OVERFLOW => "Переполнение буфера задач ККТ (0xFE)".to_string(),
-                ERR_ALREADY_EXISTS => "Задача с таким TID уже существует (0xFD)".to_string(),
                 ERR_NOT_FOUND => "Задача не найдена в буфере ККТ (0xEE)".to_string(),
                 ERR_ILLEGAL_VALUE => "Недопустимое значение параметра (0xED)".to_string(),
                 other => {
@@ -405,6 +388,41 @@ mod tests {
         assert_eq!(&unescaped[1..1 + payload.len()], payload.as_slice());
         let expected_crc = crc8_atol(&unescaped[..unescaped.len() - 1]);
         assert_eq!(*unescaped.last().unwrap_or(&0), expected_crc);
+    }
+
+    #[tokio::test]
+    async fn lost_or_duplicate_add_polls_same_tid() -> Result<()> {
+        for duplicate in [false, true] {
+            let mut mock = MockTransport::with_responder("tid", move |bytes| {
+                let frame = unescape_bytes(&bytes[3..]).unwrap_or_default();
+                assert_eq!(frame[0], 7);
+                let body = match frame[1] {
+                    CMD_ADD if duplicate => vec![STATE_ERROR, ERR_ALREADY_EXISTS],
+                    CMD_ADD => return vec![MockAction::Timeout],
+                    CMD_REQ => vec![STATE_RESULT, 42],
+                    _ => return vec![],
+                };
+                vec![MockAction::Bytes(
+                    encode_frame(7, &body).unwrap_or_default(),
+                )]
+            });
+            mock.connect().await?;
+            assert_eq!(
+                execute_task_buffer(
+                    &mut mock,
+                    7,
+                    b"{}",
+                    Duration::from_secs(1),
+                    Duration::from_secs(2)
+                )
+                .await?,
+                [42]
+            );
+            let state = mock.state.lock().unwrap_or_else(|e| e.into_inner());
+            let commands: Vec<_> = state.sent_frames.iter().map(|bytes| bytes[4]).collect();
+            assert_eq!(commands, [CMD_ADD, CMD_REQ, CMD_ACK]);
+        }
+        Ok(())
     }
 
     #[tokio::test]

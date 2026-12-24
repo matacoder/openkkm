@@ -1,4 +1,4 @@
-use crate::api::{DataProductCode, ValidationPrResult};
+use crate::api::{DataProductCode, GoodCodeData, ValidationPrResult};
 use crate::config::PermitRegimConfig;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -8,16 +8,63 @@ use tokio::sync::RwLock;
 
 const GS: char = '\x1d';
 
+/// Один и тот же полный код для разрешительного режима и ККТ.
+pub fn extract_unified_marking_code(good: &GoodCodeData) -> crate::Result<Option<String>> {
+    let invalid = || crate::OpenKkmError::Marking("Некорректный полный код маркировки".into());
+    let decoded = good
+        .marking_code_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            base64::engine::general_purpose::STANDARD
+                .decode(s)
+                .map_err(|_| invalid())
+                .and_then(|bytes| String::from_utf8(bytes).map_err(|_| invalid()))
+        })
+        .transpose()?;
+    let mut result = None;
+    for raw in [
+        good.try_bar_code.as_deref(),
+        good.bar_code.as_deref(),
+        decoded.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|s| !s.is_empty())
+    {
+        let parsed = parse_marking_code(raw);
+        if !parsed.is_parsed {
+            return Err(invalid());
+        }
+        if result
+            .as_ref()
+            .is_some_and(|prev| prev != &parsed.try_bar_code)
+        {
+            return Err(crate::OpenKkmError::Marking(
+                "TryBarCode, BarCode и MarkingCodeBase64 содержат разные коды".into(),
+            ));
+        }
+        result = Some(parsed.try_bar_code);
+    }
+    Ok(result)
+}
+
 /// Parse a scanned marking barcode (GS1 DataMatrix, EAN-8, EAN-13, ITF-14, Tobacco, Fur, EGAIS).
 /// Used by `GetGoodCodeData` and `RegisterCheck` marking validation.
 pub fn parse_marking_code(raw: &str) -> DataProductCode {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || !trimmed.is_ascii() {
         return DataProductCode {
             bar_code: raw.to_string(),
             is_parsed: false,
             product_code_type: "NotParse".to_string(),
-            errors: "Пустой код маркировки".to_string(),
+            errors: if trimmed.is_empty() {
+                "Пустой код маркировки"
+            } else {
+                "Недопустимые символы в коде маркировки"
+            }
+            .to_string(),
             ..Default::default()
         };
     }
@@ -87,7 +134,11 @@ pub fn parse_marking_code(raw: &str) -> DataProductCode {
                     ean: normalized.clone(),
                     gtin,
                     contains_serial_number: false,
-                    marking_code_base64: base64::engine::general_purpose::STANDARD.encode(&tag1162),
+                    tag_1162_base64: Some(
+                        base64::engine::general_purpose::STANDARD.encode(tag1162),
+                    ),
+                    marking_code_base64: base64::engine::general_purpose::STANDARD
+                        .encode(&normalized),
                     try_bar_code: normalized,
                     product_code_type: "EAN8".to_string(),
                     ..Default::default()
@@ -103,7 +154,11 @@ pub fn parse_marking_code(raw: &str) -> DataProductCode {
                     ean: normalized.clone(),
                     gtin,
                     contains_serial_number: false,
-                    marking_code_base64: base64::engine::general_purpose::STANDARD.encode(&tag1162),
+                    tag_1162_base64: Some(
+                        base64::engine::general_purpose::STANDARD.encode(tag1162),
+                    ),
+                    marking_code_base64: base64::engine::general_purpose::STANDARD
+                        .encode(&normalized),
                     try_bar_code: normalized,
                     product_code_type: "EAN13".to_string(),
                     ..Default::default()
@@ -118,7 +173,11 @@ pub fn parse_marking_code(raw: &str) -> DataProductCode {
                     ean: normalized[1..].to_string(),
                     gtin: normalized.clone(),
                     contains_serial_number: false,
-                    marking_code_base64: base64::engine::general_purpose::STANDARD.encode(&tag1162),
+                    tag_1162_base64: Some(
+                        base64::engine::general_purpose::STANDARD.encode(tag1162),
+                    ),
+                    marking_code_base64: base64::engine::general_purpose::STANDARD
+                        .encode(&normalized),
                     try_bar_code: normalized,
                     product_code_type: "ITF14".to_string(),
                     ..Default::default()
@@ -129,7 +188,10 @@ pub fn parse_marking_code(raw: &str) -> DataProductCode {
     }
 
     // 4. Short Tobacco DataMatrix (29 chars: 14-digit GTIN + 7-char serial + 4-char MRC + 4-char crypto)
-    if normalized.len() == 29 && normalized[..14].chars().all(|c| c.is_ascii_digit()) {
+    if normalized.is_ascii()
+        && normalized.len() == 29
+        && normalized[..14].chars().all(|c| c.is_ascii_digit())
+    {
         let gtin = normalized[..14].to_string();
         let serial = normalized[14..21].to_string();
         let cis = format!("{gtin}{serial}");
@@ -145,7 +207,8 @@ pub fn parse_marking_code(raw: &str) -> DataProductCode {
             gtin,
             serial_number: serial,
             contains_serial_number: true,
-            marking_code_base64: base64::engine::general_purpose::STANDARD.encode(&tag1162),
+            tag_1162_base64: Some(base64::engine::general_purpose::STANDARD.encode(tag1162)),
+            marking_code_base64: base64::engine::general_purpose::STANDARD.encode(&normalized),
             cis,
             try_bar_code: normalized,
             data_bar_code: fields,
@@ -198,10 +261,10 @@ fn parse_gs1_datamatrix(raw: &str, normalized: &str) -> Option<DataProductCode> 
     // Strip leading GS if scanner emitted FNC1 at position 0
     let s = normalized.trim_start_matches(GS);
 
-    let fields = if s.starts_with("(01)") {
+    let (fields, try_bc) = if s.starts_with("(01)") {
         parse_gs1_bracketed(s)?
     } else {
-        parse_gs1_raw(s)?
+        (parse_gs1_raw(s)?, s.to_owned())
     };
 
     let gtin = fields.get("01")?.clone();
@@ -212,16 +275,13 @@ fn parse_gs1_datamatrix(raw: &str, normalized: &str) -> Option<DataProductCode> 
     let contains_serial = !serial.is_empty();
 
     let mut repr = String::new();
-    let mut try_bc = String::new();
-    let ordered_ais = ["01", "21", "17", "10", "240", "7003", "8005", "91", "92", "93"];
+
+    let ordered_ais = [
+        "01", "21", "17", "10", "240", "7003", "8005", "91", "92", "93",
+    ];
     for ai in ordered_ais {
         if let Some(val) = fields.get(ai) {
             repr.push_str(&format!("({ai}){val}"));
-            if matches!(ai, "91" | "92" | "93" | "240" | "7003" | "8005") && !try_bc.is_empty() {
-                try_bc.push(GS);
-            }
-            try_bc.push_str(ai);
-            try_bc.push_str(val);
         }
     }
     for (k, v) in &fields {
@@ -247,7 +307,8 @@ fn parse_gs1_datamatrix(raw: &str, normalized: &str) -> Option<DataProductCode> 
         gtin,
         serial_number: serial,
         contains_serial_number: contains_serial,
-        marking_code_base64: base64::engine::general_purpose::STANDARD.encode(&tag1162),
+        tag_1162_base64: Some(base64::engine::general_purpose::STANDARD.encode(tag1162)),
+        marking_code_base64: base64::engine::general_purpose::STANDARD.encode(&try_bc),
         cis,
         try_bar_code: try_bc,
         data_bar_code: fields,
@@ -256,7 +317,8 @@ fn parse_gs1_datamatrix(raw: &str, normalized: &str) -> Option<DataProductCode> 
     })
 }
 
-fn parse_gs1_bracketed(s: &str) -> Option<BTreeMap<String, String>> {
+fn parse_gs1_bracketed(s: &str) -> Option<(BTreeMap<String, String>, String)> {
+    let mut full = String::new();
     let mut map = BTreeMap::new();
     let mut rest = s;
     while !rest.is_empty() {
@@ -266,14 +328,24 @@ fn parse_gs1_bracketed(s: &str) -> Option<BTreeMap<String, String>> {
         rest = &rest[close + 1..];
         let next_open = rest.find('(').unwrap_or(rest.len());
         let val = rest[..next_open].trim_end_matches(GS);
+        if !ai.bytes().all(|b| b.is_ascii_digit()) || !(2..=4).contains(&ai.len()) {
+            return None;
+        }
+        full.push_str(ai);
+        full.push_str(val);
+        if next_open < rest.len()
+            && (rest[..next_open].ends_with(GS) || !matches!(ai, "01" | "17" | "7003" | "8005"))
+        {
+            full.push(GS);
+        }
         map.insert(ai.to_string(), val.to_string());
         rest = &rest[next_open..];
     }
-    Some(map)
+    Some((map, full))
 }
 
 fn parse_gs1_raw(s: &str) -> Option<BTreeMap<String, String>> {
-    if !s.starts_with("01") || s.len() < 16 {
+    if !s.is_ascii() || !s.starts_with("01") || s.len() < 16 {
         return None;
     }
     let mut map = BTreeMap::new();
@@ -450,23 +522,37 @@ struct LmChzResponse {
     version: Option<String>,
     #[serde(default)]
     results: Vec<LmChzResultItem>,
-    #[serde(default)]
-    codes: Vec<CheckedCodeItem>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LmChzResultItem {
-    #[serde(default)]
     cis: String,
-    #[serde(default)]
     is_blocked: bool,
-    #[serde(default)]
-    is_grey_g_t_i_n: bool,
-    #[serde(default)]
+    #[serde(default, rename = "isGreyGTIN", alias = "isGreyGtin")]
+    grey: bool,
     sold: bool,
-    #[serde(default)]
-    valid: Option<bool>,
+    valid: bool,
+}
+
+impl LmChzResultItem {
+    fn allowed(&self, is_return: bool) -> bool {
+        self.valid && !self.is_blocked && !self.grey && (is_return || !self.sold)
+    }
+}
+
+fn matching_item<'a, T>(
+    items: &'a [T],
+    cis: &str,
+    full: &str,
+    key: impl Fn(&T) -> &str,
+) -> Option<&'a T> {
+    let mut matches = items.iter().filter(|item| {
+        let value = key(item);
+        !value.is_empty() && (value == cis || value == full)
+    });
+    let item = matches.next()?;
+    matches.next().is_none().then_some(item)
 }
 
 #[derive(Debug, Deserialize)]
@@ -484,20 +570,13 @@ struct CheckedCodeItem {
     realizable: bool,
     #[serde(default)]
     utilised: bool,
-    #[serde(default)]
     is_blocked: bool,
-    #[serde(default)]
     sold: bool,
 }
 
 impl PermitRegimClient {
     pub fn new(config: PermitRegimConfig) -> Self {
-        let timeout = Duration::from_millis(config.timeout_ms.max(500));
-        let http = reqwest::Client::builder()
-            .timeout(timeout)
-            .connect_timeout(Duration::from_millis(config.timeout_ms.clamp(300, 2000)))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let http = reqwest::Client::new();
         Self {
             config: RwLock::new(config),
             http,
@@ -518,6 +597,15 @@ impl PermitRegimClient {
     /// Validate a marking code via Permit Mode (CDN or Local Module ТС ПИоТ).
     /// Never blocks indefinitely: enforces strict timeout and returns clear diagnostics + tag 1265.
     pub async fn validate_code(&self, code: &DataProductCode) -> ValidationPrResult {
+        self.check_code_for_operation(code, false).await
+    }
+
+    /// Для возврата ранее проданный товар допустим при успешных остальных проверках.
+    pub async fn check_code_for_operation(
+        &self,
+        code: &DataProductCode,
+        is_return: bool,
+    ) -> ValidationPrResult {
         let cfg = self.config.read().await.clone();
         if !cfg.enabled {
             return ValidationPrResult {
@@ -538,30 +626,33 @@ impl PermitRegimClient {
             code.cis.clone()
         };
 
-        // 1. Try CDN hosts sorted by lowest latency first (online verification preferred by CRPT)
-        let hosts = self.get_cdn_hosts(&cfg).await;
-        for host in &hosts {
-            if let Some(res) = self
-                .try_check_host(&cfg, host, &check_str, &code.cis)
-                .await
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(cfg.timeout_ms.min(1500));
+        let online = async {
+            let hosts = self.get_cdn_hosts(&cfg).await;
+            for host in hosts
+                .iter()
+                .chain(cfg.local_module_url.iter().filter(|s| !s.trim().is_empty()))
             {
-                return res;
+                if let Some(result) = self
+                    .try_check_host(&cfg, host, &check_str, &code.cis, is_return)
+                    .await
+                {
+                    return Some(result);
+                }
             }
-        }
-
-        // 2. Automatic failover to ТС ПИоТ gateway if configured (e.g. https://localhost:51401)
-        if let Some(ts_url) = cfg.local_module_url.as_deref().filter(|s| !s.trim().is_empty()) {
-            if let Some(res) = self
-                .try_check_host(&cfg, ts_url, &check_str, &code.cis)
-                .await
-            {
-                return res;
-            }
+            None
+        };
+        if let Ok(Some(result)) = tokio::time::timeout_at(deadline, online).await {
+            return result;
         }
 
         // 3. Automatic offline failover to CRPT Local Module ЧЗ (Локальный модуль ЧЗ, localhost:5995)
         if cfg.lm_chz_enabled && !cfg.lm_chz_url.trim().is_empty() {
-            if let Some(res) = self.try_check_lm_chz(&cfg, &check_str, &code.cis).await {
+            if let Some(res) = self
+                .try_check_lm_chz(&cfg, &check_str, &code.cis, is_return)
+                .await
+            {
                 return res;
             }
         }
@@ -570,14 +661,14 @@ impl PermitRegimClient {
             validation_result: false,
             validation_disabled: false,
             decryption_result:
-                "Не удалось связаться с ЧЗ CDN, ТС ПИоТ и Локальным модулем ЧЗ (localhost:5995)"
+                "Исход проверки неизвестен: нет достоверного ответа ЧЗ, ТС ПИоТ или ЛМ ЧЗ"
                     .to_string(),
             cis: code.cis.clone(),
             req_id: None,
             req_timestamp: None,
             industry_props: None,
             log: Some(format!(
-                "Tried CDN={hosts:?}, TS_PIOT={:?}, LM_CHZ={}",
+                "ТС ПИоТ={:?}, ЛМ ЧЗ={}",
                 cfg.local_module_url, cfg.lm_chz_url
             )),
         }
@@ -600,6 +691,7 @@ impl PermitRegimClient {
         let resp = self
             .http
             .post(&url)
+            .timeout(Duration::from_millis(cfg.timeout_ms))
             .basic_auth(&cfg.lm_chz_user, Some(&cfg.lm_chz_password))
             .json(&serde_json::json!({ "token": token }))
             .send()
@@ -608,9 +700,16 @@ impl PermitRegimClient {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if status.is_success() {
-            Ok(format!("Локальный модуль ЧЗ ({base}) инициализирован (HTTP {})", status.as_u16()))
+            Ok(format!(
+                "Локальный модуль ЧЗ ({base}) инициализирован (HTTP {})",
+                status.as_u16()
+            ))
         } else {
-            Err(format!("ЛМ ЧЗ ответил HTTP {}: {}", status.as_u16(), text.trim()))
+            Err(format!(
+                "ЛМ ЧЗ ответил HTTP {}: {}",
+                status.as_u16(),
+                text.trim()
+            ))
         }
     }
 
@@ -619,12 +718,14 @@ impl PermitRegimClient {
         cfg: &PermitRegimConfig,
         code_to_check: &str,
         cis: &str,
+        is_return: bool,
     ) -> Option<ValidationPrResult> {
         let base = cfg.lm_chz_url.trim().trim_end_matches('/');
         let url = format!("{base}/api/v1/cis/outCheck");
         let resp = self
             .http
             .post(&url)
+            .timeout(Duration::from_millis(cfg.timeout_ms))
             .basic_auth(&cfg.lm_chz_user, Some(&cfg.lm_chz_password))
             .json(&serde_json::json!({ "cis_list": [code_to_check] }))
             .send()
@@ -640,41 +741,25 @@ impl PermitRegimClient {
             parsed.inst.as_deref(),
             parsed.version.as_deref(),
         );
-        if let Some(item) = parsed.results.first() {
-            let ok = !item.is_blocked && !item.sold && item.valid.unwrap_or(true);
+        if let Some(item) = matching_item(&parsed.results, cis, code_to_check, |item| &item.cis) {
+            let ok = item.allowed(is_return);
             let desc = if ok {
                 "Офлайн-проверка пройдена в Локальном модуле ЧЗ [ЛМ ЧЗ]".to_string()
             } else {
                 format!(
                     "Отклонено Локальным модулем ЧЗ (blocked={}, sold={}, grey={})",
-                    item.is_blocked, item.sold, item.is_grey_g_t_i_n
+                    item.is_blocked, item.sold, item.grey
                 )
             };
             return Some(ValidationPrResult {
                 validation_result: ok,
                 validation_disabled: false,
                 decryption_result: desc,
-                cis: if item.cis.is_empty() { cis.to_string() } else { item.cis.clone() },
-                req_id: parsed.req_id,
-                req_timestamp: parsed.req_timestamp,
-                industry_props,
-                log: Some(format!("LM_CHZ={base}")),
-            });
-        }
-        if let Some(item) = parsed.codes.first() {
-            let ok = !item.is_blocked && !item.sold && item.valid;
-            return Some(ValidationPrResult {
-                validation_result: ok,
-                validation_disabled: false,
-                decryption_result: if ok {
-                    "Офлайн-проверка пройдена в Локальном модуле ЧЗ [ЛМ ЧЗ]".to_string()
+                cis: if item.cis.is_empty() {
+                    cis.to_string()
                 } else {
-                    format!(
-                        "Отклонено Локальным модулем ЧЗ (valid={}, blocked={}, sold={})",
-                        item.valid, item.is_blocked, item.sold
-                    )
+                    item.cis.clone()
                 },
-                cis: if item.cis.is_empty() { cis.to_string() } else { item.cis.clone() },
                 req_id: parsed.req_id,
                 req_timestamp: parsed.req_timestamp,
                 industry_props,
@@ -769,6 +854,7 @@ impl PermitRegimClient {
         host: &str,
         code_to_check: &str,
         cis: &str,
+        is_return: bool,
     ) -> Option<ValidationPrResult> {
         let url = format!("{}/api/v4/true-api/codes/check", host.trim_end_matches('/'));
         let body = CodesCheckRequest {
@@ -784,13 +870,14 @@ impl PermitRegimClient {
         }
         let parsed: CodesCheckResponse = resp.json().await.ok()?;
         let industry_props = format_tag_1265(parsed.req_id.as_deref(), parsed.req_timestamp);
-        if let Some(item) = parsed.codes.first() {
-            let ok = item.found
+        if let Some(item) = matching_item(&parsed.codes, cis, code_to_check, |item| &item.cis) {
+            let ok = parsed.code == 0
+                && item.found
                 && item.valid
                 && item.verified
                 && item.realizable
                 && !item.is_blocked
-                && !item.sold;
+                && (is_return || !item.sold);
             let desc = if ok {
                 "Код маркировки прошёл проверку в ЧЗ".to_string()
             } else {
@@ -817,7 +904,10 @@ impl PermitRegimClient {
                 req_id: parsed.req_id,
                 req_timestamp: parsed.req_timestamp,
                 industry_props,
-                log: Some(format!("CDN {host}: code={} {}", parsed.code, parsed.description)),
+                log: Some(format!(
+                    "CDN {host}: code={} {}",
+                    parsed.code, parsed.description
+                )),
             });
         }
         None
@@ -849,8 +939,14 @@ mod tests {
         assert!(parsed.is_parsed);
         assert_eq!(parsed.gtin, "08691234567890");
         assert_eq!(parsed.serial_number, "1323424679");
-        assert_eq!(parsed.data_bar_code.get("17").map(String::as_str), Some("070119"));
-        assert_eq!(parsed.data_bar_code.get("10").map(String::as_str), Some("AX785910BC"));
+        assert_eq!(
+            parsed.data_bar_code.get("17").map(String::as_str),
+            Some("070119")
+        );
+        assert_eq!(
+            parsed.data_bar_code.get("10").map(String::as_str),
+            Some("AX785910BC")
+        );
     }
 
     #[test]
@@ -1000,7 +1096,12 @@ mod tests {
 
         // 2. Test direct LM CHZ check (approved) -> tag 1265 includes Inst & Ver
         let ok_res = client
-            .try_check_lm_chz(&cfg, "010463010678999621OKCODE1", "010463010678999621OKCODE1")
+            .try_check_lm_chz(
+                &cfg,
+                "010463010678999621OKCODE1",
+                "010463010678999621OKCODE1",
+                false,
+            )
             .await;
         assert!(ok_res.is_some());
         if let Some(r) = ok_res {
@@ -1014,7 +1115,12 @@ mod tests {
 
         // 3. Test direct LM CHZ check (blocked) -> validation_result = false
         let blk_res = client
-            .try_check_lm_chz(&cfg, "010463010678999621BLOCKED", "010463010678999621BLOCKED")
+            .try_check_lm_chz(
+                &cfg,
+                "010463010678999621BLOCKED",
+                "010463010678999621BLOCKED",
+                false,
+            )
             .await;
         assert!(blk_res.is_some());
         if let Some(r) = blk_res {
@@ -1043,5 +1149,100 @@ sandbox = false
         assert!(parsed.permit_regim.lm_chz_enabled);
         assert_eq!(parsed.permit_regim.lm_chz_url, "http://127.0.0.1:5995");
         assert!(parsed.updater.auto_apply_only_when_shift_closed);
+    }
+
+    #[test]
+    fn rejects_non_ascii_without_slicing_utf8() {
+        for input in [
+            "1234567890123Я12345678901234",
+            "010123456789012Я21xx",
+            "010463010678999621Я",
+            "010463010678999691abc💡92",
+            "💳",
+        ] {
+            assert!(!parse_marking_code(input).is_parsed);
+        }
+    }
+
+    #[test]
+    fn full_code_survives_unknown_fields_and_expiry() -> crate::Result<()> {
+        let raw = "010463010678999621ABC<GS>17271231<GS>99XYZ<GS>91abcd<GS>92xyz";
+        let full = raw.replace("<GS>", "\x1d");
+        let parsed = parse_marking_code(raw);
+        assert_eq!(parsed.try_bar_code, full);
+        assert_eq!(
+            parsed.marking_code_base64,
+            base64::engine::general_purpose::STANDARD.encode(&full)
+        );
+        assert_ne!(
+            parsed.tag_1162_base64.as_ref(),
+            Some(&parsed.marking_code_base64)
+        );
+        let mut good = GoodCodeData {
+            bar_code: Some(raw.into()),
+            try_bar_code: Some(full.clone()),
+            marking_code_base64: Some(parsed.marking_code_base64),
+            ..Default::default()
+        };
+        assert_eq!(extract_unified_marking_code(&good)?, Some(full));
+        good.bar_code = Some(raw.replace("XYZ", "XXX"));
+        assert!(extract_unified_marking_code(&good).is_err());
+        good.bar_code = None;
+        good.marking_code_base64 = Some("???".into());
+        assert!(extract_unified_marking_code(&good).is_err());
+        assert_eq!(
+            parse_marking_code("(01)04630106789996(21)ABC(17)271231").try_bar_code,
+            "010463010678999621ABC\x1d17271231"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lm_requires_matching_complete_result() {
+        let check = |json: &str, is_return| {
+            let response = serde_json::from_str::<LmChzResponse>(json).ok()?;
+            matching_item(&response.results, "abc", "abc", |i| &i.cis).map(|i| i.allowed(is_return))
+        };
+        for json in [
+            r#"{"results":[]}"#,
+            r#"{"results":[{}]}"#,
+            r#"{"results":[{"cis":"abc","valid":true,"sold":false}]}"#,
+            r#"{"results":[{"cis":"abc","isBlocked":false,"sold":false}]}"#,
+            r#"{"results":[{"cis":"xyz","isBlocked":false,"valid":true,"sold":false}]}"#,
+        ] {
+            assert_eq!(check(json, false), None);
+        }
+        let sold = r#"{"results":[{"cis":"abc","isBlocked":false,"valid":true,"sold":true}]}"#;
+        assert_eq!(check(sold, false), Some(false));
+        assert_eq!(check(sold, true), Some(true));
+        assert_eq!(check(&sold.replace("false", "true"), true), Some(false));
+    }
+
+    #[tokio::test]
+    async fn online_deadline_is_shared_after_reconfiguration() -> std::io::Result<()> {
+        let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", slow.local_addr()?);
+        let client = PermitRegimClient::new(PermitRegimConfig::default());
+        let (lm, handle) = spawn_mock_http_server(|_| (200,
+            r#"{"results":[{"cis":"010463010678999621ABC","isBlocked":false,"valid":true,"sold":true}]}"#.into())).await;
+        client
+            .update_config(PermitRegimConfig {
+                enabled: true,
+                timeout_ms: 100,
+                lm_chz_enabled: true,
+                lm_chz_url: lm,
+                local_module_url: Some(url.clone()),
+                ..Default::default()
+            })
+            .await;
+        *client.cached_cdn_hosts.write().await = Some((Instant::now(), vec![url; 5]));
+        let start = Instant::now();
+        let result = client
+            .check_code_for_operation(&parse_marking_code("010463010678999621ABC"), true)
+            .await;
+        assert!(result.validation_result);
+        assert!(start.elapsed() < Duration::from_millis(450));
+        handle.abort();
+        Ok(())
     }
 }

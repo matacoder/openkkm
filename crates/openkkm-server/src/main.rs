@@ -28,8 +28,8 @@ fn attach_parent_console_if_present() {
 )]
 struct Cli {
     /// Path to TOML configuration file
-    #[arg(short, long, default_value = "openkkm.toml", env = "OPENKKM_CONFIG")]
-    config: PathBuf,
+    #[arg(short, long, env = "OPENKKM_CONFIG")]
+    config: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -74,19 +74,17 @@ async fn main() {
 
     let cli = Cli::parse();
 
-    // Resolve default relative `openkkm.toml` next to the executable so Windows autostart
-    // or shortcuts launched from `C:\Windows\System32` always load the same config & TLS certs.
-    let config_path = if cli.config.is_absolute() {
-        cli.config
-    } else if cli.config.exists() {
-        std::fs::canonicalize(&cli.config).unwrap_or(cli.config)
-    } else if let Ok(exe) = std::env::current_exe() {
-        exe.parent()
-            .map(|p| p.join(&cli.config))
-            .unwrap_or(cli.config)
-    } else {
-        cli.config
-    };
+    let explicit_config = cli.config.is_some();
+    let config_path = cli.config.unwrap_or_else(|| {
+        let cwd = PathBuf::from("openkkm.toml");
+        let adjacent = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join(&cwd)));
+        adjacent
+            .filter(|p| p.is_file() || !cwd.is_file())
+            .unwrap_or(cwd)
+    });
+    let config_path = std::path::absolute(&config_path).unwrap_or(config_path);
 
     match cli.command.unwrap_or(Commands::Run {
         bind: None,
@@ -139,7 +137,11 @@ async fn main() {
                 let st = openkkm_server::autostart::check_autostart();
                 println!(
                     "Автозапуск: {} ({}) {}",
-                    if st.enabled { "ВКЛЮЧЁН" } else { "ОТКЛЮЧЁН" },
+                    if st.enabled {
+                        "ВКЛЮЧЁН"
+                    } else {
+                        "ОТКЛЮЧЁН"
+                    },
                     st.method,
                     st.target
                 );
@@ -168,14 +170,6 @@ async fn main() {
             // If double-clicked in Windows Explorer, hide the attached console window cleanly
             openkkm_server::tray::hide_console_if_standalone();
 
-            let explicit_config = std::env::var_os("OPENKKM_CONFIG").is_some()
-                || std::env::args().skip(1).any(|a| {
-                    a == "--config"
-                        || a == "-c"
-                        || a.starts_with("--config=")
-                        || a.starts_with("-c=")
-                });
-
             let mut config = match AppConfig::load_or_default(&config_path) {
                 Ok(c) => c,
                 Err(e) => {
@@ -188,12 +182,12 @@ async fn main() {
             // If the exact same OpenKKM version is already running and installed (or user launched
             // via Desktop shortcut), simply open the Settings UI without restarting the active
             // fiscal/acquiring server or interrupting an open shift!
-            let can_fast_focus = if explicit_config {
-                true
-            } else {
-                !openkkm_server::autostart::current_exe_needs_relocation()
-                    || openkkm_server::autostart::installed_exe_exists()
-            };
+            let can_fast_focus = !explicit_config
+                && bind.is_none()
+                && port.is_none()
+                && https_port.is_none()
+                && (!openkkm_server::autostart::current_exe_needs_relocation()
+                    || openkkm_server::autostart::installed_exe_exists());
             if !silent
                 && can_fast_focus
                 && openkkm_server::autostart::try_focus_running_same_version(effective_port).await
@@ -209,6 +203,8 @@ async fn main() {
             if !explicit_config {
                 let forward_args: Vec<String> = std::env::args().skip(1).collect();
                 if openkkm_server::autostart::maybe_relocate_to_install_dir(
+                    &config_path,
+                    bind.as_deref().unwrap_or(&config.server.bind_addr),
                     effective_port,
                     &forward_args,
                 )
@@ -219,9 +215,12 @@ async fn main() {
             }
 
             // Keep relative `data_dir` anchored to the config/exe folder so autostart never loses WAL/logs/TLS
-            if !config.server.data_dir.is_empty() && !std::path::Path::new(&config.server.data_dir).is_absolute() {
+            if !config.server.data_dir.is_empty()
+                && !std::path::Path::new(&config.server.data_dir).is_absolute()
+            {
                 if let Some(base) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    config.server.data_dir = base.join(&config.server.data_dir).display().to_string();
+                    config.server.data_dir =
+                        base.join(&config.server.data_dir).display().to_string();
                 }
             }
             if let Some(b) = bind {

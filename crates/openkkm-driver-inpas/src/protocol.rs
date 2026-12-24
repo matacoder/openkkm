@@ -175,6 +175,14 @@ impl SmartSaleMessage {
                     ),
                 });
             }
+            if matches!(tag, tags::OPERATION_CODE | tags::TERMINAL_ID | tags::AMOUNT)
+                && fields.contains_key(&tag)
+            {
+                return Err(OpenKkmError::Protocol {
+                    protocol: "INPAS-SA".into(),
+                    message: format!("Повторный тег INPAS {tag}"),
+                });
+            }
             fields.insert(tag, data[..len].to_vec());
             data = &data[len..];
         }
@@ -214,21 +222,24 @@ pub async fn send_frame(
     io_timeout: Duration,
 ) -> Result<SendOutcome> {
     let frame = msg.encode_frame()?;
+    let uncertain = |reason: String| {
+        OpenKkmError::Indeterminate(format!("INPAS: {reason}. Не повторяйте операцию до сверки"))
+    };
     for attempt in 1..=3 {
-        transport.write_all(&frame, io_timeout).await?;
+        transport
+            .write_all(&frame, io_timeout)
+            .await
+            .map_err(|e| uncertain(e.to_string()))?;
         let deadline = tokio::time::Instant::now() + io_timeout;
         loop {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
-                if attempt == 3 {
-                    return Err(OpenKkmError::Timeout {
-                        timeout_ms: io_timeout.as_millis() as u64,
-                        context: "Ожидание ACK (0x06) от терминала INPAS".to_string(),
-                    });
-                }
-                break;
+                return Err(uncertain("истекло время ожидания ACK".into()));
             }
-            let ack = transport.read_byte(rem).await?;
+            let ack = tokio::time::timeout_at(deadline, transport.read_byte(rem))
+                .await
+                .map_err(|_| uncertain("истекло время ожидания ACK".into()))?
+                .map_err(|e| uncertain(e.to_string()))?;
             match ack {
                 ACK => return Ok(SendOutcome::Acked),
                 ENQ => {
@@ -236,7 +247,10 @@ pub async fn send_frame(
                         attempt,
                         "INPAS terminal sent ENQ (0x05) instead of ACK; replying ACK without resending frame"
                     );
-                    let _ = transport.write_all(&[ACK], Duration::from_secs(2)).await;
+                    transport
+                        .write_all(&[ACK], rem)
+                        .await
+                        .map_err(|e| uncertain(e.to_string()))?;
                     return Ok(SendOutcome::TerminalEnq);
                 }
                 STX => {
@@ -247,29 +261,17 @@ pub async fn send_frame(
                     return Ok(SendOutcome::IncomingStx);
                 }
                 EOT => {
-                    tracing::debug!(attempt, "Ignoring trailing EOT (0x04) while awaiting INPAS ACK");
+                    tracing::debug!(
+                        attempt,
+                        "Ignoring trailing EOT (0x04) while awaiting INPAS ACK"
+                    );
                     continue;
                 }
                 NAK => {
                     tracing::warn!(attempt, "INPAS terminal replied NAK (0x15), retrying frame");
                     break;
                 }
-                other => {
-                    tracing::warn!(
-                        attempt,
-                        byte = format!("0x{other:02X}"),
-                        "Unexpected byte waiting for INPAS ACK"
-                    );
-                    if attempt == 3 {
-                        return Err(OpenKkmError::Protocol {
-                            protocol: "INPAS-SA".to_string(),
-                            message: format!(
-                                "Ожидался ACK (0x06) от терминала INPAS, получен 0x{other:02X}"
-                            ),
-                        });
-                    }
-                    break;
-                }
+                other => return Err(uncertain(format!("вместо ACK получен байт 0x{other:02X}"))),
             }
         }
     }
@@ -359,10 +361,8 @@ pub async fn receive_frame_ex(
         header_and_body.extend_from_slice(&body_and_crc[..payload_len]);
 
         let expected_crc = crc16_inpas(&header_and_body);
-        let got_crc = u16::from_le_bytes([
-            body_and_crc[payload_len],
-            body_and_crc[payload_len + 1],
-        ]);
+        let got_crc =
+            u16::from_le_bytes([body_and_crc[payload_len], body_and_crc[payload_len + 1]]);
 
         if got_crc != expected_crc {
             tracing::warn!(
@@ -394,13 +394,42 @@ pub async fn run_command(
 ) -> Result<SmartSaleMessage> {
     transport.purge_rx().await;
     let outcome = send_frame(transport, request, io_timeout).await?;
-    receive_frame_ex(
+    let reply = receive_frame_ex(
         transport,
         io_timeout,
         command_timeout,
         outcome == SendOutcome::IncomingStx,
     )
-    .await
+    .await?;
+    validate_reply(request, &reply)?;
+    Ok(reply)
+}
+
+pub(crate) fn validate_reply(request: &SmartSaleMessage, reply: &SmartSaleMessage) -> Result<()> {
+    let mismatch = |field: &str| {
+        OpenKkmError::Indeterminate(format!("Ответ INPAS не соответствует запросу ({field})"))
+    };
+    let op = request.get_str(tags::OPERATION_CODE).unwrap_or_default();
+    let actual = reply.get_str(tags::OPERATION_CODE);
+    let financial = !matches!(op.as_str(), ops::SERVICE | ops::TEST_LINK);
+    if (financial || actual.is_some()) && actual.as_deref() != Some(op.as_str()) {
+        return Err(mismatch("код операции"));
+    }
+    if let Some(expected) = request.get_str(tags::TERMINAL_ID) {
+        let tid = reply.get_str(tags::TERMINAL_ID);
+        if (financial || tid.is_some()) && tid.as_deref() != Some(expected.as_str()) {
+            return Err(mismatch("TerminalID"));
+        }
+    }
+    if let (Some(expected), Some(actual)) =
+        (request.get_str(tags::AMOUNT), reply.get_str(tags::AMOUNT))
+    {
+        let amount = expected.parse::<u64>().map_err(|_| mismatch("сумма"))?;
+        if actual.parse::<u64>().ok() != Some(amount) {
+            return Err(mismatch("сумма"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -432,6 +461,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unexpected_byte_never_replays_sale() -> Result<()> {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let mut mock = MockTransport::with_responder("noise", move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            vec![MockAction::Bytes(vec![EOT, 0x55])]
+        });
+        mock.connect().await?;
+        let mut sale = SmartSaleMessage::new();
+        sale.set_str(tags::OPERATION_CODE, ops::SALE);
+        assert!(send_frame(&mut mock, &sale, Duration::from_secs(1))
+            .await
+            .is_err());
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unrelated_approvals() {
+        let mut sale = SmartSaleMessage::new();
+        sale.set_str(tags::OPERATION_CODE, ops::SALE);
+        sale.set_str(tags::AMOUNT, "100");
+        sale.set_str(tags::TERMINAL_ID, "123");
+        let mut reply = SmartSaleMessage::new();
+        reply.set_str(tags::STATUS, "1");
+        reply.set_str(tags::TERMINAL_ID, "123");
+        assert!(validate_reply(&sale, &reply).is_err());
+        for op in ["", ops::SERVICE, ops::RETURN] {
+            reply.set_str(tags::OPERATION_CODE, op);
+            assert!(validate_reply(&sale, &reply).is_err());
+        }
+        reply.set_str(tags::OPERATION_CODE, ops::SALE);
+        assert!(validate_reply(&sale, &reply).is_ok());
+        reply.set_str(tags::AMOUNT, "101");
+        assert!(validate_reply(&sale, &reply).is_err());
+        reply.set_str(tags::AMOUNT, "0100");
+        reply.set_str(tags::TERMINAL_ID, "321");
+        assert!(validate_reply(&sale, &reply).is_err());
+    }
+
+    #[tokio::test]
     async fn retries_on_nak_and_handles_fragmented_response() {
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let att_c = std::sync::Arc::clone(&attempts);
@@ -448,6 +522,7 @@ mod tests {
             }
             // Second attempt: ACK + valid approved response frame
             let mut resp = SmartSaleMessage::new();
+            resp.set_str(tags::OPERATION_CODE, ops::SALE);
             resp.set_str(tags::STATUS, "1");
             resp.set_str(tags::RESPONSE_CODE_HOST, "00");
             resp.set_str(tags::AUTHORIZATION_CODE, "A12345");
@@ -467,12 +542,23 @@ mod tests {
         req.set_str(tags::AMOUNT, "102");
         req.set_str(tags::OPERATION_CODE, ops::SALE);
 
-        let res = run_command(&mut mock, &req, Duration::from_secs(2), Duration::from_secs(5))
-            .await
-            .unwrap_or_else(|e| unreachable!("unexpected err: {e}"));
+        let res = run_command(
+            &mut mock,
+            &req,
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_or_else(|e| unreachable!("unexpected err: {e}"));
 
         assert_eq!(res.get_str(tags::RESPONSE_CODE_HOST).as_deref(), Some("00"));
-        assert_eq!(res.get_str(tags::TEXT_RESPONSE).as_deref(), Some("ОДОБРЕНО"));
-        assert_eq!(res.get_str(tags::AUTHORIZATION_CODE).as_deref(), Some("A12345"));
+        assert_eq!(
+            res.get_str(tags::TEXT_RESPONSE).as_deref(),
+            Some("ОДОБРЕНО")
+        );
+        assert_eq!(
+            res.get_str(tags::AUTHORIZATION_CODE).as_deref(),
+            Some("A12345")
+        );
     }
 }

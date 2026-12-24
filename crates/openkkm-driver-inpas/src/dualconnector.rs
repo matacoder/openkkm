@@ -144,7 +144,10 @@ fn xml_unescape(input: &str) -> String {
             "quot" => out.push('"'),
             "apos" => out.push('\''),
             s if s.starts_with("#x") || s.starts_with("#X") => {
-                if let Some(ch) = u32::from_str_radix(&s[2..], 16).ok().and_then(char::from_u32) {
+                if let Some(ch) = u32::from_str_radix(&s[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                {
                     out.push(ch);
                 }
             }
@@ -164,11 +167,7 @@ fn xml_unescape(input: &str) -> String {
 }
 
 /// Serialize a `SmartSaleMessage` into the official DualConnector 2.0 XML `<request>` body.
-pub fn build_xml_request(
-    msg: &SmartSaleMessage,
-    timeout_secs: u64,
-    session_id: &str,
-) -> String {
+pub fn build_xml_request(msg: &SmartSaleMessage, timeout_secs: u64, session_id: &str) -> String {
     let mut xml = String::with_capacity(512);
     xml.push_str("<?xml version=\"1.0\" encoding=\"windows-1251\"?>\n<request>\n");
     for &tag in msg.fields.keys() {
@@ -188,7 +187,10 @@ pub fn build_xml_request(
     }
     let eff_timeout = timeout_secs.clamp(5, 300);
     xml.push_str(&format!("  <timeout>{eff_timeout}</timeout>\n"));
-    xml.push_str(&format!("  <sessionID>{}</sessionID>\n", xml_escape(session_id)));
+    xml.push_str(&format!(
+        "  <sessionID>{}</sessionID>\n",
+        xml_escape(session_id)
+    ));
     xml.push_str("</request>\n");
     xml
 }
@@ -238,11 +240,19 @@ pub fn parse_xml_response(raw_bytes: &[u8]) -> Result<SmartSaleMessage> {
     if raw_bytes.is_empty() {
         return Err(OpenKkmError::Protocol {
             protocol: "INPAS-DC-HTTP".to_string(),
-            message: "Пустой ответ от службы INPAS DualConnector 2.0 (тайм-аут или разрыв соединения)".to_string(),
+            message:
+                "Пустой ответ от службы INPAS DualConnector 2.0 (тайм-аут или разрыв соединения)"
+                    .to_string(),
         });
     }
 
     let xml = decode_xml_bytes(raw_bytes);
+    if !xml.contains("<response>") || !xml.trim_end().ends_with("</response>") {
+        return Err(OpenKkmError::Protocol {
+            protocol: "INPAS-DC-HTTP".into(),
+            message: "Ожидался XML-ответ DualConnector".into(),
+        });
+    }
 
     if let Some(err_code) = extract_simple_tag(&xml, "errorcode") {
         let trimmed = err_code.trim();
@@ -254,7 +264,9 @@ pub fn parse_xml_response(raw_bytes: &[u8]) -> Result<SmartSaleMessage> {
             let detail = if err_text.is_empty() {
                 format!("INPAS DualConnector вернул ошибку (errorcode={trimmed}): {desc}")
             } else {
-                format!("INPAS DualConnector вернул ошибку (errorcode={trimmed}): {err_text} ({desc})")
+                format!(
+                    "INPAS DualConnector вернул ошибку (errorcode={trimmed}): {err_text} ({desc})"
+                )
             };
             return Err(OpenKkmError::AcquiringDevice {
                 code: trimmed.to_string(),
@@ -293,6 +305,17 @@ pub fn parse_xml_response(raw_bytes: &[u8]) -> Result<SmartSaleMessage> {
         // Extract id="XX" or id='XX'
         let id_val = extract_id_attr(open_header);
         if let Some(tag_num) = id_val.and_then(|s| s.trim().parse::<u8>().ok()) {
+            use crate::protocol::tags;
+            if matches!(
+                tag_num,
+                tags::OPERATION_CODE | tags::TERMINAL_ID | tags::AMOUNT
+            ) && msg.fields.contains_key(&tag_num)
+            {
+                return Err(OpenKkmError::Protocol {
+                    protocol: "INPAS-DC-HTTP".into(),
+                    message: format!("Повторное поле DualConnector {tag_num}"),
+                });
+            }
             let decoded_val = xml_unescape(&xml[val_start..val_end]);
             msg.set_str(tag_num, &decoded_val);
         }
@@ -306,7 +329,10 @@ pub fn parse_xml_response(raw_bytes: &[u8]) -> Result<SmartSaleMessage> {
             .collect();
         return Err(OpenKkmError::Protocol {
             protocol: "INPAS-DC-HTTP".to_string(),
-            message: format!("Не удалось разобрать XML-ответ INPAS DualConnector: {}", snippet.trim()),
+            message: format!(
+                "Не удалось разобрать XML-ответ INPAS DualConnector: {}",
+                snippet.trim()
+            ),
         });
     }
 
@@ -347,6 +373,7 @@ impl DualConnectorHttpClient {
         }
         let client = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("OpenKKM/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| OpenKkmError::Transport {
@@ -395,7 +422,7 @@ impl DualConnectorHttpClient {
             Ok(())
         })
         .await
-        .map_err(|e| OpenKkmError::Internal(format!("Join error DualConnector probe: {e}")))?
+        .map_err(|e| OpenKkmError::Internal(format!("Сбой задачи проверки DualConnector: {e}")))?
     }
 
     /// Send an SA command to `DC Service` via HTTP POST XML and parse the XML response.
@@ -405,10 +432,7 @@ impl DualConnectorHttpClient {
         cmd_timeout: Duration,
     ) -> Result<SmartSaleMessage> {
         let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-        let session_id = format!(
-            "OPENKKM_{}_{seq}",
-            chrono::Utc::now().timestamp_millis()
-        );
+        let session_id = format!("OPENKKM_{}_{seq}", chrono::Utc::now().timestamp_millis());
         let timeout_secs = cmd_timeout.as_secs().max(5);
         let xml_body = build_xml_request(msg, timeout_secs, &session_id);
         let (encoded_body, _, _) = WINDOWS_1251.encode(&xml_body);
@@ -452,14 +476,16 @@ impl DualConnectorHttpClient {
             message: format!("Ошибка чтения HTTP-ответа INPAS DualConnector: {e}"),
         })?;
 
-        if !status.is_success() && raw_bytes.is_empty() {
+        if !status.is_success() {
             return Err(OpenKkmError::Transport {
                 endpoint: self.url.clone(),
                 message: format!("INPAS DualConnector вернул HTTP {status}"),
             });
         }
 
-        parse_xml_response(&raw_bytes)
+        let reply = parse_xml_response(&raw_bytes)?;
+        crate::protocol::validate_reply(msg, &reply)?;
+        Ok(reply)
     }
 }
 
@@ -504,12 +530,18 @@ mod tests {
         let parsed = parse_xml_response(&cp1251_bytes).unwrap_or_default();
         assert_eq!(parsed.get_str(tags::AMOUNT).as_deref(), Some("15050"));
         assert_eq!(parsed.get_str(tags::STATUS).as_deref(), Some("1"));
-        assert_eq!(parsed.get_str(tags::RESPONSE_CODE_HOST).as_deref(), Some("00"));
+        assert_eq!(
+            parsed.get_str(tags::RESPONSE_CODE_HOST).as_deref(),
+            Some("00")
+        );
         assert_eq!(
             parsed.get_str(tags::TEXT_RESPONSE).as_deref(),
             Some("ОДОБРЕНО & ПРОВЕРЕНО")
         );
-        assert_eq!(parsed.get_str(tags::TERMINAL_ID).as_deref(), Some("95039854"));
+        assert_eq!(
+            parsed.get_str(tags::TERMINAL_ID).as_deref(),
+            Some("95039854")
+        );
         assert!(parsed
             .get_str(tags::RECEIPT_DATA_90)
             .unwrap_or_default()

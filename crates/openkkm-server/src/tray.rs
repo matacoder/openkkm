@@ -31,7 +31,7 @@ pub fn hide_console_if_standalone() {
 /// Spawn the native OS system tray icon on a dedicated OS thread.
 /// Automatically removes the icon on graceful server shutdown.
 pub fn spawn_tray(
-    port: u16,
+    addr: std::net::SocketAddr,
     manager: Arc<DeviceManager>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
@@ -42,14 +42,16 @@ pub fn spawn_tray(
         std::thread::Builder::new()
             .name("openkkm-tray".to_string())
             .spawn(move || {
-                win_tray::run_tray_loop(port, manager, rt_handle, shutdown_tx, shutdown_rx);
+                win_tray::run_tray_loop(addr, manager, rt_handle, shutdown_tx, shutdown_rx);
             })
             .ok();
     }
     #[cfg(not(windows))]
     {
-        let _ = (port, manager, shutdown_tx, shutdown_rx);
-        tracing::debug!("System tray runs natively on Windows; on Linux use Web UI at http://127.0.0.1:{port}/");
+        let _ = (addr, manager, shutdown_tx, shutdown_rx);
+        tracing::debug!(
+            "System tray runs natively on Windows; on Linux use Web UI at http://{addr}/"
+        );
     }
 }
 
@@ -99,7 +101,7 @@ pub fn build_windows_ico_bytes() -> Vec<u8> {
     ico.extend_from_slice(&0u16.to_le_bytes()); // idReserved = 0
     ico.extend_from_slice(&1u16.to_le_bytes()); // idType = 1 (ICO)
     ico.extend_from_slice(&1u16.to_le_bytes()); // idCount = 1
-    // ICONDIRENTRY
+                                                // ICONDIRENTRY
     ico.push(32); // bWidth
     ico.push(32); // bHeight
     ico.push(0); // bColorCount
@@ -191,8 +193,8 @@ mod win_tray {
         AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
         PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetMenuDefaultItem,
-        TrackPopupMenu, TranslateMessage, LR_DEFAULTCOLOR, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-        MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+        TrackPopupMenu, TranslateMessage, LR_DEFAULTCOLOR, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_CLOSE, WM_COMMAND, WM_DESTROY,
         WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_USER, WNDCLASSW,
     };
 
@@ -208,7 +210,7 @@ mod win_tray {
     const CMD_EXIT: usize = 1099;
 
     struct TrayContext {
-        port: u16,
+        addr: std::net::SocketAddr,
         manager: Arc<DeviceManager>,
         rt: tokio::runtime::Handle,
         shutdown_tx: watch::Sender<bool>,
@@ -221,14 +223,14 @@ mod win_tray {
     }
 
     pub fn run_tray_loop(
-        port: u16,
+        addr: std::net::SocketAddr,
         manager: Arc<DeviceManager>,
         rt: tokio::runtime::Handle,
         shutdown_tx: watch::Sender<bool>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
         let _ = TRAY_CTX.set(TrayContext {
-            port,
+            addr,
             manager,
             rt: rt.clone(),
             shutdown_tx,
@@ -290,7 +292,11 @@ mod win_tray {
             nid.uCallbackMessage = WM_TRAYICON;
             nid.hIcon = hicon;
 
-            let tip = format!("OpenKKM v{} — порт {port}", env!("CARGO_PKG_VERSION"));
+            let tip = format!(
+                "OpenKKM v{} — порт {}",
+                env!("CARGO_PKG_VERSION"),
+                addr.port()
+            );
             let tip_wide: Vec<u16> = tip.encode_utf16().collect();
             for (dst, src) in nid.szTip.iter_mut().zip(tip_wide.iter().take(127)) {
                 *dst = *src;
@@ -333,7 +339,7 @@ mod win_tray {
                 let event = (lparam & 0xFFFF) as u32;
                 if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
                     if let Some(ctx) = TRAY_CTX.get() {
-                        open_settings_window(&format!("http://127.0.0.1:{}/", ctx.port));
+                        open_settings_window(&format!("http://{}/", ctx.addr));
                     }
                 } else if event == WM_RBUTTONUP {
                     show_context_menu(hwnd);
@@ -362,21 +368,43 @@ mod win_tray {
         if menu == 0 {
             return;
         }
-        let port = TRAY_CTX.get().map(|c| c.port).unwrap_or(5893);
+        let Some(addr) = TRAY_CTX.get().map(|c| c.addr) else {
+            return;
+        };
 
         let items: &[(u32, usize, String)] = &[
-            (MF_STRING, CMD_OPEN_SETTINGS, "Открыть настройки OpenKKM".to_string()),
-            (MF_STRING, CMD_OPEN_WIZARD, "Мастер первичной настройки".to_string()),
-            (MF_STRING, CMD_OPEN_SWAGGER, "Swagger — Документация API".to_string()),
-            (MF_STRING, CMD_OPEN_DRIVERS, "Драйверы АТОЛ / INPAS".to_string()),
+            (
+                MF_STRING,
+                CMD_OPEN_SETTINGS,
+                "Открыть настройки OpenKKM".to_string(),
+            ),
+            (
+                MF_STRING,
+                CMD_OPEN_WIZARD,
+                "Мастер первичной настройки".to_string(),
+            ),
+            (
+                MF_STRING,
+                CMD_OPEN_SWAGGER,
+                "Swagger — Документация API".to_string(),
+            ),
+            (
+                MF_STRING,
+                CMD_OPEN_DRIVERS,
+                "Драйверы АТОЛ / INPAS".to_string(),
+            ),
             (MF_SEPARATOR, 0, String::new()),
-            (MF_STRING, CMD_DISCOVER, "Найти оборудование (Plug & Play)".to_string()),
+            (
+                MF_STRING,
+                CMD_DISCOVER,
+                "Найти оборудование (Plug & Play)".to_string(),
+            ),
             (MF_STRING, CMD_PRINT_X, "Напечатать X-отчёт".to_string()),
             (MF_SEPARATOR, 0, String::new()),
             (
                 MF_STRING | MF_GRAYED,
                 CMD_INFO,
-                format!("OpenKKM v{} • 127.0.0.1:{port}", env!("CARGO_PKG_VERSION")),
+                format!("OpenKKM v{} • {addr}", env!("CARGO_PKG_VERSION")),
             ),
             (
                 MF_STRING,
@@ -415,12 +443,12 @@ mod win_tray {
         let Some(ctx) = TRAY_CTX.get() else {
             return;
         };
-        let port = ctx.port;
+        let addr = ctx.addr;
         match cmd_id {
-            CMD_OPEN_SETTINGS => open_settings_window(&format!("http://127.0.0.1:{port}/")),
-            CMD_OPEN_WIZARD => open_settings_window(&format!("http://127.0.0.1:{port}/setup")),
-            CMD_OPEN_SWAGGER => open_settings_window(&format!("http://127.0.0.1:{port}/swagger")),
-            CMD_OPEN_DRIVERS => open_settings_window(&format!("http://127.0.0.1:{port}/#drivers")),
+            CMD_OPEN_SETTINGS => open_settings_window(&format!("http://{addr}/")),
+            CMD_OPEN_WIZARD => open_settings_window(&format!("http://{addr}/setup")),
+            CMD_OPEN_SWAGGER => open_settings_window(&format!("http://{addr}/swagger")),
+            CMD_OPEN_DRIVERS => open_settings_window(&format!("http://{addr}/#drivers")),
             CMD_DISCOVER => {
                 let mgr = ctx.manager.clone();
                 ctx.rt.spawn(async move {

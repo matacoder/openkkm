@@ -34,6 +34,12 @@ pub enum OpenKkmError {
     #[error("Ошибка маркировки: {0}")]
     Marking(String),
 
+    #[error("Конфликт IdCommand: {0}")]
+    Conflict(String),
+
+    #[error("Исход операции неизвестен, проверьте состояние устройства: {0}")]
+    Indeterminate(String),
+
     #[error("Ошибка хранения данных: {0}")]
     Storage(String),
 

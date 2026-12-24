@@ -1,21 +1,25 @@
 //! Легковесный сервер приёма анонимной телеметрии и ошибок OpenKKM (для деплоя в Dokploy на openkkm.mtkv.ru).
 
 use axum::extract::{Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{Datelike, DateTime, Duration as ChronoDuration, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
+const MAX_FILE: u64 = 10 * 1024 * 1024;
+const ARCHIVES: usize = 5;
+const MAX_BODY: usize = 16 * 1024;
 
 const MAX_RECENT_EVENTS: usize = 500;
 const RELEASE_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -32,16 +36,31 @@ const SHOT_SETTINGS: &[u8] = include_bytes!("../assets/shots/settings.png");
 const SHOT_SWAGGER: &[u8] = include_bytes!("../assets/shots/swagger.png");
 
 const OFFICIAL_STANDARD_URLS: &[(&str, &str)] = &[
-    ("ФНС России · 54-ФЗ и ККТ", "https://www.nalog.gov.ru/rn77/taxation/reference_work/newkkt/"),
-    ("ФНС России · Реестр ККТ и ФН", "https://kkt-online.nalog.gov.ru/"),
-    ("ЦРПТ · Честный ЗНАК", "https://xn--80ajghhoc2aj1c8b.xn--p1ai/"),
+    (
+        "ФНС России · 54-ФЗ и ККТ",
+        "https://www.nalog.gov.ru/rn77/taxation/reference_work/newkkt/",
+    ),
+    (
+        "ФНС России · Реестр ККТ и ФН",
+        "https://kkt-online.nalog.gov.ru/",
+    ),
+    (
+        "ЦРПТ · Честный ЗНАК",
+        "https://xn--80ajghhoc2aj1c8b.xn--p1ai/",
+    ),
     ("ЦРПТ · Сообщество markirovka.ru", "https://markirovka.ru/"),
     ("АТОЛ · Портал интеграции", "https://integration.atol.ru/"),
     ("АТОЛ · Центр загрузок ДТО 10", "https://fs.atol.ru/"),
-    ("Штрих-М · GitHub fr_drv_ng", "https://github.com/shtrih-m/fr_drv_ng"),
+    (
+        "Штрих-М · GitHub fr_drv_ng",
+        "https://github.com/shtrih-m/fr_drv_ng",
+    ),
     ("INPAS · SmartSale / DualConnector", "https://www.inpas.ru/"),
     ("НСПК · СБП", "https://sbp.nspk.ru/"),
-    ("GS1 · Стандарт DataMatrix", "https://www.gs1.org/standards/barcodes/datamatrix"),
+    (
+        "GS1 · Стандарт DataMatrix",
+        "https://www.gs1.org/standards/barcodes/datamatrix",
+    ),
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,14 +89,16 @@ struct IncomingEvent {
 struct CollectorState {
     data_file: PathBuf,
     audit_marker_file: PathBuf,
-    recent: Mutex<VecDeque<IncomingEvent>>,
-    total_events: Mutex<u64>,
+    history: Mutex<History>,
+    disk: Arc<AsyncMutex<()>>,
+    storage_errors: AtomicU64,
+    alerts: mpsc::Sender<String>,
     dashboard_token: Option<String>,
     telegram_bot_token: Option<String>,
     telegram_chat_id: Option<String>,
     github_repo: String,
     github_token: Option<String>,
-    latest_release_cache: RwLock<Option<(Instant, serde_json::Value)>>,
+    latest_release_cache: AsyncMutex<ReleaseCache>,
     http: reqwest::Client,
 }
 
@@ -86,29 +107,181 @@ struct DashQuery {
     token: Option<String>,
 }
 
-fn load_existing_events(path: &Path) -> (VecDeque<IncomingEvent>, u64) {
-    let mut recent = VecDeque::with_capacity(MAX_RECENT_EVENTS);
-    let mut total = 0u64;
-    let Ok(file) = File::open(path) else {
-        return (recent, 0);
-    };
-    let reader = BufReader::new(file);
-    for line in reader.lines() {
-        let Ok(line) = line else {
+#[derive(Default)]
+struct ReleaseCache {
+    payload: Option<serde_json::Value>,
+    retry_at: Option<Instant>,
+}
+
+impl IncomingEvent {
+    fn sanitize(&mut self) -> bool {
+        fn clean(value: &mut String, limit: usize) {
+            *value = value
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(limit)
+                .collect();
+        }
+        clean(&mut self.instance_id, 128);
+        clean(&mut self.app_version, 64);
+        clean(&mut self.os, 32);
+        clean(&mut self.arch, 32);
+        clean(&mut self.event_type, 48);
+        for value in [
+            &mut self.device_kind,
+            &mut self.command,
+            &mut self.error_category,
+            &mut self.error_code,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            clean(value, 96);
+        }
+        if let Some(msg) = &mut self.sanitized_message {
+            clean(msg, 300);
+        }
+        self.timestamp = self.timestamp.min(Utc::now());
+        [
+            &self.instance_id,
+            &self.app_version,
+            &self.os,
+            &self.arch,
+            &self.event_type,
+        ]
+        .iter()
+        .all(|v| !v.trim().is_empty())
+    }
+}
+
+#[derive(Default)]
+struct History {
+    recent: VecDeque<IncomingEvent>,
+    total: u64,
+    active: HashMap<String, DateTime<Utc>>,
+}
+
+impl History {
+    fn record(&mut self, ev: IncomingEvent) {
+        self.total += 1;
+        let cutoff = Utc::now() - ChronoDuration::hours(24);
+        if self.total.is_multiple_of(1024) {
+            self.active.retain(|_, t| *t >= cutoff);
+        }
+        if ev.timestamp >= cutoff {
+            let last = self
+                .active
+                .entry(ev.instance_id.clone())
+                .or_insert(ev.timestamp);
+            *last = (*last).max(ev.timestamp);
+        }
+        if self.recent.len() >= MAX_RECENT_EVENTS {
+            self.recent.pop_back();
+        }
+        self.recent.push_front(ev);
+    }
+
+    fn active_count(&mut self) -> usize {
+        let cutoff = Utc::now() - ChronoDuration::hours(24);
+        self.active.retain(|_, t| *t >= cutoff);
+        self.active.len()
+    }
+}
+
+fn segment(path: &Path, n: usize) -> PathBuf {
+    if n == 0 {
+        path.to_owned()
+    } else {
+        path.with_extension(format!("jsonl.{n}"))
+    }
+}
+
+// Старые установки могли накопить файл без ротации. Берём хвост с границы записи.
+fn segment_reader(path: &Path) -> std::io::Result<BufReader<File>> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len <= MAX_FILE {
+        return Ok(BufReader::new(file));
+    }
+    file.seek(SeekFrom::Start(len - MAX_FILE - 1))?;
+    let mut reader = BufReader::new(file);
+    reader.skip_until(b'\n')?;
+    Ok(reader)
+}
+
+fn load_existing_events(path: &Path) -> History {
+    let mut history = History::default();
+    for n in (0..=ARCHIVES).rev() {
+        let Ok(mut reader) = segment_reader(&segment(path, n)) else {
             continue;
         };
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Ok(ev) = serde_json::from_str::<IncomingEvent>(&line) {
-            total += 1;
-            if recent.len() >= MAX_RECENT_EVENTS {
-                recent.pop_back();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader
+                .by_ref()
+                .take(MAX_BODY as u64 + 1)
+                .read_until(b'\n', &mut line)
+            {
+                Ok(0) | Err(_) => break,
+                _ if line.len() > MAX_BODY => {
+                    if !line.ends_with(b"\n") && reader.skip_until(b'\n').is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                _ => {}
             }
-            recent.push_front(ev);
+            if let Ok(mut ev) = serde_json::from_slice::<IncomingEvent>(&line) {
+                if ev.sanitize() {
+                    history.record(ev);
+                }
+            }
         }
     }
-    (recent, total)
+    history
+}
+
+fn append_event(path: &Path, event: &IncomingEvent) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(event)?;
+    line.push(b'\n');
+    let open = || OpenOptions::new().create(true).append(true).open(path);
+    let mut file = open()?;
+    if file.metadata()?.len() + line.len() as u64 > MAX_FILE {
+        drop(file);
+        for n in (0..ARCHIVES).rev() {
+            let src = segment(path, n);
+            if src.try_exists()? {
+                std::fs::rename(src, segment(path, n + 1))?;
+            }
+        }
+        file = open()?;
+    }
+    file.write_all(&line)
+}
+
+async fn telegram_worker(
+    mut rx: mpsc::Receiver<String>,
+    http: reqwest::Client,
+    bot: String,
+    chat: String,
+) {
+    let url = format!("https://api.telegram.org/bot{bot}/sendMessage");
+    let mut sent = HashMap::<String, Instant>::new();
+    while let Some(text) = rx.recv().await {
+        sent.retain(|_, t| t.elapsed() < Duration::from_secs(60));
+        if sent.contains_key(&text) {
+            continue;
+        }
+        let _ = http
+            .post(&url)
+            .json(&json!({"chat_id":chat,"text":text}))
+            .send()
+            .await;
+        sent.insert(text, Instant::now());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
 }
 
 #[tokio::main]
@@ -120,23 +293,23 @@ async fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8080);
     let data_dir = std::env::var("DATA_DIR").unwrap_or_else(|_| "data".to_string());
-    let _ = std::fs::create_dir_all(&data_dir);
+    let _ = tokio::fs::create_dir_all(&data_dir).await;
     let data_file = PathBuf::from(&data_dir).join("telemetry_events.jsonl");
     let audit_marker_file = PathBuf::from(&data_dir).join("last_standards_audit.txt");
 
-    let (initial_recent, initial_total) = load_existing_events(&data_file);
-    tracing::info!(
-        loaded_recent = initial_recent.len(),
-        total_events = initial_total,
-        file = %data_file.display(),
-        "Restored telemetry history from disk"
-    );
-
+    let path = data_file.clone();
+    let Ok(history) = tokio::task::spawn_blocking(move || load_existing_events(&path)).await else {
+        tracing::error!("Не удалось восстановить историю событий");
+        return;
+    };
+    let (alerts, rx) = mpsc::channel(64);
     let state = Arc::new(CollectorState {
         data_file,
         audit_marker_file,
-        recent: Mutex::new(initial_recent),
-        total_events: Mutex::new(initial_total),
+        history: Mutex::new(history),
+        disk: Arc::new(AsyncMutex::new(())),
+        storage_errors: AtomicU64::new(0),
+        alerts,
         dashboard_token: std::env::var("DASHBOARD_TOKEN")
             .ok()
             .filter(|s| !s.is_empty()),
@@ -150,10 +323,8 @@ async fn main() {
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "matacoder/openkkm".to_string()),
-        github_token: std::env::var("GITHUB_TOKEN")
-            .ok()
-            .filter(|s| !s.is_empty()),
-        latest_release_cache: RwLock::new(None),
+        github_token: std::env::var("GITHUB_TOKEN").ok().filter(|s| !s.is_empty()),
+        latest_release_cache: AsyncMutex::new(ReleaseCache::default()),
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
             .user_agent(format!("OpenKKM-Site/{}", env!("CARGO_PKG_VERSION")))
@@ -161,11 +332,24 @@ async fn main() {
             .unwrap_or_else(|_| reqwest::Client::new()),
     });
 
+    if let (Some(bot), Some(chat)) = (&state.telegram_bot_token, &state.telegram_chat_id) {
+        tokio::spawn(telegram_worker(
+            rx,
+            state.http.clone(),
+            bot.clone(),
+            chat.clone(),
+        ));
+    } else {
+        drop(rx);
+    }
     spawn_monthly_standards_audit(state.clone());
 
     let app = Router::new()
         .route("/health", get(health))
-        .route("/api/v1/events", post(ingest_event))
+        .route(
+            "/api/v1/events",
+            post(ingest_event).layer(axum::extract::DefaultBodyLimit::max(MAX_BODY)),
+        )
         .route("/api/v1/stats", get(get_stats))
         .route("/api/v1/export", get(export_jsonl))
         .route("/api/v1/latest-release", get(latest_release))
@@ -174,6 +358,16 @@ async fn main() {
         .route("/roadmap", get(roadmap_page))
         .route("/openapi.json", get(openapi_json))
         .route("/", get(home))
+        .route("/dashboard", get(dashboard_page))
+        .route(
+            "/dashboard.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    DASHBOARD_JS,
+                )
+            }),
+        )
         .route("/icon-512.png", get(|| png(ICON_512)))
         .route("/icon-192.png", get(|| png(ICON_192)))
         .route("/apple-touch-icon.png", get(|| png(APPLE_TOUCH_ICON)))
@@ -201,7 +395,8 @@ async fn shutdown_signal() {
     };
     #[cfg(unix)]
     let term = async {
-        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
             s.recv().await;
         }
     };
@@ -214,50 +409,49 @@ async fn shutdown_signal() {
     tracing::info!("Shutdown signal received, draining connections");
 }
 
-fn check_token(st: &CollectorState, q: &DashQuery) -> bool {
-    match st.dashboard_token {
-        Some(ref expected) => q.token.as_deref() == Some(expected.as_str()),
-        None => true,
-    }
+fn check_token(expected: Option<&str>, q: &DashQuery, headers: &HeaderMap) -> bool {
+    let Some(token) = expected.filter(|v| !v.trim().is_empty()) else {
+        return false;
+    };
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, v)| v);
+    bearer
+        .or_else(|| {
+            headers
+                .get("x-dashboard-token")
+                .and_then(|v| v.to_str().ok())
+        })
+        .or(q.token.as_deref())
+        == Some(token)
 }
 
 async fn health(State(st): State<Arc<CollectorState>>) -> impl IntoResponse {
-    let total = st.total_events.lock().map(|g| *g).unwrap_or(0);
+    let total = st.history.lock().map(|g| g.total).unwrap_or(0);
     Json(json!({
         "status": "ok",
         "service": "openkkm-telemetry-collector",
         "version": env!("CARGO_PKG_VERSION"),
-        "events_received": total
+        "events_received": total, "storage_errors": st.storage_errors.load(Ordering::Relaxed)
     }))
 }
 
 async fn ingest_event(
     State(st): State<Arc<CollectorState>>,
-    Json(ev): Json<IncomingEvent>,
-) -> impl IntoResponse {
-    if let Ok(mut total) = st.total_events.lock() {
-        *total += 1;
+    Json(mut ev): Json<IncomingEvent>,
+) -> Response {
+    if !ev.sanitize() {
+        return StatusCode::BAD_REQUEST.into_response();
     }
-    if let Ok(mut q) = st.recent.lock() {
-        if q.len() >= MAX_RECENT_EVENTS {
-            q.pop_back();
-        }
-        q.push_front(ev.clone());
-    }
-    if let Ok(mut file) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&st.data_file)
-    {
-        if let Ok(line) = serde_json::to_string(&ev) {
-            let _ = writeln!(file, "{line}");
-        }
-    }
-
-    // Optional instant Telegram notification on error events
-    if ev.event_type == "error" || ev.event_type == "init_error" {
-        if let (Some(bot), Some(chat)) = (&st.telegram_bot_token, &st.telegram_chat_id) {
-            let url = format!("https://api.telegram.org/bot{bot}/sendMessage");
+    let guard = st.disk.clone().lock_owned().await;
+    let state = st.clone();
+    let result = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let _guard = guard;
+        append_event(&state.data_file, &ev)?;
+        if matches!(ev.event_type.as_str(), "error" | "init_error") && !state.alerts.is_closed() {
             let text = format!(
                 "⚠️ OpenKKM ошибка (v{} / {})\nТип: {}\nУстройство: {}\nКоманда: {}\nДетали: {}",
                 ev.app_version,
@@ -267,35 +461,36 @@ async fn ingest_event(
                 ev.command.as_deref().unwrap_or("—"),
                 ev.sanitized_message.as_deref().unwrap_or("—"),
             );
-            let http = st.http.clone();
-            let chat_id = chat.clone();
-            tokio::spawn(async move {
-                let _ = http
-                    .post(url)
-                    .json(&json!({ "chat_id": chat_id, "text": text }))
-                    .send()
-                    .await;
-            });
+            let _ = state.alerts.try_send(text);
         }
+        state
+            .history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(ev);
+        Ok(())
+    })
+    .await;
+    if !matches!(result, Ok(Ok(()))) {
+        st.storage_errors.fetch_add(1, Ordering::Relaxed);
+        tracing::error!(?result, "Ошибка записи события");
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-
-    (StatusCode::ACCEPTED, Json(json!({ "ok": true })))
+    (StatusCode::ACCEPTED, Json(json!({"ok":true}))).into_response()
 }
 
 async fn get_stats(
     State(st): State<Arc<CollectorState>>,
     Query(q): Query<DashQuery>,
+    headers: HeaderMap,
 ) -> Response {
-    if !check_token(&st, &q) {
-        return StatusCode::UNAUTHORIZED.into_response();
+    if !check_token(st.dashboard_token.as_deref(), &q, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
     }
-    let list: Vec<IncomingEvent> = st
-        .recent
-        .lock()
-        .map(|g| g.iter().cloned().collect())
-        .unwrap_or_default();
-    let cutoff = Utc::now() - ChronoDuration::hours(24);
-    let mut active_24h: HashSet<String> = HashSet::new();
+    let (list, total, active) = {
+        let mut h = st.history.lock().unwrap_or_else(|e| e.into_inner());
+        (h.recent.clone(), h.total, h.active_count())
+    };
     let mut by_type: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_device: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_version: BTreeMap<String, usize> = BTreeMap::new();
@@ -305,38 +500,57 @@ async fn get_stats(
         if let Some(ref dk) = ev.device_kind {
             *by_device.entry(dk.clone()).or_default() += 1;
         }
-        if ev.timestamp >= cutoff {
-            active_24h.insert(ev.instance_id.clone());
-        }
     }
-    Json(json!({
-        "total": st.total_events.lock().map(|g| *g).unwrap_or(0),
-        "active_instances_24h": active_24h.len(),
-        "by_type": by_type,
-        "by_device": by_device,
-        "by_version": by_version,
-        "recent": list,
-    }))
-    .into_response()
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "total": total,
+            "storage_errors": st.storage_errors.load(Ordering::Relaxed),
+            "active_instances_24h": active,
+            "by_type": by_type,
+            "by_device": by_device,
+            "by_version": by_version,
+            "recent": list,
+        })),
+    )
+        .into_response()
 }
 
 async fn export_jsonl(
     State(st): State<Arc<CollectorState>>,
     Query(q): Query<DashQuery>,
+    headers: HeaderMap,
 ) -> Response {
-    if !check_token(&st, &q) {
-        return StatusCode::UNAUTHORIZED.into_response();
+    if !check_token(st.dashboard_token.as_deref(), &q, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
     }
-    let body = std::fs::read_to_string(&st.data_file).unwrap_or_default();
-    (
-        StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            "application/x-ndjson; charset=utf-8",
-        )],
-        body,
-    )
-        .into_response()
+    let guard = st.disk.clone().lock_owned().await;
+    let result = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+        let _guard = guard;
+        let mut body = Vec::new();
+        for n in (0..=ARCHIVES).rev() {
+            let path = segment(&st.data_file, n);
+            if !path.try_exists()? {
+                continue;
+            }
+            segment_reader(&path)?
+                .take(MAX_FILE)
+                .read_to_end(&mut body)?;
+        }
+        Ok(body)
+    })
+    .await;
+    match result {
+        Ok(Ok(body)) => (
+            [
+                (header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            body,
+        )
+            .into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 fn summarize_release(raw: &serde_json::Value) -> Option<serde_json::Value> {
@@ -370,20 +584,10 @@ fn summarize_release(raw: &serde_json::Value) -> Option<serde_json::Value> {
 /// Cached proxy for the latest GitHub release so landing page visitors always see the newest
 /// version immediately without hitting GitHub unauthenticated browser rate limits.
 async fn latest_release(State(st): State<Arc<CollectorState>>) -> Response {
-    {
-        let cache = st.latest_release_cache.read().await;
-        if let Some((fetched_at, ref payload)) = *cache {
-            if fetched_at.elapsed() < RELEASE_CACHE_TTL {
-                return (
-                    StatusCode::OK,
-                    [(header::CACHE_CONTROL, "public, max-age=300")],
-                    Json(payload.clone()),
-                )
-                    .into_response();
-            }
-        }
+    let mut cache = st.latest_release_cache.lock().await;
+    if cache.retry_at.is_some_and(|t| t > Instant::now()) {
+        return release_response(&cache);
     }
-
     let url = format!(
         "https://api.github.com/repos/{}/releases/latest",
         st.github_repo
@@ -396,39 +600,37 @@ async fn latest_release(State(st): State<Arc<CollectorState>>) -> Response {
         req = req.bearer_auth(tok);
     }
 
-    if let Ok(resp) = req.send().await {
-        if resp.status().is_success() {
-            if let Ok(raw) = resp.json::<serde_json::Value>().await {
-                if let Some(summary) = summarize_release(&raw) {
-                    let mut cache = st.latest_release_cache.write().await;
-                    *cache = Some((Instant::now(), summary.clone()));
-                    return (
-                        StatusCode::OK,
-                        [(header::CACHE_CONTROL, "public, max-age=300")],
-                        Json(summary),
-                    )
-                        .into_response();
-                }
-            }
-        }
-    }
+    let summary = match req
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+    {
+        Ok(response) => response
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| summarize_release(&v)),
+        Err(_) => None,
+    };
+    let ttl = if let Some(value) = summary {
+        cache.payload = Some(value);
+        RELEASE_CACHE_TTL
+    } else {
+        Duration::from_secs(60)
+    };
+    cache.retry_at = Some(Instant::now() + ttl);
+    release_response(&cache)
+}
 
-    // Fallback to stale cache if GitHub API is temporarily unreachable
-    let cache = st.latest_release_cache.read().await;
-    if let Some((_, ref stale)) = *cache {
-        return (
-            StatusCode::OK,
-            [(header::CACHE_CONTROL, "public, max-age=60")],
-            Json(stale.clone()),
+fn release_response(cache: &ReleaseCache) -> Response {
+    match &cache.payload {
+        Some(data) => ([(header::CACHE_CONTROL, "public, max-age=60")], Json(data)).into_response(),
+        None => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error":"Не удалось получить свежий релиз с GitHub"})),
         )
-            .into_response();
+            .into_response(),
     }
-
-    (
-        StatusCode::BAD_GATEWAY,
-        Json(json!({ "error": "Не удалось получить свежий релиз с GitHub" })),
-    )
-        .into_response()
 }
 
 async fn png(bytes: &'static [u8]) -> Response {
@@ -455,7 +657,8 @@ async fn roadmap_page() -> Html<&'static str> {
 }
 
 async fn standards_audit_info(State(st): State<Arc<CollectorState>>) -> impl IntoResponse {
-    let last_auto_ym = std::fs::read_to_string(&st.audit_marker_file)
+    let last_auto_ym = tokio::fs::read_to_string(&st.audit_marker_file)
+        .await
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -485,7 +688,8 @@ fn spawn_monthly_standards_audit(st: Arc<CollectorState>) {
                 continue;
             }
             let ym = format!("{:04}-{:02}", now.year(), now.month());
-            let already = std::fs::read_to_string(&st.audit_marker_file)
+            let already = tokio::fs::read_to_string(&st.audit_marker_file)
+                .await
                 .ok()
                 .map(|s| s.trim() == ym)
                 .unwrap_or(false);
@@ -523,7 +727,7 @@ fn spawn_monthly_standards_audit(st: Arc<CollectorState>) {
                     .await;
             }
 
-            let _ = std::fs::write(&st.audit_marker_file, &ym);
+            let _ = tokio::fs::write(&st.audit_marker_file, &ym).await;
             tracing::info!(month = %ym, "Monthly standards audit notification completed");
         }
     });
@@ -582,15 +786,30 @@ async fn openapi_json() -> impl IntoResponse {
 }
 
 /// Public landing page; `/?token=<DASHBOARD_TOKEN>` keeps opening the dashboard.
-async fn home(State(st): State<Arc<CollectorState>>, Query(q): Query<DashQuery>) -> Response {
-    match q.token {
-        None => Html(LANDING_HTML).into_response(),
-        Some(_) if check_token(&st, &q) => dashboard(),
-        Some(_) => (StatusCode::UNAUTHORIZED, "Неверный токен").into_response(),
+async fn home(
+    state: State<Arc<CollectorState>>,
+    query: Query<DashQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if query.token.is_none() {
+        return Html(LANDING_HTML).into_response();
     }
+    dashboard_page(state, query, headers).await
 }
 
-fn dashboard() -> Response {
+async fn dashboard_page(
+    State(st): State<Arc<CollectorState>>,
+    Query(q): Query<DashQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_token(st.dashboard_token.as_deref(), &q, &headers) {
+        return (StatusCode::FORBIDDEN, "Доступ запрещён").into_response();
+    }
+    ([
+        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::CACHE_CONTROL, "no-store"),
+    ],
     Html(r##"<!DOCTYPE html>
 <html lang="ru"><head><meta charset="UTF-8"><title>OpenKKM — Мониторинг ошибок</title>
 <style>
@@ -606,37 +825,153 @@ th,td{padding:9px 12px;border-bottom:1px solid var(--line);text-align:left}th{co
 <body><h1>OpenKKM — Анонимная наблюдаемость (openkkm.mtkv.ru)</h1>
 <div class="bar"><span id="sum">Загрузка...</span><a class="btn" id="exp" href="#">Скачать JSONL</a></div>
 <table><thead><tr><th>Время (UTC)</th><th>Тип</th><th>Версия</th><th>Устройство</th><th>Команда</th><th>Сообщение (без ПДн)</th></tr></thead><tbody id="tb"></tbody></table>
-<script>
+<script src="/dashboard.js"></script></body></html>"##)).into_response()
+}
+
+const DASHBOARD_JS: &str = r##"
 const sp = new URLSearchParams(location.search);
 if (sp.get('theme') === 'light') document.documentElement.setAttribute('data-theme', 'light');
 const tok = sp.get('token');
-const qs = tok ? '?token=' + encodeURIComponent(tok) : '';
-document.getElementById('exp').href = '/api/v1/export' + qs;
+if (tok) {
+  sp.delete('token');
+  history.replaceState(null, '', location.pathname + (sp.size ? '?' + sp : ''));
+}
+let token = tok;
+async function request(path) {
+  const send = () => fetch(path, {headers: token ? {'X-Dashboard-Token': token} : {}, cache:'no-store'});
+  let response = await send();
+  if (response.status === 403 && !token) {
+    token = prompt('Введите токен панели мониторинга');
+    if (token) response = await send();
+  }
+  if (!response.ok) throw new Error('Ошибка запроса (' + response.status + ')');
+  return response;
+}
+document.getElementById('exp').onclick = async event => {
+  event.preventDefault();
+  try {
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(await (await request('/api/v1/export')).blob());
+    link.download = 'events.jsonl';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  } catch { alert('Не удалось скачать события'); }
+};
 async function load(){
-  const d = await fetch('/api/v1/stats'+qs).then(r=>r.json());
+  const d = await (await request('/api/v1/stats')).json();
   document.getElementById('sum').textContent = `Всего событий: ${d.total} • Активных касс (24ч): ${d.active_instances_24h} • Версии: ${JSON.stringify(d.by_version)} • По типам: ${JSON.stringify(d.by_type)}`;
-  const tb = document.getElementById('tb'); tb.innerHTML='';
+  const tb = document.getElementById('tb'); tb.replaceChildren();
   for(const e of d.recent){
     const tr = document.createElement('tr');
     const cls = (e.event_type === 'error' || e.event_type === 'init_error') ? 'err' : 'ok';
-    tr.innerHTML = `<td>${e.timestamp}</td><td class="${cls}">${e.event_type}</td><td>v${e.app_version} (${e.os})</td><td>${e.device_kind||'—'}</td><td>${e.command||'—'}</td><td>${e.sanitized_message||'—'}</td>`;
+    [e.timestamp, e.event_type, 'v' + e.app_version + ' (' + e.os + ')', e.device_kind, e.command, e.sanitized_message].forEach((value,i) => {
+      const td = document.createElement('td');
+      td.textContent = value || '—';
+      if (i === 1) td.className = cls;
+      tr.appendChild(td);
+    });
     tb.appendChild(tr);
   }
 }
-load(); setInterval(load, 5000);
-</script></body></html>"##).into_response()
+async function refresh() {
+  try { await load(); setTimeout(refresh, 5000); }
+  catch { document.getElementById('sum').textContent = 'Не удалось загрузить статистику'; }
 }
+refresh();
+"##;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn token_required_even_when_unconfigured() {
+        let q = DashQuery {
+            token: Some("secret".into()),
+        };
+        let mut h = HeaderMap::new();
+        for token in [None, Some(""), Some("  ")] {
+            assert!(!check_token(token, &q, &h));
+        }
+        assert!(check_token(Some("secret"), &q, &h));
+        let q = DashQuery { token: None };
+        assert!(!check_token(Some("secret"), &q, &h));
+        h.insert(
+            "x-dashboard-token",
+            header::HeaderValue::from_static("secret"),
+        );
+        assert!(check_token(Some("secret"), &q, &h));
+        h.clear();
+        h.insert(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_static("Bearer secret"),
+        );
+        assert!(check_token(Some("secret"), &q, &h));
+    }
+
+    fn sample() -> serde_json::Result<IncomingEvent> {
+        serde_json::from_value(
+            json!({"instance_id":"one","app_version":"1","os":"win","arch":"x64","event_type":"error"}),
+        )
+    }
+
+    #[test]
+    fn limits_fields() -> serde_json::Result<()> {
+        let mut ev = sample()?;
+        ev.command = Some("я".repeat(200));
+        ev.sanitized_message = Some(format!("Ошибка\n{}", "я".repeat(400)));
+        ev.os = "x".repeat(100);
+        assert!(ev.sanitize());
+        assert_eq!(ev.os.len(), 32);
+        assert_eq!(ev.command, Some("я".repeat(96)));
+        let msg = ev.sanitized_message.unwrap_or_default();
+        assert_eq!(msg.chars().count(), 300);
+        assert!(!msg.contains('\n'));
+        ev.instance_id = " ".into();
+        ev.sanitized_message = None;
+        assert!(!ev.sanitize());
+        Ok(())
+    }
+
+    #[test]
+    fn active_index_outlives_recent_queue() -> serde_json::Result<()> {
+        let mut h = History::default();
+        for i in 0..=MAX_RECENT_EVENTS {
+            let mut ev = sample()?;
+            ev.instance_id = i.to_string();
+            h.record(ev);
+        }
+        let mut stale = sample()?;
+        stale.timestamp -= ChronoDuration::hours(25);
+        h.record(stale);
+        h.active
+            .insert("expired".into(), Utc::now() - ChronoDuration::hours(25));
+        assert_eq!(h.active_count(), MAX_RECENT_EVENTS + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rotates_and_limits_archives() -> std::io::Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("openkkm_rotation_{}.jsonl", std::process::id()));
+        let ev = sample()?;
+        for _ in 0..=ARCHIVES {
+            File::create(&path)?.set_len(MAX_FILE)?;
+            append_event(&path, &ev)?;
+        }
+        assert!(path.metadata()?.len() < MAX_FILE);
+        assert!(segment(&path, ARCHIVES).exists());
+        assert!(!segment(&path, ARCHIVES + 1).exists());
+        for n in 0..=ARCHIVES {
+            std::fs::remove_file(segment(&path, n))?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn restores_events_from_jsonl_on_restart() {
-        let tmp = std::env::temp_dir().join(format!(
-            "openkkm_col_test_{}.jsonl",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("openkkm_col_test_{}.jsonl", std::process::id()));
         let ev = IncomingEvent {
             instance_id: "inst-1".to_string(),
             app_version: "0.1.1".to_string(),
@@ -654,7 +989,7 @@ mod tests {
         let line = serde_json::to_string(&ev).unwrap_or_default();
         let _ = std::fs::write(&tmp, format!("{line}\n{line}\n"));
 
-        let (recent, total) = load_existing_events(&tmp);
+        let History { recent, total, .. } = load_existing_events(&tmp);
         assert_eq!(total, 2);
         assert_eq!(recent.len(), 2);
         let _ = std::fs::remove_file(&tmp);

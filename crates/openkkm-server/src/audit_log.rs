@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 
 const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024; // 10 MB per file
 const MAX_LOG_FILES: usize = 30; // ~1 month of daily logs
@@ -37,6 +40,7 @@ pub struct LogsSnapshot {
 pub struct AuditLogger {
     log_dir: Option<PathBuf>,
     lock: Mutex<()>,
+    write_error: AtomicBool,
 }
 
 impl AuditLogger {
@@ -46,16 +50,32 @@ impl AuditLogger {
         let log_dir = if data_dir.trim().is_empty() {
             None
         } else {
-            let dir = PathBuf::from(data_dir).join("logs");
-            let _ = fs::create_dir_all(&dir);
+            let clean = data_dir
+                .trim()
+                .strip_prefix(r"\\?\")
+                .unwrap_or(data_dir.trim());
+            let dir = PathBuf::from(clean).join("logs");
             Some(dir)
         };
         let logger = Self {
             log_dir,
+            write_error: AtomicBool::new(false),
             lock: Mutex::new(()),
         };
-        logger.prune_old_files();
+        if let Some(dir) = logger.log_dir() {
+            if fs::create_dir_all(dir)
+                .and_then(|_| sorted_logs(dir))
+                .and_then(prune_logs)
+                .is_err()
+            {
+                logger.write_error.store(true, Ordering::Relaxed);
+            }
+        }
         logger
+    }
+
+    pub fn last_write_error(&self) -> bool {
+        self.write_error.load(Ordering::Relaxed)
     }
 
     pub fn log_dir(&self) -> Option<&Path> {
@@ -76,7 +96,14 @@ impl AuditLogger {
         resp: &CommandResponse,
         elapsed_ms: u64,
     ) {
-        let is_err = !matches!(resp.status, ExecuteStatus::Ok | ExecuteStatus::AlreadyDone | ExecuteStatus::Run);
+        let is_err = !matches!(
+            resp.status,
+            ExecuteStatus::Ok | ExecuteStatus::AlreadyDone | ExecuteStatus::Run
+        );
+        // Never flood the business audit log with 1Hz GetRezult status polls
+        if req.command.eq_ignore_ascii_case("GetRezult") && !is_err {
+            return;
+        }
         let category = if is_err {
             "ERROR"
         } else {
@@ -114,6 +141,8 @@ impl AuditLogger {
                 10 => "Покупка",
                 11 => "Возврат покупки",
                 2 => "Коррекция продажи",
+                3 => "Коррекция возврата продажи",
+                13 => "Коррекция возврата покупки",
                 12 => "Коррекция покупки",
                 other => {
                     parts.push(format!("type={other}"));
@@ -128,6 +157,18 @@ impl AuditLogger {
             }
             if let Some(e) = req.electronic_payment.filter(|v| *v > 0.0) {
                 parts.push(format!("card={e:.2}"));
+            }
+            for (name, value) in [
+                ("Безналичная оплата 1 (CashLessType1)", req.cash_less_type1),
+                ("Безналичная оплата 2 (CashLessType2)", req.cash_less_type2),
+                ("Безналичная оплата 3 (CashLessType3)", req.cash_less_type3),
+                ("Аванс", req.advance_payment),
+                ("Кредит", req.credit),
+                ("Встречное предоставление", req.cash_provision),
+            ] {
+                if let Some(sum) = value.filter(|v| *v > 0.0) {
+                    parts.push(format!("{name}={sum:.2}"));
+                }
             }
             if let Some(ref lines) = req.check_strings {
                 let items = lines.iter().filter(|l| l.register.is_some()).count();
@@ -180,74 +221,42 @@ impl AuditLogger {
         let Some(ref dir) = self.log_dir else {
             return;
         };
-        let Ok(_guard) = self.lock.lock() else {
-            return;
-        };
-        let _ = fs::create_dir_all(dir);
-        let now = Local::now();
-        let date_str = now.format("%Y-%m-%d").to_string();
-        let ts = now.format("%Y-%m-%d %H:%M:%S%.3f");
-        let path = self.pick_writable_file(dir, &date_str);
-
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(file, "{ts} [{category:<7}] {level:<6} {details}");
-        }
-    }
-
-    fn pick_writable_file(&self, dir: &Path, date_str: &str) -> PathBuf {
-        let base = dir.join(format!("openkkm-{date_str}.log"));
-        if !base.exists() {
-            // New day file — prune old files beyond retention cap
-            self.prune_old_files_locked(dir);
-            return base;
-        }
-        if let Ok(meta) = fs::metadata(&base) {
-            if meta.len() < MAX_LOG_FILE_BYTES {
-                return base;
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let result = (|| -> std::io::Result<()> {
+            fs::create_dir_all(dir)?;
+            let now = Local::now();
+            let date = now.date_naive();
+            let line = format!(
+                "{} [{category:<7}] {level:<6} {details}\n",
+                now.format("%Y-%m-%d %H:%M:%S%.3f")
+            );
+            let files = sorted_logs(dir)?;
+            let mut path = dir.join(format!("openkkm-{date}.log"));
+            if let Some(((_, idx), last)) = files.iter().find(|((day, _), _)| *day == date) {
+                let size = fs::metadata(last)?.len();
+                path = if size > 0 && size.saturating_add(line.len() as u64) > MAX_LOG_FILE_BYTES {
+                    let next = idx
+                        .checked_add(1)
+                        .ok_or_else(|| std::io::Error::other("Исчерпаны номера частей журнала"))?;
+                    dir.join(format!("openkkm-{date}.{next}.log"))
+                } else {
+                    last.clone()
+                };
             }
-        }
-        for idx in 1..=99u32 {
-            let candidate = dir.join(format!("openkkm-{date_str}.{idx}.log"));
-            if !candidate.exists() {
-                self.prune_old_files_locked(dir);
-                return candidate;
+            let created = !path.try_exists()?;
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?
+                .write_all(line.as_bytes())?;
+            if created || files.len() > MAX_LOG_FILES {
+                prune_logs(sorted_logs(dir)?)?;
             }
-            if let Ok(meta) = fs::metadata(&candidate) {
-                if meta.len() < MAX_LOG_FILE_BYTES {
-                    return candidate;
-                }
-            }
-        }
-        base
-    }
-
-    fn prune_old_files(&self) {
-        let Some(ref dir) = self.log_dir else {
-            return;
-        };
-        let Ok(_guard) = self.lock.lock() else {
-            return;
-        };
-        self.prune_old_files_locked(dir);
-    }
-
-    fn prune_old_files_locked(&self, dir: &Path) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        let mut files: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("openkkm-") && n.ends_with(".log"))
-            })
-            .collect();
-        // Lexicographical descending puts newest YYYY-MM-DD(.N) first
-        files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
-        for old in files.into_iter().skip(MAX_LOG_FILES) {
-            let _ = fs::remove_file(old);
+            Ok(())
+        })();
+        self.write_error.store(result.is_err(), Ordering::Relaxed);
+        if let Err(e) = result {
+            tracing::error!(error=%e,"Ошибка записи журнала аудита");
         }
     }
 
@@ -274,7 +283,7 @@ impl AuditLogger {
             .flatten()
             .filter_map(|entry| {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if !name.ends_with(".log") {
+                if log_key(&name).is_none() || !entry.file_type().ok()?.is_file() {
                     return None;
                 }
                 let meta = entry.metadata().ok()?;
@@ -293,7 +302,7 @@ impl AuditLogger {
                 })
             })
             .collect();
-        files.sort_by(|a, b| b.name.cmp(&a.name));
+        files.sort_by_cached_key(|f| std::cmp::Reverse(log_key(&f.name)));
 
         let active_file = requested_file
             .filter(|f| is_safe_log_filename(f))
@@ -335,7 +344,9 @@ impl AuditLogger {
     /// Read full UTF-8 content of a single validated log file for download.
     pub fn read_file_bytes(&self, filename: &str) -> Result<Vec<u8>> {
         if !is_safe_log_filename(filename) {
-            return Err(OpenKkmError::InvalidRequest("Некорректное имя файла лога".into()));
+            return Err(OpenKkmError::InvalidRequest(
+                "Некорректное имя файла лога".into(),
+            ));
         }
         let Some(ref dir) = self.log_dir else {
             return Err(OpenKkmError::Storage("Каталог логов не настроен".into()));
@@ -365,6 +376,38 @@ impl AuditLogger {
         }
         Ok(())
     }
+}
+
+type LogKey = (chrono::NaiveDate, u64);
+
+fn log_key(name: &str) -> Option<LogKey> {
+    let stem = name.strip_prefix("openkkm-")?.strip_suffix(".log")?;
+    let (day, part) = stem.split_once('.').unwrap_or((stem, "0"));
+    Some((
+        chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?,
+        part.parse().ok()?,
+    ))
+}
+
+fn sorted_logs(dir: &Path) -> std::io::Result<Vec<(LogKey, PathBuf)>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(key) = entry.file_name().to_str().and_then(log_key) {
+            if entry.file_type()?.is_file() {
+                files.push((key, entry.path()));
+            }
+        }
+    }
+    files.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
+    Ok(files)
+}
+
+fn prune_logs(files: Vec<(LogKey, PathBuf)>) -> std::io::Result<()> {
+    for (_, path) in files.into_iter().skip(MAX_LOG_FILES) {
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 fn is_safe_log_filename(name: &str) -> bool {
@@ -408,6 +451,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn numeric_rotation_and_write_recovery() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&root)?;
+        let dir = root.join("logs");
+        fs::write(&dir, "занято")?;
+        let logger = AuditLogger::open(&root.to_string_lossy());
+        logger.log_system("INFO", "проверка");
+        assert!(logger.last_write_error());
+        fs::remove_file(&dir)?;
+        fs::create_dir(&dir)?;
+        let day = Local::now().date_naive();
+        for i in 1..=MAX_LOG_FILES {
+            fs::File::create(dir.join(format!("openkkm-{day}.{i}.log")))?;
+        }
+        fs::File::create(dir.join(format!("openkkm-{day}.30.log")))?.set_len(MAX_LOG_FILE_BYTES)?;
+        logger.log_system("INFO", "проверка");
+        assert!(!logger.last_write_error());
+        let snapshot = logger.read_snapshot(None, "", 10);
+        assert_eq!(snapshot.files.len(), MAX_LOG_FILES);
+        assert!(snapshot.files[0].name.ends_with(".31.log"));
+        assert!(snapshot.files[21].name.ends_with(".10.log"));
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
     fn writes_filters_and_prunes_rotating_audit_logs() {
         let tmp = std::env::temp_dir().join(format!("openkkm_log_test_{}", uuid::Uuid::new_v4()));
         let logger = AuditLogger::open(&tmp.to_string_lossy());
@@ -426,7 +494,8 @@ mod tests {
         ok_resp.check_number = Some(17);
         logger.log_command("АТОЛ 55Ф", &req, &ok_resp, 245);
 
-        let err_resp = CommandResponse::error("XReport", "x-1", 1, ExecuteStatus::Error, "Нет бумаги");
+        let err_resp =
+            CommandResponse::error("XReport", "x-1", 1, ExecuteStatus::Error, "Нет бумаги");
         let err_req = CommandRequest {
             command: "XReport".to_string(),
             num_device: 1,

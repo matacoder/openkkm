@@ -1,6 +1,23 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+fn optional_tax_variant<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    match Option::<serde_json::Value>::deserialize(d)? {
+        None => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s)),
+        Some(serde_json::Value::Number(n)) if n.is_i64() || n.is_u64() => Ok(Some(n.to_string())),
+        _ => Err(serde::de::Error::custom(
+            "TaxVariant должен быть строкой или целым числом",
+        )),
+    }
+}
+
+fn required_tax_variant<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    optional_tax_variant(d)?.ok_or_else(|| serde::de::Error::custom("Не указан TaxVariant"))
+}
+
 /// Execution status codes returned by `POST /Execute`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExecuteStatus {
@@ -122,6 +139,7 @@ pub struct CommandRequest {
     pub sum_tax107: Option<f64>,
 
     pub amount: Option<f64>,
+    #[serde(default, deserialize_with = "optional_tax_variant")]
     pub tax_variant: Option<String>,
     pub check_props: Option<Vec<CheckProp>>,
     pub additional_props: Option<Vec<AdditionalProp>>,
@@ -345,6 +363,7 @@ pub struct RegKkmOfd {
     pub address_settle: Option<String>,
     pub place_settle: Option<String>,
     pub sender_email: Option<String>,
+    #[serde(default, deserialize_with = "optional_tax_variant")]
     pub tax_variant: Option<String>,
     pub encryption_mode: Option<bool>,
     pub offline_mode: Option<bool>,
@@ -508,6 +527,7 @@ pub struct KktInfo {
     pub url_ofd: String,
     pub inn_ofd: String,
     pub name_organization: String,
+    #[serde(deserialize_with = "required_tax_variant")]
     pub tax_variant: String,
     pub address_settle: String,
     pub place_settle: String,
@@ -650,6 +670,7 @@ pub struct UnitListItem {
     pub inn_ofd: String,
     pub name_organization: String,
     pub address_settle: String,
+    #[serde(deserialize_with = "required_tax_variant")]
     pub tax_variant: String,
     pub add_date: String,
     #[serde(rename = "BSOMode")]
@@ -716,6 +737,12 @@ pub struct DataProductCode {
     pub serial_number: String,
     pub contains_serial_number: bool,
     pub marking_code_base64: String,
+    #[serde(
+        rename = "Tag1162Base64",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tag_1162_base64: Option<String>,
     pub cis: String,
     pub try_bar_code: String,
     pub data_bar_code: BTreeMap<String, String>,
@@ -766,4 +793,18 @@ pub struct BarcodeEvent {
     pub data: String,
     pub source: String,
     pub message: String,
+}
+
+#[test]
+fn tax_variant_accepts_integer_and_string() -> serde_json::Result<()> {
+    for input in [r#"{"TaxVariant":0}"#, r#"{"TaxVariant":"0"}"#] {
+        assert_eq!(
+            serde_json::from_str::<CommandRequest>(input)?
+                .tax_variant
+                .as_deref(),
+            Some("0")
+        );
+    }
+    assert!(serde_json::from_str::<CommandRequest>(r#"{"TaxVariant":true}"#).is_err());
+    Ok(())
 }

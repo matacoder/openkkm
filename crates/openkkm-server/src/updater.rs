@@ -8,6 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{watch, RwLock};
 
+fn is_update_artifact(name: &str) -> bool {
+    let s = name.to_ascii_lowercase();
+    s.starts_with("openkkm")
+        && (s.ends_with(".exe.bak")
+            || s.ends_with(".exe.new")
+            || (s.contains(".old.") && s.ends_with(".exe")))
+}
+
 /// Clean up leftover temporary files from a previous self-update (`.old.*.exe`, `.exe.bak`, `.exe.new`).
 pub fn cleanup_old_update_artifacts() {
     let Ok(exe) = std::env::current_exe() else {
@@ -21,10 +29,8 @@ pub fn cleanup_old_update_artifacts() {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let s = name.to_string_lossy().to_ascii_lowercase();
-        if s.ends_with(".exe.bak")
-            || s.ends_with(".exe.new")
-            || (s.contains(".old.") && s.ends_with(".exe"))
+        if is_update_artifact(&name.to_string_lossy())
+            && entry.file_type().is_ok_and(|t| t.is_file())
         {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -35,23 +41,27 @@ pub fn cleanup_old_update_artifacts() {
 fn build_windows_update_helper_script(
     old_pid: u32,
     current_exe: &Path,
-    new_exe: Option<&Path>,
+    new_exe: &Path,
     relaunch_args: &[String],
 ) -> String {
-    let cur = current_exe.display();
+    let cur = current_exe.display().to_string().replace('%', "%%");
     let args_str = relaunch_args
         .iter()
         .map(|a| {
-            if a.contains(' ') || a.contains('\t') {
-                format!("\"{}\"", a.replace('"', "\"\""))
-            } else {
+            if a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+                && !a.is_empty()
+            {
                 a.clone()
+            } else {
+                format!("\"{}\"", a.replace('%', "%%").replace('"', "\"\""))
             }
         })
         .collect::<Vec<_>>()
         .join(" ");
 
-    let mut script = String::from("@echo off\r\nchcp 65001 >nul\r\n");
+    let mut script =
+        String::from("@echo off\r\nsetlocal DisableDelayedExpansion\r\nchcp 65001 >nul\r\n");
     // Wait until the old openkkm-server.exe PID actually exits (up to ~15 seconds)
     script.push_str("set WAIT_LEFT=30\r\n");
     script.push_str(":wait_exit\r\n");
@@ -60,29 +70,42 @@ fn build_windows_update_helper_script(
     ));
     script.push_str("if errorlevel 1 goto apply_swap\r\n");
     script.push_str("set /a WAIT_LEFT-=1\r\n");
-    script.push_str("if %WAIT_LEFT% LEQ 0 goto apply_swap\r\n");
+    script.push_str("if %WAIT_LEFT% LEQ 0 goto cleanup\r\n");
     script.push_str("ping -n 2 127.0.0.1 >nul\r\n");
     script.push_str("goto wait_exit\r\n");
     script.push_str(":apply_swap\r\n");
 
-    if let Some(new_path) = new_exe {
-        let new_p = new_path.display();
-        script.push_str("set RETRIES=20\r\n");
-        script.push_str(":loop\r\n");
-        script.push_str(&format!("move /Y \"{new_p}\" \"{cur}\" >nul 2>&1\r\n"));
-        script.push_str("if not errorlevel 1 goto launch\r\n");
-        script.push_str("set /a RETRIES-=1\r\n");
-        script.push_str("if %RETRIES% LEQ 0 goto cleanup\r\n");
-        script.push_str("ping -n 2 127.0.0.1 >nul\r\n");
-        script.push_str("goto loop\r\n");
-    }
-
-    script.push_str(":launch\r\n");
-    if args_str.is_empty() {
-        script.push_str(&format!("start \"\" \"{cur}\" run --silent\r\n"));
+    let new_path = new_exe.display().to_string().replace('%', "%%");
+    let args = if args_str.is_empty() {
+        "run --silent"
     } else {
-        script.push_str(&format!("start \"\" \"{cur}\" {args_str}\r\n"));
-    }
+        &args_str
+    };
+    script.push_str(
+        &format!(
+            r#"set "CUR={cur}"
+copy /Y "%CUR%" "%CUR%.bak" >nul
+if errorlevel 1 goto restart_old
+move /Y "{new_path}" "%CUR%" >nul
+if errorlevel 1 goto move_failed
+start "" "%CUR%" {args}
+if not errorlevel 1 goto cleanup
+goto restore
+:move_failed
+if exist "%CUR%" goto restart_old
+:restore
+copy /Y "%CUR%.bak" "%CUR%" >nul
+if errorlevel 1 goto launch_backup
+:restart_old
+start "" "%CUR%" {args}
+goto cleanup
+:launch_backup
+copy /Y "%CUR%.bak" "%CUR%.recovery.exe" >nul
+if not errorlevel 1 start "" "%CUR%.recovery.exe" {args}
+"#
+        )
+        .replace('\n', "\r\n"),
+    );
     script.push_str(":cleanup\r\n");
     script.push_str("del \"%~f0\" >nul 2>&1\r\n");
     script
@@ -107,7 +130,7 @@ fn collect_relaunch_args() -> Vec<String> {
 }
 
 #[cfg(windows)]
-fn spawn_windows_update_helper(current_exe: &Path, new_exe: Option<&Path>) -> Result<()> {
+fn spawn_windows_update_helper(current_exe: &Path, new_exe: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -145,6 +168,19 @@ pub struct UpdateStatus {
     pub auto_apply: bool,
     pub auto_apply_only_when_shift_closed: bool,
     pub deferred_until_shift_closed: bool,
+}
+
+impl UpdateStatus {
+    fn for_new_check(&self) -> Self {
+        Self {
+            current_version: self.current_version.clone(),
+            checked_at: Some(Utc::now()),
+            auto_apply: self.auto_apply,
+            auto_apply_only_when_shift_closed: self.auto_apply_only_when_shift_closed,
+            staged_restart_required: self.staged_restart_required,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for UpdateStatus {
@@ -286,8 +322,8 @@ impl AutoUpdater {
             cfg.github_repo.trim_matches('/')
         );
 
-        let mut st = self.status.read().await.clone();
-        st.checked_at = Some(Utc::now());
+        let previous = self.status.read().await.clone();
+        let mut st = previous.for_new_check();
 
         match self.http.get(&url).send().await {
             Ok(resp) if resp.status().is_success() => match resp.json::<GithubRelease>().await {
@@ -334,6 +370,10 @@ impl AutoUpdater {
     /// Download latest binary, verify SHA-256 against `SHA256SUMS.txt` (when available),
     /// and atomically swap the current executable (`openkkm-server.exe -> .bak`, new -> `.exe`).
     pub async fn apply_update(&self) -> Result<UpdateStatus> {
+        #[cfg(windows)]
+        if std::env::args().skip(1).any(|arg| arg == "service") {
+            return Err(OpenKkmError::InvalidRequest("Для обновления службы остановите её командой sc.exe stop OpenKKM, замените EXE и выполните sc.exe start OpenKKM".into()));
+        }
         let st = self.check_now().await;
         if !st.update_available {
             return Ok(st);
@@ -397,11 +437,11 @@ impl AutoUpdater {
         }
 
         let current_exe: PathBuf = std::env::current_exe().map_err(|e| {
-            OpenKkmError::Storage(format!("Не удалось определить путь к текущему бинарнику: {e}"))
+            OpenKkmError::Storage(format!(
+                "Не удалось определить путь к текущему бинарнику: {e}"
+            ))
         })?;
-        let pid = std::process::id();
         let new_exe = current_exe.with_extension("exe.new");
-        let old_exe = current_exe.with_extension(format!("old.{pid}.exe"));
 
         std::fs::write(&new_exe, &bytes).map_err(|e| {
             if e.kind() == std::io::ErrorKind::PermissionDenied {
@@ -419,52 +459,26 @@ impl AutoUpdater {
             let _ = std::fs::set_permissions(&new_exe, std::fs::Permissions::from_mode(0o755));
         }
 
-        let swapped_directly = match std::fs::rename(&current_exe, &old_exe) {
-            Ok(()) => match std::fs::rename(&new_exe, &current_exe) {
-                Ok(()) => true,
-                Err(e) => {
-                    let _ = std::fs::rename(&old_exe, &current_exe);
-                    let _ = std::fs::remove_file(&new_exe);
-                    return Err(OpenKkmError::Storage(format!(
-                        "Не удалось активировать новый бинарник (выполнен откат): {e}"
-                    )));
-                }
-            },
-            Err(e) => {
-                #[cfg(windows)]
-                {
-                    // On Windows, AV/Defender or NTFS image locks can return os error 5 (Access Denied)
-                    // or os error 32 (Sharing Violation) when renaming a running .exe in place.
-                    // Fall back to a hidden post-exit helper that waits for this process to exit,
-                    // atomically moves new_exe -> current_exe, and relaunches OpenKKM automatically.
-                    tracing::info!(
-                        error = %e,
-                        "Direct in-place exe rename blocked on Windows; using post-exit helper"
-                    );
-                    false
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = std::fs::remove_file(&new_exe);
-                    return Err(OpenKkmError::Storage(format!(
-                        "Не удалось переименовать текущий исполняемый файл: {e}"
-                    )));
-                }
-            }
-        };
-
         #[cfg(windows)]
-        {
-            let pending_new = if swapped_directly {
-                None
-            } else {
-                Some(new_exe.as_path())
-            };
-            spawn_windows_update_helper(&current_exe, pending_new)?;
-        }
+        spawn_windows_update_helper(&current_exe, &new_exe)?;
 
         #[cfg(not(windows))]
-        let _ = swapped_directly;
+        {
+            let old_exe = current_exe.with_extension(format!("old.{}.exe", std::process::id()));
+            std::fs::rename(&current_exe, &old_exe).map_err(|e| {
+                OpenKkmError::Storage(format!("Ошибка сохранения предыдущей версии: {e}"))
+            })?;
+            if let Err(e) = std::fs::rename(&new_exe, &current_exe) {
+                std::fs::rename(&old_exe, &current_exe).map_err(|rollback| {
+                    OpenKkmError::Storage(format!(
+                        "Ошибка обновления: {e}. Ошибка отката: {rollback}"
+                    ))
+                })?;
+                return Err(OpenKkmError::Storage(format!(
+                    "Выполнен откат обновления: {e}"
+                )));
+            }
+        }
 
         let mut updated = self.status.write().await;
         updated.staged_restart_required = true;
@@ -547,6 +561,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_check_has_no_cached_release() {
+        let cached = UpdateStatus {
+            update_available: true,
+            asset_download_url: Some("https://example.invalid/app".into()),
+            deferred_until_shift_closed: true,
+            ..UpdateStatus::default()
+        };
+        let fresh = cached.for_new_check();
+        assert!(!fresh.update_available && !fresh.deferred_until_shift_closed);
+        assert!(fresh.asset_download_url.is_none());
+    }
+
+    #[test]
+    fn cleanup_only_matches_openkkm_files() {
+        for suffix in [".exe.new", ".exe.bak", ".old.123.exe"] {
+            assert!(is_update_artifact(&format!("OpenKKM-server{suffix}")));
+            assert!(!is_update_artifact(&format!("other{suffix}")));
+        }
+        assert!(!is_update_artifact("openkkm-server.exe"));
+    }
+
+    #[test]
     fn compares_semver_versions_correctly() {
         assert!(is_newer_version("0.1.0", "v0.1.1"));
         assert!(is_newer_version("0.1.0", "0.2.0"));
@@ -572,11 +608,15 @@ mod tests {
         let s = build_windows_update_helper_script(
             4242,
             cur,
-            Some(new),
+            new,
             &["run".to_string(), "--silent".to_string()],
         );
         assert!(s.contains("PID eq 4242"));
         assert!(s.contains("move /Y"));
+        assert!(s.contains("%CUR%.bak"));
+        assert!(s.contains("if errorlevel 1 goto move_failed"));
+        assert!(s.contains("goto restore"));
+        assert!(s.contains(":restart_old"));
         assert!(s.contains("openkkm-server.exe.new"));
         assert!(s.contains("run --silent"));
     }

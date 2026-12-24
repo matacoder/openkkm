@@ -2,6 +2,7 @@ pub mod dto10;
 pub mod protocol;
 
 use async_trait::async_trait;
+use base64::Engine;
 use chrono::{Local, Utc};
 use dto10::AtolDto10Session;
 use openkkm_core::api::{
@@ -14,8 +15,12 @@ use openkkm_core::marking::parse_marking_code;
 use openkkm_core::{OpenKkmError, Result};
 use openkkm_transport::ByteTransport;
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
+use tokio::sync::Mutex;
 
 enum AtolBackend {
     /// Isolated ATOL Driver v10 (`fptr10.dll` / `libfptr10.so`) running on a timeout-guarded blocking thread.
@@ -31,6 +36,7 @@ pub struct Atol5Driver {
     config: DeviceConfig,
     settings: AtolDeviceSettings,
     backend: AtolBackend,
+    indeterminate_fiscal_op: AtomicBool,
     next_tid: u8,
     cached_info: KktInfo,
 }
@@ -44,6 +50,7 @@ impl Atol5Driver {
             config,
             settings,
             backend: AtolBackend::Native(transport),
+            indeterminate_fiscal_op: AtomicBool::new(false),
             next_tid: 1,
             cached_info,
         }
@@ -62,6 +69,7 @@ impl Atol5Driver {
                 config,
                 settings,
                 backend: AtolBackend::Dto10(Arc::new(Mutex::new(session))),
+                indeterminate_fiscal_op: AtomicBool::new(false),
                 next_tid: 1,
                 cached_info,
             });
@@ -83,36 +91,112 @@ impl Atol5Driver {
     }
 
     async fn run_json_task(&mut self, task: &Value, total_timeout: Duration) -> Result<Value> {
+        let kind = task["type"].as_str().unwrap_or_default();
+        let receipt = matches!(
+            kind,
+            "sell"
+                | "sellReturn"
+                | "buy"
+                | "buyReturn"
+                | "sellCorrection"
+                | "sellReturnCorrection"
+                | "buyCorrection"
+                | "buyReturnCorrection"
+        );
+        let fiscal = receipt || matches!(kind, "openShift" | "closeShift" | "cashIn" | "cashOut");
+        if !fiscal {
+            return self.dispatch_json(task, total_timeout).await;
+        }
+        // Флаг остаётся установленным и при внешней отмене будущего во время вызова DLL.
+        if self.indeterminate_fiscal_op.swap(true, Ordering::SeqCst) {
+            return Err(Self::uncertain("предыдущая операция не сверена"));
+        }
+        let result = self.dispatch_json(task, total_timeout).await;
+        match &result {
+            Ok(out)
+                if receipt
+                    && matches!(self.backend, AtolBackend::Native(_))
+                    && !Self::has_fiscal_params(out) =>
+            {
+                return Err(Self::uncertain("нет фискальных реквизитов чека"));
+            }
+            Err(OpenKkmError::FiscalDevice { .. } | OpenKkmError::InvalidRequest(_)) | Ok(_) => {
+                self.indeterminate_fiscal_op.store(false, Ordering::SeqCst);
+            }
+            Err(OpenKkmError::Indeterminate(reason)) => return Err(Self::uncertain(reason)),
+            Err(e) => return Err(Self::uncertain(&e.to_string())),
+        }
+        result
+    }
+
+    fn uncertain(reason: &str) -> OpenKkmError {
+        OpenKkmError::Indeterminate(format!(
+            "АТОЛ: {reason}. Повтор заблокирован. Сверьте чек на ККТ и выполните GetDataKKT."
+        ))
+    }
+
+    fn has_fiscal_params(out: &Value) -> bool {
+        let params = out.get("fiscalParams").unwrap_or(out);
+        ["fiscalDocumentNumber", "fiscalDocumentSign", "fiscalSign"]
+            .iter()
+            .any(|key| {
+                let v = &params[*key];
+                v.as_u64()
+                    .or_else(|| v.as_str()?.parse().ok())
+                    .is_some_and(|n| n > 0)
+            })
+    }
+
+    // Захватываем сессию до запуска задачи: после тайм-аута в очереди не останется повторного чека.
+    async fn run_dto_call<T: Send + 'static>(
+        session: &Arc<Mutex<T>>,
+        total_timeout: Duration,
+        operation: impl FnOnce(&T) -> Result<Value> + Send + 'static,
+    ) -> Result<Value> {
+        let guard = Arc::clone(session).try_lock_owned().map_err(|_| {
+            OpenKkmError::InvalidRequest(
+                "Предыдущий вызов АТОЛ ещё выполняется, дождитесь завершения".into(),
+            )
+        })?;
+        let mut join = tokio::task::spawn_blocking(move || operation(&guard));
+        match tokio::time::timeout(total_timeout, &mut join).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(e)) => Err(OpenKkmError::Internal(format!(
+                "Сбой задачи АТОЛ DTO10: {e}"
+            ))),
+            Err(_) => {
+                // Отменяет ещё не начатую задачу. Запущенная DLL удержит сессию до возврата.
+                join.abort();
+                Err(OpenKkmError::Timeout {
+                    timeout_ms: total_timeout.as_millis() as u64,
+                    context: "Тайм-аут выполнения JSON-задания АТОЛ DTO10".to_string(),
+                })
+            }
+        }
+    }
+
+    async fn dispatch_json(&mut self, task: &Value, total_timeout: Duration) -> Result<Value> {
         let close_after = self.settings.close_port_after_command;
         match &mut self.backend {
             AtolBackend::Dto10(session_arc) => {
-                let sess = Arc::clone(session_arc);
                 let task_owned = task.clone();
-                let join = tokio::task::spawn_blocking(move || {
-                    let guard = sess.lock().map_err(|_| {
-                        OpenKkmError::Internal("ATOL DTO10 mutex poisoned".to_string())
-                    })?;
-                    let res = guard.process_json(&task_owned);
-                    if close_after || res.is_err() {
-                        guard.close();
+                Self::run_dto_call(session_arc, total_timeout, move |session| {
+                    let result = session.process_json(&task_owned);
+                    if close_after || result.is_err() {
+                        session.close();
                     }
-                    res
-                });
-                match tokio::time::timeout(total_timeout, join).await {
-                    Ok(Ok(res)) => res,
-                    Ok(Err(e)) => Err(OpenKkmError::Internal(format!(
-                        "ATOL DTO10 worker join error: {e}"
-                    ))),
-                    Err(_) => Err(OpenKkmError::Timeout {
-                        timeout_ms: total_timeout.as_millis() as u64,
-                        context: "Тайм-аут выполнения JSON-задания ATOL DTO10".to_string(),
-                    }),
-                }
+                    result
+                })
+                .await
             }
             AtolBackend::Native(transport) => {
                 transport.ensure_connected(3).await?;
                 let tid = self.next_tid;
-                self.next_tid = if self.next_tid >= 0xDF { 1 } else { self.next_tid + 1 };
+                self.next_tid = if self.next_tid >= 0xDF {
+                    1
+                } else {
+                    self.next_tid + 1
+                };
                 let payload = serde_json::to_vec(task).map_err(|e| {
                     OpenKkmError::Internal(format!("Ошибка сериализации JSON-задания АТОЛ: {e}"))
                 })?;
@@ -140,12 +224,11 @@ impl Atol5Driver {
                     transport.disconnect().await;
                 }
 
-                let parsed: Value = serde_json::from_slice(&result_bytes).map_err(|e| {
-                    OpenKkmError::Protocol {
+                let parsed: Value =
+                    serde_json::from_slice(&result_bytes).map_err(|e| OpenKkmError::Protocol {
                         protocol: "Atol5".to_string(),
                         message: format!("Невалидный JSON-ответ от ККТ АТОЛ: {e}"),
-                    }
-                })?;
+                    })?;
 
                 if let Some(err_code) = parsed.get("errorCode").and_then(Value::as_i64) {
                     if err_code != 0 {
@@ -164,8 +247,8 @@ impl Atol5Driver {
         }
     }
 
-    fn build_tax_type(tax: Option<i32>) -> &'static str {
-        match tax.unwrap_or(-1) {
+    fn build_tax_type(tax: Option<i32>) -> Result<&'static str> {
+        Ok(match tax.unwrap_or(-1) {
             0 => "vat0",
             5 => "vat5",
             7 => "vat7",
@@ -177,8 +260,13 @@ impl Atol5Driver {
             110 => "vat110",
             118 | 120 => "vat120",
             122 => "vat122",
-            _ => "none",
-        }
+            -1 => "none",
+            code => {
+                return Err(OpenKkmError::InvalidRequest(format!(
+                    "Неизвестная ставка НДС: {code}"
+                )))
+            }
+        })
     }
 
     fn build_taxation_type(tax_variant: Option<&str>) -> Option<&'static str> {
@@ -193,8 +281,8 @@ impl Atol5Driver {
         }
     }
 
-    fn build_receipt_type(type_check: i32) -> &'static str {
-        match type_check {
+    fn build_receipt_type(type_check: i32) -> Result<&'static str> {
+        Ok(match type_check {
             0 => "sell",
             1 => "sellReturn",
             2 => "sellCorrection",
@@ -203,8 +291,12 @@ impl Atol5Driver {
             11 => "buyReturn",
             12 => "buyCorrection",
             13 => "buyReturnCorrection",
-            _ => "sell",
-        }
+            _ => {
+                return Err(OpenKkmError::InvalidRequest(format!(
+                    "Неизвестный TypeCheck: {type_check}"
+                )))
+            }
+        })
     }
 
     fn build_payment_method(code: Option<u8>) -> &'static str {
@@ -235,32 +327,41 @@ impl Atol5Driver {
         }
     }
 
-    fn build_agent_type(sign: i32) -> &'static str {
-        match sign {
+    fn build_agent_type(sign: i32) -> Result<&'static str> {
+        Ok(match sign {
             0 => "bankPayingAgent",
             1 => "bankPayingSubagent",
             2 => "payingAgent",
             3 => "payingSubagent",
             4 => "attorney",
             5 => "commissionAgent",
-            _ => "another",
-        }
+            6 => "another",
+            _ => {
+                return Err(OpenKkmError::InvalidRequest(format!(
+                    "Неизвестный тип агента: {sign}"
+                )))
+            }
+        })
     }
 
     fn build_agent_info(
         agent_sign: Option<i32>,
         agent_data: Option<&AgentData>,
-    ) -> Option<Value> {
+    ) -> Result<Option<Value>> {
         if agent_sign.is_none() && agent_data.is_none() {
-            return None;
+            return Ok(None);
         }
         let mut obj = serde_json::Map::new();
         if let Some(sign) = agent_sign {
-            obj.insert("agents".to_string(), json!([Self::build_agent_type(sign)]));
+            obj.insert("agents".to_string(), json!([Self::build_agent_type(sign)?]));
         }
         if let Some(ad) = agent_data {
             let mut paying = serde_json::Map::new();
-            if let Some(ref op) = ad.paying_agent_operation.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(ref op) = ad
+                .paying_agent_operation
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
                 paying.insert("operation".to_string(), json!(op));
             }
             if let Some(ref ph) = ad.paying_agent_phone.as_deref().filter(|s| !s.is_empty()) {
@@ -313,9 +414,9 @@ impl Atol5Driver {
             }
         }
         if obj.is_empty() {
-            None
+            Ok(None)
         } else {
-            Some(Value::Object(obj))
+            Ok(Some(Value::Object(obj)))
         }
     }
 
@@ -338,54 +439,53 @@ impl Atol5Driver {
         }
     }
 
-    fn build_measurement_unit(code: Option<u8>, text: Option<&str>) -> &'static str {
-        if let Some(c) = code {
-            return match c {
-                0 => "piece",
-                10 => "gram",
-                11 => "kilogram",
-                12 => "ton",
-                20 => "centimeter",
-                21 => "decimeter",
-                22 => "meter",
-                30 => "squareCentimeter",
-                31 => "squareDecimeter",
-                32 => "squareMeter",
-                40 => "milliliter",
-                41 => "liter",
-                42 => "cubicMeter",
-                50 => "kilowattHour",
-                51 => "gkal",
-                70 => "day",
-                71 => "hour",
-                72 => "minute",
-                73 => "second",
-                80 => "kilobyte",
-                81 => "megabyte",
-                82 => "gigabyte",
-                83 => "terabyte",
-                255 => "other",
-                _ => "piece",
-            };
-        }
-        if let Some(raw) = text {
-            let s = raw.trim().to_ascii_lowercase();
-            return match s.as_str() {
-                "г" | "гр" | "gram" => "gram",
-                "кг" | "kg" | "kilogram" => "kilogram",
-                "т" | "ton" => "ton",
-                "см" | "cm" | "centimeter" => "centimeter",
-                "дм" | "dm" | "decimeter" => "decimeter",
-                "м" | "m" | "meter" => "meter",
-                "мл" | "ml" | "milliliter" => "milliliter",
-                "л" | "l" | "liter" => "liter",
-                "час" | "ч" | "hour" => "hour",
-                "мин" | "minute" => "minute",
-                "дн" | "сут" | "day" => "day",
-                _ => "piece",
-            };
-        }
-        "piece"
+    fn build_measurement_unit(code: Option<u8>, text: Option<&str>) -> (u8, &'static str) {
+        let code = code.unwrap_or_else(|| {
+            let raw = text.unwrap_or_default();
+            let s = raw.trim().to_lowercase();
+            match s.as_str() {
+                "г" | "гр" | "gram" => 10,
+                "кг" | "kg" | "kilogram" => 11,
+                "т" | "ton" => 12,
+                "см" | "cm" | "centimeter" => 20,
+                "дм" | "dm" | "decimeter" => 21,
+                "м" | "m" | "meter" => 22,
+                "мл" | "ml" | "milliliter" => 40,
+                "л" | "l" | "liter" => 41,
+                "час" | "ч" | "hour" => 71,
+                "мин" | "minute" => 72,
+                "дн" | "сут" | "day" => 70,
+                _ => 0,
+            }
+        });
+        let name = match code {
+            0 => "piece",
+            10 => "gram",
+            11 => "kilogram",
+            12 => "ton",
+            20 => "centimeter",
+            21 => "decimeter",
+            22 => "meter",
+            30 => "squareCentimeter",
+            31 => "squareDecimeter",
+            32 => "squareMeter",
+            40 => "milliliter",
+            41 => "liter",
+            42 => "cubicMeter",
+            50 => "kilowattHour",
+            51 => "gkal",
+            70 => "day",
+            71 => "hour",
+            72 => "minute",
+            73 => "second",
+            80 => "kilobyte",
+            81 => "megabyte",
+            82 => "gigabyte",
+            83 => "terabyte",
+            255 => "other",
+            _ => "piece",
+        };
+        (code, name)
     }
 
     fn build_operator(name: Option<&str>, vatin: Option<&str>) -> Value {
@@ -401,14 +501,60 @@ impl Atol5Driver {
         Value::Object(op)
     }
 
-    fn build_atol_position(reg: &RegisterItem, type_check: i32) -> (Value, bool) {
+    fn kopecks(value: f64) -> Result<i64> {
+        let cents = (value * 100.0).round();
+        if !cents.is_finite() || cents.abs() >= i64::MAX as f64 {
+            return Err(OpenKkmError::InvalidRequest(
+                "Недопустимая денежная сумма".into(),
+            ));
+        }
+        Ok(cents as i64)
+    }
+
+    fn fraction(quantity: f64, package: u32) -> Result<(u32, u32)> {
+        let invalid = || OpenKkmError::InvalidRequest("Некорректная дробная часть упаковки".into());
+        if quantity >= 1.0 && quantity.fract() == 0.0 && quantity <= f64::from(package) {
+            return Ok((quantity as u32, package));
+        }
+        let decimal = quantity.to_string();
+        let digits = decimal.strip_prefix("0.").ok_or_else(invalid)?;
+        let mut numerator = digits.parse::<u64>().map_err(|_| invalid())?;
+        let mut denominator = 10u64.checked_pow(digits.len() as u32).ok_or_else(invalid)?;
+        for divisor in [2, 5] {
+            while numerator % divisor == 0 && denominator % divisor == 0 {
+                numerator /= divisor;
+                denominator /= divisor;
+            }
+        }
+        Ok((
+            numerator.try_into().map_err(|_| invalid())?,
+            denominator.try_into().map_err(|_| invalid())?,
+        ))
+    }
+
+    fn build_atol_position(reg: &RegisterItem, type_check: i32) -> Result<(Value, bool)> {
         let mut has_marking = false;
-        let quantity = if reg.quantity > 0.0 { reg.quantity } else { 1.0 };
-        let amount = if reg.amount > 0.0 {
-            reg.amount
+        let quantity = reg.quantity;
+        if !quantity.is_finite() || quantity <= 0.0 {
+            return Err(OpenKkmError::InvalidRequest(
+                "Количество товара должно быть положительным".into(),
+            ));
+        }
+        let (unit_code, unit) =
+            Self::build_measurement_unit(reg.measure_of_quantity, reg.measurement_unit.as_deref());
+        let cents = if reg.amount != 0.0 {
+            Self::kopecks(reg.amount)?
         } else {
-            ((reg.price * quantity) * 100.0).round() / 100.0
+            Self::kopecks(reg.price * quantity)?
+                .checked_sub(Self::kopecks(reg.skidka.unwrap_or_default())?)
+                .ok_or_else(|| OpenKkmError::InvalidRequest("Переполнение суммы позиции".into()))?
         };
+        if cents < 0 {
+            return Err(OpenKkmError::InvalidRequest(
+                "Отрицательная сумма позиции".into(),
+            ));
+        }
+        let amount = cents as f64 / 100.0;
         let mut pos = json!({
             "type": "position",
             "name": reg.name,
@@ -416,47 +562,50 @@ impl Atol5Driver {
             "quantity": quantity,
             "amount": amount,
             "department": reg.department.unwrap_or(1).max(1),
-            "tax": { "type": Self::build_tax_type(reg.tax) },
+            "tax": { "type": Self::build_tax_type(reg.tax)? },
             "paymentMethod": Self::build_payment_method(reg.sign_method_calculation),
             "paymentObject": Self::build_payment_object(reg.sign_calculation_object),
-            "measurementUnit": Self::build_measurement_unit(reg.measure_of_quantity, reg.measurement_unit.as_deref()),
+            "measurementUnit": unit,
         });
 
         if let Some(ref gc) = reg.good_code_data {
-            let b64_imc = if let Some(b64) = gc
+            let text = [gc.try_bar_code.as_deref(), gc.bar_code.as_deref()]
+                .into_iter()
+                .flatten()
+                .find(|code| !code.trim().is_empty());
+            let engine = base64::engine::general_purpose::STANDARD;
+            let invalid = || {
+                OpenKkmError::InvalidRequest(
+                    "Требуется полный код маркировки, тег 1162 не подходит".into(),
+                )
+            };
+            let raw = if let Some(code) = text {
+                Some(code.to_owned())
+            } else if let Some(encoded) = gc
                 .marking_code_base64
                 .as_deref()
-                .filter(|s| !s.trim().is_empty())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
-                Some(b64.trim().to_string())
+                let bytes = engine.decode(encoded).map_err(|_| invalid())?;
+                Some(String::from_utf8(bytes).map_err(|_| invalid())?)
             } else {
-                let raw_bc = gc
-                    .try_bar_code
-                    .as_deref()
-                    .or(gc.bar_code.as_deref())
-                    .unwrap_or("");
-                if !raw_bc.is_empty() {
-                    let parsed = parse_marking_code(raw_bc);
-                    let imc = if !parsed.try_bar_code.is_empty() {
-                        parsed.try_bar_code
-                    } else {
-                        raw_bc.to_string()
-                    };
-                    Some(base64::Engine::encode(
-                        &base64::engine::general_purpose::STANDARD,
-                        imc.as_bytes(),
-                    ))
-                } else {
-                    None
-                }
+                None
             };
+            let b64_imc = raw
+                .map(|code| {
+                    let parsed = parse_marking_code(&code);
+                    if !parsed.is_parsed || parsed.try_bar_code.is_empty() {
+                        return Err(invalid());
+                    }
+                    Ok(engine.encode(parsed.try_bar_code))
+                })
+                .transpose()?;
 
             if let Some(imc_b64) = b64_imc {
                 has_marking = true;
                 let is_return = matches!(type_check, 1 | 3 | 11 | 13);
-                let mu = reg.measure_of_quantity.unwrap_or(0);
-                let is_measured = reg.package_quantity.unwrap_or(0) > 0
-                    || matches!(mu, 10..=12 | 20..=22 | 40..=42 | 70..=73);
+                let is_measured = reg.package_quantity.unwrap_or(0) > 0 || unit != "piece";
                 let estimated_status = match (is_return, is_measured) {
                     (false, false) => "itemPieceSold",
                     (false, true) => "itemDryForSale",
@@ -487,15 +636,14 @@ impl Atol5Driver {
 
         if let Some(pkg) = reg.package_quantity {
             if pkg > 0 {
-                pos["itemUnits"] = json!(reg.measure_of_quantity.unwrap_or(0));
-                pos["fractionalQuantity"] = json!({
-                    "numerator": reg.quantity.round() as u32,
-                    "denominator": pkg,
-                });
+                let (numerator, denominator) = Self::fraction(quantity, pkg)?;
+                pos["itemUnits"] = json!(unit_code);
+                pos["fractionalQuantity"] =
+                    json!({ "numerator": numerator,"denominator": denominator });
             }
         }
 
-        if let Some(agent_info) = Self::build_agent_info(reg.agent_sign, reg.agent_data.as_ref()) {
+        if let Some(agent_info) = Self::build_agent_info(reg.agent_sign, reg.agent_data.as_ref())? {
             pos["agentInfo"] = agent_info;
         }
         if let Some(supplier_info) = Self::build_supplier_info(reg.purveyor_data.as_ref()) {
@@ -514,7 +662,7 @@ impl Atol5Driver {
         if let Some(ref extra) = reg.additional_attribute {
             pos["additionalAttribute"] = json!(extra);
         }
-        (pos, has_marking)
+        Ok((pos, has_marking))
     }
 
     /// Compute official RF timezone tag 1011 (`1..=11`, where `2` = Moscow UTC+3)
@@ -530,7 +678,7 @@ impl Atol5Driver {
 
     /// Synthesize FFD 1.2 correction check positions from `SumTax*` fields when a client
     /// submits a correction receipt without explicit `CheckStrings`.
-    fn build_correction_fallback_items(req: &CommandRequest) -> Vec<Value> {
+    fn build_correction_fallback_items(req: &CommandRequest) -> Result<Vec<Value>> {
         let tax_buckets: &[(Option<f64>, &str, &str)] = &[
             (req.sum_tax22, "vat22", "Коррекция (НДС 22%)"),
             (req.sum_tax20, "vat20", "Коррекция (НДС 20%)"),
@@ -550,6 +698,7 @@ impl Atol5Driver {
         let mut out = Vec::new();
         for &(maybe_sum, tax_type, label) in tax_buckets {
             if let Some(sum) = maybe_sum.filter(|v| *v > 0.0) {
+                let sum = Self::kopecks(sum)? as f64 / 100.0;
                 out.push(json!({
                     "type": "position",
                     "name": req.correction_description.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(label),
@@ -564,7 +713,7 @@ impl Atol5Driver {
                 }));
             }
         }
-        out
+        Ok(out)
     }
 
     fn build_barcode_item(bc: &openkkm_core::api::PrintBarcode) -> Value {
@@ -583,8 +732,8 @@ impl Atol5Driver {
         item
     }
 
-    fn build_register_check_task(&self, req: &CommandRequest) -> Value {
-        let is_fiscal = req.is_fiscal_check.unwrap_or(true);
+    fn build_register_check_task(&self, req: &CommandRequest) -> Result<Value> {
+        let is_fiscal = req.command != "PrintDocument" && req.is_fiscal_check.unwrap_or(true);
         if !is_fiscal {
             let mut items = Vec::new();
             if let Some(ref lines) = req.check_strings {
@@ -614,10 +763,10 @@ impl Atol5Driver {
                     }
                 }
             }
-            return json!({
+            return Ok(json!({
                 "type": "nonFiscal",
                 "items": items,
-            });
+            }));
         }
 
         let type_check = req.type_check.unwrap_or(0);
@@ -633,7 +782,7 @@ impl Atol5Driver {
                     }));
                 }
                 if let Some(ref reg) = line.register {
-                    let (pos, has_mark) = Self::build_atol_position(reg, type_check);
+                    let (pos, has_mark) = Self::build_atol_position(reg, type_check)?;
                     if has_mark {
                         any_marking = true;
                     }
@@ -651,34 +800,50 @@ impl Atol5Driver {
             }
         }
 
-        if matches!(type_check, 2 | 3 | 12 | 13) && items.is_empty() {
-            items = Self::build_correction_fallback_items(req);
+        if matches!(type_check, 2 | 3 | 12 | 13)
+            && !items.iter().any(|item| item["type"] == "position")
+        {
+            let fallback = Self::build_correction_fallback_items(req)?;
+            if fallback.is_empty() {
+                return Err(OpenKkmError::InvalidRequest(
+                    "Нет позиций или сумм коррекции".into(),
+                ));
+            }
+            items.extend(fallback);
         }
 
         let mut payments = Vec::new();
-        if let Some(v) = req.cash.filter(|v| *v > 0.0) {
-            payments.push(json!({ "type": "cash", "sum": v }));
-        }
-        let elec_sum = req.electronic_payment.filter(|v| *v > 0.0).unwrap_or(0.0)
-            + req.cash_less_type1.filter(|v| *v > 0.0).unwrap_or(0.0)
-            + req.cash_less_type2.filter(|v| *v > 0.0).unwrap_or(0.0)
-            + req.cash_less_type3.filter(|v| *v > 0.0).unwrap_or(0.0);
-        if elec_sum > 0.0 {
-            let rounded = (elec_sum * 100.0).round() / 100.0;
-            payments.push(json!({ "type": "electronically", "sum": rounded }));
-        }
-        if let Some(v) = req.advance_payment.filter(|v| *v > 0.0) {
-            payments.push(json!({ "type": "prepaid", "sum": v }));
-        }
-        if let Some(v) = req.credit.filter(|v| *v > 0.0) {
-            payments.push(json!({ "type": "credit", "sum": v }));
-        }
-        if let Some(v) = req.cash_provision.filter(|v| *v > 0.0) {
-            payments.push(json!({ "type": "other", "sum": v }));
+        for (kind, values) in [
+            ("cash", &[req.cash][..]),
+            (
+                "electronically",
+                &[
+                    req.electronic_payment,
+                    req.cash_less_type1,
+                    req.cash_less_type2,
+                    req.cash_less_type3,
+                ][..],
+            ),
+            ("prepaid", &[req.advance_payment][..]),
+            ("credit", &[req.credit][..]),
+            ("other", &[req.cash_provision][..]),
+        ] {
+            let mut cents = 0i64;
+            for &value in values.iter().flatten() {
+                cents = cents
+                    .checked_add(Self::kopecks(value)?)
+                    .filter(|_| value >= 0.0)
+                    .ok_or_else(|| {
+                        OpenKkmError::InvalidRequest("Некорректная сумма оплаты".into())
+                    })?;
+            }
+            if cents > 0 {
+                payments.push(json!({"type":kind,"sum":cents as f64 / 100.0}));
+            }
         }
 
         let mut task = json!({
-            "type": Self::build_receipt_type(type_check),
+            "type": Self::build_receipt_type(type_check)?,
             "electronically": req.not_print.unwrap_or(false),
             "operator": Self::build_operator(req.cashier_name.as_deref(), req.cashier_vatin.as_deref()),
             "items": items,
@@ -714,8 +879,10 @@ impl Atol5Driver {
                         if let Some(id) = p.id.as_deref().filter(|s| !s.trim().is_empty()) {
                             entry["id"] = json!(id.trim());
                         }
-                        if let Some(info) =
-                            p.additional_info.as_deref().filter(|s| !s.trim().is_empty())
+                        if let Some(info) = p
+                            .additional_info
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
                         {
                             entry["additionalInfo"] = json!(info.trim());
                         }
@@ -742,7 +909,11 @@ impl Atol5Driver {
             .is_some_and(|s| !s.trim().is_empty());
         if has_addr || has_info || has_inn {
             let mut ci = serde_json::Map::new();
-            if let Some(addr) = req.client_address.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Some(addr) = req
+                .client_address
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
                 ci.insert("emailOrPhone".to_string(), json!(addr.trim()));
             }
             if let Some(name) = req.client_info.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -757,7 +928,11 @@ impl Atol5Driver {
         if let Some(place) = req.place_market.as_deref().filter(|s| !s.trim().is_empty()) {
             task["paymentsPlace"] = json!(place.trim());
         }
-        if let Some(addr) = req.address_settle.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(addr) = req
+            .address_settle
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
             task["paymentsAddress"] = json!(addr.trim());
         }
         if req.internet_mode == Some(true) {
@@ -767,7 +942,7 @@ impl Atol5Driver {
             task["senderEmail"] = json!(email.trim());
         }
         // Receipt-level agent & supplier attributes (tags 1057, 1222, 1224, 1226)
-        if let Some(agent_info) = Self::build_agent_info(req.agent_sign, req.agent_data.as_ref()) {
+        if let Some(agent_info) = Self::build_agent_info(req.agent_sign, req.agent_data.as_ref())? {
             task["agentInfo"] = agent_info;
         }
         if let Some(supplier_info) = Self::build_supplier_info(req.purveyor_data.as_ref()) {
@@ -780,13 +955,39 @@ impl Atol5Driver {
             task["userAttribute"] = json!({ "name": ua.name, "value": ua.value });
         }
         if matches!(type_check, 2 | 3 | 12 | 13) {
-            task["correctionType"] = json!(if req.correction_type.unwrap_or(0) == 1 {
-                "instruction"
-            } else {
-                "self"
+            let date = req
+                .correction_base_date
+                .as_deref()
+                .unwrap_or_default()
+                .trim();
+            let date = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                .or_else(|_| chrono::NaiveDate::parse_from_str(date, "%d.%m.%Y"))
+                .map_err(|_| {
+                    OpenKkmError::InvalidRequest(
+                        "Укажите корректную дату основания коррекции".into(),
+                    )
+                })?;
+            task["correctionBaseDate"] = json!(date.to_string());
+            let number = req
+                .correction_base_number
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            task["correctionType"] = json!(match req.correction_type.unwrap_or(0) {
+                0 => "self",
+                1 if number.is_some() => "instruction",
+                1 =>
+                    return Err(OpenKkmError::InvalidRequest(
+                        "Не указан номер предписания для коррекции".into()
+                    )),
+                _ =>
+                    return Err(OpenKkmError::InvalidRequest(
+                        "Неизвестный тип коррекции".into()
+                    )),
             });
-            task["correctionBaseDate"] = json!(req.correction_base_date.as_deref().unwrap_or(""));
-            task["correctionBaseNumber"] = json!(req.correction_base_number.as_deref().unwrap_or(""));
+            if let Some(number) = number {
+                task["correctionBaseNumber"] = json!(number);
+            }
             if let Some(desc) = req
                 .correction_description
                 .as_deref()
@@ -795,7 +996,7 @@ impl Atol5Driver {
                 task["correctionBaseName"] = json!(desc.trim());
             }
         }
-        task
+        Ok(task)
     }
 
     fn format_qr_datetime(raw: &str) -> String {
@@ -819,7 +1020,11 @@ impl Atol5Driver {
         if let Some(n) = fp.get("fiscalReceiptNumber").and_then(Value::as_u64) {
             resp.session_check_number = Some(n);
         }
-        if let Some(qr) = fp.get("qr").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if let Some(qr) = fp
+            .get("qr")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             resp.qr_code = Some(qr.to_string());
         } else if let (Some(dt), Some(fn_num), Some(fd), Some(fpd)) = (
             fp.get("fiscalDocumentDateTime").and_then(Value::as_str),
@@ -851,8 +1056,31 @@ impl DeviceDriver for Atol5Driver {
 
     async fn init(&mut self) -> Result<()> {
         let status = self
-            .run_json_task(&json!({ "type": "getDeviceStatus" }), Duration::from_secs(10))
+            .run_json_task(
+                &json!({ "type": "getDeviceStatus" }),
+                Duration::from_secs(10),
+            )
             .await?;
+        if self.indeterminate_fiscal_op.load(Ordering::SeqCst) {
+            let state = status
+                .get("deviceStatus")
+                .or_else(|| status.get("status"))
+                .filter(|v| v.is_object())
+                .unwrap_or(&status);
+            if ![
+                "shiftState",
+                "paperPresent",
+                "mode",
+                "documentType",
+                "isFiscalized",
+            ]
+            .iter()
+            .any(|key| !state[*key].is_null())
+            {
+                return Err(Self::uncertain("касса не подтвердила состояние"));
+            }
+            self.indeterminate_fiscal_op.store(false, Ordering::SeqCst);
+        }
         let root = status.get("deviceInfo").unwrap_or(&status);
         if let Some(sn) = root
             .get("serial")
@@ -938,7 +1166,10 @@ impl DeviceDriver for Atol5Driver {
                     }
                 }
                 if let Ok(reg) = self
-                    .run_json_task(&json!({ "type": "getRegistrationInfo" }), Duration::from_secs(5))
+                    .run_json_task(
+                        &json!({ "type": "getRegistrationInfo" }),
+                        Duration::from_secs(5),
+                    )
                     .await
                 {
                     let root = reg
@@ -1040,7 +1271,10 @@ impl DeviceDriver for Atol5Driver {
                 }
             }
             if let Ok(ofd) = self
-                .run_json_task(&json!({ "type": "ofdExchangeStatus" }), Duration::from_secs(5))
+                .run_json_task(
+                    &json!({ "type": "ofdExchangeStatus" }),
+                    Duration::from_secs(5),
+                )
                 .await
             {
                 let st = ofd.get("status").unwrap_or(&ofd);
@@ -1120,7 +1354,10 @@ impl DeviceDriver for Atol5Driver {
                     .run_json_task(&json!({ "type": "reportOfdExchangeStatus" }), timeout)
                     .await?;
                 if let Ok(ofd) = self
-                    .run_json_task(&json!({ "type": "ofdExchangeStatus" }), Duration::from_secs(5))
+                    .run_json_task(
+                        &json!({ "type": "ofdExchangeStatus" }),
+                        Duration::from_secs(5),
+                    )
                     .await
                 {
                     let st = ofd.get("status").unwrap_or(&ofd);
@@ -1167,20 +1404,25 @@ impl DeviceDriver for Atol5Driver {
                 Ok(resp)
             }
             "RegisterCheck" | "PrintDocument" => {
-                if request
-                    .cancel_opened_check
-                    .unwrap_or(self.settings.auto_cancel_opened_check)
+                let task = self.build_register_check_task(request)?;
+                let fiscal = task["type"] != "nonFiscal";
+                if fiscal && self.indeterminate_fiscal_op.load(Ordering::SeqCst) {
+                    return Err(Self::uncertain("предыдущая операция не сверена"));
+                }
+                if fiscal
+                    && request
+                        .cancel_opened_check
+                        .unwrap_or(self.settings.auto_cancel_opened_check)
                 {
                     // Best-effort abort any stale opened document before opening a new one
                     let _ = self
                         .run_json_task(&json!({ "type": "cancelDocument" }), Duration::from_secs(5))
                         .await;
                 }
-                let task = self.build_register_check_task(request);
                 let out = match self.run_json_task(&task, timeout).await {
                     Ok(v) => v,
                     Err(OpenKkmError::FiscalDevice { code, ref message })
-                        if request.is_fiscal_check.unwrap_or(true)
+                        if fiscal
                             && self.settings.auto_open_shift
                             && (code == 68
                                 || message.to_lowercase().contains("смена закрыта")
@@ -1201,13 +1443,15 @@ impl DeviceDriver for Atol5Driver {
                 };
                 // Print extra non-fiscal copies if NumberCopies > 1
                 let copies = request.number_copies.unwrap_or(1);
-                if copies > 1 && !request.is_fiscal_check.unwrap_or(true) {
+                if copies > 1 && !fiscal {
                     for _ in 1..copies.min(5) {
                         let _ = self.run_json_task(&task, timeout).await;
                     }
                 }
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
-                Self::apply_fiscal_params(&mut resp, &out, request.type_check);
+                if fiscal {
+                    Self::apply_fiscal_params(&mut resp, &out, request.type_check);
+                }
                 resp.cash = request.cash;
                 resp.electronic_payment = request.electronic_payment;
                 resp.advance_payment = request.advance_payment;
@@ -1363,9 +1607,9 @@ impl DeviceDriver for Atol5Driver {
             openkkm_core::TransportConfig::Tcp { host, port, .. } => {
                 (host.clone(), port.to_string())
             }
-            openkkm_core::TransportConfig::Serial { port, baud_rate, .. } => {
-                (String::new(), format!("{port}@{baud_rate}"))
-            }
+            openkkm_core::TransportConfig::Serial {
+                port, baud_rate, ..
+            } => (String::new(), format!("{port}@{baud_rate}")),
             openkkm_core::TransportConfig::UsbAuto => (String::new(), "USB (auto)".to_string()),
             openkkm_core::TransportConfig::Http { url, .. } => (url.clone(), "HTTP".to_string()),
             openkkm_core::TransportConfig::Virtual => (String::new(), "virtual".to_string()),
@@ -1411,8 +1655,9 @@ impl DeviceDriver for Atol5Driver {
     async fn reset_connection(&mut self) {
         match &mut self.backend {
             AtolBackend::Dto10(sess) => {
-                if let Ok(guard) = sess.lock() {
-                    guard.close();
+                if let Ok(guard) = Arc::clone(sess).try_lock_owned() {
+                    let close = tokio::task::spawn_blocking(move || guard.close());
+                    let _ = tokio::time::timeout(Duration::from_millis(250), close).await;
                 }
             }
             AtolBackend::Native(transport) => {
@@ -1448,8 +1693,197 @@ mod tests {
         Atol5Driver::new(cfg, Box::new(MockTransport::new("mock-atol")))
     }
 
+    #[tokio::test]
+    async fn timed_out_dll_keeps_exclusive_session() {
+        let session = Arc::new(Mutex::new(()));
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let result = Atol5Driver::run_dto_call(&session, Duration::from_millis(20), move |_| {
+            let _ = wait.recv_timeout(Duration::from_secs(2));
+            Ok(json!({}))
+        })
+        .await;
+        assert!(matches!(result, Err(OpenKkmError::Timeout { .. })));
+        assert!(session.try_lock().is_err());
+        assert!(
+            Atol5Driver::run_dto_call(&session, Duration::from_secs(1), |_| Ok(json!({})))
+                .await
+                .is_err()
+        );
+        let _ = release.send(());
+        assert!(tokio::time::timeout(Duration::from_secs(1), session.lock())
+            .await
+            .is_ok());
+    }
+
     #[test]
-    fn builds_ffd12_return_marking_agent_b2b_and_place_tags() {
+    fn rejects_invalid_receipt_fields() {
+        let drv = test_driver();
+        for req in [
+            CommandRequest {
+                type_check: Some(44),
+                ..Default::default()
+            },
+            CommandRequest {
+                agent_sign: Some(7),
+                ..Default::default()
+            },
+            CommandRequest {
+                type_check: Some(2),
+                sum_tax0: Some(1.0),
+                ..Default::default()
+            },
+            CommandRequest {
+                type_check: Some(2),
+                correction_base_date: Some("2026-02-30".into()),
+                sum_tax0: Some(1.0),
+                ..Default::default()
+            },
+            CommandRequest {
+                type_check: Some(3),
+                correction_type: Some(1),
+                correction_base_date: Some("2026-02-28".into()),
+                sum_tax0: Some(1.0),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                drv.build_register_check_task(&req),
+                Err(OpenKkmError::InvalidRequest(_))
+            ));
+        }
+        for item in [
+            RegisterItem::default(),
+            RegisterItem {
+                quantity: -0.1,
+                ..Default::default()
+            },
+            RegisterItem {
+                quantity: 1.0,
+                tax: Some(99),
+                ..Default::default()
+            },
+            RegisterItem {
+                quantity: 1.0,
+                agent_sign: Some(-1),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                Atol5Driver::build_atol_position(&item, 0),
+                Err(OpenKkmError::InvalidRequest(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn correction_with_text_still_requires_positions() -> Result<()> {
+        let req = CommandRequest {
+            type_check: Some(2),
+            correction_base_date: Some("2026-03-01".into()),
+            check_strings: Some(vec![CheckString {
+                print_text: Some(Default::default()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let drv = test_driver();
+        assert!(drv.build_register_check_task(&req).is_err());
+        let task = drv.build_register_check_task(&CommandRequest {
+            sum_tax10: Some(12.34),
+            ..req
+        })?;
+        assert_eq!(task["items"][0]["type"], "text");
+        assert_eq!(task["items"][1]["amount"], 12.34);
+        Ok(())
+    }
+
+    #[test]
+    fn full_mark_fraction_unit_and_discount() -> Result<()> {
+        let code = "010463010678999621VI3)2oZSN_nXf<GS>91EE06<GS>92abc";
+        let engine = base64::engine::general_purpose::STANDARD;
+        let expected = engine.encode(code.replace("<GS>", "\x1d"));
+        let mut item = RegisterItem {
+            quantity: 0.25,
+            package_quantity: Some(100),
+            measurement_unit: Some("КГ".into()),
+            price: 100.04,
+            skidka: Some(0.02),
+            good_code_data: Some(GoodCodeData {
+                try_bar_code: Some("".into()),
+                bar_code: Some(code.into()),
+                marking_code_base64: Some(engine.encode([0x44, 0x4d, 0, 0, 0, 1, 2, 3])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (pos, _) = Atol5Driver::build_atol_position(&item, 0)?;
+        assert_eq!(pos["amount"], 24.99);
+        assert_eq!(
+            pos["fractionalQuantity"],
+            json!({"numerator":1,"denominator":4})
+        );
+        assert_eq!(pos["itemUnits"], 11);
+        assert_eq!(pos["measurementUnit"], "kilogram");
+        assert_eq!(pos["imcParams"]["imc"], expected);
+        if let Some(gc) = item.good_code_data.as_mut() {
+            gc.bar_code = None;
+        }
+        assert!(Atol5Driver::build_atol_position(&item, 0).is_err());
+        item.amount = 5.55;
+        item.package_quantity = None;
+        item.good_code_data = Some(GoodCodeData {
+            marking_code_base64: Some(expected.clone()),
+            ..Default::default()
+        });
+        let (pos, _) = Atol5Driver::build_atol_position(&item, 1)?;
+        assert_eq!(pos["imcParams"]["imc"], expected);
+        assert_eq!(pos["imcParams"]["itemEstimatedStatus"], "itemDryReturn");
+        assert_eq!(pos["amount"], 5.55);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn timeout_or_empty_result_blocks_replay_until_status() -> Result<()> {
+        use crate::protocol::{encode_frame, CMD_ADD, STATE_RESULT};
+        use openkkm_transport::mock::MockAction;
+        for missing in [true, false] {
+            let mock = MockTransport::with_responder("fiscal", move |bytes| {
+                if bytes[4] != CMD_ADD {
+                    return vec![];
+                }
+                let mut body = vec![STATE_RESULT];
+                match bytes[3] {
+                    1 if missing => body.extend_from_slice(b"{}"),
+                    1 => return vec![MockAction::Timeout],
+                    2 => body.extend_from_slice(br#"{"deviceStatus":{"shiftState":"opened"}}"#),
+                    _ => body.extend_from_slice(br#"{"fiscalDocumentNumber":7}"#),
+                }
+                vec![MockAction::Bytes(
+                    encode_frame(bytes[3], &body).unwrap_or_default(),
+                )]
+            });
+            let mut drv = Atol5Driver::new(test_driver().config, Box::new(mock));
+            let sale = json!({"type":"sell"});
+            let timeout = Duration::from_millis(25);
+            assert!(matches!(
+                drv.run_json_task(&sale, timeout).await,
+                Err(OpenKkmError::Indeterminate(_))
+            ));
+            drv.reset_connection().await;
+            assert!(drv.run_json_task(&sale, timeout).await.is_err());
+            assert_eq!(drv.next_tid, 2);
+            drv.execute(&CommandRequest {
+                command: "GetDataKKT".into(),
+                ..Default::default()
+            })
+            .await?;
+            assert!(drv.run_json_task(&sale, timeout).await.is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn builds_ffd12_return_marking_agent_b2b_and_place_tags() -> Result<()> {
         let drv = test_driver();
         let req = CommandRequest {
             command: "RegisterCheck".to_string(),
@@ -1476,7 +1910,10 @@ mod tests {
                         purveyor_phone: Some("+79990001122".to_string()),
                     }),
                     good_code_data: Some(GoodCodeData {
-                        bar_code: Some("010463010678999621VI3)2oZSN_nXf\u{001d}91EE06\u{001d}92abc".to_string()),
+                        bar_code: Some(
+                            "010463010678999621VI3)2oZSN_nXf\u{001d}91EE06\u{001d}92abc"
+                                .to_string(),
+                        ),
                         industry_props: Some("UUID=123&Time=1700000000".to_string()),
                         ..Default::default()
                     }),
@@ -1487,7 +1924,7 @@ mod tests {
             ..Default::default()
         };
 
-        let task = drv.build_register_check_task(&req);
+        let task = drv.build_register_check_task(&req)?;
         assert_eq!(task["type"], "sellReturn");
         assert_eq!(task["validateMarks"], true);
         assert_eq!(task["paymentsPlace"], "Клуб Буэнос Падел");
@@ -1503,12 +1940,16 @@ mod tests {
         assert_eq!(pos["imcParams"]["itemEstimatedStatus"], "itemPieceReturn");
         assert_eq!(pos["agentInfo"]["agents"][0], "commissionAgent");
         assert_eq!(pos["supplierInfo"]["vatin"], "7709876543");
-        assert_eq!(pos["industryInfo"][0]["industryAttribute"], "UUID=123&Time=1700000000");
+        assert_eq!(
+            pos["industryInfo"][0]["industryAttribute"],
+            "UUID=123&Time=1700000000"
+        );
         assert!(task["operator"].get("vatin").is_none());
+        Ok(())
     }
 
     #[test]
-    fn maps_cashless_types_and_auto_computes_line_amount() {
+    fn maps_cashless_types_and_auto_computes_line_amount() -> Result<()> {
         let drv = test_driver();
         let req = CommandRequest {
             command: "RegisterCheck".to_string(),
@@ -1521,7 +1962,7 @@ mod tests {
                     name: "Аренда корта".to_string(),
                     quantity: 1.5,
                     price: 300.0,
-                    amount: 0.0, // omitted by client
+                    amount: 0.0,                   // omitted by client
                     measure_of_quantity: Some(71), // hour
                     ..Default::default()
                 }),
@@ -1529,15 +1970,16 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let task = drv.build_register_check_task(&req);
+        let task = drv.build_register_check_task(&req)?;
         assert_eq!(task["items"][0]["amount"], 450.0);
         assert_eq!(task["items"][0]["measurementUnit"], "hour");
         assert_eq!(task["payments"][0]["type"], "electronically");
         assert_eq!(task["payments"][0]["sum"], 450.0);
+        Ok(())
     }
 
     #[test]
-    fn builds_fns_236_tags_correction_check_and_qr_scale() {
+    fn builds_fns_236_tags_correction_check_and_qr_scale() -> Result<()> {
         let drv = test_driver();
         let corr = CommandRequest {
             command: "RegisterCheck".to_string(),
@@ -1560,7 +2002,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let task = drv.build_register_check_task(&corr);
+        let task = drv.build_register_check_task(&corr)?;
         assert_eq!(task["type"], "sellCorrection");
         assert_eq!(task["timeZone"], 2);
         assert_eq!(task["fiscalDocumentNumber"], 4210);
@@ -1572,7 +2014,7 @@ mod tests {
 
         let qr_doc = CommandRequest {
             command: "PrintDocument".to_string(),
-            is_fiscal_check: Some(false),
+            is_fiscal_check: Some(true),
             check_strings: Some(vec![CheckString {
                 bar_code: Some(openkkm_core::api::PrintBarcode {
                     barcode_type: "QR".to_string(),
@@ -1582,13 +2024,15 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let qr_task = drv.build_register_check_task(&qr_doc);
+        let qr_task = drv.build_register_check_task(&qr_doc)?;
+        assert_eq!(qr_task["type"], "nonFiscal");
         assert_eq!(qr_task["items"][0]["barcodeType"], "qr");
         assert_eq!(qr_task["items"][0]["scale"], 5);
+        Ok(())
     }
 
     #[test]
-    fn maps_all_vat_rates_and_measurement_units() {
+    fn maps_all_vat_rates_and_measurement_units() -> Result<()> {
         let vat_cases = [
             (None, "none"),
             (Some(-1), "none"),
@@ -1606,7 +2050,7 @@ mod tests {
             (Some(122), "vat122"),
         ];
         for (code, expected) in vat_cases {
-            assert_eq!(Atol5Driver::build_tax_type(code), expected);
+            assert_eq!(Atol5Driver::build_tax_type(code)?, expected);
         }
 
         let unit_cases = [
@@ -1622,13 +2066,16 @@ mod tests {
             (None, None, "piece"),
         ];
         for (code, text, expected) in unit_cases {
-            assert_eq!(Atol5Driver::build_measurement_unit(code, text), expected);
+            assert_eq!(Atol5Driver::build_measurement_unit(code, text).1, expected);
         }
+        Ok(())
     }
 
     #[tokio::test]
     async fn auto_opens_closed_shift_and_executes_atol_cash_and_ofd_commands() {
-        use crate::protocol::{encode_frame, unescape_bytes, CMD_ACK, CMD_ADD, CMD_REQ, STATE_RESULT};
+        use crate::protocol::{
+            encode_frame, unescape_bytes, CMD_ACK, CMD_ADD, CMD_REQ, STATE_RESULT,
+        };
         use openkkm_transport::mock::MockAction;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex as StdMutex};
@@ -1694,7 +2141,9 @@ mod tests {
                 };
                 let mut body = vec![STATE_RESULT];
                 body.extend_from_slice(reply_json.to_string().as_bytes());
-                return vec![MockAction::Bytes(encode_frame(tid, &body).unwrap_or_default())];
+                return vec![MockAction::Bytes(
+                    encode_frame(tid, &body).unwrap_or_default(),
+                )];
             }
             vec![]
         });
@@ -1736,7 +2185,10 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let resp = drv.execute(&check_req).await.unwrap_or_else(|e| unreachable!("{e}"));
+        let resp = drv
+            .execute(&check_req)
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(resp.status, ExecuteStatus::Ok);
         assert_eq!(resp.check_number, Some(101));
         assert!(shift_open.load(Ordering::SeqCst));

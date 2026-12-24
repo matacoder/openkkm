@@ -3,7 +3,9 @@ use crate::usb::{SerialCandidate, UsbVendorHint};
 use crate::DiscoveredDevice;
 use openkkm_core::config::{DeviceKind, TransportConfig};
 use openkkm_driver_atol::protocol as atol_proto;
-use openkkm_driver_inpas::protocol::{self as inpas_proto, ops as inpas_ops, tags as inpas_tags, SmartSaleMessage};
+use openkkm_driver_inpas::protocol::{
+    self as inpas_proto, ops as inpas_ops, tags as inpas_tags, SmartSaleMessage,
+};
 use openkkm_transport::serial::SerialTransport;
 use openkkm_transport::tcp::TcpTransport;
 use openkkm_transport::ByteTransport;
@@ -111,12 +113,15 @@ pub async fn probe_inpas_transport(
     .ok();
     transport.disconnect().await;
 
-    // Even if Op=63 timed out waiting for the full TLV frame (e.g. PAX S300 busy after Settlement),
-    // receiving a valid SA link-level ACK/ENQ/STX to our CRC-16 frame already identifies an INPAS terminal.
-    let tid = reply
-        .as_ref()
-        .and_then(|r| r.get_str(inpas_tags::TERMINAL_ID))
-        .unwrap_or_default();
+    let reply = reply?;
+    if reply.fields.is_empty()
+        || reply
+            .get_str(inpas_tags::OPERATION_CODE)
+            .is_some_and(|op| op != inpas_ops::SERVICE)
+    {
+        return None;
+    }
+    let tid = reply.get_str(inpas_tags::TERMINAL_ID).unwrap_or_default();
     let hw_id = if !tid.is_empty() {
         format!("inpas:{tid}")
     } else if let Some(ref mac) = mac_address {
@@ -176,7 +181,9 @@ pub async fn probe_serial_candidate(
 
         if try_atol_first {
             let mut tr = SerialTransport::new(cand.port_name.clone(), baud, PROBE_IO_TIMEOUT);
-            if let Some(dev) = probe_atol5_transport(&mut tr, tr_cfg.clone(), vid_pid.clone(), None).await {
+            if let Some(dev) =
+                probe_atol5_transport(&mut tr, tr_cfg.clone(), vid_pid.clone(), None).await
+            {
                 tracing::info!(
                     port = %cand.port_name,
                     baud,
@@ -189,7 +196,9 @@ pub async fn probe_serial_candidate(
 
         if try_inpas {
             let mut tr = SerialTransport::new(cand.port_name.clone(), baud, INPAS_PROBE_IO_TIMEOUT);
-            if let Some(dev) = probe_inpas_transport(&mut tr, tr_cfg.clone(), vid_pid.clone(), None).await {
+            if let Some(dev) =
+                probe_inpas_transport(&mut tr, tr_cfg.clone(), vid_pid.clone(), None).await
+            {
                 tracing::info!(
                     port = %cand.port_name,
                     baud,
@@ -199,43 +208,6 @@ pub async fn probe_serial_candidate(
                 return Some(dev);
             }
         }
-    }
-
-    // USB VID/PID fallback: if Windows explicitly identifies this COM port as a PAX / Verifone /
-    // Ingenico POS terminal, still surface it on 115200 even if the terminal was momentarily busy
-    // or did not answer the fast Op=63 probe in time.
-    if cand.hint == UsbVendorHint::InpasTerminal {
-        let baud = bauds.first().copied().unwrap_or(115_200);
-        let hw_id = match cand.usb_serial.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(sn) => format!("inpas:usb:{sn}"),
-            None => format!("inpas:serial://{}@{baud}", cand.port_name),
-        };
-        let label = match cand.product.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(p) if p.contains(&cand.port_name) => format!("INPAS: {p}"),
-            Some(p) => format!("INPAS: {p} ({})", cand.port_name),
-            None => format!("INPAS: Платежный терминал ({})", cand.port_name),
-        };
-        tracing::info!(
-            port = %cand.port_name,
-            baud,
-            hw_id = %hw_id,
-            "Auto-discovered INPAS terminal via USB VID/PID fallback"
-        );
-        return Some(DiscoveredDevice {
-            kind: DeviceKind::InpasSmartSale,
-            display_name: label,
-            hardware_id: hw_id,
-            transport: TransportConfig::Serial {
-                port: cand.port_name.clone(),
-                baud_rate: baud,
-                timeout_ms: 5_000,
-            },
-            serial_number: None,
-            terminal_id: None,
-            mac_address: None,
-            usb_vid_pid: vid_pid,
-            firmware_version: Some("INPAS-SA".to_string()),
-        });
     }
 
     None
@@ -323,7 +295,9 @@ mod tests {
             body.extend_from_slice(
                 r#"{"modelName":"АТОЛ 55Ф","serialNumber":"00106225250011","firmwareVersion":"5.12.0"}"#.as_bytes(),
             );
-            vec![MockAction::Bytes(encode_frame(tid, &body).unwrap_or_default())]
+            vec![MockAction::Bytes(
+                encode_frame(tid, &body).unwrap_or_default(),
+            )]
         });
         let dev = probe_atol5_transport(
             &mut mock,
@@ -341,6 +315,21 @@ mod tests {
         assert_eq!(dev.kind, DeviceKind::Atol5);
         assert_eq!(dev.hardware_id, "atol:00106225250011");
         assert!(dev.display_name.contains("АТОЛ 55Ф"));
+    }
+
+    #[tokio::test]
+    async fn ack_without_frame_does_not_confirm_terminal() {
+        let mut mock = MockTransport::with_responder("ack", |_| {
+            vec![MockAction::Bytes(vec![ACK]), MockAction::Disconnect]
+        });
+        let config = TransportConfig::Tcp {
+            host: "127.0.0.1".into(),
+            port: 5555,
+            timeout_ms: 100,
+        };
+        assert!(probe_inpas_transport(&mut mock, config, None, None)
+            .await
+            .is_none());
     }
 
     #[tokio::test]

@@ -13,8 +13,68 @@ pub struct TlsInstallResult {
     pub message: String,
 }
 
+fn reusable_certificate(crt: &Path, key: &Path) -> Result<Option<Vec<u8>>> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName};
+    let (Ok(cert), Ok(secret)) = (
+        CertificateDer::from_pem_file(crt),
+        PrivateKeyDer::from_pem_file(key),
+    ) else {
+        return Ok(None);
+    };
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let Ok(pair) = rustls::sign::CertifiedKey::from_der(vec![cert.clone()], secret, &provider)
+    else {
+        return Ok(None);
+    };
+    let Ok(parsed) = rustls::server::ParsedCertificate::try_from(&cert) else {
+        return Ok(None);
+    };
+    if pair.keys_match().is_err()
+        || !["localhost", "127.0.0.1"].iter().all(|s| {
+            ServerName::try_from(*s)
+                .is_ok_and(|name| rustls::client::verify_server_name(&parsed, &name).is_ok())
+        })
+    {
+        return Ok(None);
+    }
+    #[cfg(windows)]
+    let status = {
+        use base64::Engine;
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile","-NonInteractive","-Command",r#"
+$ErrorActionPreference = 'Stop'
+$c = [Security.Cryptography.X509Certificates.X509Certificate2]::new([Convert]::FromBase64String($env:OPENKKM_CERT))
+$now = Get-Date
+if ($now -lt $c.NotBefore -or $now -ge $c.NotAfter) { exit 2 }
+exit 0
+"#])
+            .env("OPENKKM_CERT",base64::engine::general_purpose::STANDARD.encode(cert.as_ref()))
+            .creation_flags(0x0800_0000).status()
+    };
+    #[cfg(not(windows))]
+    let status = std::process::Command::new("openssl")
+        .args(["verify", "-CAfile"])
+        .arg(crt)
+        .arg(crt)
+        .status();
+    let status = status.map_err(|e| {
+        OpenKkmError::Internal(format!("Не удалось проверить срок сертификата: {e}"))
+    })?;
+    match status.code() {
+        Some(0) => Ok(Some(cert.to_vec())),
+        Some(2) => Ok(None),
+        _ => Err(OpenKkmError::Internal(
+            "Ошибка проверки срока сертификата".into(),
+        )),
+    }
+}
+
 /// Generate a persistent PEM + DER certificate for `localhost` / `127.0.0.1` inside `<data_dir>/tls/`.
 pub fn generate_localhost_cert_files(data_dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let base_dir = if data_dir.is_absolute() {
         data_dir.to_path_buf()
     } else if let Ok(exe) = std::env::current_exe() {
@@ -32,11 +92,21 @@ pub fn generate_localhost_cert_files(data_dir: &Path) -> Result<(PathBuf, PathBu
         ))
     })?;
 
-    let mut params = rcgen::CertificateParams::new(vec![
-        "localhost".to_string(),
-        "127.0.0.1".to_string(),
-    ])
-    .map_err(|e| OpenKkmError::Internal(format!("Ошибка параметров сертификата: {e}")))?;
+    let cert_path = tls_dir.join("openkkm-localhost.crt");
+    let key_path = tls_dir.join("openkkm-localhost.key");
+    let der_path = tls_dir.join("openkkm-localhost.cer");
+    if let Some(der) = reusable_certificate(&cert_path, &key_path)? {
+        if std::fs::read(&der_path).ok().as_ref() != Some(&der) {
+            std::fs::write(&der_path, der).map_err(|e| {
+                OpenKkmError::Storage(format!("Ошибка сохранения сертификата: {e}"))
+            })?;
+        }
+        return Ok((cert_path, key_path, der_path));
+    }
+
+    let mut params =
+        rcgen::CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .map_err(|e| OpenKkmError::Internal(format!("Ошибка параметров сертификата: {e}")))?;
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, "OpenKKM Localhost HTTPS");
@@ -61,23 +131,25 @@ pub fn generate_localhost_cert_files(data_dir: &Path) -> Result<(PathBuf, PathBu
     let key_pem = key_pair.serialize_pem();
     let cert_der = cert.der().to_vec();
 
-    let cert_path = tls_dir.join("openkkm-localhost.crt");
-    let key_path = tls_dir.join("openkkm-localhost.key");
-    let der_path = tls_dir.join("openkkm-localhost.cer");
-
-    std::fs::write(&cert_path, cert_pem)
-        .map_err(|e| OpenKkmError::Storage(format!("Не удалось записать {}: {e}", cert_path.display())))?;
-    std::fs::write(&key_path, key_pem)
-        .map_err(|e| OpenKkmError::Storage(format!("Не удалось записать {}: {e}", key_path.display())))?;
-    std::fs::write(&der_path, cert_der)
-        .map_err(|e| OpenKkmError::Storage(format!("Не удалось записать {}: {e}", der_path.display())))?;
+    std::fs::write(&cert_path, cert_pem).map_err(|e| {
+        OpenKkmError::Storage(format!("Не удалось записать {}: {e}", cert_path.display()))
+    })?;
+    std::fs::write(&key_path, key_pem).map_err(|e| {
+        OpenKkmError::Storage(format!("Не удалось записать {}: {e}", key_path.display()))
+    })?;
+    std::fs::write(&der_path, cert_der).map_err(|e| {
+        OpenKkmError::Storage(format!("Не удалось записать {}: {e}", der_path.display()))
+    })?;
 
     Ok((cert_path, key_path, der_path))
 }
 
 /// Generate a persistent localhost certificate and install it into the current user's
 /// Trusted Root store on Windows (`certutil -user -addstore Root` — NO admin rights required!).
-pub fn install_trusted_localhost_cert(data_dir: &Path, https_port: u16) -> Result<TlsInstallResult> {
+pub fn install_trusted_localhost_cert(
+    data_dir: &Path,
+    https_port: u16,
+) -> Result<TlsInstallResult> {
     let (cert_path, key_path, der_path) = generate_localhost_cert_files(data_dir)?;
 
     #[cfg(windows)]
@@ -85,12 +157,7 @@ pub fn install_trusted_localhost_cert(data_dir: &Path, https_port: u16) -> Resul
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let output = std::process::Command::new("certutil")
-            .args([
-                "-user",
-                "-addstore",
-                "Root",
-                &der_path.to_string_lossy(),
-            ])
+            .args(["-user", "-addstore", "Root", &der_path.to_string_lossy()])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
         match output {
@@ -158,6 +225,9 @@ mod tests {
         if let Ok((crt, key, der)) = res {
             assert!(crt.exists());
             assert!(key.exists());
+            let before = std::fs::read(&key).ok();
+            assert!(generate_localhost_cert_files(&tmp).is_ok());
+            assert_eq!(before, std::fs::read(&key).ok());
             assert!(der.exists());
             let pem = std::fs::read_to_string(&crt).unwrap_or_default();
             assert!(pem.contains("BEGIN CERTIFICATE"));

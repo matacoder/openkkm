@@ -240,9 +240,7 @@ impl InpasDriver {
         let send_outcome = match protocol::send_frame(transport.as_mut(), msg, io_timeout).await {
             Ok(o) => o,
             Err(e) => {
-                if e.is_retryable_transport() {
-                    transport.disconnect().await;
-                }
+                transport.disconnect().await;
                 return Err(Self::enrich_direct_transport_error(e));
             }
         };
@@ -260,6 +258,11 @@ impl InpasDriver {
         for _step in 0..64 {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
+                if is_financial {
+                    return Err(OpenKkmError::Indeterminate(
+                        "INPAS: истекло время ожидания подтверждения, требуется сверка".into(),
+                    ));
+                }
                 return Err(OpenKkmError::Timeout {
                     timeout_ms: cmd_timeout.as_millis() as u64,
                     context: format!(
@@ -286,8 +289,16 @@ impl InpasDriver {
                     if e.is_retryable_transport() {
                         transport.disconnect().await;
                     }
-                    if let (OpenKkmError::Timeout { timeout_ms, context }, Some(ref first)) =
-                        (&e, &first_inter_diag)
+                    if is_financial {
+                        return Err(OpenKkmError::Indeterminate(format!("INPAS: нет подтверждённого ответа, не повторяйте операцию до сверки ({e})")));
+                    }
+                    if let (
+                        OpenKkmError::Timeout {
+                            timeout_ms,
+                            context,
+                        },
+                        Some(ref first),
+                    ) = (&e, &first_inter_diag)
                     {
                         return Err(OpenKkmError::Timeout {
                             timeout_ms: *timeout_ms,
@@ -316,6 +327,14 @@ impl InpasDriver {
                 continue;
             }
 
+            if is_financial
+                && reply_op != req_op
+                && (reply.fields.contains_key(&tags::STATUS)
+                    || reply.fields.contains_key(&tags::RESPONSE_CODE_HOST))
+            {
+                continue;
+            }
+
             // Accumulate any receipt slip chunk (Tag 90)
             if let Some(s) = reply.get_str(tags::RECEIPT_DATA_90) {
                 let clean = Self::sanitize_receipt_slip(&s);
@@ -341,9 +360,12 @@ impl InpasDriver {
                 || reply.fields.contains_key(&tags::CREDIT_AMOUNT);
 
             let is_final = if is_financial {
-                has_status || has_host
+                reply_op == req_op && (has_status || has_host)
             } else if req_op == ops::SETTLEMENT {
-                has_status || has_host || has_totals || (has_cmd_result && reply_op == ops::SETTLEMENT)
+                has_status
+                    || has_host
+                    || has_totals
+                    || (has_cmd_result && reply_op == ops::SETTLEMENT)
             } else {
                 // Non-financial service / link test (Op=26, Op=63)
                 has_status
@@ -356,8 +378,33 @@ impl InpasDriver {
             };
 
             if is_final {
+                protocol::validate_reply(msg, &reply)?;
                 final_reply = Some(reply);
                 break;
+            }
+
+            // Detect INPAS DualConnector Host-Proxy tunnel request over direct COM:
+            // [25=63, 64=1, 65=16, 70=<bank_ip>;<bank_port>;] — terminal has no direct
+            // Ethernet/Wi-Fi to the bank and expects DC Service to proxy TCP packets.
+            if reply_op == ops::SERVICE
+                && reply.get_str(tags::COMMAND_MODE).as_deref() == Some("1")
+            {
+                if let Some(raw_host) = reply.get_str(70).map(|s| s.trim().to_string()) {
+                    let host_display = raw_host
+                        .trim_end_matches(';')
+                        .replace(';', ":");
+                    tracing::warn!(
+                        bank_host = %host_display,
+                        tags = %Self::format_diagnostic_tags(&reply),
+                        "INPAS terminal requested PC Host-Proxy TCP tunnel over COM"
+                    );
+                    return Err(OpenKkmError::Protocol {
+                        protocol: "INPAS-SA".to_string(),
+                        message: format!(
+                            "Терминал INPAS работает в режиме хост-прокси через ПК (запрашивает связь с банком {host_display} по USB-COM). Запустите службу INPAS DualConnector 2.0 (DC Service) и подключите терминал через http://127.0.0.1:9015, либо переведите терминал на прямой Ethernet."
+                        ),
+                    });
+                }
             }
 
             // Intermediate frame (display prompt / waiting for card / slip chunk): log diagnostic tags
@@ -416,11 +463,7 @@ impl InpasDriver {
         Ok(reply)
     }
 
-    fn map_response(
-        &self,
-        request: &CommandRequest,
-        reply: &SmartSaleMessage,
-    ) -> CommandResponse {
+    fn map_response(&self, request: &CommandRequest, reply: &SmartSaleMessage) -> CommandResponse {
         let id_cmd = request.id_command.clone().unwrap_or_default();
         let num = self.config.num_device;
 
@@ -502,7 +545,13 @@ impl InpasDriver {
                     "INPAS операция отклонена (status={status_code}, host={host_code}) [{diag}]{host_hint}"
                 )
             };
-            CommandResponse::error(&request.command, id_cmd, num, ExecuteStatus::Error, err_text)
+            CommandResponse::error(
+                &request.command,
+                id_cmd,
+                num,
+                ExecuteStatus::Error,
+                err_text,
+            )
         };
 
         resp.universal_id = universal_id;
@@ -623,7 +672,9 @@ impl DeviceDriver for InpasDriver {
             }
             "PayByPaymentCard" => {
                 let amount = request.amount.ok_or_else(|| {
-                    OpenKkmError::InvalidRequest("Не указана сумма Amount для PayByPaymentCard".into())
+                    OpenKkmError::InvalidRequest(
+                        "Не указана сумма Amount для PayByPaymentCard".into(),
+                    )
                 })?;
                 let mut msg = self.base_message(ops::SALE);
                 msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount));
@@ -659,7 +710,9 @@ impl DeviceDriver for InpasDriver {
             }
             "AuthorisationByPaymentCard" => {
                 let amount = request.amount.ok_or_else(|| {
-                    OpenKkmError::InvalidRequest("Не указана сумма Amount для предавторизации".into())
+                    OpenKkmError::InvalidRequest(
+                        "Не указана сумма Amount для предавторизации".into(),
+                    )
                 })?;
                 let mut msg = self.base_message(ops::PRE_AUTH);
                 msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount));
@@ -703,7 +756,11 @@ impl DeviceDriver for InpasDriver {
             }
             "TerminalReport" => {
                 let mut msg = self.base_message(ops::SERVICE);
-                let mode2 = if request.detailed.unwrap_or(false) { "21" } else { "20" };
+                let mode2 = if request.detailed.unwrap_or(false) {
+                    "21"
+                } else {
+                    "20"
+                };
                 msg.set_str(tags::COMMAND_MODE_2, mode2);
                 let reply = self.exchange(&msg, cmd_timeout).await?;
                 Ok(self.map_response(request, &reply))
@@ -726,9 +783,9 @@ impl DeviceDriver for InpasDriver {
             openkkm_core::TransportConfig::Tcp { host, port, .. } => {
                 (host.clone(), port.to_string())
             }
-            openkkm_core::TransportConfig::Serial { port, baud_rate, .. } => {
-                (String::new(), format!("{port}@{baud_rate}"))
-            }
+            openkkm_core::TransportConfig::Serial {
+                port, baud_rate, ..
+            } => (String::new(), format!("{port}@{baud_rate}")),
             openkkm_core::TransportConfig::UsbAuto => (String::new(), "USB (auto)".to_string()),
             openkkm_core::TransportConfig::Http { url, .. } => {
                 (url.clone(), "DualConnector-HTTP".to_string())
@@ -813,12 +870,13 @@ mod tests {
                 if n == 1 {
                     // After host ACKs slip chunk 2, send final approval frame
                     let mut fin = SmartSaleMessage::new();
+                    fin.set_str(tags::OPERATION_CODE, ops::SALE);
+                    fin.set_str(tags::TERMINAL_ID, "95039854");
                     fin.set_str(tags::STATUS, "1");
                     fin.set_str(tags::RESPONSE_CODE_HOST, "00");
                     fin.set_str(tags::REFERENCE_NUMBER, "987654321012");
                     fin.set_str(tags::AUTHORIZATION_CODE, "A55555");
                     fin.set_str(tags::TERMINAL_TRX_ID, "77");
-                    fin.set_str(tags::TERMINAL_ID, "95039854");
                     return vec![MockAction::Bytes(fin.encode_frame().unwrap_or_default())];
                 }
                 return vec![];
@@ -828,7 +886,10 @@ mod tests {
             let mut inter = SmartSaleMessage::new();
             inter.set_str(tags::OPERATION_CODE, ops::SERVICE);
             inter.set_str(tags::TERMINAL_ID, "95039854");
-            inter.set_str(tags::RECEIPT_DATA_90, "~0xDF^^=== БАНКОВСКИЙ СЛИП ===~0xDD^^/~");
+            inter.set_str(
+                tags::RECEIPT_DATA_90,
+                "~0xDF^^=== БАНКОВСКИЙ СЛИП ===~0xDD^^/~",
+            );
             let mut bytes = vec![protocol::ACK];
             bytes.extend_from_slice(&inter.encode_frame().unwrap_or_default());
             vec![MockAction::Bytes(bytes)]
@@ -843,9 +904,16 @@ mod tests {
             ..Default::default()
         };
 
-        let resp = drv.execute(&req).await.unwrap_or_else(|e| unreachable!("{e}"));
+        let resp = drv
+            .execute(&req)
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(resp.status, ExecuteStatus::Ok);
-        assert_eq!(frames_from_host.load(Ordering::SeqCst), 1, "must NOT send unsolicited Op=63 frames");
+        assert_eq!(
+            frames_from_host.load(Ordering::SeqCst),
+            1,
+            "must NOT send unsolicited Op=63 frames"
+        );
         assert_eq!(resp.rrn_code.as_deref(), Some("987654321012"));
         assert_eq!(resp.authorization_code.as_deref(), Some("A55555"));
         assert_eq!(
@@ -855,7 +923,10 @@ mod tests {
         let slip = resp.slip.as_deref().unwrap_or("");
         assert!(slip.contains("БАНКОВСКИЙ СЛИП"));
         assert!(slip.contains("ОДОБРЕНО"));
-        assert!(!slip.contains("0xDF"), "must sanitize ~0xDF^^ markers from slip: {slip}");
+        assert!(
+            !slip.contains("0xDF"),
+            "must sanitize ~0xDF^^ markers from slip: {slip}"
+        );
     }
 
     #[tokio::test]
@@ -871,6 +942,8 @@ mod tests {
                 if n == 0 {
                     // Host replied ACK to terminal's ENQ -> terminal sends final approved frame
                     let mut fin = SmartSaleMessage::new();
+                    fin.set_str(tags::OPERATION_CODE, ops::SALE);
+                    fin.set_str(tags::TERMINAL_ID, "95039854");
                     fin.set_str(tags::STATUS, "1");
                     fin.set_str(tags::RESPONSE_CODE_HOST, "00");
                     fin.set_str(tags::REFERENCE_NUMBER, "111222333444");
@@ -913,6 +986,8 @@ mod tests {
                 return vec![];
             }
             let mut fin = SmartSaleMessage::new();
+            fin.set_str(tags::OPERATION_CODE, ops::SALE);
+            fin.set_str(tags::TERMINAL_ID, "95039854");
             fin.set_str(tags::STATUS, "17"); // Approved OFFLINE
             fin.set_str(tags::REFERENCE_NUMBER, "555666777888");
             fin.set_str(tags::RECEIPT_DATA_90, "OFFLINE OK");
@@ -928,7 +1003,11 @@ mod tests {
             })
             .await
             .unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(r_stx.status, ExecuteStatus::Ok, "Status=17 (OFFLINE) must be approved");
+        assert_eq!(
+            r_stx.status,
+            ExecuteStatus::Ok,
+            "Status=17 (OFFLINE) must be approved"
+        );
 
         // Case B: terminal replies NAK once, then ACK + final frame
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -942,6 +1021,8 @@ mod tests {
                 return vec![MockAction::Bytes(vec![protocol::NAK])];
             }
             let mut fin = SmartSaleMessage::new();
+            fin.set_str(tags::OPERATION_CODE, ops::SALE);
+            fin.set_str(tags::TERMINAL_ID, "95039854");
             fin.set_str(tags::STATUS, "1");
             fin.set_str(tags::RESPONSE_CODE_HOST, "00");
             fin.set_str(tags::RECEIPT_DATA_90, "OK AFTER NAK");
@@ -960,7 +1041,11 @@ mod tests {
             .await
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(r_nak.status, ExecuteStatus::Ok);
-        assert_eq!(attempts.load(Ordering::SeqCst), 2, "must perform exactly one retry on NAK");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "must perform exactly one retry on NAK"
+        );
     }
 
     #[tokio::test]
@@ -991,7 +1076,10 @@ mod tests {
                 ..Default::default()
             })
             .await;
-        assert!(res.is_err(), "timeout after intermediate slip must NEVER fabricate approval!");
+        assert!(
+            res.is_err(),
+            "timeout after intermediate slip must NEVER fabricate approval!"
+        );
     }
 
     #[tokio::test]
@@ -1041,6 +1129,7 @@ mod tests {
                 return vec![];
             }
             let mut reply = SmartSaleMessage::new();
+            reply.set_str(tags::OPERATION_CODE, ops::SALE);
             reply.set_str(tags::STATUS, "0");
             reply.set_str(tags::RESPONSE_CODE_HOST, "51");
             reply.set_str(tags::TEXT_RESPONSE, "НЕДОСТАТОЧНО СРЕДСТВ");
@@ -1064,7 +1153,10 @@ mod tests {
         assert!(resp.error.contains("51"));
         assert!(resp.error.contains("НЕДОСТАТОЧНО СРЕДСТВ"));
         assert!(resp.error.contains("39=0"));
-        assert!(!resp.error.contains("4276111122223333"), "PAN must never leak into error text");
+        assert!(
+            !resp.error.contains("4276111122223333"),
+            "PAN must never leak into error text"
+        );
     }
 
     #[tokio::test]
@@ -1077,17 +1169,21 @@ mod tests {
             if written.len() == 1 && written[0] == protocol::ACK {
                 return vec![];
             }
+            let mut reply = SmartSaleMessage::new();
             if written.len() >= 5 && written[0] == protocol::STX {
                 let len = usize::from(u16::from_le_bytes([written[1], written[2]]));
                 if written.len() >= 3 + len {
                     if let Ok(parsed) = SmartSaleMessage::decode_tlv(&written[3..3 + len]) {
+                        reply.set_str(
+                            tags::OPERATION_CODE,
+                            &parsed.get_str(tags::OPERATION_CODE).unwrap_or_default(),
+                        );
                         if let Ok(mut g) = cap_c.lock() {
                             g.push(parsed);
                         }
                     }
                 }
             }
-            let mut reply = SmartSaleMessage::new();
             reply.set_str(tags::STATUS, "1");
             reply.set_str(tags::RESPONSE_CODE_HOST, "00");
             reply.set_str(tags::TERMINAL_ID, "95039854");
@@ -1101,7 +1197,11 @@ mod tests {
 
         // 1. DeviceTest -> Op 26, no currency tag, no placeholder TID
         let r1 = drv
-            .execute(&CommandRequest { command: "DeviceTest".to_string(), num_device: 2, ..Default::default() })
+            .execute(&CommandRequest {
+                command: "DeviceTest".to_string(),
+                num_device: 2,
+                ..Default::default()
+            })
             .await
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(r1.status, ExecuteStatus::Ok);
@@ -1125,7 +1225,9 @@ mod tests {
                 command: "ReturnPaymentByPaymentCard".to_string(),
                 num_device: 2,
                 amount: Some(50.0),
-                universal_id: Some("CN:4276****1234;RN:26;RRN:111222333444;AC:A77777;TRX:99".to_string()),
+                universal_id: Some(
+                    "CN:4276****1234;RN:26;RRN:111222333444;AC:A77777;TRX:99".to_string(),
+                ),
                 ..Default::default()
             })
             .await
@@ -1134,7 +1236,11 @@ mod tests {
 
         // 4. Settlement -> Op 59
         let r4 = drv
-            .execute(&CommandRequest { command: "Settlement".to_string(), num_device: 2, ..Default::default() })
+            .execute(&CommandRequest {
+                command: "Settlement".to_string(),
+                num_device: 2,
+                ..Default::default()
+            })
             .await
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(r4.status, ExecuteStatus::Ok);
@@ -1152,9 +1258,18 @@ mod tests {
         assert!(msgs[1].get_str(tags::TERMINAL_DATE_TIME).is_some());
 
         assert_eq!(msgs[2].get_str(tags::OPERATION_CODE).as_deref(), Some("29"));
-        assert_eq!(msgs[2].get_str(tags::REFERENCE_NUMBER).as_deref(), Some("111222333444"));
-        assert_eq!(msgs[2].get_str(tags::AUTHORIZATION_CODE).as_deref(), Some("A77777"));
-        assert_eq!(msgs[2].get_str(tags::TERMINAL_TRX_ID).as_deref(), Some("99"));
+        assert_eq!(
+            msgs[2].get_str(tags::REFERENCE_NUMBER).as_deref(),
+            Some("111222333444")
+        );
+        assert_eq!(
+            msgs[2].get_str(tags::AUTHORIZATION_CODE).as_deref(),
+            Some("A77777")
+        );
+        assert_eq!(
+            msgs[2].get_str(tags::TERMINAL_TRX_ID).as_deref(),
+            Some("99")
+        );
 
         assert_eq!(msgs[3].get_str(tags::OPERATION_CODE).as_deref(), Some("59"));
     }
@@ -1173,6 +1288,7 @@ mod tests {
 
             let mut real = SmartSaleMessage::new();
             real.set_str(tags::OPERATION_CODE, ops::SETTLEMENT);
+            real.set_str(tags::TERMINAL_ID, "95039854");
             real.set_str(tags::STATUS, "1");
             real.set_str(tags::RESPONSE_CODE_HOST, "00");
             real.set_str(tags::TEXT_RESPONSE, "СВЕРКА ВЫПОЛНЕНА");
@@ -1205,15 +1321,23 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .unwrap_or_else(|e| unreachable!("{e}"));
-        let addr = listener.local_addr().unwrap_or_else(|e| unreachable!("{e}"));
+        let addr = listener
+            .local_addr()
+            .unwrap_or_else(|e| unreachable!("{e}"));
 
         let server = tokio::spawn(async move {
             if let Ok((mut sock, _)) = listener.accept().await {
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
-                assert!(req_str.contains("<field id=\"00\">25000</field>"), "req: {req_str}");
-                assert!(req_str.contains("<field id=\"25\">1</field>"), "req: {req_str}");
+                assert!(
+                    req_str.contains("<field id=\"00\">25000</field>"),
+                    "req: {req_str}"
+                );
+                assert!(
+                    req_str.contains("<field id=\"25\">1</field>"),
+                    "req: {req_str}"
+                );
 
                 let body_utf8 = "<?xml version=\"1.0\" encoding=\"windows-1251\"?>\
 <response>\
@@ -1244,8 +1368,8 @@ mod tests {
             url: url.clone(),
             timeout_ms: 15_000,
         };
-        let mut drv = InpasDriver::new_dualconnector_http(cfg, url)
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        let mut drv =
+            InpasDriver::new_dualconnector_http(cfg, url).unwrap_or_else(|e| unreachable!("{e}"));
         let resp = drv
             .execute(&CommandRequest {
                 command: "PayByPaymentCard".to_string(),

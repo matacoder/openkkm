@@ -317,9 +317,7 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
             let atol_usb_online = busy_online.contains("usb://atol");
             for cand in openkkm_discovery::usb::enumerate_serial_candidates() {
                 // Skip ATOL's own USB-COM ports (fiscal + EoU OFD) when ATOL UsbAuto is already Online!
-                if atol_usb_online
-                    && cand.hint == openkkm_discovery::usb::UsbVendorHint::Atol
-                {
+                if atol_usb_online && cand.hint == openkkm_discovery::usb::UsbVendorHint::Atol {
                     continue;
                 }
                 if matches!(
@@ -599,7 +597,9 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
             title: format!("Оффлайн-устройств: {}", offline_devs.len()),
             severity: "warn".to_string(),
             details: offline_devs.join("; "),
-            recommendation: "После устранения конфликтов портов нажмите «Переподключить все устройства».".to_string(),
+            recommendation:
+                "После устранения конфликтов портов нажмите «Переподключить все устройства»."
+                    .to_string(),
             fix: Some(DiagnosticFixAction {
                 action: "reconnect_all".to_string(),
                 label: "Переподключить все устройства".to_string(),
@@ -740,7 +740,10 @@ pub async fn apply_diagnostic_fix(
                 .target
                 .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
                 .unwrap_or_else(|| format!("http://127.0.0.1:{dc_port}"));
-            match manager.switch_inpas_to_dualconnector_http(url.clone()).await {
+            match manager
+                .switch_inpas_to_dualconnector_http(url.clone())
+                .await
+            {
                 Ok(num) => steps.push(format!(
                     "Терминал INPAS №{num} переключён на хост-прокси DualConnector ({url})"
                 )),
@@ -820,7 +823,10 @@ pub async fn apply_diagnostic_fix(
             }
 
             if let Some(url) = want_dc_switch {
-                if let Ok(num) = manager.switch_inpas_to_dualconnector_http(url.clone()).await {
+                if let Ok(num) = manager
+                    .switch_inpas_to_dualconnector_http(url.clone())
+                    .await
+                {
                     steps.push(format!("INPAS №{num} переключён на DualConnector ({url})"));
                 }
             }
@@ -849,7 +855,9 @@ pub async fn apply_diagnostic_fix(
     } else {
         steps.join(" · ")
     };
-    manager.audit().log_system("INFO", &format!("Диагностика/починка: {message}"));
+    manager
+        .audit()
+        .log_system("INFO", &format!("Диагностика/починка: {message}"));
 
     DiagnosticFixResponse {
         ok,
@@ -879,6 +887,58 @@ fn kill_windows_pids(_pids: &[u32]) -> std::result::Result<String, String> {
     Err("Автоматическое завершение конфликтующих процессов поддерживается в Windows".to_string())
 }
 
+#[cfg(any(windows, test))]
+fn detect_conflicting_services(services: &[WindowsServiceInfo]) -> HashSet<String> {
+    services
+        .iter()
+        .filter(|s| {
+            s.running
+                && is_safe_service_name(&s.name)
+                && matches!(
+                    classify_process_or_service(&s.name, &s.display_name),
+                    Some(
+                        ConflictCategory::AtolWebServer
+                            | ConflictCategory::DualConnectorService
+                            | ConflictCategory::WatchDog
+                    )
+                )
+        })
+        .map(|s| s.name.to_ascii_lowercase())
+        .collect()
+}
+
+#[cfg(any(windows, test))]
+fn needs_elevation(code: Option<i32>, svc: &str) -> std::result::Result<bool, String> {
+    match code {
+        Some(0) => Ok(false),
+        Some(5) => Ok(true),
+        _ => Err(format!("Ошибка sc.exe для службы «{svc}», код {code:?}")),
+    }
+}
+
+#[cfg(windows)]
+fn wait_stopped(name: &str) -> std::result::Result<(), String> {
+    use windows_service::{
+        service::{ServiceAccess, ServiceState},
+        service_manager::{ServiceManager, ServiceManagerAccess},
+    };
+    let service = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .and_then(|manager| manager.open_service(name, ServiceAccess::QUERY_STATUS))
+        .map_err(|e| format!("Ошибка доступа к службе «{name}»: {e}"))?;
+    for _ in 0..40 {
+        if service
+            .query_status()
+            .map_err(|e| format!("Ошибка проверки службы «{name}»: {e}"))?
+            .current_state
+            == ServiceState::Stopped
+        {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    Err(format!("Служба «{name}» не остановилась за 6 секунд"))
+}
+
 /// Stop/disable validated services and terminate validated PIDs.
 /// Tries silently first (`CREATE_NO_WINDOW`); if Windows denies access (needs elevation),
 /// invokes ONE single UAC-elevated PowerShell script so the user clicks "Да" at most once.
@@ -894,35 +954,65 @@ fn stop_services_and_pids_batched(
     let mut need_uac_pids = Vec::new();
     let mut done_notes = Vec::new();
 
+    let allowed = detect_conflicting_services(&list_running_windows_services());
+    if let Some(svc) = services
+        .iter()
+        .find(|s| !allowed.contains(&s.to_ascii_lowercase()))
+    {
+        return Err(format!(
+            "Служба «{svc}» не входит в актуальный список кассовых конфликтов"
+        ));
+    }
     for svc in services {
-        if !is_safe_service_name(svc) {
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("sc.exe")
+                .args(args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("Не удалось выполнить sc.exe: {e}"))?;
+            needs_elevation(out.status.code(), svc)
+        };
+        if run(&["stop", svc])? {
+            need_uac_services.push(svc.clone());
             continue;
         }
-        let stop_out = std::process::Command::new("sc")
-            .args(["stop", svc])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        let cfg_out = std::process::Command::new("sc")
-            .args(["config", svc, "start=", "disabled"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-
-        let stop_code = stop_out.as_ref().ok().and_then(|o| o.status.code()).unwrap_or(5);
-        let cfg_code = cfg_out.as_ref().ok().and_then(|o| o.status.code()).unwrap_or(5);
-        // sc stop returns 0 (ok) or 1062 (already stopped); 5 = ERROR_ACCESS_DENIED
-        if stop_code == 5 || cfg_code == 5 {
+        wait_stopped(svc)?;
+        if run(&["config", svc, "start=", "disabled"])? {
             need_uac_services.push(svc.clone());
         } else {
             done_notes.push(format!("служба «{svc}» остановлена и отключена"));
         }
     }
 
+    // Процессы служб останавливаем исключительно через SCM, включая пакетное исправление.
+    let stop_process = |pid: u32| {
+        format!(
+            r#"
+$p = Get-Process -Id {pid} -ErrorAction SilentlyContinue
+if ($p) {{
+    $null = $p.Handle
+    if (Get-CimInstance Win32_Service -Filter 'ProcessId = {pid}' -ErrorAction Stop) {{
+        throw 'PID {pid}: остановите службу через SCM'
+    }}
+    $p.Kill()
+    if (-not $p.WaitForExit(3000)) {{ throw 'PID {pid}: процесс не завершился' }}
+}}
+"#
+        )
+    };
     for &pid in pids {
-        let out = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/F"])
+        if !list_running_processes()
+            .iter()
+            .any(|p| p.pid == pid && classify_process_or_service(&p.name, &p.cmd_hint).is_some())
+        {
+            continue;
+        }
+        let code = format!("$ErrorActionPreference = 'Stop'\n{}", stop_process(pid));
+        let ok_kill = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &code])
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        let ok_kill = out.as_ref().map(|o| o.status.success()).unwrap_or(false);
+            .output()
+            .is_ok_and(|o| o.status.success());
         if ok_kill {
             done_notes.push(format!("процесс PID {pid} завершён"));
         } else {
@@ -931,42 +1021,43 @@ fn stop_services_and_pids_batched(
     }
 
     if !need_uac_services.is_empty() || !need_uac_pids.is_empty() {
-        let stamp = format!(
-            "{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_millis()
-        );
+        let stamp = uuid::Uuid::new_v4();
         let ps1_path = std::env::temp_dir().join(format!("openkkm-fix-{stamp}.ps1"));
         let done_path = std::env::temp_dir().join(format!("openkkm-fix-{stamp}.done"));
 
-        // Never use blocking `Stop-Service` (which hangs forever on STOP_PENDING services)!
-        // Instead: disable service, send async `sc stop`, wait 600ms, then force-kill residual PID.
-        let mut script = String::from("$ErrorActionPreference = 'SilentlyContinue'\r\n");
+        let mut script = String::from("$ErrorActionPreference = 'Stop'\ntry {\n");
         for svc in &need_uac_services {
             script.push_str(&format!(
-                "sc.exe config \"{svc}\" start= disabled | Out-Null\r\n\
-                 sc.exe stop \"{svc}\" | Out-Null\r\n"
+                r#"
+$s = Get-Service -Name '{svc}'
+if ($s.Status -ne 'Stopped') {{
+    sc.exe stop '{svc}' | Out-Null
+    if ($LASTEXITCODE -ne 0) {{ throw 'Ошибка остановки службы {svc}: ' + $LASTEXITCODE }}
+    $s.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(6))
+}}
+$s.Refresh()
+if ($s.Status -ne 'Stopped') {{ throw 'Служба {svc} не остановлена' }}
+sc.exe config '{svc}' start= disabled | Out-Null
+if ($LASTEXITCODE -ne 0) {{ throw 'Ошибка отключения службы {svc}: ' + $LASTEXITCODE }}
+"#
             ));
         }
-        if !need_uac_services.is_empty() {
-            script.push_str("Start-Sleep -Milliseconds 600\r\n");
-            for svc in &need_uac_services {
-                script.push_str(&format!(
-                    "$q = sc.exe queryex \"{svc}\" | Out-String\r\n\
-                     if ($q -match 'PID\\s*:\\s*(\\d+)') {{ $sp = [int]$Matches[1]; if ($sp -gt 0) {{ taskkill.exe /PID $sp /F | Out-Null }} }}\r\n"
-                ));
-            }
-        }
         for &pid in &need_uac_pids {
-            script.push_str(&format!("taskkill.exe /PID {pid} /F | Out-Null\r\n"));
+            script.push_str(&stop_process(pid));
         }
         script.push_str(&format!(
-            "Set-Content -Path '{}' -Value 'OK' -Encoding ascii\r\n",
-            done_path.display()
+            r#"
+$result = 'OK'
+}} catch {{ $result = 'ERR: ' + $_.Exception.Message }}
+[IO.File]::WriteAllText('{}', $result)
+"#,
+            done_path.display().to_string().replace('\'', "''")
         ));
-
-        std::fs::write(&ps1_path, script)
-            .map_err(|e| format!("Не удалось создать временный скрипт починки: {e}"))?;
+        std::fs::write(
+            &ps1_path,
+            crate::autostart::encode_utf16le_with_bom(&script),
+        )
+        .map_err(|e| format!("Не удалось создать временный скрипт починки: {e}"))?;
 
         let launched = launch_elevated_powershell(&ps1_path);
         if !launched {
@@ -978,19 +1069,24 @@ fn stop_services_and_pids_batched(
             );
         }
 
-        // Wait up to 15 seconds (hard bounded timeout — NEVER hangs!) for `.done` marker file.
-        let mut completed = false;
-        for _ in 0..100 {
-            if done_path.exists() {
-                completed = true;
-                break;
+        let mut result = None;
+        let timeout = 15 + need_uac_services.len() * 6 + need_uac_pids.len() * 3;
+        for _ in 0..timeout * 10 {
+            if let Ok(status) = std::fs::read_to_string(&done_path) {
+                if !status.is_empty() {
+                    result = Some(status);
+                    break;
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
         let _ = std::fs::remove_file(&ps1_path);
         let _ = std::fs::remove_file(&done_path);
 
-        if completed {
+        if let Some(status) = result {
+            if status.trim() != "OK" {
+                return Err(format!("Ошибка исправления: {status}"));
+            }
             if !need_uac_services.is_empty() {
                 done_notes.push(format!(
                     "службы ({}) остановлены и отключены от имени администратора",
@@ -1005,7 +1101,7 @@ fn stop_services_and_pids_batched(
             }
         } else {
             return Err(
-                "Истёк тайм-аут ожидания (15 сек) выполнения починки от имени администратора — проверьте, что окно UAC подтверждено, и нажмите «Проверить снова»."
+                "Истёк тайм-аут ожидания выполнения починки от имени администратора — проверьте, что окно UAC подтверждено, и нажмите «Проверить снова»."
                     .to_string(),
             );
         }
@@ -1029,7 +1125,10 @@ fn launch_elevated_powershell(ps1_path: &std::path::Path) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
     fn to_wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     let verb = to_wide("runas");
@@ -1065,6 +1164,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_running_conflicts_can_be_stopped() {
+        let services = ["Spooler", "OpenKKM", "AtolWebServer", "DualConnector"].map(|name| {
+            WindowsServiceInfo {
+                name: name.into(),
+                display_name: String::new(),
+                running: name != "DualConnector",
+            }
+        });
+        assert_eq!(
+            detect_conflicting_services(&services),
+            HashSet::from(["atolwebserver".to_string()])
+        );
+        assert_eq!(needs_elevation(Some(5), "test"), Ok(true));
+        assert_eq!(needs_elevation(Some(0), "test"), Ok(false));
+        assert!(needs_elevation(Some(1060), "test").is_err());
+        assert!(needs_elevation(None, "test").is_err());
+    }
+
+    #[test]
     fn classifies_conflicting_services_and_ignores_eou() {
         assert_eq!(
             classify_process_or_service("fptr10_web_server.exe", "WEB Requests KKT (32 бита)"),
@@ -1087,10 +1205,7 @@ mod tests {
             classify_process_or_service("EoU.exe", "ATOL Ethernet over USB"),
             None
         );
-        assert_eq!(
-            classify_process_or_service("notepad.exe", "Блокнот"),
-            None
-        );
+        assert_eq!(classify_process_or_service("notepad.exe", "Блокнот"), None);
     }
 
     #[test]
@@ -1131,6 +1246,8 @@ DISPLAY_NAME: INPAS Dual Connector Service
         assert!(is_busy_serial_error_text(
             "Процесс не может получить доступ к файлу, так как этот файл используется другим процессом."
         ));
-        assert!(!is_busy_serial_error_text("Не удаётся найти указанный файл."));
+        assert!(!is_busy_serial_error_text(
+            "Не удаётся найти указанный файл."
+        ));
     }
 }
