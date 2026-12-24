@@ -415,8 +415,10 @@ async fn redirect_public_pages(req: Request, next: Next) -> Response {
         .and_then(|value| value.split(',').next())
         .and_then(|first| first.trim().parse::<axum::http::uri::Authority>().ok())
         .map(|authority| authority.host().to_ascii_lowercase());
-    // openkkm.com and openkkm.mtkv.ru serve pages directly until openkkm.ru is delegated in the .ru zone.
-    if matches!(host.as_deref(), Some("www.openkkm.ru")) {
+    if matches!(
+        host.as_deref(),
+        Some("www.openkkm.ru" | "openkkm.com" | "www.openkkm.com" | "openkkm.mtkv.ru")
+    ) {
         let target = req.uri().path_and_query().map_or("/", |pq| pq.as_str());
         return (
             StatusCode::MOVED_PERMANENTLY,
@@ -1139,10 +1141,13 @@ mod tests {
                 .header(header::HOST, host)
         };
         for (request, location) in [
+            (get("/", legacy), "https://openkkm.ru/"),
             (
                 get("/help?q=atol", "www.openkkm.ru"),
                 "https://openkkm.ru/help?q=atol",
             ),
+            (get("/", "openkkm.com"), "https://openkkm.ru/"),
+            (get("/help", "www.openkkm.com"), "https://openkkm.ru/help"),
             (
                 client
                     .head(format!("http://{addr}/roadmap"))
@@ -1154,14 +1159,7 @@ mod tests {
             assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
             assert_eq!(response.headers()[header::LOCATION], location);
         }
-        for host in [
-            "openkkm.ru",
-            legacy,
-            "openkkm.com",
-            "www.openkkm.com",
-            "localhost",
-            "127.0.0.1",
-        ] {
+        for host in ["openkkm.ru", "localhost", "127.0.0.1"] {
             assert_eq!(get("/", host).send().await?.status(), StatusCode::OK);
         }
         for (path, status) in [
