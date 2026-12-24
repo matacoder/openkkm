@@ -3,14 +3,117 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OpenKKM — кассовый сервер для АТОЛ и INPAS</title>
-<meta name="description" content="OpenKKM — открытый кассовый и эквайринговый сервер на Rust для АТОЛ (ФФД 1.2), Честного ЗНАКа и терминалов INPAS. Один файл, пошаговый мастер, без прав администратора.">
+<title>OpenKKM — бесплатный кассовый сервер для АТОЛ, Штрих-М и INPAS</title>
+<meta name="description" content="OpenKKM связывает учётную систему с кассами АТОЛ и Штрих-М, терминалами INPAS и Сбербанка. Поддерживает ФФД 1.2 и проверку маркировки «Честный ЗНАК».">
+<meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1">
+<link rel="canonical" href="https://openkkm.mtkv.ru/">
+<link rel="alternate" type="text/markdown" href="https://openkkm.mtkv.ru/llms.txt" title="OpenKKM LLMs.txt">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="ru_RU">
+<meta property="og:site_name" content="OpenKKM">
+<meta property="og:title" content="OpenKKM — бесплатный кассовый сервер для АТОЛ, Штрих-М и INPAS">
+<meta property="og:description" content="OpenKKM связывает учётную систему с кассами АТОЛ и Штрих-М, терминалами INPAS и Сбербанка. Поддерживает ФФД 1.2 и проверку маркировки «Честный ЗНАК».">
+<meta property="og:url" content="https://openkkm.mtkv.ru/">
+<meta property="og:image" content="https://openkkm.mtkv.ru/shots/settings.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="OpenKKM — бесплатный кассовый сервер для АТОЛ, Штрих-М и INPAS">
+<meta name="twitter:description" content="OpenKKM связывает учётную систему с кассами АТОЛ и Штрих-М, терминалами INPAS и Сбербанка. Поддерживает ФФД 1.2 и проверку маркировки «Честный ЗНАК».">
+<meta name="twitter:image" content="https://openkkm.mtkv.ru/shots/settings.png">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "name": "OpenKKM",
+      "url": "https://openkkm.mtkv.ru/",
+      "description": "OpenKKM связывает учётную систему с кассами АТОЛ и Штрих-М, терминалами INPAS и Сбербанка. Поддерживает ФФД 1.2 и проверку маркировки «Честный ЗНАК».",
+      "applicationCategory": "BusinessApplication",
+      "operatingSystem": "Windows 10/11 x64, Linux (сборка из исходников)",
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "RUB"
+      },
+      "license": "https://opensource.org/licenses/MIT",
+      "codeRepository": "https://github.com/matacoder/openkkm",
+      "downloadUrl": "https://github.com/matacoder/openkkm/releases/latest/download/openkkm-server-windows-x86_64.exe",
+      "author": {
+        "@type": "Person",
+        "name": "Денис Матаков",
+        "email": "mailto:d@mtkv.ru",
+        "affiliation": {
+          "@type": "Organization",
+          "name": "МТКВ",
+          "url": "https://mtkv.ru"
+        }
+      }
+    },
+    {
+      "@type": "WebSite",
+      "name": "OpenKKM",
+      "url": "https://openkkm.mtkv.ru/",
+      "inLanguage": "ru-RU"
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Сколько стоит OpenKKM?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Программа бесплатна. Исходный код доступен на условиях MIT или Apache-2.0."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "На каких системах работает OpenKKM?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Для Windows 10 и 11 x64 доступен готовый файл. Для Linux соберите программу из исходников командой cargo build --release."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Нужны ли права администратора для установки и автозапуска?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "OpenKKM можно установить в профиль пользователя и запускать при входе в Windows без прав администратора. Для установки драйверов могут понадобиться повышенные права."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Что делать, если порт кассы занят?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Проверьте, какая программа удерживает порт. Завершите текущую операцию, закройте тестовую утилиту драйвера и снова запросите состояние кассы."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Почему терминал INPAS не отвечает по сети?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Проверьте IP-адрес, порт и доступность терминала из сети кассы. Дождитесь сообщения «Ожидание команды от ККМ» и нажмите «Проверить связь»."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Что означает Status = 5 (AlreadyDone)?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Команда с этим IdCommand уже выполнена. Сервер вернул сохранённый результат без повторного выполнения операции."
+          }
+        }
+      ]
+    }
+  ]
+}
+</script>
 <meta name="theme-color" content="#fafaf8">
 <link rel="icon" type="image/png" href="/icon-192.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<meta property="og:title" content="OpenKKM — кассовый сервер для АТОЛ и INPAS">
-<meta property="og:description" content="Один файл без прав администратора. Сам проверит драйверы, найдёт кассы по USB и сети, поможет напечатать X-отчёт.">
-<meta property="og:image" content="https://openkkm.mtkv.ru/icon-512.png">
 <script>
 // Applies the saved theme before paint; without a saved choice the system setting wins.
 (() => {
@@ -332,6 +435,11 @@ footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between;
   .about{grid-template-columns:1fr;gap:20px}
   .about img{width:132px;height:132px}
 }
+.compat { overflow-x:auto; margin:1.5rem 0; }
+.compat table { width:100%; border-collapse:collapse; font-size:15px; }
+.compat caption { text-align:left; font-weight:600; font-size:18px; }
+.compat th, .compat td { padding:12px 8px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top; overflow-wrap:anywhere; }
+.compat thead { background:var(--subtle); }
 </style>
 </head>
 <body>
@@ -354,11 +462,12 @@ footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between;
   <a class="nav-cta" id="nav-dl" href="https://github.com/matacoder/openkkm/releases/latest/download/openkkm-server-windows-x86_64.exe">Скачать</a>
 </div></nav>
 
+<main>
 <header class="hero"><div class="wrap hero-grid">
   <div>
     <div class="ver-chip"><span class="ver-dot"></span><span id="hero-meta">Готовый бинарник для Windows x64; для Linux — сборка из исходников (cargo build --release)</span></div>
-    <h1>Кассовый сервер для АТОЛ и INPAS, который настраивается за 2 минуты</h1>
-    <p class="lead">Один файл без установщика и пароля администратора. Сам проверит драйверы, найдёт кассы по USB и терминалы в сети, пропишется в автозапуск и поможет напечатать контрольный X-отчёт.</p>
+    <h1>Кассовый сервер OpenKKM для торговли в России</h1>
+    <p class="lead">OpenKKM — это бесплатный кассовый и эквайринговый сервер с открытым исходным кодом на Rust. Он передаёт команды учётной системы кассам и банковским терминалам, проверяет коды маркировки и поддерживает ФФД 1.2.</p>
     <div class="hero-actions">
       <a class="btn primary" id="cta-main" href="https://github.com/matacoder/openkkm/releases/latest/download/openkkm-server-windows-x86_64.exe">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 5-5m-5 5-5-5M4 19h16"/></svg>
@@ -456,8 +565,22 @@ footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between;
 <section id="drivers" class="alt"><div class="wrap">
   <div class="sec-head">
     <div class="kicker">Оборудование</div>
-    <h2>Что с драйверами для АТОЛ и INPAS</h2>
+    <h2>Оборудование и драйверы</h2>
     <p>OpenKKM сам проверяет всё при первом запуске и на вкладке «Драйверы». Ниже — коротко, что может понадобиться заранее.</p>
+  </div>
+  <div class="compat">
+    <table>
+      <caption>Совместимость оборудования с OpenKKM</caption>
+      <thead><tr><th scope="col">Оборудование</th><th scope="col">Подключение</th><th scope="col">Как проверить</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">АТОЛ 5.x</th><td>ДТО 10 x64, USB Auto</td><td>Сверьте модель кассы и номер ФН в разделе «Состояние».</td></tr>
+        <tr><th scope="row">Штрих-М, Ритейл-01Ф</th><td>COM или TCP</td><td>Укажите порт или сетевой адрес и запросите состояние кассы.</td></tr>
+        <tr><th scope="row">INPAS, PAX</th><td>DualConnector.dll, HTTP или LAN</td><td>Выберите режим, который настроил банк, и нажмите «Проверить связь».</td></tr>
+        <tr><th scope="row">Сбербанк</th><td>UPOS для Windows, pilot_nt.dll</td><td>Установите комплект банка и проверьте связь с терминалом.</td></tr>
+        <tr><th scope="row">Весы</th><td>COM</td><td>Сравните ответ GetWeight с показанием дисплея.</td></tr>
+        <tr><th scope="row">Сканер штрихкодов</th><td>COM</td><td>Нажмите «Считать ШК» и отсканируйте этикетку.</td></tr>
+      </tbody>
+    </table>
   </div>
 
   <div class="two-col">
@@ -559,7 +682,7 @@ sc.exe start OpenKKM</pre>
 <section><div class="wrap">
   <div class="sec-head">
     <div class="kicker">Архитектура</div>
-    <h2>Почему OpenKKM не зависает на смене</h2>
+    <h2>Как OpenKKM обрабатывает кассовые операции</h2>
   </div>
   <div class="spec-list">
     <div class="spec-item">
@@ -587,11 +710,12 @@ sc.exe start OpenKKM</pre>
     <h2>Частые вопросы</h2>
   </div>
   <div style="max-width:780px">
-    <details><summary>Нужны ли права администратора для установки и автозапуска?</summary><p>Нет. Достаточно положить файл в папку пользователя и запустить двойным кликом. Автозапуск и расширение браузера регистрируются в пользовательской ветке <code>HKCU</code> без пароля администратора.</p></details>
-    <details><summary>Касса не находится: «порт занят»</summary><p>Закройте другую кассовую программу, которая удерживает COM/USB-порт, и переподключите USB-кабель — Plug &amp; Play восстановит связь сам за 3 секунды.</p></details>
-    <details><summary>Терминал INPAS не отвечает по сети</summary><p>Проверьте, что на экране PAX написано <i>«ОЖИДАНИЕ КОМАНДЫ ОТ ККМ»</i> и терминал находится в той же подсети, затем нажмите «Найти оборудование» в окне настроек.</p></details>
-    <details><summary>Что означает ответ «Status = 5 (AlreadyDone)»?</summary><p>Это сработала защита от дублей: чек с этим <code>IdCommand</code> уже был пробит ранее, и сервер вернул исходный результат без повторной фискализации.</p></details>
-    <details><summary>Сколько стоит OpenKKM?</summary><p>Бесплатно. Исходный код полностью открыт под лицензиями MIT и Apache-2.0.</p></details>
+    <details><summary>Сколько стоит OpenKKM?</summary><p>Программа бесплатна. Исходный код доступен на условиях MIT или Apache-2.0.</p></details>
+    <details><summary>На каких системах работает OpenKKM?</summary><p>Для Windows 10 и 11 x64 доступен готовый файл. Для Linux соберите программу из исходников командой cargo build --release.</p></details>
+    <details><summary>Нужны ли права администратора для установки и автозапуска?</summary><p>OpenKKM можно установить в профиль пользователя и запускать при входе в Windows без прав администратора. Для установки драйверов могут понадобиться повышенные права.</p></details>
+    <details><summary>Что делать, если порт кассы занят?</summary><p>Проверьте, какая программа удерживает порт. Завершите текущую операцию, закройте тестовую утилиту драйвера и снова запросите состояние кассы.</p></details>
+    <details><summary>Почему терминал INPAS не отвечает по сети?</summary><p>Проверьте IP-адрес, порт и доступность терминала из сети кассы. Дождитесь сообщения «Ожидание команды от ККМ» и нажмите «Проверить связь».</p></details>
+    <details><summary>Что означает Status = 5 (AlreadyDone)?</summary><p>Команда с этим IdCommand уже выполнена. Сервер вернул сохранённый результат без повторного выполнения операции.</p></details>
   </div>
 </div></section>
 
@@ -609,8 +733,9 @@ sc.exe start OpenKKM</pre>
   </div>
 </div></section>
 
+</main>
 <footer><div class="wrap">
-  <span>OpenKKM · MIT / Apache-2.0</span>
+  <span>OpenKKM · MIT / Apache-2.0 · <a href="/llms.txt">llms.txt</a></span>
   <span class="credit">Поддержка и развитие <a href="https://mtkv.ru/?utm_source=openkkm&amp;utm_medium=footer" aria-label="МТКВ — основной сайт"><img src="/mtkv-192.png" alt=""><span>МТКВ</span></a></span>
   <span><a href="/help">Справка</a> · <a href="/swagger">Swagger API</a> · <a href="/roadmap">План развития</a> · <a href="https://github.com/matacoder/openkkm">GitHub</a> · <a href="https://github.com/matacoder/openkkm/releases">Релизы</a> · <a href="https://github.com/matacoder/openkkm/blob/main/docs/guide.html">Инструкция</a></span>
 </div></footer>

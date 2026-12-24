@@ -355,9 +355,6 @@ async fn main() {
         .route("/api/v1/export", get(export_jsonl))
         .route("/api/v1/latest-release", get(latest_release))
         .route("/api/v1/standards-audit", get(standards_audit_info))
-        .route("/swagger", get(swagger_page))
-        .route("/roadmap", get(roadmap_page))
-        .route("/help", get(help_page))
         .route("/openapi.json", get(openapi_json))
         .route("/", get(home))
         .route("/dashboard", get(dashboard_page))
@@ -379,7 +376,8 @@ async fn main() {
         .route("/shots/wizard.png", get(|| png(SHOT_WIZARD)))
         .route("/shots/settings.png", get(|| png(SHOT_SETTINGS)))
         .route("/shots/swagger.png", get(|| png(SHOT_SWAGGER)))
-        .with_state(state);
+        .with_state(state)
+        .merge(public_pages());
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     tracing::info!("OpenKKM Telemetry Collector listening on http://{addr}");
@@ -650,8 +648,85 @@ async fn image(bytes: &'static [u8], mime: &'static str) -> Response {
         .into_response()
 }
 
+const ROBOTS: &str = "User-agent: *
+Allow: /
+Disallow: /dashboard
+Disallow: /api/
+
+User-agent: OAI-SearchBot
+User-agent: GPTBot
+User-agent: ChatGPT-User
+User-agent: ClaudeBot
+User-agent: PerplexityBot
+User-agent: Google-Extended
+User-agent: Yandex
+Allow: /
+Disallow: /dashboard
+Disallow: /api/
+
+Sitemap: https://openkkm.mtkv.ru/sitemap.xml
+Host: https://openkkm.mtkv.ru
+";
+
+const SITEMAP: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://openkkm.mtkv.ru/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url>
+  <url><loc>https://openkkm.mtkv.ru/help</loc><changefreq>weekly</changefreq><priority>0.9</priority></url>
+  <url><loc>https://openkkm.mtkv.ru/roadmap</loc><changefreq>weekly</changefreq><priority>0.8</priority></url>
+  <url><loc>https://openkkm.mtkv.ru/swagger</loc><changefreq>monthly</changefreq><priority>0.8</priority></url>
+  <url><loc>https://openkkm.mtkv.ru/llms.txt</loc><changefreq>weekly</changefreq><priority>0.6</priority></url>
+</urlset>
+"#;
+
+fn public_pages() -> Router {
+    const MARKDOWN: &str = "text/markdown; charset=utf-8";
+    Router::new()
+        .route("/swagger", get(swagger_page))
+        .route("/roadmap", get(roadmap_page))
+        .route("/help", get(help_page))
+        .route("/robots.txt", get(|| async { ROBOTS }))
+        .route(
+            "/sitemap.xml",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+                    SITEMAP,
+                )
+            }),
+        )
+        .route(
+            "/llms.txt",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, MARKDOWN)],
+                    include_str!("../assets/llms.txt"),
+                )
+            }),
+        )
+        .route(
+            "/llms-full.txt",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, MARKDOWN)],
+                    include_str!("../assets/llms-full.txt"),
+                )
+            }),
+        )
+}
+
 async fn swagger_page() -> Html<&'static str> {
-    Html(SWAGGER_HTML)
+    static PAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        SWAGGER_HTML.replacen("</head>", r#"<link rel="canonical" href="https://openkkm.mtkv.ru/swagger">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="ru_RU">
+<meta property="og:site_name" content="OpenKKM">
+<meta property="og:title" content="OpenKKM — справочник API и примеры запросов">
+<meta property="og:description" content="Команды POST /Execute для работы с кассами, терминалами и маркировкой. Примеры запросов и ответов в Swagger.">
+<meta property="og:url" content="https://openkkm.mtkv.ru/swagger">
+<meta property="og:image" content="https://openkkm.mtkv.ru/shots/swagger.png">
+</head>"#, 1)
+    });
+    Html(PAGE.as_str())
 }
 
 async fn roadmap_page() -> Html<&'static str> {
@@ -889,6 +964,86 @@ refresh();
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structured_data_is_valid() -> Result<(), Box<dyn std::error::Error>> {
+        for html in [LANDING_HTML, HELP_HTML, ROADMAP_HTML] {
+            let mut blocks = html
+                .split(r#"<script type="application/ld+json">"#)
+                .skip(1)
+                .peekable();
+            assert!(blocks.peek().is_some());
+            for block in blocks {
+                let (data, _) = block
+                    .split_once("</script>")
+                    .ok_or("Не закрыт блок JSON-LD")?;
+                let graph: serde_json::Value = serde_json::from_str(data)?;
+                assert!(graph["@graph"].is_array());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn public_routes() -> Result<(), Box<dyn std::error::Error>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, public_pages()).await });
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        for (path, mime, marker) in [
+            (
+                "/robots.txt",
+                "text/plain",
+                "Sitemap: https://openkkm.mtkv.ru/sitemap.xml",
+            ),
+            (
+                "/sitemap.xml",
+                "application/xml",
+                "<loc>https://openkkm.mtkv.ru/help</loc>",
+            ),
+            ("/llms.txt", "text/markdown", "# OpenKKM"),
+            ("/llms-full.txt", "text/markdown", "POST /Execute"),
+            ("/help", "text/html", "Справка OpenKKM"),
+            (
+                "/swagger",
+                "text/html",
+                r#"rel="canonical" href="https://openkkm.mtkv.ru/swagger""#,
+            ),
+        ] {
+            let response = client.get(format!("http://{addr}{path}")).send().await?;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                format!("{mime}; charset=utf-8")
+            );
+            let body = response.text().await?;
+            assert!(body.contains(marker), "{path}");
+            if path == "/robots.txt" {
+                for agent in [
+                    "*",
+                    "OAI-SearchBot",
+                    "GPTBot",
+                    "ChatGPT-User",
+                    "ClaudeBot",
+                    "PerplexityBot",
+                    "Google-Extended",
+                    "Yandex",
+                ] {
+                    assert!(body.split("\n\n").any(|group| group
+                        .lines()
+                        .any(|line| line == format!("User-agent: {agent}"))
+                        && group.contains("Allow: /\nDisallow: /dashboard\nDisallow: /api/")));
+                }
+                assert!(body.contains("Host: https://openkkm.mtkv.ru"));
+            }
+            if path == "/sitemap.xml" {
+                assert!(!body.contains("/dashboard"));
+                assert_eq!(body.matches("<url>").count(), 5);
+            }
+        }
+        server.abort();
+        Ok(())
+    }
 
     #[test]
     fn token_required_even_when_unconfigured() {
