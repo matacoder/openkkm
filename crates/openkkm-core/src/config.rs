@@ -63,7 +63,7 @@ impl Default for AppConfig {
 pub struct TelemetryConfig {
     /// Enabled by default; users can opt out here, in Web UI, or via `OPENKKM_TELEMETRY=0`.
     pub enabled: bool,
-    /// Collector ingestion endpoint (e.g. `https://openkkm.mtkv.ru/api/v1/events`).
+    /// Адрес приёма телеметрии (например, `https://openkkm.ru/api/v1/events`).
     pub endpoint: String,
     /// Random anonymous installation UUID (not tied to hardware or user identity).
     pub instance_id: Option<String>,
@@ -75,7 +75,7 @@ impl Default for TelemetryConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            endpoint: "https://openkkm.mtkv.ru/api/v1/events".to_string(),
+            endpoint: "https://openkkm.ru/api/v1/events".to_string(),
             instance_id: None,
             send_heartbeat: true,
         }

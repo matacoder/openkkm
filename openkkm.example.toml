@@ -27,7 +27,7 @@ serial_baud_rates = [115200, 9600, 57600]
 [telemetry]
 # Анонимная диагностика ошибок (без ИНН, карт, ФИО и чеков). Для отказа установите enabled = false
 enabled = true
-endpoint = "https://openkkm.mtkv.ru/api/v1/events"
+endpoint = "https://openkkm.ru/api/v1/events"
 send_heartbeat = true
 
 [updater]

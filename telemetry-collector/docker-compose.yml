@@ -1,4 +1,4 @@
-# Docker Compose для быстрого деплоя коллектора телеметрии в Dokploy на домен openkkm.mtkv.ru
+# Docker Compose для быстрого деплоя коллектора телеметрии в Dokploy на домен openkkm.ru
 services:
   openkkm-telemetry:
     build:

@@ -8,11 +8,11 @@ OpenKKM работает на кассовом компьютере. Учётн�
 
 ## Документация
 
-- [OpenKKM](https://openkkm.mtkv.ru/): возможности и загрузка.
-- [Справка](https://openkkm.mtkv.ru/help): подключение оборудования и диагностика.
-- [Swagger](https://openkkm.mtkv.ru/swagger): команды API и примеры JSON.
-- [План развития](https://openkkm.mtkv.ru/roadmap): запланированные функции и источники требований.
-- [Полная справка](https://openkkm.mtkv.ru/llms-full.txt): установка, совместимость и эксплуатация.
+- [OpenKKM](https://openkkm.ru/): возможности и загрузка.
+- [Справка](https://openkkm.ru/help): подключение оборудования и диагностика.
+- [Swagger](https://openkkm.ru/swagger): команды API и примеры JSON.
+- [План развития](https://openkkm.ru/roadmap): запланированные функции и источники требований.
+- [Полная справка](https://openkkm.ru/llms-full.txt): установка, совместимость и эксплуатация.
 
 ## Проект и контакты
 

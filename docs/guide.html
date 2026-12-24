@@ -270,7 +270,7 @@ cargo build --release</code></pre>
 
       <section id="telemetry">
         <h2>6. Анонимная наблюдаемость и защита данных (Opt-Out)</h2>
-        <p>Чтобы оперативно находить и исправлять ошибки на реальных кассах, OpenKKM отправляет анонимные технические события об ошибках на сервер <code>https://openkkm.mtkv.ru/api/v1/events</code>.</p>
+        <p>Чтобы оперативно находить и исправлять ошибки на реальных кассах, OpenKKM отправляет анонимные технические события об ошибках на сервер <code>https://openkkm.ru/api/v1/events</code>.</p>
         <div class="callout ok">
           <b>Строгая приватность (PII Redaction):</b> перед отправкой текст ошибки автоматически очищается —
           вырезаются любые 9+ значные числа (ИНН, номера ФН, номера карт, телефоны, RRN → <code>[NUM]</code>),
@@ -295,14 +295,14 @@ cargo build --release</code></pre>
       </section>
 
       <section id="dokploy">
-        <h2>8. Развёртывание сервера телеметрии на openkkm.mtkv.ru (Dokploy)</h2>
+        <h2>8. Развёртывание сервера телеметрии на openkkm.ru (Dokploy)</h2>
         <p>В репозитории уже готов легковесный Rust-коллектор <code>openkkm-telemetry-collector</code> с <code>telemetry-collector/Dockerfile</code> и <code>telemetry-collector/docker-compose.yml</code>.</p>
         <ol>
           <li>В <b>Dokploy</b> создайте новый сервис типа <b>Docker Compose</b> (или Application → Dockerfile) из репозитория <code>matacoder/openkkm</code>, указав путь <code>telemetry-collector/Dockerfile</code> (контекст — корень репозитория).</li>
-          <li>Назначьте домен <code>openkkm.mtkv.ru</code> с HTTPS (Let's Encrypt) на внутренний порт <code>8080</code>.</li>
+          <li>Назначьте домен <code>openkkm.ru</code> с HTTPS (Let's Encrypt) на внутренний порт <code>8080</code>.</li>
           <li>Задайте переменные окружения:
             <ul>
-              <li><code>DASHBOARD_TOKEN</code> — ваш секретный пароль для входа в дашборд <code>https://openkkm.mtkv.ru/?token=...</code></li>
+              <li><code>DASHBOARD_TOKEN</code> — ваш секретный пароль для входа в дашборд <code>https://openkkm.ru/?token=...</code></li>
               <li><code>TELEGRAM_BOT_TOKEN</code> и <code>TELEGRAM_CHAT_ID</code> (опционально) — мгновенные уведомления в Telegram о каждой ошибке на кассе!</li>
             </ul>
           </li>
@@ -310,7 +310,7 @@ cargo build --release</code></pre>
         </ol>
         <figure>
           <img src="screenshots/telemetry_collector.png" alt="Веб-дашборд сервера телеметрии OpenKKM" />
-          <figcaption>Рис. 3. Веб-панель коллектора телеметрии openkkm.mtkv.ru: видно очистку ПДн ([IP], [NUM], [EMAIL]) в реальном времени.</figcaption>
+          <figcaption>Рис. 3. Веб-панель коллектора телеметрии openkkm.ru: видно очистку ПДн ([IP], [NUM], [EMAIL]) в реальном времени.</figcaption>
         </figure>
       </section>
 

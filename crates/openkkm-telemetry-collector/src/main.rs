@@ -1,7 +1,8 @@
-//! Легковесный сервер приёма анонимной телеметрии и ошибок OpenKKM (для деплоя в Dokploy на openkkm.mtkv.ru).
+//! Легковесный сервер приёма анонимной телеметрии и ошибок OpenKKM (для деплоя в Dokploy на openkkm.ru).
 
-use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{Query, Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::middleware::{from_fn, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -345,8 +346,20 @@ async fn main() {
     }
     spawn_monthly_standards_audit(state.clone());
 
-    let app = Router::new()
+    let app = collector_router(state);
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    tracing::info!("OpenKKM Telemetry Collector listening on http://{addr}");
+    if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await;
+    }
+}
+
+fn collector_router(state: Arc<CollectorState>) -> Router {
+    Router::new()
         .route("/health", get(health))
+        .route("/healthz", get(health))
         .route(
             "/api/v1/events",
             post(ingest_event).layer(axum::extract::DefaultBodyLimit::max(MAX_BODY)),
@@ -377,15 +390,43 @@ async fn main() {
         .route("/shots/settings.png", get(|| png(SHOT_SETTINGS)))
         .route("/shots/swagger.png", get(|| png(SHOT_SWAGGER)))
         .with_state(state)
-        .merge(public_pages());
+        .merge(public_pages())
+        .layer(from_fn(redirect_public_pages))
+}
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    tracing::info!("OpenKKM Telemetry Collector listening on http://{addr}");
-    if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
-            .await;
+async fn redirect_public_pages(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    if !matches!(*req.method(), Method::GET | Method::HEAD)
+        || path.starts_with("/api/")
+        || path == "/healthz"
+        || path == "/health"
+        || path.starts_with("/dashboard")
+        || !path.starts_with('/')
+        || path.starts_with("//")
+    {
+        return next.run(req).await;
     }
+
+    let headers = req.headers();
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .and_then(|first| first.trim().parse::<axum::http::uri::Authority>().ok())
+        .map(|authority| authority.host().to_ascii_lowercase());
+    if matches!(
+        host.as_deref(),
+        Some("www.openkkm.ru" | "openkkm.com" | "www.openkkm.com" | "openkkm.mtkv.ru")
+    ) {
+        let target = req.uri().path_and_query().map_or("/", |pq| pq.as_str());
+        return (
+            StatusCode::MOVED_PERMANENTLY,
+            [(header::LOCATION, format!("https://openkkm.ru{target}"))],
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 /// Resolves on SIGTERM (Swarm stopping the old task) or Ctrl+C, so in-flight requests finish.
@@ -664,17 +705,17 @@ Allow: /
 Disallow: /dashboard
 Disallow: /api/
 
-Sitemap: https://openkkm.mtkv.ru/sitemap.xml
-Host: https://openkkm.mtkv.ru
+Sitemap: https://openkkm.ru/sitemap.xml
+Host: https://openkkm.ru
 ";
 
 const SITEMAP: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-  <url><loc>https://openkkm.mtkv.ru/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url>
-  <url><loc>https://openkkm.mtkv.ru/help</loc><changefreq>weekly</changefreq><priority>0.9</priority></url>
-  <url><loc>https://openkkm.mtkv.ru/roadmap</loc><changefreq>weekly</changefreq><priority>0.8</priority></url>
-  <url><loc>https://openkkm.mtkv.ru/swagger</loc><changefreq>monthly</changefreq><priority>0.8</priority></url>
-  <url><loc>https://openkkm.mtkv.ru/llms.txt</loc><changefreq>weekly</changefreq><priority>0.6</priority></url>
+  <url><loc>https://openkkm.ru/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url>
+  <url><loc>https://openkkm.ru/help</loc><changefreq>weekly</changefreq><priority>0.9</priority></url>
+  <url><loc>https://openkkm.ru/roadmap</loc><changefreq>weekly</changefreq><priority>0.8</priority></url>
+  <url><loc>https://openkkm.ru/swagger</loc><changefreq>monthly</changefreq><priority>0.8</priority></url>
+  <url><loc>https://openkkm.ru/llms.txt</loc><changefreq>weekly</changefreq><priority>0.6</priority></url>
 </urlset>
 "#;
 
@@ -716,14 +757,14 @@ fn public_pages() -> Router {
 
 async fn swagger_page() -> Html<&'static str> {
     static PAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        SWAGGER_HTML.replacen("</head>", r#"<link rel="canonical" href="https://openkkm.mtkv.ru/swagger">
+        SWAGGER_HTML.replacen("</head>", r#"<link rel="canonical" href="https://openkkm.ru/swagger">
 <meta property="og:type" content="website">
 <meta property="og:locale" content="ru_RU">
 <meta property="og:site_name" content="OpenKKM">
 <meta property="og:title" content="OpenKKM — справочник API и примеры запросов">
 <meta property="og:description" content="Команды POST /Execute для работы с кассами, терминалами и маркировкой. Примеры запросов и ответов в Swagger.">
-<meta property="og:url" content="https://openkkm.mtkv.ru/swagger">
-<meta property="og:image" content="https://openkkm.mtkv.ru/shots/swagger.png">
+<meta property="og:url" content="https://openkkm.ru/swagger">
+<meta property="og:image" content="https://openkkm.ru/shots/swagger.png">
 </head>"#, 1)
     });
     Html(PAGE.as_str())
@@ -752,7 +793,7 @@ async fn standards_audit_info(State(st): State<Arc<CollectorState>>) -> impl Int
         "last_full_audit": "2026-12-23",
         "last_auto_notification_month": last_auto_ym,
         "standards_doc": "https://github.com/matacoder/openkkm/blob/main/docs/STANDARDS.md",
-        "roadmap_doc": "https://openkkm.mtkv.ru/roadmap",
+        "roadmap_doc": "https://openkkm.ru/roadmap",
         "sources": sources,
     }))
 }
@@ -903,7 +944,7 @@ a.btn{background:var(--accent);color:#fff;padding:6px 12px;border-radius:7px;tex
 table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px;background:var(--surface);border:1px solid var(--line);border-radius:10px;overflow:hidden}
 th,td{padding:9px 12px;border-bottom:1px solid var(--line);text-align:left}th{color:var(--muted);background:var(--subtle);font-weight:600}
 .err{color:var(--err);font-weight:600}.ok{color:var(--ok);font-weight:600}</style></head>
-<body><h1>OpenKKM — Анонимная наблюдаемость (openkkm.mtkv.ru)</h1>
+<body><h1>OpenKKM — Анонимная наблюдаемость (openkkm.ru)</h1>
 <div class="bar"><span id="sum">Загрузка...</span><a class="btn" id="exp" href="#">Скачать JSONL</a></div>
 <table><thead><tr><th>Время (UTC)</th><th>Тип</th><th>Версия</th><th>Устройство</th><th>Команда</th><th>Сообщение (без ПДн)</th></tr></thead><tbody id="tb"></tbody></table>
 <script src="/dashboard.js"></script></body></html>"##)).into_response()
@@ -984,30 +1025,71 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn public_routes() -> Result<(), Box<dyn std::error::Error>> {
+    async fn test_server(
+        data_file: PathBuf,
+    ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let server = tokio::spawn(async move { axum::serve(listener, public_pages()).await });
-        let client = reqwest::Client::builder().no_proxy().build()?;
+        let app = collector_router(Arc::new(CollectorState {
+            data_file,
+            audit_marker_file: PathBuf::new(),
+            history: Mutex::default(),
+            disk: Arc::default(),
+            storage_errors: AtomicU64::default(),
+            alerts: mpsc::channel(1).0,
+            dashboard_token: None,
+            telegram_bot_token: None,
+            telegram_chat_id: None,
+            github_repo: String::new(),
+            github_token: None,
+            latest_release_cache: AsyncMutex::default(),
+            http: reqwest::Client::new(),
+        }));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok((addr, server))
+    }
+
+    fn test_client() -> reqwest::Result<reqwest::Client> {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+    }
+
+    #[tokio::test]
+    async fn public_routes() -> Result<(), Box<dyn std::error::Error>> {
+        let (addr, server) = test_server(PathBuf::new()).await?;
+        let client = test_client()?;
         for (path, mime, marker) in [
             (
                 "/robots.txt",
                 "text/plain",
-                "Sitemap: https://openkkm.mtkv.ru/sitemap.xml",
+                "Sitemap: https://openkkm.ru/sitemap.xml",
             ),
             (
                 "/sitemap.xml",
                 "application/xml",
-                "<loc>https://openkkm.mtkv.ru/help</loc>",
+                "<loc>https://openkkm.ru/help</loc>",
             ),
             ("/llms.txt", "text/markdown", "# OpenKKM"),
             ("/llms-full.txt", "text/markdown", "POST /Execute"),
             ("/help", "text/html", "Справка OpenKKM"),
             (
+                "/",
+                "text/html",
+                r#"rel="canonical" href="https://openkkm.ru/""#,
+            ),
+            (
+                "/roadmap",
+                "text/html",
+                r#"rel="canonical" href="https://openkkm.ru/roadmap""#,
+            ),
+            (
                 "/swagger",
                 "text/html",
-                r#"rel="canonical" href="https://openkkm.mtkv.ru/swagger""#,
+                r#"rel="canonical" href="https://openkkm.ru/swagger""#,
             ),
         ] {
             let response = client.get(format!("http://{addr}{path}")).send().await?;
@@ -1018,6 +1100,7 @@ mod tests {
             );
             let body = response.text().await?;
             assert!(body.contains(marker), "{path}");
+            assert!(body.contains("https://openkkm.ru"), "{path}");
             if path == "/robots.txt" {
                 for agent in [
                     "*",
@@ -1034,13 +1117,75 @@ mod tests {
                         .any(|line| line == format!("User-agent: {agent}"))
                         && group.contains("Allow: /\nDisallow: /dashboard\nDisallow: /api/")));
                 }
-                assert!(body.contains("Host: https://openkkm.mtkv.ru"));
+                assert!(body.contains("Host: https://openkkm.ru"));
             }
             if path == "/sitemap.xml" {
                 assert!(!body.contains("/dashboard"));
                 assert_eq!(body.matches("<url>").count(), 5);
             }
         }
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn domain_redirects_and_legacy_telemetry() -> Result<(), Box<dyn std::error::Error>> {
+        let file =
+            std::env::temp_dir().join(format!("openkkm_domain_{}.jsonl", std::process::id()));
+        let (addr, server) = test_server(file.clone()).await?;
+        let client = test_client()?;
+        let legacy = "openkkm.mtkv.ru";
+        let get = |path: &str, host: &str| {
+            client
+                .get(format!("http://{addr}{path}"))
+                .header(header::HOST, host)
+        };
+        for (request, location) in [
+            (get("/", legacy), "https://openkkm.ru/"),
+            (
+                get("/help?q=atol", "www.openkkm.ru"),
+                "https://openkkm.ru/help?q=atol",
+            ),
+            (get("/", "openkkm.com"), "https://openkkm.ru/"),
+            (get("/help", "www.openkkm.com"), "https://openkkm.ru/help"),
+            (
+                client
+                    .head(format!("http://{addr}/roadmap"))
+                    .header("x-forwarded-host", "WWW.OpenKKM.ru:443, localhost"),
+                "https://openkkm.ru/roadmap",
+            ),
+        ] {
+            let response = request.send().await?;
+            assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+            assert_eq!(response.headers()[header::LOCATION], location);
+        }
+        for host in ["openkkm.ru", "localhost", "127.0.0.1"] {
+            assert_eq!(get("/", host).send().await?.status(), StatusCode::OK);
+        }
+        for (path, status) in [
+            ("/healthz", StatusCode::OK),
+            ("/api/v1/stats", StatusCode::FORBIDDEN),
+            ("/api/v1/standards-audit", StatusCode::OK),
+            ("/dashboard", StatusCode::FORBIDDEN),
+            ("/dashboard.js", StatusCode::OK),
+            ("//evil.com", StatusCode::NOT_FOUND),
+        ] {
+            let response = get(path, legacy).send().await?;
+            assert_eq!(response.status(), status, "{path}");
+            assert!(!response.headers().contains_key(header::LOCATION));
+        }
+        let mut event = sample()?;
+        event.app_version = "0.6.11".into();
+        let response = client
+            .post(format!("http://{addr}/api/v1/events"))
+            .header(header::HOST, legacy)
+            .json(&event)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let history = load_existing_events(&file);
+        std::fs::remove_file(file)?;
+        assert_eq!(history.total, 1);
         server.abort();
         Ok(())
     }

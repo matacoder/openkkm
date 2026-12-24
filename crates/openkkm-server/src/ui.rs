@@ -831,7 +831,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         <label class="toggle-row">
           <div>
             <h4>Анонимная отправка ошибок (Opt-Out)</h4>
-            <p id="sys-telemetry-desc">Обезличенные коды ошибок на openkkm.mtkv.ru (без ИНН, карт, ФИО и чеков)</p>
+            <p id="sys-telemetry-desc">Обезличенные коды ошибок на openkkm.ru (без ИНН, карт, ФИО и чеков)</p>
           </div>
           <span class="switch"><input type="checkbox" id="sys-telemetry" onchange="toggleTelemetry(this.checked)" /><span class="slider"></span></span>
         </label>

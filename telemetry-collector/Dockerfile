@@ -1,4 +1,4 @@
-# Multi-stage Dockerfile for deploying OpenKKM Telemetry Collector on Dokploy (openkkm.mtkv.ru)
+# Multi-stage Dockerfile for deploying OpenKKM Telemetry Collector on Dokploy (openkkm.ru)
 FROM rust:1-bookworm AS builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./

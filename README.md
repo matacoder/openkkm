@@ -3,13 +3,13 @@
 [![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](#лицензия)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-brightgreen.svg)](#установка-и-запуск)
-[![Сайт](https://img.shields.io/badge/Сайт-openkkm.mtkv.ru-1d4ed8.svg)](https://openkkm.mtkv.ru)
+[![Сайт](https://img.shields.io/badge/Сайт-openkkm.ru-1d4ed8.svg)](https://openkkm.ru)
 
 **OpenKKM** — кроссплатформенный (Windows + Linux) кассовый и эквайринговый мост нового поколения, написанный на **Rust** для максимальной стабильности на торговых точках. Поддерживает онлайн-кассы **АТОЛ (Платформа 5.0 / ФФД 1.2)**, маркировку **Честный ЗНАК (Разрешительный режим + ТС ПИоТ)** и банковские терминалы **INPAS SmartSale (PAX S300, PAX Q25, Verifone)** в режиме полного **Plug & Play**.
 
-🌐 **Сайт, скачивание последней версии и Swagger API:** [openkkm.mtkv.ru](https://openkkm.mtkv.ru)
+🌐 **Сайт, скачивание последней версии и Swagger API:** [openkkm.ru](https://openkkm.ru)
 
-🗺️ **Публичный план разработки и реестр официальных стандартов РФ:** [openkkm.mtkv.ru/roadmap](https://openkkm.mtkv.ru/roadmap) · [`docs/ROADMAP.md`](docs/ROADMAP.md) · [`docs/STANDARDS.md`](docs/STANDARDS.md) *(ежемесячный авто-аудит стандартов 1-го числа каждого месяца)*
+🗺️ **Публичный план разработки и реестр официальных стандартов РФ:** [openkkm.ru/roadmap](https://openkkm.ru/roadmap) · [`docs/ROADMAP.md`](docs/ROADMAP.md) · [`docs/STANDARDS.md`](docs/STANDARDS.md) *(ежемесячный авто-аудит стандартов 1-го числа каждого месяца)*
 
 📖 **Полная иллюстрированная HTML-инструкция со скриншотами и разбором ошибок:** [`docs/guide.html`](docs/guide.html)
 
@@ -50,7 +50,7 @@
 ## Установка и запуск
 
 ### Готовый релиз (Windows — работает БЕЗ прав администратора!)
-1. Скачайте `openkkm-server-windows-x86_64.exe` из раздела [Releases](https://github.com/matacoder/openkkm/releases/latest) (или с сайта [openkkm.mtkv.ru](https://openkkm.mtkv.ru)) и положите в любую папку пользователя (например, `C:\Users\Кассир\OpenKKM\`).
+1. Скачайте `openkkm-server-windows-x86_64.exe` из раздела [Releases](https://github.com/matacoder/openkkm/releases/latest) (или с сайта [openkkm.ru](https://openkkm.ru)) и положите в любую папку пользователя (например, `C:\Users\Кассир\OpenKKM\`).
 2. Просто запустите `openkkm-server-windows-x86_64.exe` (двойным кликом или из консоли):
    ```powershell
    .\openkkm-server-windows-x86_64.exe
@@ -94,7 +94,7 @@ curl -X POST http://127.0.0.1:5893/Execute \
 
 ## Анонимная наблюдаемость (Opt-Out)
 
-OpenKKM отправляет обезличенные отчёты об ошибках на `https://openkkm.mtkv.ru/api/v1/events`, чтобы команда могла мгновенно находить и чинить проблемы с прошивками и протоколами.
+OpenKKM отправляет обезличенные отчёты об ошибках на `https://openkkm.ru/api/v1/events`, чтобы команда могла мгновенно находить и чинить проблемы с прошивками и протоколами.
 
 - **Что НИКОГДА не отправляется:** ИНН, названия организаций, ФИО кассиров, email/телефоны клиентов, номера карт, суммы, товары, коды маркировки, локальные IP-адреса. Встроенный фильтр (`sanitize_error_message`) принудительно заменяет их на `[NUM]`, `[EMAIL]`, `[IP]`, `[PATH]`.
 - **Как отключить (любой способ):**
@@ -112,7 +112,7 @@ OpenKKM отправляет обезличенные отчёты об ошиб
 
 Готовый Docker-образ коллектора расположен в [`telemetry-collector/`](telemetry-collector/):
 - `POST /api/v1/events` — приём анонимных событий и мгновенная пересылка ошибок в Telegram (`TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`).
-- `GET /` — публичная посадочная страница [openkkm.mtkv.ru](https://openkkm.mtkv.ru): скачивание последнего релиза, установка, ссылка на Swagger, блок о команде МТКВ (`crates/openkkm-telemetry-collector/assets/landing.html`; иконка-исходник в `docs/brand/`).
+- `GET /` — публичная посадочная страница [openkkm.ru](https://openkkm.ru): скачивание последнего релиза, установка, ссылка на Swagger, блок о команде МТКВ (`crates/openkkm-telemetry-collector/assets/landing.html`; иконка-исходник в `docs/brand/`).
 - Деплой: Dokploy application `openkkm-collector` (Docker Swarm, обновление start-first с healthcheck — без простоя; пересборка только при изменениях коллектора). На сайте переключатель светлой/тёмной темы (по умолчанию — системная).
 - `GET /?token=<DASHBOARD_TOKEN>` — веб-дашборд ошибок в реальном времени.
 - `GET /health` — проверка состояния для Dokploy.

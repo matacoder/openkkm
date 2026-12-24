@@ -64,7 +64,7 @@
 | GetWeight | Получить вес |
 | GetRezult | Запросить результат по IdCommand |
 
-Для каждой новой операции создавайте уникальный UUID в IdCommand. При Timeout = 0 ответ Status = 1 означает, что выполнение продолжается. Запросите GetRezult с прежним IdCommand. Не создавайте новую оплату, пока результат первой неизвестен. Форматы полей приведены в [Swagger](https://openkkm.mtkv.ru/swagger).
+Для каждой новой операции создавайте уникальный UUID в IdCommand. При Timeout = 0 ответ Status = 1 означает, что выполнение продолжается. Запросите GetRezult с прежним IdCommand. Не создавайте новую оплату, пока результат первой неизвестен. Форматы полей приведены в [Swagger](https://openkkm.ru/swagger).
 
 ## Смена и обновления
 
@@ -79,7 +79,7 @@
 
 ## Источники и поддержка
 
-- [Справка](https://openkkm.mtkv.ru/help)
-- [План развития](https://openkkm.mtkv.ru/roadmap)
+- [Справка](https://openkkm.ru/help)
+- [План развития](https://openkkm.ru/roadmap)
 - [Исходный код](https://github.com/matacoder/openkkm): MIT или Apache-2.0.
 - [МТКВ](https://mtkv.ru): Денис Матаков, [d@mtkv.ru](mailto:d@mtkv.ru).
