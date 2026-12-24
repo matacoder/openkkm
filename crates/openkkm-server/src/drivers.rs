@@ -177,13 +177,18 @@ pub fn diagnose_drivers() -> DriversDiagnosticReport {
         recommendation: if dc_running {
             format!("DualConnector 2.0 (DC Service) уже слушает http://127.0.0.1:{dc_port}. Нажмите «Найти оборудование» на вкладке «Устройства» — OpenKKM подключится к терминалу через хост-прокси автоматически.")
         } else {
-            "Если PAX подключён по Ethernet (LAN) — работает напрямую без доп. ПО. Если PAX подключён ТОЛЬКО по USB и отвечает «НЕТ ОТВЕТА ОТ ХОСТА» (нет своего интернета): установите INPAS DualConnector 2.0 (с компонентом DC Service + USB-драйверы PAX с inpas.ru → Поддержка), укажите COM-порт в DC Control и запустите службу DC Service (порт 9015) — OpenKKM автоматически переключится на http://127.0.0.1:9015.".to_string()
+            "Если PAX подключён по Ethernet (LAN) — работает напрямую без доп. ПО. Если PAX подключён ТОЛЬКО по USB и отвечает «НЕТ ОТВЕТА ОТ ХОСТА» (нет своего интернета): установите INPAS DualConnector 2.0 (папка Integrirovannye kassovye resheniya в облаке INPAS, компонент DC Service + USB-драйверы PAX), укажите COM-порт в DC Control и запустите службу DC Service (порт 9015) — OpenKKM автоматически переключится на http://127.0.0.1:9015.".to_string()
         },
         links: vec![
             DriverLink {
-                label: "Поддержка и ПО INPAS (inpas.ru)".to_string(),
-                url: "https://www.inpas.ru/support/".to_string(),
-                note: "Облако ПО INPAS: USB-драйверы PAX (PaxUSBDriver), DualConnector и документация SmartSale".to_string(),
+                label: "Скачать DualConnector 2.0 и USB-драйверы (cloud.inpas.ru)".to_string(),
+                url: "https://cloud.inpas.ru/index.php/s/Z466fTKq5rXYLNR".to_string(),
+                note: "Официальное облако ПО INPAS → Integrirovannye kassovye resheniya (DualConnector 2.0 / Common Connectors Installer) и USB-драйверы PAX".to_string(),
+            },
+            DriverLink {
+                label: "Дополнительное ПО INPAS (inpas.ru)".to_string(),
+                url: "https://www.inpas.ru/software/dopolnitelnoe-po/".to_string(),
+                note: "Официальная страница дополнительного ПО и коннекторов INPAS".to_string(),
             },
             DriverLink {
                 label: "Официальный сайт PAX (paxtechnology.com)".to_string(),
