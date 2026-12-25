@@ -1615,9 +1615,23 @@ impl DeviceManager {
         &self,
         next: openkkm_core::config::PermitRegimConfig,
     ) -> Result<()> {
+        self.patch_permit_regim(move |_| next).await
+    }
+
+    /// Изменение настроек разрешительного режима патчем: текущие настройки читаются
+    /// (в том числе для восстановления замаскированных секретов) и патч применяется под той
+    /// же блокировкой, что и сохранение, — параллельные изменения разных полей не теряются.
+    pub async fn patch_permit_regim<F>(&self, patch: F) -> Result<()>
+    where
+        F: FnOnce(
+            &openkkm_core::config::PermitRegimConfig,
+        ) -> openkkm_core::config::PermitRegimConfig,
+    {
         // Сохранение и применение — одна операция: параллельные сохранения не применятся
         // клиенту разрешительного режима в обратном порядке.
         let _save = self.permit_save_lock.lock().await;
+        let current = self.permit_client.config_snapshot().await;
+        let next = patch(&current);
         // Сначала на диск, потом в память: при ошибке записи настройки не меняются.
         let mut app_cfg = self.config.write().await;
         let mut candidate = app_cfg.clone();
@@ -5993,6 +6007,70 @@ mod late_result_tests {
             crate::http::request_timeout("/api/devices"),
             Duration::from_secs(330)
         );
+    }
+
+    // Ревью 5 п.5: два параллельных изменения разных полей разрешительного режима через API
+    // не теряют друг друга, замаскированный ключ восстанавливается из актуальных настроек.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_permit_patches_of_different_fields_are_not_lost() -> Result<()> {
+        use tower::ServiceExt;
+        let h = harness(7, DeviceKind::KktEmulator, None)?;
+        let mut initial = h.mgr.permit_regim_config().await;
+        initial.api_key = Some("secret-key".into());
+        initial.lm_chz_url = "http://lm-old:5995".into();
+        initial.timeout_ms = 3000;
+        h.mgr.update_permit_regim(initial).await?;
+        let app = crate::http::build_router(crate::http::AppState {
+            manager: Arc::clone(&h.mgr),
+            updater: crate::updater::AutoUpdater::new(Default::default()),
+            auth_user: String::new(),
+            auth_password: String::new(),
+            shutdown_tx: None,
+        });
+        let post = |body: serde_json::Value| {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/permit-regim")
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+                match app.oneshot(req).await {
+                    Ok(r) => Ok::<_, OpenKkmError>(r.status()),
+                    Err(never) => match never {},
+                }
+            })
+        };
+        // Другое сохранение ещё идёт: оба запроса ждут блокировку.
+        let held = h.mgr.permit_save_lock.lock().await;
+        let a = post(serde_json::json!({
+            "enabled": false, "sandbox": false, "api_key": "••••••••",
+            "lm_chz_url": "http://lm-new:5995"
+        }));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let b = post(serde_json::json!({
+            "enabled": false, "sandbox": false, "api_key": "••••••••",
+            "timeout_ms": 7777
+        }));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        drop(held);
+        for t in [a, b] {
+            let status = t
+                .await
+                .map_err(|e| OpenKkmError::Internal(e.to_string()))??;
+            assert_eq!(status, axum::http::StatusCode::OK);
+        }
+        let cfg = h.mgr.permit_regim_config().await;
+        assert_eq!(cfg.lm_chz_url, "http://lm-new:5995", "{cfg:?}");
+        assert_eq!(cfg.timeout_ms, 7777, "{cfg:?}");
+        assert_eq!(cfg.api_key.as_deref(), Some("secret-key"));
+        assert_eq!(
+            h.mgr.config_snapshot().await.permit_regim.lm_chz_url,
+            "http://lm-new:5995"
+        );
+        h.mgr.shutdown_all().await;
+        Ok(())
     }
 
     // Ревью 4 п.7: сохранение и применение настроек разрешительного режима — одна операция
