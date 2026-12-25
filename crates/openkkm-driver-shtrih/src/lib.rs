@@ -279,7 +279,26 @@ impl ShtrihDriver {
     async fn run_cmd(&mut self, payload: &[u8], timeout: Duration) -> Result<Vec<u8>> {
         self.transport.ensure_connected(3).await?;
         let resp = exchange_command(self.transport.as_mut(), payload, timeout).await?;
-        let err_code = protocol::response_error_code(payload, &resp);
+        // Неполный кадр (нет байта ошибки или успешный ответ короче минимального для команды):
+        // исход команды неизвестен — она могла выполниться (например, чек закрыт).
+        let incomplete = || {
+            OpenKkmError::Indeterminate(format!(
+                "ККТ Штрих-М: неполный ответ на команду {} ({} байт, ожидалось не меньше {}); \
+                 команда могла быть выполнена. Не повторяйте операцию до проверки состояния ККТ",
+                protocol::command_code(payload)
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<String>(),
+                resp.len(),
+                protocol::min_success_len(payload)
+            ))
+        };
+        let Some(err_code) = protocol::response_error_code(payload, &resp) else {
+            return Err(incomplete());
+        };
+        if err_code == 0 && resp.len() < protocol::min_success_len(payload) {
+            return Err(incomplete());
+        }
         if err_code != 0 {
             return Err(OpenKkmError::FiscalDevice {
                 code: i32::from(err_code),
@@ -1412,6 +1431,36 @@ mod tests {
             "{log:?}"
         );
         assert_eq!(with_code(&log, &CMD_CLOSE_RECEIPT).count(), 0);
+    }
+
+    /// Ответ на закрытие чека только с кодом команды (без байта ошибки) или обрезанный
+    /// успешный ответ: чек мог закрыться — исход неизвестен, чек НЕ аннулируется.
+    #[tokio::test]
+    async fn incomplete_close_receipt_reply_is_indeterminate_and_not_cancelled() {
+        for reply in [vec![0xFF, 0x45], vec![0xFF, 0x45, 0x00, 30, 0, 0]] {
+            let r = reply.clone();
+            let (mut drv, log) = driver_with(Box::new(move |p| {
+                p.starts_with(&CMD_CLOSE_RECEIPT).then(|| r.clone())
+            }));
+            let res = drv
+                .execute(&receipt(0, vec![item("Товар", 1.0, 10.0, 10.0, 20)]))
+                .await;
+            assert!(
+                matches!(res, Err(OpenKkmError::Indeterminate(_))),
+                "{reply:?}: {res:?}"
+            );
+            let log = sent(&log);
+            let close_at = log
+                .iter()
+                .position(|p| p.starts_with(&CMD_CLOSE_RECEIPT))
+                .unwrap_or(usize::MAX);
+            assert!(
+                !log.iter()
+                    .skip(close_at)
+                    .any(|p| p.first() == Some(&CMD_CANCEL_RECEIPT)),
+                "чек аннулирован после закрытия: {log:?}"
+            );
+        }
     }
 
     #[tokio::test]

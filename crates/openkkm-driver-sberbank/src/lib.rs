@@ -14,7 +14,7 @@ use openkkm_core::driver::DeviceDriver;
 use openkkm_core::{OpenKkmError, Result};
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
@@ -174,12 +174,20 @@ fn lock_ignore_poison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Выполняет `f` с загруженной `pilot_nt` под глобальной блокировкой (блокирующий вызов).
-fn with_pilot<T>(
+/// Выполняет операцию `f` с `pilot_nt` под глобальной блокировкой, но только если ожидание
+/// ответа кассе ещё не истекло: после захвата блокировки операция «стартует» через `gate`.
+/// Если тайм-аут уже наступил (операция отменена до старта) — DLL не вызывается и
+/// возвращается определённая ошибка «операция не начиналась».
+fn with_pilot_gated<T>(
+    gate: &OpGate,
     custom_path: Option<&str>,
     f: impl FnOnce(&PilotLibrary) -> Result<T>,
 ) -> Result<T> {
     let mut guard = lock_ignore_poison(&PILOT);
+    if !gate.try_start() {
+        drop(guard);
+        return Err(not_started_error());
+    }
     let wanted = custom_path
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -703,6 +711,22 @@ pub fn effective_timeout_ms(
     }
 }
 
+/// Тайм-аут, который драйвер Сбербанка применит к команде: столько касса может ждать ответа.
+/// `None` — команда выполняется без обращения к PIN-pad (`PrintSlipOnTerminal`).
+pub fn effective_command_timeout(
+    settings: &SberbankDeviceSettings,
+    req: &CommandRequest,
+) -> Option<Duration> {
+    if req.command == "PrintSlipOnTerminal" {
+        return None;
+    }
+    Some(Duration::from_millis(effective_timeout_ms(
+        req.timeout,
+        settings.command_timeout_ms,
+        is_financial_command(&req.command),
+    )))
+}
+
 /// Разобранная (и проверенная) операция `pilot_nt`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PilotOp {
@@ -864,15 +888,67 @@ pub struct LateOperationResult {
     pub command: String,
     pub id_command: String,
     pub finished_at: String,
+    /// Сумма исходного запроса (руб.) — для `Amount` и `RezultProcessing.Amount` позднего ответа.
+    pub amount: Option<f64>,
     pub outcome: std::result::Result<PilotCallOutcome, String>,
 }
 
 /// Сколько поздних результатов хранится до вызова `GetRezult` (старые вытесняются).
 pub const LATE_RESULTS_LIMIT: usize = 32;
 
+const PHASE_IDLE: u8 = 0;
+const PHASE_PENDING: u8 = 1;
+const PHASE_STARTED: u8 = 2;
+const PHASE_CANCELLED: u8 = 3;
+
+/// Фаза текущей операции: ожидает `pilot_nt` → начата (DLL вызвана) или отменена до старта.
+/// Переходы атомарны, поэтому тайм-аут и старт операции не могут «выиграть» оба.
+#[derive(Default)]
+pub struct OpGate {
+    phase: AtomicU8,
+}
+
+impl OpGate {
+    /// Помечает операцию начатой. `false` — тайм-аут уже наступил, DLL вызывать нельзя.
+    pub fn try_start(&self) -> bool {
+        self.phase
+            .compare_exchange(
+                PHASE_PENDING,
+                PHASE_STARTED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    /// Отменяет операцию, если она ещё не начата. `false` — операция уже идёт в DLL.
+    fn try_cancel(&self) -> bool {
+        self.phase
+            .compare_exchange(
+                PHASE_PENDING,
+                PHASE_CANCELLED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    fn phase(&self) -> u8 {
+        self.phase.load(Ordering::SeqCst)
+    }
+}
+
+fn not_started_error() -> OpenKkmError {
+    OpenKkmError::AcquiringDevice {
+        code: "NOT_STARTED".to_string(),
+        message: "Сбербанк: тайм-аут ожидания наступил до начала операции на PIN-pad (библиотека pilot_nt была занята) — операция не начиналась, деньги не списаны. Повторите операцию.".to_string(),
+    }
+}
+
 #[derive(Default)]
 struct OpState {
     busy: AtomicBool,
+    gate: OpGate,
     /// Очередь поздних результатов (ключ — `IdCommand` операции): следующий поздний результат
     /// не перезаписывает предыдущий, пока тот не забран.
     late: Mutex<std::collections::VecDeque<LateOperationResult>>,
@@ -899,6 +975,7 @@ struct BusyGuard(Arc<OpState>);
 
 impl Drop for BusyGuard {
     fn drop(&mut self) {
+        self.0.gate.phase.store(PHASE_IDLE, Ordering::SeqCst);
         self.0.busy.store(false, Ordering::SeqCst);
     }
 }
@@ -943,6 +1020,7 @@ impl SberbankDriver {
             command: late.command.clone(),
             id_command: Some(late.id_command.clone()),
             num_device: num,
+            amount: late.amount,
             ..Default::default()
         };
         let mut resp = match late.outcome {
@@ -959,6 +1037,7 @@ impl SberbankDriver {
                 )),
             ),
         };
+        resp.amount = late.amount;
         resp.warning = format!(
             "Результат операции получен от PIN-pad Сбербанка в {} — после тайм-аута ответа кассе",
             late.finished_at
@@ -971,6 +1050,18 @@ impl SberbankDriver {
         self.state.busy.load(Ordering::SeqCst)
     }
 
+    /// Идёт ли операция, которая может обратиться к PIN-pad: ожидает `pilot_nt` или уже
+    /// выполняется в DLL (в том числе в фоне после тайм-аута ответа кассе). Операция,
+    /// отменённая по тайм-ауту до старта, не считается: DLL для неё вызвана не будет.
+    pub fn operation_in_flight(&self) -> bool {
+        self.is_busy() && matches!(self.state.gate.phase(), PHASE_PENDING | PHASE_STARTED)
+    }
+
+    /// Тайм-аут, который драйвер применит к команде (`None` — команда выполняется без PIN-pad).
+    pub fn command_timeout(&self, req: &CommandRequest) -> Option<Duration> {
+        effective_command_timeout(&self.settings, req)
+    }
+
     /// Выполняет блокирующую операцию `pilot_nt` в отдельном потоке.
     ///
     /// По тайм-ауту поток не прерывается (это невозможно для вызова в DLL): финансовая операция
@@ -981,12 +1072,13 @@ impl SberbankDriver {
         &self,
         command: &str,
         id_command: &str,
+        amount: Option<f64>,
         financial: bool,
         timeout_ms: u64,
         job: F,
     ) -> Result<PilotCallOutcome>
     where
-        F: FnOnce() -> Result<PilotCallOutcome> + Send + 'static,
+        F: FnOnce(&OpGate) -> Result<PilotCallOutcome> + Send + 'static,
     {
         if self
             .state
@@ -996,6 +1088,7 @@ impl SberbankDriver {
         {
             return Err(busy_error());
         }
+        self.state.gate.phase.store(PHASE_PENDING, Ordering::SeqCst);
         let guard = BusyGuard(Arc::clone(&self.state));
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<PilotCallOutcome>>();
         let state = Arc::clone(&self.state);
@@ -1003,8 +1096,18 @@ impl SberbankDriver {
         let idc = id_command.to_string();
 
         drop(tokio::task::spawn_blocking(move || {
-            let res = job();
+            let res = job(&state.gate);
             if let Err(unsent) = tx.send(res) {
+                if state.gate.phase() == PHASE_CANCELLED {
+                    // Операция не начиналась: кассе уже ответили «не начиналась», DLL не вызывалась.
+                    tracing::info!(
+                        command = %cmd,
+                        id_command = %idc,
+                        "Сбербанк: операция отменена по тайм-ауту до вызова pilot_nt"
+                    );
+                    drop(guard);
+                    return;
+                }
                 match &unsent {
                     Ok(out) => tracing::warn!(
                         command = %cmd,
@@ -1025,6 +1128,7 @@ impl SberbankDriver {
                     command: cmd,
                     id_command: idc,
                     finished_at: Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+                    amount,
                     outcome: unsent.map_err(|e| e.to_string()),
                 });
             }
@@ -1039,6 +1143,9 @@ impl SberbankDriver {
             Ok(Err(_)) => Err(OpenKkmError::Internal(format!(
                 "Sberbank worker error: поток операции {command} завершился аварийно"
             ))),
+            // Тайм-аут до начала операции (pilot_nt занята другим слотом): DLL не вызывалась
+            // и вызвана не будет — исход определён.
+            Err(_) if self.state.gate.try_cancel() => Err(not_started_error()),
             Err(_) if financial => Err(OpenKkmError::Indeterminate(format!(
                 "Сбербанк: операция {command} не завершилась за {} с; операция на PIN-pad ещё может завершиться, требуется сверка",
                 timeout_ms / 1000
@@ -1126,9 +1233,18 @@ impl DeviceDriver for SberbankDriver {
     async fn init(&mut self) -> Result<()> {
         let custom = self.settings.pilot_library_path.clone();
         let out = self
-            .run_blocking("Init", "", false, MIN_SERVICE_TIMEOUT_MS * 3, move || {
-                with_pilot(custom.as_deref(), |lib| run_op(lib, &PilotOp::TestPinpad))
-            })
+            .run_blocking(
+                "Init",
+                "",
+                None,
+                false,
+                MIN_SERVICE_TIMEOUT_MS * 3,
+                move |gate| {
+                    with_pilot_gated(gate, custom.as_deref(), |lib| {
+                        run_op(lib, &PilotOp::TestPinpad)
+                    })
+                },
+            )
             .await?;
         if out.exit_code != 0 {
             return Err(OpenKkmError::Transport {
@@ -1140,6 +1256,14 @@ impl DeviceDriver for SberbankDriver {
             });
         }
         Ok(())
+    }
+
+    fn operation_in_flight(&self) -> bool {
+        SberbankDriver::operation_in_flight(self)
+    }
+
+    fn effective_command_timeout(&self, req: &CommandRequest) -> Option<Duration> {
+        self.command_timeout(req)
     }
 
     fn take_late_result(&mut self) -> Option<CommandResponse> {
@@ -1168,9 +1292,10 @@ impl DeviceDriver for SberbankDriver {
             .run_blocking(
                 &request.command,
                 &id_cmd,
+                request.amount,
                 financial,
                 timeout_ms,
-                move || with_pilot(custom.as_deref(), |lib| run_op(lib, &op)),
+                move |gate| with_pilot_gated(gate, custom.as_deref(), |lib| run_op(lib, &op)),
             )
             .await?;
         self.map_outcome(request, outcome)
@@ -1410,7 +1535,8 @@ mod tests {
     async fn timeout_of_payment_is_indeterminate_and_late_result_is_kept() {
         let d = SberbankDriver::new(cfg());
         let res = d
-            .run_blocking("PayByPaymentCard", "id-1", true, 30, || {
+            .run_blocking("PayByPaymentCard", "id-1", Some(10.0), true, 30, |g| {
+                assert!(g.try_start());
                 std::thread::sleep(Duration::from_millis(250));
                 Ok(outcome(0, "00"))
             })
@@ -1422,7 +1548,8 @@ mod tests {
 
         // Пока операция на PIN-pad не завершилась — новые операции отклоняются как «занято».
         let busy = d
-            .run_blocking("PayByPaymentCard", "id-2", true, 30, || {
+            .run_blocking("PayByPaymentCard", "id-2", Some(10.0), true, 30, |g| {
+                assert!(g.try_start());
                 Ok(outcome(0, "00"))
             })
             .await;
@@ -1444,7 +1571,8 @@ mod tests {
     async fn late_result_is_exposed_through_device_driver_trait() {
         let mut d = SberbankDriver::new(cfg());
         let res = d
-            .run_blocking("PayByPaymentCard", "id-late", true, 30, || {
+            .run_blocking("PayByPaymentCard", "id-late", Some(10.0), true, 30, |g| {
+                assert!(g.try_start());
                 std::thread::sleep(Duration::from_millis(200));
                 Ok(outcome(0, "00"))
             })
@@ -1459,6 +1587,7 @@ mod tests {
         assert!(
             matches!(late, Some(ref r) if r.id_command == "id-late"
                 && r.status == ExecuteStatus::Ok
+                && r.amount == Some(10.0)
                 && !r.indeterminate
                 && r.warning.contains("после тайм-аута")),
             "{late:?}"
@@ -1467,7 +1596,8 @@ mod tests {
 
         // Противоречивый поздний ответ (код 0 + отказ) остаётся «исходом неизвестен».
         let _ = d
-            .run_blocking("PayByPaymentCard", "id-odd", true, 30, || {
+            .run_blocking("PayByPaymentCard", "id-odd", Some(10.0), true, 30, |g| {
+                assert!(g.try_start());
                 std::thread::sleep(Duration::from_millis(200));
                 Ok(outcome(0, "05"))
             })
@@ -1486,7 +1616,8 @@ mod tests {
         let mut d = SberbankDriver::new(cfg());
         for id in ["id-a", "id-b"] {
             let res = d
-                .run_blocking("PayByPaymentCard", id, true, 20, || {
+                .run_blocking("PayByPaymentCard", id, Some(10.0), true, 20, |g| {
+                    assert!(g.try_start());
                     std::thread::sleep(Duration::from_millis(150));
                     Ok(outcome(0, "00"))
                 })
@@ -1516,6 +1647,116 @@ mod tests {
         assert!(DeviceDriver::take_late_result(&mut d).is_none());
     }
 
+    /// Тайм-аут наступил, пока pilot_nt занята другим слотом: операция не начиналась,
+    /// DLL не вызывается и после освобождения библиотеки, исход определён (не Indeterminate).
+    #[tokio::test]
+    async fn timeout_before_start_never_calls_pilot_and_is_definite() {
+        let d = SberbankDriver::new(cfg());
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _g = lock_ignore_poison(&PILOT);
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let _ = locked_rx.recv_timeout(Duration::from_secs(5));
+
+        let called = Arc::new(AtomicBool::new(false));
+        let called_c = Arc::clone(&called);
+        let res = d
+            .run_blocking(
+                "PayByPaymentCard",
+                "id-wait",
+                Some(10.0),
+                true,
+                50,
+                move |gate| {
+                    with_pilot_gated(gate, None, |_| {
+                        called_c.store(true, Ordering::SeqCst);
+                        Ok(outcome(0, "00"))
+                    })
+                },
+            )
+            .await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::AcquiringDevice { code, message })
+                if code == "NOT_STARTED" && message.contains("не начиналась")),
+            "{res:?}"
+        );
+        assert!(
+            !d.operation_in_flight(),
+            "отменённая до старта операция не идёт"
+        );
+
+        let _ = release_tx.send(());
+        let _ = holder.join();
+        for _ in 0..100 {
+            if !d.is_busy() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!d.is_busy());
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "pilot_nt вызвана после тайм-аута"
+        );
+        assert!(d.take_late_operation().is_none());
+    }
+
+    /// После тайм-аута операция продолжается на PIN-pad — драйвер сообщает об этом серверу.
+    #[tokio::test]
+    async fn background_operation_is_reported_in_flight() {
+        let d = SberbankDriver::new(cfg());
+        assert!(!DeviceDriver::operation_in_flight(&d));
+        let res = d
+            .run_blocking("PayByPaymentCard", "id-bg", Some(10.0), true, 30, |g| {
+                assert!(g.try_start());
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(outcome(0, "00"))
+            })
+            .await;
+        assert!(
+            matches!(res, Err(OpenKkmError::Indeterminate(_))),
+            "{res:?}"
+        );
+        assert!(DeviceDriver::operation_in_flight(&d));
+        for _ in 0..100 {
+            if !d.is_busy() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!DeviceDriver::operation_in_flight(&d));
+        let late = d.take_late_operation();
+        assert!(
+            matches!(late, Some(ref l) if l.amount == Some(10.0)),
+            "{late:?}"
+        );
+    }
+
+    /// Фактический тайм-аут драйвера: минимум 180 с для оплаты без Timeout, Timeout запроса
+    /// имеет приоритет, команда без PIN-pad — без тайм-аута.
+    #[test]
+    fn effective_command_timeout_matches_driver_timeout() {
+        let d = SberbankDriver::new(cfg());
+        let pay = req("PayByPaymentCard", Some(10.0));
+        assert_eq!(
+            DeviceDriver::effective_command_timeout(&d, &pay),
+            Some(Duration::from_millis(MIN_FINANCIAL_TIMEOUT_MS))
+        );
+        let mut pay30 = pay.clone();
+        pay30.timeout = Some(30);
+        assert_eq!(
+            DeviceDriver::effective_command_timeout(&d, &pay30),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            DeviceDriver::effective_command_timeout(&d, &req("PrintSlipOnTerminal", None)),
+            None
+        );
+    }
+
     #[test]
     fn late_results_queue_is_bounded() {
         let state = OpState::default();
@@ -1524,6 +1765,7 @@ mod tests {
                 command: "PayByPaymentCard".into(),
                 id_command: format!("id-{i}"),
                 finished_at: String::new(),
+                amount: None,
                 outcome: Err("x".into()),
             });
         }
