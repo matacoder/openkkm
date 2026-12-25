@@ -17,9 +17,10 @@ use openkkm_core::money;
 use openkkm_core::{OpenKkmError, Result};
 use openkkm_transport::ByteTransport;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
-    Arc,
+    Arc, OnceLock,
 };
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -79,17 +80,62 @@ pub struct Atol5Driver {
     last_reconciled: Option<u64>,
     next_tid: u8,
     cached_info: KktInfo,
+    /// Идёт ли блокирующий вызов DTO10. Сбрасывается только по завершении вызова DLL
+    /// (тайм-аут ответа кассе вызов не прерывает).
+    dll_busy: Arc<AtomicBool>,
+    /// Ключ устройства (транспорт) в процессном реестре несверенных операций: блокировка
+    /// переживает пересоздание драйвера для того же устройства. `None` — драйвер не
+    /// участвует в реестре (явный транспорт, тесты).
+    pending_key: Option<String>,
+}
+
+/// Несверенная фискальная операция устройства — сохраняется в процессном реестре.
+#[derive(Debug, Clone)]
+struct PendingSnapshot {
+    fd_before: Option<u64>,
+    fn_serial_before: Option<String>,
+    op: Option<PendingOp>,
+}
+
+/// Процессный реестр несверенных фискальных операций по ключу устройства.
+fn pending_registry() -> &'static std::sync::Mutex<HashMap<String, PendingSnapshot>> {
+    static REGISTRY: OnceLock<std::sync::Mutex<HashMap<String, PendingSnapshot>>> = OnceLock::new();
+    REGISTRY.get_or_init(Default::default)
+}
+
+/// Снимает признак «идёт вызов DLL» до освобождения сессии — и при завершении вызова, и
+/// если задача так и не была запущена (отмена до старта).
+struct DllCallGuard<G> {
+    busy: Arc<AtomicBool>,
+    _session: G,
+}
+
+impl<G> Drop for DllCallGuard<G> {
+    fn drop(&mut self) {
+        self.busy.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Atol5Driver {
     /// Create a driver backed by an explicit `ByteTransport` (used for pure-Rust protocol & mock tests).
     pub fn new(config: DeviceConfig, transport: Box<dyn ByteTransport>) -> Self {
+        Self::build(config, AtolBackend::Native(transport), None)
+    }
+
+    /// Драйвер с явным транспортом, разделяющий блокировку несверенной операции с другими
+    /// экземплярами драйвера для того же устройства (реестр процесса).
+    pub fn new_shared(config: DeviceConfig, transport: Box<dyn ByteTransport>) -> Self {
+        let key = Self::device_key(&config);
+        Self::build(config, AtolBackend::Native(transport), Some(key))
+    }
+
+    fn build(config: DeviceConfig, backend: AtolBackend, pending_key: Option<String>) -> Self {
         let settings = config.atol.clone().unwrap_or_default();
         let cached_info = Self::initial_info(&settings);
-        Self {
+        let mut drv = Self {
             config,
             settings,
-            backend: AtolBackend::Native(transport),
+            backend,
             indeterminate_fiscal_op: AtomicBool::new(false),
             fd_before_pending: None,
             fn_serial_before_pending: None,
@@ -97,6 +143,82 @@ impl Atol5Driver {
             last_reconciled: None,
             next_tid: Self::next_initial_tid(),
             cached_info,
+            dll_busy: Arc::new(AtomicBool::new(false)),
+            pending_key,
+        };
+        if let Some(key) = drv.pending_key.clone() {
+            drv.restore_pending(&key);
+        }
+        drv
+    }
+
+    /// Ключ устройства в реестре: транспорт (для виртуального — с идентификатором устройства).
+    fn device_key(config: &DeviceConfig) -> String {
+        let transport = serde_json::to_string(&config.transport).unwrap_or_default();
+        match config.transport {
+            openkkm_core::TransportConfig::Virtual => {
+                format!("atol:{}:{transport}", config.id_device)
+            }
+            _ => format!("atol:{transport}"),
+        }
+    }
+
+    fn kkt_key(serial: &str) -> String {
+        format!("atol-kkt:{serial}")
+    }
+
+    /// Ключи текущего устройства в реестре: транспорт и (если известен) заводской номер ККТ.
+    fn registry_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        if let Some(key) = &self.pending_key {
+            keys.push(key.clone());
+            if !self.cached_info.kkt_number.is_empty() {
+                keys.push(Self::kkt_key(&self.cached_info.kkt_number));
+            }
+        }
+        keys
+    }
+
+    /// Восстанавливает несверенную операцию, сохранённую прежним экземпляром драйвера.
+    fn restore_pending(&mut self, key: &str) -> bool {
+        if self.indeterminate_fiscal_op.load(Ordering::SeqCst) {
+            return false;
+        }
+        let snapshot = match pending_registry().lock() {
+            Ok(g) => g.get(key).cloned(),
+            Err(p) => p.into_inner().get(key).cloned(),
+        };
+        let Some(snap) = snapshot else {
+            return false;
+        };
+        tracing::warn!(
+            key,
+            "АТОЛ: восстановлена несверенная фискальная операция прежнего экземпляра драйвера"
+        );
+        self.fd_before_pending = snap.fd_before;
+        self.fn_serial_before_pending = snap.fn_serial_before;
+        self.pending_op = snap.op;
+        self.indeterminate_fiscal_op.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// Сохраняет несверенную операцию в реестре процесса.
+    fn publish_pending(&self) {
+        let keys = self.registry_keys();
+        if keys.is_empty() {
+            return;
+        }
+        let snap = PendingSnapshot {
+            fd_before: self.fd_before_pending,
+            fn_serial_before: self.fn_serial_before_pending.clone(),
+            op: self.pending_op.clone(),
+        };
+        let mut g = match pending_registry().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        for key in keys {
+            g.insert(key, snap.clone());
         }
     }
 
@@ -108,22 +230,15 @@ impl Atol5Driver {
             config.transport.clone(),
             settings.dto10_library_path.as_deref(),
         ) {
-            let cached_info = Self::initial_info(&settings);
-            return Ok(Self {
+            let key = Self::device_key(&config);
+            return Ok(Self::build(
                 config,
-                settings,
-                backend: AtolBackend::Dto10(Arc::new(Mutex::new(session))),
-                indeterminate_fiscal_op: AtomicBool::new(false),
-                fd_before_pending: None,
-                fn_serial_before_pending: None,
-                pending_op: None,
-                last_reconciled: None,
-                next_tid: Self::next_initial_tid(),
-                cached_info,
-            });
+                AtolBackend::Dto10(Arc::new(Mutex::new(session))),
+                Some(key),
+            ));
         }
         let transport = openkkm_transport::build_transport(&config.transport)?;
-        Ok(Self::new(config, transport))
+        Ok(Self::new_shared(config, transport))
     }
 
     fn initial_info(settings: &AtolDeviceSettings) -> KktInfo {
@@ -175,6 +290,7 @@ impl Atol5Driver {
                 None
             },
         });
+        self.publish_pending();
         let result = self.dispatch_json(task, total_timeout).await;
         match result {
             // Проверка единая для DTO10 и прямого протокола: rc == 0 без реквизитов чека
@@ -224,6 +340,16 @@ impl Atol5Driver {
         self.fd_before_pending = None;
         self.fn_serial_before_pending = None;
         self.pending_op = None;
+        let keys = self.registry_keys();
+        if !keys.is_empty() {
+            let mut g = match pending_registry().lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            for key in keys {
+                g.remove(&key);
+            }
+        }
     }
 
     /// Ожидаемая сумма чека в копейках: `total` задания или сумма позиций.
@@ -528,6 +654,7 @@ impl Atol5Driver {
     // Захватываем сессию до запуска задачи: после тайм-аута в очереди не останется повторного чека.
     async fn run_dto_call<T: Send + 'static>(
         session: &Arc<Mutex<T>>,
+        busy: &Arc<AtomicBool>,
         total_timeout: Duration,
         operation: impl FnOnce(&T) -> Result<Value> + Send + 'static,
     ) -> Result<Value> {
@@ -536,14 +663,24 @@ impl Atol5Driver {
                 "Предыдущий вызов АТОЛ ещё выполняется, дождитесь завершения".into(),
             )
         })?;
-        let mut join = tokio::task::spawn_blocking(move || operation(&guard));
+        busy.store(true, Ordering::SeqCst);
+        let call = DllCallGuard {
+            busy: Arc::clone(busy),
+            _session: guard,
+        };
+        let mut join = tokio::task::spawn_blocking(move || {
+            let result = operation(&call._session);
+            drop(call);
+            result
+        });
         match tokio::time::timeout(total_timeout, &mut join).await {
             Ok(Ok(res)) => res,
             Ok(Err(e)) => Err(OpenKkmError::Internal(format!(
                 "Сбой задачи АТОЛ DTO10: {e}"
             ))),
             Err(_) => {
-                // Отменяет ещё не начатую задачу. Запущенная DLL удержит сессию до возврата.
+                // Отменяет ещё не начатую задачу. Запущенная DLL удержит сессию до возврата;
+                // до него operation_in_flight() сообщает, что устройство занято.
                 join.abort();
                 Err(OpenKkmError::Timeout {
                     timeout_ms: total_timeout.as_millis() as u64,
@@ -555,10 +692,11 @@ impl Atol5Driver {
 
     async fn dispatch_json(&mut self, task: &Value, total_timeout: Duration) -> Result<Value> {
         let close_after = self.settings.close_port_after_command;
+        let busy = Arc::clone(&self.dll_busy);
         match &mut self.backend {
             AtolBackend::Dto10(session_arc) => {
                 let task_owned = task.clone();
-                Self::run_dto_call(session_arc, total_timeout, move |session| {
+                Self::run_dto_call(session_arc, &busy, total_timeout, move |session| {
                     let result = session.process_json(&task_owned);
                     if close_after || result.is_err() {
                         session.close();
@@ -1475,6 +1613,25 @@ impl DeviceDriver for Atol5Driver {
                 Duration::from_secs(10),
             )
             .await?;
+        // Заводской номер ККТ читается до проверки блокировки: несверенная операция могла
+        // остаться от прежнего экземпляра драйвера для этой ККТ на другом транспорте.
+        let serial = {
+            let root = status.get("deviceInfo").unwrap_or(&status);
+            root.get("serial")
+                .or_else(|| root.get("serialNumber"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        if let Some(sn) = serial {
+            self.cached_info.kkt_number = sn.clone();
+            if self.pending_key.is_some() {
+                let restored = self.restore_pending(&Self::kkt_key(&sn));
+                if restored || self.indeterminate_fiscal_op.load(Ordering::SeqCst) {
+                    self.publish_pending();
+                }
+            }
+        }
         if self.indeterminate_fiscal_op.load(Ordering::SeqCst) {
             // Блокировка снимается только сверкой номера последнего ФД, а не любым
             // ответом о состоянии кассы.
@@ -2077,12 +2234,22 @@ impl DeviceDriver for Atol5Driver {
         }
     }
 
+    /// Блокирующий вызов DTO10 после тайм-аута продолжается в DLL: до его возврата
+    /// устройство нельзя считать свободным (замена, остановка, переподключение).
+    fn operation_in_flight(&self) -> bool {
+        self.dll_busy.load(Ordering::SeqCst)
+    }
+
     async fn reset_connection(&mut self) {
         match &mut self.backend {
             AtolBackend::Dto10(sess) => {
                 if let Ok(guard) = Arc::clone(sess).try_lock_owned() {
                     let close = tokio::task::spawn_blocking(move || guard.close());
                     let _ = tokio::time::timeout(Duration::from_millis(250), close).await;
+                } else {
+                    tracing::warn!(
+                        "АТОЛ: сессия DTO10 занята незавершённым вызовом — закрытие отложено до его окончания"
+                    );
                 }
             }
             AtolBackend::Native(transport) => {
@@ -2122,15 +2289,17 @@ mod tests {
     async fn timed_out_dll_keeps_exclusive_session() {
         let session = Arc::new(Mutex::new(()));
         let (release, wait) = std::sync::mpsc::channel::<()>();
-        let result = Atol5Driver::run_dto_call(&session, Duration::from_millis(20), move |_| {
-            let _ = wait.recv_timeout(Duration::from_secs(2));
-            Ok(json!({}))
-        })
-        .await;
+        let busy = Arc::new(AtomicBool::new(false));
+        let result =
+            Atol5Driver::run_dto_call(&session, &busy, Duration::from_millis(20), move |_| {
+                let _ = wait.recv_timeout(Duration::from_secs(2));
+                Ok(json!({}))
+            })
+            .await;
         assert!(matches!(result, Err(OpenKkmError::Timeout { .. })));
         assert!(session.try_lock().is_err());
         assert!(
-            Atol5Driver::run_dto_call(&session, Duration::from_secs(1), |_| Ok(json!({})))
+            Atol5Driver::run_dto_call(&session, &busy, Duration::from_secs(1), |_| Ok(json!({})))
                 .await
                 .is_err()
         );
@@ -2138,6 +2307,153 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_secs(1), session.lock())
             .await
             .is_ok());
+    }
+
+    /// Тайм-аут во время вызова DLL: вызов продолжается, и до его возврата драйвер сообщает
+    /// об операции на устройстве — сервер не разрешит замену/остановку устройства.
+    #[tokio::test]
+    async fn timed_out_dll_call_keeps_operation_in_flight() {
+        let drv = test_driver();
+        let session = Arc::new(Mutex::new(()));
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        assert!(!drv.operation_in_flight());
+        let result = Atol5Driver::run_dto_call(
+            &session,
+            &drv.dll_busy,
+            Duration::from_millis(20),
+            move |_| {
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+                Ok(json!({}))
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(OpenKkmError::Timeout { .. })));
+        assert!(drv.operation_in_flight(), "вызов DLL ещё идёт");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(drv.operation_in_flight(), "вызов DLL ещё идёт");
+        let _ = release.send(());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while drv.operation_in_flight() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!drv.operation_in_flight(), "вызов DLL завершился");
+        // Сессия освобождена после сброса признака.
+        assert!(session.try_lock().is_ok());
+        // Успешный вызов не оставляет признак.
+        let ok = Atol5Driver::run_dto_call(&session, &drv.dll_busy, Duration::from_secs(1), |_| {
+            Ok(json!({}))
+        })
+        .await;
+        assert!(ok.is_ok());
+        assert!(!drv.operation_in_flight());
+    }
+
+    fn shared_cfg(id: &str) -> DeviceConfig {
+        let mut cfg = test_driver().config;
+        cfg.id_device = id.to_string();
+        cfg
+    }
+
+    /// Несверенная операция переживает пересоздание драйвера для того же устройства:
+    /// новый экземпляр блокирует фискальные операции до сверки.
+    #[tokio::test]
+    async fn pending_fiscal_op_survives_driver_recreation() -> Result<()> {
+        let cfg = shared_cfg("atol-shared-recreate");
+        let (mock, _) = scripted_kkt(|kind, _| match kind {
+            "getFnStatus" => {
+                Some(json!({"fnStatus":{"fiscalDocumentNumber": 50, "serial": FN_SERIAL}}))
+            }
+            "sell" => None,
+            _ => Some(json!({})),
+        });
+        let mut first = Atol5Driver::new_shared(cfg.clone(), Box::new(mock));
+        assert!(matches!(
+            first
+                .run_json_task(&json!({"type":"sell"}), Duration::from_millis(200))
+                .await,
+            Err(OpenKkmError::Indeterminate(_))
+        ));
+        drop(first);
+        let (mock, seen) = scripted_kkt(|_, _| Some(json!({})));
+        let mut second = Atol5Driver::new_shared(cfg.clone(), Box::new(mock));
+        assert!(second.indeterminate_fiscal_op.load(Ordering::SeqCst));
+        assert!(second.validate_check(&sale_request()).is_err());
+        // getFnStatus без номера ФД — сверка невозможна, продажа не отправляется.
+        let blocked = second
+            .run_json_task(&json!({"type":"sell"}), Duration::from_millis(200))
+            .await;
+        assert!(
+            matches!(&blocked, Err(OpenKkmError::DeviceInactive(m)) if m.contains("не сверена")),
+            "{blocked:?}"
+        );
+        assert_eq!(
+            seen.lock()
+                .map(|g| g.iter().filter(|k| *k == "sell").count())
+                .unwrap_or(1),
+            0
+        );
+        second
+            .execute(&CommandRequest {
+                command: "DoAdditionalAction".into(),
+                additional_actions: Some("ConfirmFiscalReconciled".into()),
+                ..Default::default()
+            })
+            .await?;
+        let third = Atol5Driver::new_shared(cfg, Box::new(MockTransport::new("mock-atol")));
+        assert!(!third.indeterminate_fiscal_op.load(Ordering::SeqCst));
+        Ok(())
+    }
+
+    /// Та же ККТ (по заводскому номеру) на другом транспорте: блокировка восстанавливается
+    /// при инициализации нового драйвера.
+    #[tokio::test]
+    async fn pending_fiscal_op_follows_kkt_serial() -> Result<()> {
+        const KKT: &str = "00106700000001-recreate";
+        let (mock, _) = scripted_kkt(|kind, _| match kind {
+            "getDeviceStatus" => Some(json!({"deviceInfo":{"serial": KKT}})),
+            "getFnStatus" => {
+                Some(json!({"fnStatus":{"fiscalDocumentNumber": 50, "serial": FN_SERIAL}}))
+            }
+            "sell" => None,
+            _ => Some(json!({})),
+        });
+        let mut first = Atol5Driver::new_shared(shared_cfg("atol-serial-a"), Box::new(mock));
+        first.init().await?;
+        assert!(first
+            .run_json_task(&json!({"type":"sell"}), Duration::from_millis(200))
+            .await
+            .is_err());
+        drop(first);
+        let (mock, _) = scripted_kkt(|kind, _| match kind {
+            "getDeviceStatus" => Some(json!({"deviceInfo":{"serial": KKT}})),
+            _ => Some(json!({})),
+        });
+        let mut moved = Atol5Driver::new_shared(shared_cfg("atol-serial-b"), Box::new(mock));
+        assert!(!moved.indeterminate_fiscal_op.load(Ordering::SeqCst));
+        assert!(
+            moved.init().await.is_err(),
+            "сверка невозможна — блокировка"
+        );
+        assert!(moved.indeterminate_fiscal_op.load(Ordering::SeqCst));
+        assert!(moved.validate_check(&sale_request()).is_err());
+        moved.clear_pending();
+        Ok(())
+    }
+
+    /// Драйвер с явным транспортом (без реестра) не видит чужих блокировок.
+    #[test]
+    fn unshared_driver_ignores_registry() {
+        let cfg = shared_cfg("atol-unshared");
+        let shared = Atol5Driver::new_shared(cfg.clone(), Box::new(MockTransport::new("m")));
+        let mut snap = shared;
+        snap.fd_before_pending = Some(1);
+        snap.indeterminate_fiscal_op.store(true, Ordering::SeqCst);
+        snap.publish_pending();
+        let plain = Atol5Driver::new(cfg.clone(), Box::new(MockTransport::new("m")));
+        assert!(!plain.indeterminate_fiscal_op.load(Ordering::SeqCst));
+        snap.clear_pending();
+        let again = Atol5Driver::new_shared(cfg, Box::new(MockTransport::new("m")));
+        assert!(!again.indeterminate_fiscal_op.load(Ordering::SeqCst));
     }
 
     #[test]
