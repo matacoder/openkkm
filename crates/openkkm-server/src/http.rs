@@ -30,72 +30,317 @@ pub struct AppState {
     pub shutdown_tx: Option<watch::Sender<bool>>,
 }
 
-fn is_local_origin(origin: &str) -> bool {
-    let rest = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"));
-    let Some(rest) = rest else {
+// ---------------------------------------------------------------------------
+// Защита HTTP API: Origin, Host (DNS rebinding), CSRF-токен Web UI, Basic Auth.
+//
+// Политика (совместима с учётными системами, которые шлют `POST /Execute`):
+// * запросы БЕЗ заголовка `Origin` (нативные клиенты 1С, curl, службы) не
+//   ограничиваются по источнику — браузер всегда добавляет `Origin` к
+//   кросс-доменным и POST-запросам, поэтому подделать «нативный» запрос со
+//   страницы нельзя;
+// * с заголовком `Origin` разрешены: локальные источники
+//   (`localhost`/`127.0.0.1`/`[::1]` на любом порту), страница самого сервера
+//   (Origin совпадает с Host), собственное расширение OpenKKM и источники из
+//   `allowed_origins`. Пустой список больше НЕ означает «любые источники»;
+// * CORS отражает только разрешённые источники;
+// * `Host` проверяется против DNS rebinding: IP-адреса не перепривязываются,
+//   поэтому допустимы всегда (при bind на loopback — только loopback-адреса);
+//   доменные имена — `localhost`, `*.localhost`, хосты из `allowed_origins`,
+//   а при bind на 0.0.0.0/LAN — ещё имя компьютера или любое имя, если задан
+//   пароль Basic Auth (страница злоумышленника не знает пароля);
+// * мутирующие запросы к `/api/*` с заголовком `Origin` принимаются только с
+//   локального источника или со страницы самого сервера и только с заголовком
+//   `X-OpenKKM-CSRF`, значение которого встроено в страницу Web UI.
+// ---------------------------------------------------------------------------
+
+/// Заголовок CSRF-токена Web UI.
+pub const CSRF_HEADER: &str = "x-openkkm-csrf";
+
+/// Случайный CSRF-токен процесса (UUID v4 берёт энтропию из ОС).
+pub fn csrf_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| {
+        format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        )
+    })
+}
+
+/// Сравнение за постоянное время (зависит только от длины входных данных).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = u8::from(a.len() != b.len());
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Проверка пары логин/пароль из заголовка `Authorization: Basic …`
+/// за постоянное время и без выделения памяти под эталонную строку.
+pub fn basic_auth_matches(header_value: Option<&str>, user: &str, pass: &str) -> bool {
+    let Some(auth) = header_value else {
         return false;
     };
-    !rest.contains(['/', '@', '?', '#'])
-        && rest.parse::<axum::http::uri::Authority>().is_ok_and(|a| {
-            a.host().eq_ignore_ascii_case("localhost") || matches!(a.host(), "127.0.0.1" | "[::1]")
-        })
+    let Some((scheme, b64)) = auth.trim().split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return false;
+    }
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
+        return false;
+    };
+    let Some(pos) = decoded.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    let (u, p) = (&decoded[..pos], &decoded[pos + 1..]);
+    // `&` вместо `&&`, чтобы время не зависело от того, какая часть не совпала.
+    constant_time_eq(u, user.as_bytes()) & constant_time_eq(p, pass.as_bytes())
+}
+
+/// Разбирает `scheme://host[:port]` (без пути). Возвращает (схему, хост в нижнем регистре).
+fn origin_scheme_host(origin: &str) -> Option<(&str, String)> {
+    let (scheme, rest) = origin.split_once("://")?;
+    if rest.is_empty() || rest.contains(['/', '@', '?', '#', ' ']) {
+        return None;
+    }
+    let authority = rest.parse::<axum::http::uri::Authority>().ok()?;
+    Some((scheme, authority.host().to_ascii_lowercase()))
+}
+
+/// Локальный источник: `http(s)://localhost|127.0.0.1|[::1]` на любом порту.
+pub fn is_local_origin(origin: &str) -> bool {
+    match origin_scheme_host(origin) {
+        Some((scheme, host)) if scheme == "http" || scheme == "https" => {
+            matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+        }
+        _ => false,
+    }
+}
+
+fn normalize_origin(o: &str) -> &str {
+    o.trim().trim_end_matches('/')
+}
+
+/// Origin совпадает с адресом самого сервера (страница Web UI, открытая по IP/имени в LAN).
+pub fn is_same_origin(origin: &str, host: Option<&str>) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
+    origin.split_once("://").is_some_and(|(scheme, rest)| {
+        (scheme == "http" || scheme == "https") && rest.eq_ignore_ascii_case(host.trim())
+    })
+}
+
+/// Разрешён ли браузерный источник для `/Execute` и CORS.
+pub fn origin_allowed(origin: &str, host: Option<&str>, allowed_origins: &[String]) -> bool {
+    let origin = origin.trim();
+    is_local_origin(origin)
+        || is_same_origin(origin, host)
+        || origin.eq_ignore_ascii_case(&crate::browsers::extension_origin())
+        || allowed_origins
+            .iter()
+            .any(|o| normalize_origin(o).eq_ignore_ascii_case(origin))
+}
+
+/// Разрешён ли источник для мутирующих админских запросов `/api/*`.
+pub fn admin_origin_allowed(origin: &str, host: Option<&str>) -> bool {
+    is_local_origin(origin.trim()) || is_same_origin(origin.trim(), host)
+}
+
+fn bind_is_loopback(bind_addr: &str) -> bool {
+    let b = bind_addr
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    b.eq_ignore_ascii_case("localhost")
+        || b.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn machine_hostname() -> Option<String> {
+    let from_env = ["COMPUTERNAME", "HOSTNAME"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
+    let name = from_env.or_else(|| {
+        std::fs::read_to_string("/etc/hostname")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })?;
+    Some(name.trim().to_ascii_lowercase())
+}
+
+/// Проверка заголовка `Host` против DNS rebinding.
+pub fn host_allowed(
+    host_header: Option<&str>,
+    bind_addr: &str,
+    allowed_origins: &[String],
+    password_set: bool,
+) -> bool {
+    // HTTP/1.0-клиенты без Host не являются браузерами — rebinding невозможен.
+    let Some(raw) = host_header.map(str::trim).filter(|h| !h.is_empty()) else {
+        return true;
+    };
+    let Ok(authority) = raw.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    let host = authority.host().to_ascii_lowercase();
+    let loopback_bind = bind_is_loopback(bind_addr);
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        // IP-адрес нельзя перепривязать через DNS.
+        return !loopback_bind || ip.is_loopback();
+    }
+    let host = host.trim_end_matches('.');
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    if allowed_origins
+        .iter()
+        .filter_map(|o| origin_scheme_host(normalize_origin(o)))
+        .any(|(_, h)| h == host)
+    {
+        return true;
+    }
+    if loopback_bind {
+        return false;
+    }
+    if password_set {
+        return true;
+    }
+    machine_hostname().is_some_and(|name| {
+        host == name || host.split('.').next().is_some_and(|first| first == name)
+    })
+}
+
+fn is_mutating(method: &Method) -> bool {
+    !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+/// Итог проверки запроса до Basic Auth.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RequestGuard {
+    Allowed,
+    BadHost,
+    BadOrigin,
+    BadCsrf,
+}
+
+/// Проверка Host/Origin/CSRF (без Basic Auth) — вынесена для тестов.
+pub fn guard_request(
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    bind_addr: &str,
+    allowed_origins: &[String],
+    password_set: bool,
+) -> RequestGuard {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    if !host_allowed(host, bind_addr, allowed_origins, password_set) {
+        return RequestGuard::BadHost;
+    }
+    let mut origins = headers.get_all(header::ORIGIN).iter().peekable();
+    let has_origin = origins.peek().is_some();
+    for value in origins {
+        let Ok(origin) = value.to_str() else {
+            return RequestGuard::BadOrigin;
+        };
+        if !origin_allowed(origin, host, allowed_origins) {
+            return RequestGuard::BadOrigin;
+        }
+        if path.starts_with("/api/") && is_mutating(method) && !admin_origin_allowed(origin, host) {
+            return RequestGuard::BadOrigin;
+        }
+    }
+    if has_origin && path.starts_with("/api/") && is_mutating(method) {
+        let ok = headers
+            .get(CSRF_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|t| constant_time_eq(t.trim().as_bytes(), csrf_token().as_bytes()));
+        if !ok {
+            return RequestGuard::BadCsrf;
+        }
+    }
+    RequestGuard::Allowed
+}
+
+/// Встраивает CSRF-токен в HTML страницы (мета-тег читает `apiFetch`).
+pub fn with_csrf_meta(html: &str) -> String {
+    html.replacen(
+        "<head>",
+        &format!(
+            "<head>\n<meta name=\"openkkm-csrf\" content=\"{}\" />",
+            csrf_token()
+        ),
+        1,
+    )
+}
+
+/// Заголовки безопасности для всех ответов (запрет встраивания во фреймы, MIME-sniffing).
+async fn security_headers(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut resp = next.run(request).await;
+    let h = resp.headers_mut();
+    h.insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("DENY"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        header::HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
+
+fn reject(status: StatusCode, message: &str) -> Response {
+    let mut resp = (
+        status,
+        Json(CommandResponse::error(
+            "",
+            "",
+            0,
+            ExecuteStatus::Error,
+            message,
+        )),
+    )
+        .into_response();
+    if status == StatusCode::UNAUTHORIZED {
+        resp.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            header::HeaderValue::from_static("Basic realm=\"OpenKKM\""),
+        );
+    }
+    resp
 }
 
 impl AppState {
-    async fn check_basic_auth(&self, headers: &HeaderMap) -> bool {
+    async fn effective_credentials(&self) -> (String, String, String, Vec<String>) {
         let cfg = self.manager.config_snapshot().await;
-        // Always take (user, pass) pair from the same source so a CLI/env password is never
-        // shadowed by an empty config password.
+        // Пара (логин, пароль) всегда берётся из одного источника, чтобы пароль из CLI/env
+        // не затенялся пустым паролем конфигурации.
         let (user, pass) =
             if !cfg.server.auth_user.is_empty() || !cfg.server.auth_password.is_empty() {
                 (cfg.server.auth_user, cfg.server.auth_password)
             } else {
                 (self.auth_user.clone(), self.auth_password.clone())
             };
-
-        // Also enforce optional CORS origin allowlist when configured (always allowing exact localhost UI)
-        if !cfg.server.allowed_origins.is_empty() {
-            for value in headers.get_all(header::ORIGIN) {
-                let Ok(origin) = value.to_str() else {
-                    return false;
-                };
-                let allowed = is_local_origin(origin)
-                    || cfg
-                        .server
-                        .allowed_origins
-                        .iter()
-                        .any(|o| o.trim().eq_ignore_ascii_case(origin));
-                if !allowed {
-                    return false;
-                }
-            }
-        }
-
-        if user.is_empty() && pass.is_empty() {
-            return true;
-        }
-        let Some(auth) = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-        else {
-            return false;
-        };
-        let (scheme, b64) = match auth.split_once(' ') {
-            Some(parts) => parts,
-            None => return false,
-        };
-        if !scheme.eq_ignore_ascii_case("Basic") {
-            return false;
-        }
-        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
-            return false;
-        };
-        let Ok(pair) = String::from_utf8(decoded) else {
-            return false;
-        };
-        pair == format!("{user}:{pass}")
+        (user, pass, cfg.server.bind_addr, cfg.server.allowed_origins)
     }
 }
 
@@ -104,30 +349,90 @@ async fn authorize(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if !state.check_basic_auth(request.headers()).await {
+    let (user, pass, bind_addr, allowed_origins) = state.effective_credentials().await;
+    let guard = guard_request(
+        request.method(),
+        request.uri().path(),
+        request.headers(),
+        &bind_addr,
+        &allowed_origins,
+        !pass.is_empty(),
+    );
+    match guard {
+        RequestGuard::Allowed => {}
+        RequestGuard::BadHost => {
+            state.manager.audit().log_system(
+                "WARN",
+                "Запрос отклонён: недопустимый заголовок Host (защита от DNS rebinding)",
+            );
+            return reject(
+                StatusCode::FORBIDDEN,
+                "Недопустимый заголовок Host. Откройте OpenKKM по адресу localhost/IP или добавьте домен в разрешённые источники",
+            );
+        }
+        RequestGuard::BadOrigin => {
+            state.manager.audit().log_system(
+                "WARN",
+                "Запрос отклонён: источник (Origin) не входит в список разрешённых",
+            );
+            return reject(
+                StatusCode::UNAUTHORIZED,
+                "Ошибка авторизации или недопустимый Origin",
+            );
+        }
+        RequestGuard::BadCsrf => {
+            state.manager.audit().log_system(
+                "WARN",
+                "Запрос отклонён: отсутствует или неверен CSRF-токен Web UI",
+            );
+            return reject(
+                StatusCode::FORBIDDEN,
+                "Неверный CSRF-токен. Обновите страницу настроек OpenKKM",
+            );
+        }
+    }
+    let auth_ok = (user.is_empty() && pass.is_empty())
+        || basic_auth_matches(
+            request
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+            &user,
+            &pass,
+        );
+    if !auth_ok {
         state.manager.audit().log_system(
             "WARN",
             "Запрос отклонён при проверке авторизации или Origin",
         );
-        return (
+        return reject(
             StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Basic realm=\"OpenKKM\"")],
-            Json(CommandResponse::error(
-                "",
-                "",
-                0,
-                ExecuteStatus::Error,
-                "Ошибка авторизации или недопустимый Origin",
-            )),
-        )
-            .into_response();
+            "Ошибка авторизации или недопустимый Origin",
+        );
     }
     next.run(request).await
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let cors_mgr = state.manager.clone();
     let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::mirror_request())
+        .allow_origin(AllowOrigin::async_predicate(
+            move |origin: header::HeaderValue, parts: &axum::http::request::Parts| {
+                let mgr = cors_mgr.clone();
+                let host = parts
+                    .headers
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                async move {
+                    let Ok(origin) = origin.to_str() else {
+                        return false;
+                    };
+                    let cfg = mgr.config_snapshot().await;
+                    origin_allowed(origin, host.as_deref(), &cfg.server.allowed_origins)
+                }
+            },
+        ))
         .allow_credentials(true)
         .allow_private_network(true)
         .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
@@ -185,6 +490,7 @@ pub fn build_router(state: AppState) -> Router {
         ))
         .route("/health", get(health_handler))
         .layer(cors)
+        .layer(axum::middleware::from_fn(security_headers))
         .layer(TraceLayer::new_for_http())
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
@@ -193,12 +499,20 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn ui_index() -> Html<&'static str> {
-    Html(INDEX_HTML)
+fn html_with_csrf(html: &str) -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Html(with_csrf_meta(html)),
+    )
+        .into_response()
 }
 
-async fn swagger_ui() -> Html<&'static str> {
-    Html(SWAGGER_HTML)
+async fn ui_index() -> Response {
+    html_with_csrf(INDEX_HTML)
+}
+
+async fn swagger_ui() -> Response {
+    html_with_csrf(SWAGGER_HTML)
 }
 
 async fn swagger_json(State(state): State<AppState>) -> impl IntoResponse {
@@ -221,8 +535,11 @@ async fn get_browsers() -> impl IntoResponse {
 }
 
 async fn install_browsers(State(state): State<AppState>) -> Response {
-    let port = state.manager.config_snapshot().await.server.port;
-    match crate::browsers::install_browser_integration(port) {
+    let cfg = state.manager.config_snapshot().await;
+    match crate::browsers::install_browser_integration_with_origins(
+        cfg.server.port,
+        &cfg.server.allowed_origins,
+    ) {
         Ok(st) => Json(json!({ "ok": true, "status": st })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

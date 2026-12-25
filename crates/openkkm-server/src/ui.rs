@@ -788,7 +788,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         </div>
         <div class="form-grid">
           <div class="field">
-            <label>Разрешённые домены CORS (по одному в строке; пусто = любые)</label>
+            <label>Разрешённые домены CORS (по одному в строке; пусто = только этот компьютер)</label>
             <textarea id="sec-origins" style="min-height:84px;" placeholder="https://pos.example.ru&#10;https://crm.example.ru"></textarea>
           </div>
           <div class="field">
@@ -971,7 +971,8 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           <summary>HTTPS, браузеры и безопасность</summary>
           <p><strong>Браузер предупреждает о сертификате.</strong> На кассовом компьютере откройте «Безопасность и HTTPS» и нажмите «Установить HTTPS-сертификат». OpenKKM добавит сертификат в доверенные для текущего пользователя Windows. Перезапустите браузер и откройте <code>https://localhost:5894</code>. Если порт меняли, подставьте свой. Проверьте, что страница открывается без предупреждения.</p>
           <p><strong>Basic Auth.</strong> Задайте логин и пароль для API и укажите те же данные в учётной системе. Пустой логин отключает проверку пароля. Для передачи учётных данных используйте HTTPS. При ответе <code>401</code> сверьте логин и пароль на обеих сторонах.</p>
-          <p><strong>CORS.</strong> Внесите в список разрешённых источников адрес веб-кассы со схемой и портом, если он нестандартный, по одному адресу в строке. Например, для страницы <code>https://pos.example:8443/sale</code> укажите <code>https://pos.example:8443</code>. Пустой список разрешает любые источники. Сохраните настройки и обновите страницу веб-кассы. Если браузер всё ещё блокирует запрос, проверьте вкладку «Браузеры».</p>
+          <p><strong>CORS.</strong> Внесите в список разрешённых источников адрес веб-кассы со схемой и портом, если он нестандартный, по одному адресу в строке. Например, для страницы <code>https://pos.example:8443/sale</code> укажите <code>https://pos.example:8443</code>. Пустой список разрешает только страницы этого компьютера (<code>localhost</code>, <code>127.0.0.1</code>, <code>[::1]</code>) и саму страницу настроек OpenKKM. Учётные системы, которые обращаются к <code>POST /Execute</code> не из браузера (1С, службы, скрипты), работают без изменений. Сохраните настройки и обновите страницу веб-кассы. Если веб-касса работает через расширение OpenKKM, после изменения списка на вкладке «Браузеры» нажмите «Настроить в 1 клик» ещё раз и перезагрузите расширение. Если браузер всё ещё блокирует запрос, проверьте вкладку «Браузеры».</p>
+          <p><strong>Защита настроек.</strong> Изменять настройки OpenKKM из браузера можно только со страницы самого OpenKKM: каждый такой запрос подписывается служебным токеном страницы. Страницы с других адресов не могут менять устройства, пароль, обновления или остановить сервер, даже если их адрес внесён в список CORS. Страница настроек не открывается внутри чужих сайтов (во фрейме). Если сервер доступен по имени компьютера в локальной сети, задайте пароль Basic Auth или внесите адрес в список разрешённых источников — запросы с неизвестными доменными именами отклоняются для защиты от атаки DNS rebinding.</p>
         </details>
         <details class="card">
           <summary>Решение частых проблем</summary>
@@ -1023,9 +1024,17 @@ function toggleTheme() {
   document.documentElement.setAttribute("data-theme", next);
   localStorage.setItem("openkkm_theme", next);
 }
+function csrfToken() {
+  const meta = typeof document !== "undefined" && document.querySelector ? document.querySelector('meta[name="openkkm-csrf"]') : null;
+  return meta ? meta.getAttribute("content") || "" : "";
+}
 async function apiFetch(url, options = {}) {
   let r;
-  try { r = await fetch(url, options); }
+  // CSRF-токен Web UI обязателен для изменяющих запросов /api/* из браузера.
+  const headers = new Headers(options.headers || {});
+  const token = csrfToken();
+  if (token) headers.set("X-OpenKKM-CSRF", token);
+  try { r = await fetch(url, { ...options, headers }); }
   catch (e) {
     if (e.name === "AbortError") throw e;
     if (e.name === "TimeoutError") throw new Error("Сервер не ответил вовремя. Повторите попытку.");

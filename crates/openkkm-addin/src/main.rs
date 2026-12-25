@@ -5,7 +5,13 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// ID расширения OpenKKM (вычисляется из ключа в manifest.json, см. openkkm-server/browsers.rs).
+pub const OPENKKM_EXTENSION_ID: &str = "gfgegkbibglpojnficdeadglobcinlkf";
+
 const MAX_NATIVE_MSG_LEN: usize = 400_000;
+
+/// Максимальный размер ответа хоста браузеру (ограничение Native Messaging — 1 МБ).
+pub const MAX_RESPONSE_LEN: usize = 1024 * 1024;
 
 #[derive(Parser)]
 #[command(
@@ -22,6 +28,18 @@ struct Cli {
     )]
     url: String,
 
+    /// Логин Basic Auth сервера OpenKKM (иначе берётся из конфигурации)
+    #[arg(long, env = "OPENKKM_AUTH_USER")]
+    auth_user: Option<String>,
+
+    /// Пароль Basic Auth сервера OpenKKM (иначе берётся из конфигурации)
+    #[arg(long, env = "OPENKKM_AUTH_PASSWORD", hide_env_values = true)]
+    auth_password: Option<String>,
+
+    /// Путь к openkkm.toml (по умолчанию — рядом с программой)
+    #[arg(long, env = "OPENKKM_CONFIG")]
+    config: Option<PathBuf>,
+
     /// Generate Chrome and Firefox Native Messaging manifests in the specified directory
     #[arg(long)]
     write_manifests: Option<PathBuf>,
@@ -37,9 +55,83 @@ struct Cli {
     /// Allowed Firefox extension IDs (repeatable)
     #[arg(long)]
     allowed_extension: Vec<String>,
+
+    /// Дескриптор окна, который Chrome передаёт хосту на Windows (не используется)
+    #[arg(long = "parent-window", hide = true)]
+    parent_window: Option<String>,
+
+    /// Источник вызывающего расширения (`chrome-extension://…/`) или путь к манифесту
+    /// Firefox — браузер передаёт их позиционными аргументами (не используются)
+    #[arg(hide = true, num_args = 0..)]
+    caller: Vec<String>,
 }
 
-/// Read one length-prefixed Native Messaging JSON frame (4-byte LE uint32 + UTF-8 JSON).
+/// Учётные данные Basic Auth: аргументы/переменные окружения, иначе `[server]` из openkkm.toml.
+fn resolve_credentials(cli: &Cli) -> Option<(String, String)> {
+    if cli.auth_user.is_some() || cli.auth_password.is_some() {
+        let user = cli.auth_user.clone().unwrap_or_default();
+        let pass = cli.auth_password.clone().unwrap_or_default();
+        return (!user.is_empty() || !pass.is_empty()).then_some((user, pass));
+    }
+    let path = cli.config.clone().or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|d| d.join("openkkm.toml")))
+    })?;
+    let cfg = openkkm_core::AppConfig::load_or_default(&path).ok()?;
+    let (user, pass) = (cfg.server.auth_user, cfg.server.auth_password);
+    (!user.is_empty() || !pass.is_empty()).then_some((user, pass))
+}
+
+/// Значение заголовка `Authorization` для Basic Auth.
+pub fn basic_auth_header(user: &str, pass: &str) -> String {
+    use base64::Engine;
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"))
+    )
+}
+
+fn error_json(message: String) -> Vec<u8> {
+    let err_resp = CommandResponse::error("", "", 0, ExecuteStatus::Error, message);
+    serde_json::to_vec(&err_resp).unwrap_or_default()
+}
+
+/// Ответ сервера, пригодный для передачи браузеру: больше 1 МБ — понятная ошибка.
+pub fn limit_response(body: Vec<u8>) -> Vec<u8> {
+    if body.len() > MAX_RESPONSE_LEN {
+        return error_json(format!(
+            "Ответ OpenKKM слишком большой для браузерного расширения ({} байт, допустимо не более {} байт). Запросите данные частями или используйте HTTP API напрямую.",
+            body.len(),
+            MAX_RESPONSE_LEN
+        ));
+    }
+    body
+}
+
+/// Читает тело ответа, прекращая чтение после превышения лимита (не держит в памяти лишнее).
+async fn read_limited(mut resp: reqwest::Response) -> Vec<u8> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_RESPONSE_LEN as u64)
+    {
+        return limit_response(vec![0; MAX_RESPONSE_LEN + 1]);
+    }
+    let mut buf = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                buf.extend_from_slice(&chunk);
+                if buf.len() > MAX_RESPONSE_LEN {
+                    return limit_response(buf);
+                }
+            }
+            Ok(None) => return buf,
+            Err(e) => return error_json(format!("Ошибка чтения ответа OpenKKM: {e}")),
+        }
+    }
+}
+// Read one length-prefixed Native Messaging JSON frame (4-byte LE uint32 + UTF-8 JSON).
 pub fn read_native_message<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
     match reader.read_exact(&mut len_buf) {
@@ -81,13 +173,13 @@ fn write_manifests(
     let exe_path = std::env::current_exe()?.to_string_lossy().into_owned();
 
     let origins: Vec<String> = if allowed_origins.is_empty() {
-        vec!["chrome-extension://REPLACE_WITH_YOUR_EXTENSION_ID/".to_string()]
+        vec![format!("chrome-extension://{OPENKKM_EXTENSION_ID}/")]
     } else {
         allowed_origins.to_vec()
     };
 
     let extensions: Vec<String> = if allowed_extensions.is_empty() {
-        vec!["bridge@openkkm.org".to_string()]
+        vec!["openkkm-bridge@openkkm.org".to_string()]
     } else {
         allowed_extensions.to_vec()
     };
@@ -145,6 +237,7 @@ async fn main() {
         .connect_timeout(Duration::from_secs(3))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
+    let auth = resolve_credentials(&cli).map(|(u, p)| basic_auth_header(&u, &p));
 
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
@@ -154,50 +247,24 @@ async fn main() {
             Ok(Some(bytes)) => bytes,
             Ok(None) => break,
             Err(e) => {
-                let err_resp = CommandResponse::error(
-                    "",
-                    "",
-                    0,
-                    ExecuteStatus::Error,
-                    format!("Native host read error: {e}"),
+                let _ = write_native_message(
+                    &mut stdout,
+                    &error_json(format!("Native host read error: {e}")),
                 );
-                if let Ok(bytes) = serde_json::to_vec(&err_resp) {
-                    let _ = write_native_message(&mut stdout, &bytes);
-                }
                 break;
             }
         };
 
-        let response_bytes = match client
+        let mut request = client
             .post(&cli.url)
             .header("Content-Type", "application/json; charset=UTF-8")
-            .body(msg)
-            .send()
-            .await
-        {
-            Ok(resp) => match resp.bytes().await {
-                Ok(b) => b.to_vec(),
-                Err(e) => {
-                    let err_resp = CommandResponse::error(
-                        "",
-                        "",
-                        0,
-                        ExecuteStatus::Error,
-                        format!("Ошибка чтения ответа OpenKKM: {e}"),
-                    );
-                    serde_json::to_vec(&err_resp).unwrap_or_default()
-                }
-            },
-            Err(e) => {
-                let err_resp = CommandResponse::error(
-                    "",
-                    "",
-                    0,
-                    ExecuteStatus::Error,
-                    format!("Сервер OpenKKM недоступен ({}): {e}", cli.url),
-                );
-                serde_json::to_vec(&err_resp).unwrap_or_default()
-            }
+            .body(msg);
+        if let Some(ref value) = auth {
+            request = request.header("Authorization", value);
+        }
+        let response_bytes = match request.send().await {
+            Ok(resp) => read_limited(resp).await,
+            Err(e) => error_json(format!("Сервер OpenKKM недоступен ({}): {e}", cli.url)),
         };
 
         if write_native_message(&mut stdout, &response_bytes).is_err() {
@@ -221,5 +288,87 @@ mod tests {
         let mut cursor = Cursor::new(buf);
         let decoded = read_native_message(&mut cursor).ok().flatten();
         assert_eq!(decoded.as_deref(), Some(payload.as_slice()));
+    }
+
+    #[test]
+    fn accepts_arguments_passed_by_chrome_and_firefox() {
+        // Chrome на Windows: origin расширения и --parent-window.
+        let cli = Cli::try_parse_from([
+            "openkkm-addin",
+            "chrome-extension://gfgegkbibglpojnficdeadglobcinlkf/",
+            "--parent-window=1234",
+        ]);
+        assert!(cli.is_ok());
+        if let Ok(cli) = cli {
+            assert_eq!(cli.parent_window.as_deref(), Some("1234"));
+            assert_eq!(
+                cli.caller,
+                vec!["chrome-extension://gfgegkbibglpojnficdeadglobcinlkf/".to_string()]
+            );
+        }
+        // Chrome на Linux/macOS: только origin.
+        assert!(Cli::try_parse_from(["openkkm-addin", "chrome-extension://abc/"]).is_ok());
+        // Firefox: путь к манифесту и ID расширения.
+        assert!(Cli::try_parse_from([
+            "openkkm-addin",
+            "/home/u/.mozilla/native-messaging-hosts/org.openkkm.bridge.json",
+            "openkkm-bridge@openkkm.org",
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn credentials_from_arguments_build_basic_header() {
+        let cli = Cli::try_parse_from([
+            "openkkm-addin",
+            "--auth-user",
+            "cashier",
+            "--auth-password",
+            "secret",
+        ]);
+        assert!(cli.is_ok());
+        if let Ok(cli) = cli {
+            let creds = resolve_credentials(&cli);
+            assert_eq!(
+                creds.map(|(u, p)| basic_auth_header(&u, &p)).as_deref(),
+                Some("Basic Y2FzaGllcjpzZWNyZXQ=")
+            );
+        }
+    }
+
+    #[test]
+    fn credentials_from_config_file() {
+        let dir = std::env::temp_dir().join(format!("openkkm_addin_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("openkkm.toml");
+        let mut cfg = openkkm_core::AppConfig::default();
+        cfg.server.auth_user = "admin".into();
+        cfg.server.auth_password = "pw".into();
+        assert!(cfg.save(&path).is_ok());
+        let cli = Cli::try_parse_from(["openkkm-addin", "--config", &path.to_string_lossy()]);
+        assert!(cli.is_ok());
+        if let Ok(cli) = cli {
+            if cli.auth_user.is_none() && cli.auth_password.is_none() {
+                assert_eq!(
+                    resolve_credentials(&cli),
+                    Some(("admin".to_string(), "pw".to_string()))
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_response_is_replaced_with_error() {
+        let small = br#"{"Status":0}"#.to_vec();
+        assert_eq!(limit_response(small.clone()), small);
+        let big = vec![b'x'; MAX_RESPONSE_LEN + 1];
+        let out = limit_response(big);
+        assert!(out.len() < MAX_RESPONSE_LEN);
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+        assert!(parsed["Error"]
+            .as_str()
+            .is_some_and(|e| e.contains("слишком большой")));
+        assert!(write_native_message(&mut Vec::new(), &out).is_ok());
     }
 }
