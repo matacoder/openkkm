@@ -615,18 +615,71 @@ enum ActorMsg {
         key: LateResultKey,
         reply: oneshot::Sender<Option<CommandResponse>>,
     },
-    Shutdown(oneshot::Sender<()>),
+    /// Остановка актора: `started` — актор взялся за остановку (текущая команда завершена),
+    /// `done` — соединение закрыто.
+    Shutdown {
+        started: oneshot::Sender<()>,
+        done: oneshot::Sender<()>,
+    },
 }
 
+/// Сколько ждать подтверждения остановки после того, как актор за неё взялся (сверх ожидания
+/// фоновой банковской операции): зависший драйвер (например, `Done()` библиотеки терминала)
+/// не должен останавливать сервер навсегда.
+const SHUTDOWN_ACK_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(1500)
+} else {
+    Duration::from_secs(15)
+};
+/// Предел закрытия соединения драйвером при остановке актора.
+const SHUTDOWN_RESET_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(10)
+};
+
 async fn stop_actor_and_wait(tx: &mpsc::Sender<ActorMsg>) -> Result<()> {
+    stop_actor_within(tx, IN_FLIGHT_SHUTDOWN_WAIT + SHUTDOWN_ACK_TIMEOUT).await
+}
+
+/// Останавливает актор и ждёт подтверждения. Ожидание очереди (актор дорабатывает текущую
+/// команду) не ограничивается: команда ограничена своим тайм-аутом, а прерывать её нельзя.
+/// После того как актор взялся за остановку, подтверждение ждём не дольше `limit`.
+async fn stop_actor_within(tx: &mpsc::Sender<ActorMsg>, limit: Duration) -> Result<()> {
+    let (started_tx, started_rx) = oneshot::channel();
     let (done_tx, done_rx) = oneshot::channel();
-    if tx.send(ActorMsg::Shutdown(done_tx)).await.is_ok() {
+    let msg = ActorMsg::Shutdown {
+        started: started_tx,
+        done: done_tx,
+    };
+    if tx.send(msg).await.is_err() {
+        return Ok(());
+    }
+    if started_rx.await.is_err() {
+        // Актор завершился, не взявшись за остановку.
+        tx.closed().await;
+        return Ok(());
+    }
+    let wait = async {
         done_rx
             .await
             .map_err(|_| OpenKkmError::DeviceInactive("Не подтверждено закрытие порта".into()))?;
+        tx.closed().await;
+        Ok(())
+    };
+    match tokio::time::timeout(limit, wait).await {
+        Ok(res) => res,
+        Err(_) => {
+            tracing::error!(
+                limit_secs = limit.as_secs_f64(),
+                "Устройство не подтвердило остановку в срок (драйвер завис при закрытии соединения) — продолжаем без него"
+            );
+            Err(OpenKkmError::DeviceInactive(format!(
+                "Устройство не подтвердило закрытие соединения за {} с",
+                limit.as_secs()
+            )))
+        }
     }
-    tx.closed().await;
-    Ok(())
 }
 
 struct DeviceHandle {
@@ -693,6 +746,7 @@ enum LatePersist {
 /// Поздний результат, собранный актором устройства `num`, сразу записывается в журнал
 /// команды, к которой он относится (оплата в составе чека — `X␟acq` → запись `X`), если её
 /// исход ещё неизвестен.
+#[cfg(test)]
 async fn persist_late_result(
     store: &CommandStore,
     audit: &AuditLogger,
@@ -1090,7 +1144,8 @@ impl DeviceManager {
                             late_stash.push(unclaimed);
                         }
                     }
-                    ActorMsg::Shutdown(done) => {
+                    ActorMsg::Shutdown { started, done } => {
+                        let _ = started.send(());
                         // Shutdown мог встать в очередь, пока драйвер ещё выполнял команду
                         // (признак фоновой операции тогда ещё не выставлен). Если операция
                         // продолжается — ждём её завершения, забираем поздний результат и
@@ -1128,7 +1183,15 @@ impl DeviceManager {
                                 "Остановка устройства: поздние результаты без записи в журнале команд не сохранены"
                             );
                         }
-                        driver.reset_connection().await;
+                        if tokio::time::timeout(SHUTDOWN_RESET_TIMEOUT, driver.reset_connection())
+                            .await
+                            .is_err()
+                        {
+                            tracing::error!(
+                                num_device = num,
+                                "Остановка устройства: драйвер не закрыл соединение в срок, актор завершается без ожидания"
+                            );
+                        }
                         drop(driver);
                         let _ = done.send(());
                         break;
@@ -6095,6 +6158,91 @@ mod late_result_tests {
             "поздний результат не записан в журнал без GetRezult"
         );
         h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    /// Драйвер, зависающий при закрытии соединения: асинхронно навсегда или блокируя поток.
+    struct HangingResetDriver {
+        cfg: DeviceConfig,
+        block_thread: Option<Duration>,
+    }
+
+    #[async_trait::async_trait]
+    impl DeviceDriver for HangingResetDriver {
+        fn config(&self) -> &DeviceConfig {
+            &self.cfg
+        }
+        async fn init(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
+            Ok(CommandResponse::ok(
+                &request.command,
+                "",
+                self.cfg.num_device,
+            ))
+        }
+        fn list_item(&self, _active: bool) -> UnitListItem {
+            UnitListItem::default()
+        }
+        async fn reset_connection(&mut self) {
+            match self.block_thread {
+                Some(d) => std::thread::sleep(d),
+                None => std::future::pending::<()>().await,
+            }
+        }
+    }
+
+    // Ревью 5 п.3: драйвер завис в закрытии соединения (например, Done() библиотеки
+    // терминала) — остановка сервера всё равно завершается в ограниченное время.
+    #[tokio::test]
+    async fn shutdown_does_not_hang_on_stuck_driver_reset() -> Result<()> {
+        let mut cfg = AppConfig::default();
+        cfg.server.allow_emulator = true;
+        cfg.server.data_dir.clear();
+        cfg.telemetry.enabled = false;
+        let mgr = DeviceManager::new(cfg, None)?;
+        let dcfg = mock_cfg(9, DeviceKind::SberbankPilot);
+        mgr.spawn_actor_with_driver(
+            dcfg.clone(),
+            Box::new(HangingResetDriver {
+                cfg: dcfg,
+                block_thread: None,
+            }),
+        )?;
+        let t0 = std::time::Instant::now();
+        let done = tokio::time::timeout(Duration::from_secs(10), mgr.shutdown_all()).await;
+        assert!(done.is_ok(), "остановка зависла на драйвере");
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        Ok(())
+    }
+
+    // Ревью 5 п.3: драйвер заблокировал поток в закрытии соединения — ожидание
+    // подтверждения остановки ограничено, вызывающий получает ошибку и продолжает.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_ack_wait_is_bounded_when_driver_blocks_thread() -> Result<()> {
+        let mut cfg = AppConfig::default();
+        cfg.server.allow_emulator = true;
+        cfg.server.data_dir.clear();
+        cfg.telemetry.enabled = false;
+        let mgr = DeviceManager::new(cfg, None)?;
+        let dcfg = mock_cfg(9, DeviceKind::SberbankPilot);
+        mgr.spawn_actor_with_driver(
+            dcfg.clone(),
+            Box::new(HangingResetDriver {
+                cfg: dcfg,
+                block_thread: Some(Duration::from_secs(3)),
+            }),
+        )?;
+        let tx = mgr
+            .actors
+            .get(&9)
+            .map(|h| h.tx.clone())
+            .ok_or_else(|| OpenKkmError::Internal("нет актора".into()))?;
+        let t0 = std::time::Instant::now();
+        let res = stop_actor_within(&tx, Duration::from_millis(300)).await;
+        assert!(res.is_err(), "зависание драйвера должно вернуть ошибку");
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
         Ok(())
     }
 

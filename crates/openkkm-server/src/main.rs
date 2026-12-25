@@ -60,8 +60,16 @@ enum Commands {
     Service,
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Завершение runtime ограничено по времени: зависший блокирующий вызов драйвера
+    // не держит процесс после остановки сервера.
+    if let Err(e) = openkkm_server::service::block_on_with_bounded_shutdown(async_main()) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+
+async fn async_main() {
     #[cfg(windows)]
     attach_parent_console_if_present();
 
@@ -236,7 +244,10 @@ async fn main() {
                 Ok(signals) => {
                     tokio::spawn(async move {
                         let name = signals.wait().await;
-                        tracing::info!(signal = name, "Получен сигнал остановки, корректно завершаем работу…");
+                        tracing::info!(
+                            signal = name,
+                            "Получен сигнал остановки, корректно завершаем работу…"
+                        );
                         let _ = signal_tx.send(true);
                     });
                 }
