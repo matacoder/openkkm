@@ -82,13 +82,119 @@ pub fn sanitize_command_name(cmd: &str) -> String {
         | "EmergencyReversal"
         | "TransactionDetails"
         | "init"
+        | "HttpsServer"
         | "PlugAndPlay" => cmd.to_owned(),
         _ => "UnknownCommand".to_owned(),
     }
 }
 
+/// Тип события — только из белого списка.
+pub fn sanitize_event_type(event_type: &str) -> String {
+    match event_type {
+        "startup" | "heartbeat" | "error" | "init_error" | "discovery" => event_type.to_owned(),
+        _ => "other".to_owned(),
+    }
+}
+
+/// Тип устройства — только известные значения `DeviceKind` и обобщённый `Acquiring`.
+pub fn sanitize_device_kind(kind: &str) -> String {
+    match kind {
+        "Atol5" | "ShtrihM" | "InpasSmartSale" | "SberbankPilot" | "Scale" | "BarcodeScanner"
+        | "KktEmulator" | "GateEmulator" | "Acquiring" => kind.to_owned(),
+        _ => "Other".to_owned(),
+    }
+}
+
+/// Категория/код ошибки — короткий латинский идентификатор (`[A-Za-z0-9_.-]`, до 48
+/// символов, не более 4 цифр подряд); всё остальное заменяется на `other`.
+pub fn sanitize_identifier(value: &str) -> String {
+    let ok = !value.is_empty()
+        && value.len() <= 48
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && max_digit_run(value) <= 4;
+    if ok {
+        value.to_owned()
+    } else {
+        "other".to_owned()
+    }
+}
+
+fn max_digit_run(s: &str) -> usize {
+    let (mut best, mut cur) = (0, 0);
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            cur += 1;
+            best = best.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    best
+}
+
+/// Похоже ли слово на код маркировки / криптохвост: содержит GS (0x1D), начинается с
+/// `01` + 14 цифр (GTIN) или это длинная (≥20) почти сплошь алфанумерическая строка с цифрами.
+fn looks_like_marking_code(token: &str) -> bool {
+    if token.contains('\u{1d}') {
+        return true;
+    }
+    let t = token.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | '.' | ':'));
+    if t.starts_with("01") && t.len() >= 16 && t.as_bytes()[2..16].iter().all(u8::is_ascii_digit) {
+        return true;
+    }
+    let len = t.chars().count();
+    if len < 20 {
+        return false;
+    }
+    let alnum = t.chars().filter(char::is_ascii_alphanumeric).count();
+    let digits = t.chars().filter(char::is_ascii_digit).count();
+    digits >= 3 && alnum * 10 >= len * 9
+}
+
+/// Удалить коды маркировки и содержимое кавычек (значения полей, наименования товаров).
+fn redact_codes_and_quotes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (i, token) in raw.split(' ').enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if looks_like_marking_code(token) {
+            out.push_str("[CODE]");
+        } else {
+            out.push_str(token);
+        }
+    }
+    let mut result = String::with_capacity(out.len());
+    let mut chars = out.chars().peekable();
+    while let Some(c) = chars.next() {
+        let close = match c {
+            '"' => Some('"'),
+            '«' => Some('»'),
+            '“' => Some('”'),
+            '„' => Some('“'),
+            _ => None,
+        };
+        if let Some(close) = close {
+            let rest: String = chars.clone().collect();
+            if let Some(end) = rest.find(close) {
+                result.push_str("[TEXT]");
+                let skip = rest[..end].chars().count() + 1;
+                for _ in 0..skip {
+                    chars.next();
+                }
+                continue;
+            }
+        }
+        result.push(c);
+    }
+    result
+}
+
+/// Агрессивная очистка свободного текста ошибки: остаётся только шаблон сообщения.
 pub fn sanitize_error_message(raw: &str) -> String {
-    redact_sensitive(raw)
+    redact_sensitive(&redact_codes_and_quotes(raw))
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -119,31 +225,58 @@ fn ipv4_len(s: &str) -> Option<usize> {
     Some(len)
 }
 
+/// Длина слова вида «Заглавная + строчные» (кириллица или латиница), иначе `None`.
+fn capitalized_word_len(s: &str) -> Option<usize> {
+    let mut chars = s.char_indices();
+    let (_, first) = chars.next()?;
+    if !(first.is_uppercase() && (is_cyrillic(first) || first.is_ascii_alphabetic())) {
+        return None;
+    }
+    let mut end = first.len_utf8();
+    let mut lower = 0;
+    let mut after_dash = false;
+    for (i, c) in chars {
+        let letter = is_cyrillic(c) || c.is_ascii_alphabetic();
+        if letter && (c.is_lowercase() || after_dash) {
+            lower += usize::from(c.is_lowercase());
+            after_dash = false;
+            end = i + c.len_utf8();
+        } else if c == '-' && !after_dash {
+            after_dash = true;
+        } else {
+            break;
+        }
+    }
+    (lower >= 1).then_some(end)
+}
+
+fn is_cyrillic(c: char) -> bool {
+    matches!(c, 'А'..='я' | 'Ё' | 'ё')
+}
+
+/// Два и более подряд идущих слова с заглавной буквы (ФИО, наименования) — `[NAME]`.
+/// Аббревиатуры в верхнем регистре (ККТ, АТОЛ, TCP) не считаются.
 fn name_len(s: &str) -> Option<usize> {
     let mut rest = s;
     let mut count = 0;
+    let mut consumed = 0;
     loop {
-        let next = rest.trim_start();
-        if !matches!(next.chars().next(), Some('А'..='Я' | 'Ё')) {
+        let trimmed = rest.trim_start_matches(' ');
+        let skipped = rest.len() - trimmed.len();
+        if count > 0 && skipped == 0 {
             break;
         }
-        let after = next.trim_start_matches(|c| matches!(c, 'А'..='я' | 'Ё' | 'ё' | '-'));
-        if matches!(
-            next[..next.len() - after.len()].to_lowercase().as_str(),
-            "кассир" | "фио"
-        ) {
+        let Some(len) = capitalized_word_len(trimmed) else {
+            break;
+        };
+        if matches!(trimmed[..len].to_lowercase().as_str(), "кассир" | "фио") {
             break;
         }
-        rest = after;
+        consumed += skipped + len;
+        rest = &trimmed[len..];
         count += 1;
-        if !rest.starts_with(char::is_whitespace) {
-            break;
-        }
     }
-    if count < 3 {
-        return None;
-    }
-    Some(s.len() - rest.len())
+    (count >= 2).then_some(consumed)
 }
 
 fn redact_sensitive(raw: &str) -> String {
@@ -217,9 +350,15 @@ fn redact_sensitive(raw: &str) -> String {
                     break;
                 }
             }
+            let run = rest.bytes().take_while(u8::is_ascii_digit).count();
             if digits >= 9 {
                 out.push_str("[NUM]");
                 rest = &rest[end..];
+                continue;
+            }
+            if run >= 6 {
+                out.push_str("[NUM]");
+                rest = &rest[run..];
                 continue;
             }
         }
@@ -356,16 +495,28 @@ impl TelemetryReporter {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
-            event_type: event_type.to_string(),
-            device_kind,
-            command,
-            error_category,
-            error_code,
+            event_type: sanitize_event_type(event_type),
+            device_kind: device_kind.as_deref().map(sanitize_device_kind),
+            command: command.as_deref().map(sanitize_command_name),
+            error_category: error_category.as_deref().map(sanitize_identifier),
+            error_code: error_code.as_deref().map(sanitize_identifier),
             sanitized_message: raw_message.map(sanitize_error_message),
             latency_ms,
             timestamp: Utc::now(),
         };
         let _ = self.tx.try_send(ev);
+    }
+
+    #[cfg(test)]
+    fn for_tests(tx: mpsc::Sender<TelemetryEvent>) -> Self {
+        Self {
+            enabled: Arc::new(AtomicBool::new(true)),
+            env_disabled: false,
+            send_heartbeat: false,
+            instance_id: "test".into(),
+            endpoint: String::new(),
+            tx,
+        }
     }
 
     pub fn report_error(
@@ -436,6 +587,101 @@ mod tests {
         ] {
             assert_eq!(sanitize_error_message(value), "[NAME]");
         }
+    }
+
+    #[test]
+    fn strips_digit_runs_of_six_or_more() {
+        assert_eq!(sanitize_error_message("чек 123456 не найден"), "чек [NUM] не найден");
+        assert_eq!(sanitize_error_message("код 1234 таймаут 3000 мс"), "код 1234 таймаут 3000 мс");
+    }
+
+    #[test]
+    fn strips_marking_codes() {
+        for raw in [
+            "КМ 0104603934000793215?ab!c\u{1d}91EE06\u{1d}92abc отклонён",
+            "КМ 010460393400079321abcdefg отклонён",
+            "КМ 4650075420153BFVa5iiDw9BkV7p3zXW отклонён",
+        ] {
+            let clean = sanitize_error_message(raw);
+            assert_eq!(clean, "КМ [CODE] отклонён", "{raw}");
+        }
+    }
+
+    #[test]
+    fn strips_capitalized_name_sequences() {
+        for raw in [
+            "оператор Петров Иван не авторизован",
+            "оператор John Smith не авторизован",
+            "оператор Петров-Водкин Кузьма не авторизован",
+        ] {
+            assert_eq!(sanitize_error_message(raw), "оператор [NAME] не авторизован", "{raw}");
+        }
+        // Одно слово с заглавной и аббревиатуры остаются.
+        assert_eq!(
+            sanitize_error_message("Нет связи с ККТ АТОЛ по TCP"),
+            "Нет связи с ККТ АТОЛ по TCP"
+        );
+    }
+
+    #[test]
+    fn strips_quoted_free_text() {
+        assert_eq!(
+            sanitize_error_message("товар \"Молоко Простоквашино\" не найден"),
+            "товар [TEXT] не найден"
+        );
+        assert_eq!(sanitize_error_message("поле «Адрес покупателя» пусто"), "поле [TEXT] пусто");
+    }
+
+    #[test]
+    fn strips_email_phone_inn() {
+        assert_eq!(sanitize_error_message("e-mail a.b@c.ru неверен"), "e-mail [EMAIL] неверен");
+        assert_eq!(sanitize_error_message("тел. +7 912 345-67-89"), "тел. [NUM]");
+        assert_eq!(sanitize_error_message("ИНН 500100732259 неверен"), "ИНН [NUM] неверен");
+        assert_eq!(sanitize_error_message("ИНН 7707083893"), "ИНН [NUM]");
+    }
+
+    #[test]
+    fn keeps_error_template() {
+        let raw = "Ошибка 0x0E: таймаут ответа ККТ (3000 мс), повтор 2/3";
+        assert_eq!(sanitize_error_message(raw), raw);
+    }
+
+    #[test]
+    fn structured_fields_are_allowlisted() {
+        assert_eq!(sanitize_event_type("heartbeat"), "heartbeat");
+        assert_eq!(sanitize_event_type("Иван"), "other");
+        assert_eq!(sanitize_device_kind("Atol5"), "Atol5");
+        assert_eq!(sanitize_device_kind("АТОЛ 30Ф №00106107"), "Other");
+        assert_eq!(sanitize_identifier("device_command"), "device_command");
+        assert_eq!(sanitize_identifier("ошибка"), "other");
+        assert_eq!(sanitize_identifier("inn_7707083893"), "other");
+        assert_eq!(sanitize_identifier(""), "other");
+    }
+
+    #[test]
+    fn report_event_applies_allowlist_to_every_field() -> Result<(), Box<dyn std::error::Error>> {
+        let (tx, mut rx) = mpsc::channel(4);
+        let reporter = TelemetryReporter::for_tests(tx);
+        reporter.report_event(
+            "custom Иван",
+            Some("ФР Иванова".into()),
+            Some("RegisterCheck ИНН 7707083893".into()),
+            Some("cat ivan@example.ru".into()),
+            Some("123456789".into()),
+            Some("Кассир Петров Пётр: ошибка"),
+            Some(5),
+        );
+        let ev = rx.try_recv()?;
+        assert_eq!(ev.event_type, "other");
+        assert_eq!(ev.device_kind.as_deref(), Some("Other"));
+        assert_eq!(ev.command.as_deref(), Some("UnknownCommand"));
+        assert_eq!(ev.error_category.as_deref(), Some("other"));
+        assert_eq!(ev.error_code.as_deref(), Some("other"));
+        let json = serde_json::to_string(&ev)?;
+        for leak in ["Иван", "7707083893", "ivan@", "Петров", "123456789"] {
+            assert!(!json.contains(leak), "утечка {leak}: {json}");
+        }
+        Ok(())
     }
 
     #[test]
