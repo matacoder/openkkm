@@ -30,6 +30,11 @@ pub struct InpasDriver {
     settings: InpasDeviceSettings,
     backend: InpasBackend,
     dll_verified: bool,
+    /// Причина, по которой перед новой финансовой операцией нужна сверка: последний финансовый
+    /// обмен по прямому SA-каналу завершился с неизвестным исходом. SmartSale SA не даёт
+    /// уникального идентификатора запроса в ответе, поэтому поздний ответ прошлой продажи с той же
+    /// суммой невозможно отличить от ответа на новую — новую операцию не начинаем до сверки.
+    reconcile_required: Option<String>,
 }
 
 impl InpasDriver {
@@ -39,6 +44,7 @@ impl InpasDriver {
             config,
             settings,
             dll_verified: false,
+            reconcile_required: None,
             backend: InpasBackend::DirectSa(transport),
         }
     }
@@ -50,6 +56,7 @@ impl InpasDriver {
             config,
             settings,
             dll_verified: false,
+            reconcile_required: None,
             backend: InpasBackend::DualConnectorHttp(client),
         })
     }
@@ -69,6 +76,7 @@ impl InpasDriver {
             config,
             settings,
             dll_verified: false,
+            reconcile_required: None,
             backend: InpasBackend::DualConnectorDll(client),
         })
     }
@@ -241,9 +249,49 @@ impl InpasDriver {
         }
     }
 
-    fn format_kopecks(amount_rub: f64) -> String {
-        let kop = (amount_rub.abs() * 100.0).round() as u64;
-        kop.to_string()
+    /// Сумма в копейках для тега 0. Отрицательная, нулевая, `NaN`/бесконечная сумма — ошибка
+    /// запроса (никаких `abs()`: Amount=-1500 не должен превращаться в списание 1500).
+    fn format_kopecks(amount_rub: f64) -> Result<String> {
+        if !amount_rub.is_finite() || amount_rub <= 0.0 {
+            return Err(OpenKkmError::InvalidRequest(format!(
+                "Некорректная сумма Amount: {amount_rub} (должна быть положительным числом)"
+            )));
+        }
+        let kop = (amount_rub * 100.0).round();
+        if kop < 1.0 || kop > 1e15 {
+            return Err(OpenKkmError::InvalidRequest(format!(
+                "Сумма Amount вне допустимого диапазона: {amount_rub}"
+            )));
+        }
+        Ok((kop as u64).to_string())
+    }
+
+    /// Команды, создающие новое списание/зачисление; до сверки после неизвестного исхода
+    /// они блокируются. Корректирующие операции (отмена, аварийная отмена) разрешены — ответ
+    /// на них сверяется по другому коду операции, и прошлая продажа за них не примется.
+    fn is_new_money_command(command: &str) -> bool {
+        matches!(
+            command,
+            "PayByPaymentCard"
+                | "ReturnPaymentByPaymentCard"
+                | "AuthorisationByPaymentCard"
+                | "AuthConfirmationByPaymentCard"
+        )
+    }
+
+    fn is_financial_command(command: &str) -> bool {
+        Self::is_new_money_command(command)
+            || matches!(
+                command,
+                "CancelPaymentByPaymentCard"
+                    | "CancelAuthorisationByPaymentCard"
+                    | "EmergencyReversal"
+            )
+    }
+
+    /// Требуется ли сверка перед новой финансовой операцией (последний исход неизвестен).
+    pub fn reconcile_required(&self) -> Option<&str> {
+        self.reconcile_required.as_deref()
     }
 
     async fn exchange(
@@ -252,10 +300,7 @@ impl InpasDriver {
         cmd_timeout: Duration,
     ) -> Result<SmartSaleMessage> {
         let req_op = msg.get_str(tags::OPERATION_CODE).unwrap_or_default();
-        let is_financial = matches!(
-            req_op.as_str(),
-            ops::SALE | ops::RETURN | ops::CANCEL | ops::PRE_AUTH | ops::EMERGENCY_REVERSAL
-        );
+        let is_financial = protocol::is_financial_op(&req_op);
 
         match &mut self.backend {
             InpasBackend::DualConnectorHttp(client) => {
@@ -293,6 +338,12 @@ impl InpasDriver {
             .map_err(Self::enrich_direct_transport_error)?;
         let io_timeout = Duration::from_secs(5);
         transport.purge_rx().await;
+        // `purge_rx` мог обнаружить EOF (терминал закрыл TCP) и разорвать соединение:
+        // переподключаемся до записи, иначе первая запись упадёт, хотя ни байта не ушло.
+        transport
+            .ensure_connected(3)
+            .await
+            .map_err(Self::enrich_direct_transport_error)?;
 
         let send_outcome = match protocol::send_frame(transport.as_mut(), msg, io_timeout).await {
             Ok(o) => o,
@@ -452,11 +503,17 @@ impl InpasDriver {
                         tags = %Self::format_diagnostic_tags(&reply),
                         "INPAS terminal requested PC Host-Proxy TCP tunnel over COM"
                     );
+                    let text = format!(
+                        "Терминал INPAS работает в режиме хост-прокси через ПК (запрашивает связь с банком {host_display} по USB-COM). Запустите службу INPAS DualConnector 2.0 (DC Service) и подключите терминал через http://127.0.0.1:9015, либо переведите терминал на прямой Ethernet."
+                    );
+                    if is_financial {
+                        return Err(OpenKkmError::Indeterminate(format!(
+                            "{text} Операция прервана после начала обмена с банком — исход неизвестен, требуется сверка."
+                        )));
+                    }
                     return Err(OpenKkmError::Protocol {
                         protocol: "INPAS-SA".to_string(),
-                        message: format!(
-                            "Терминал INPAS работает в режиме хост-прокси через ПК (запрашивает связь с банком {host_display} по USB-COM). Запустите службу INPAS DualConnector 2.0 (DC Service) и подключите терминал через http://127.0.0.1:9015, либо переведите терминал на прямой Ethernet."
-                        ),
+                        message: text,
                     });
                 }
             }
@@ -473,13 +530,22 @@ impl InpasDriver {
             );
         }
 
-        let mut reply = final_reply.ok_or_else(|| OpenKkmError::Protocol {
-            protocol: "INPAS-SA".to_string(),
-            message: format!(
+        let mut reply = final_reply.ok_or_else(|| {
+            let text = format!(
                 "Терминал INPAS не вернул финальный статус (кадр1=[{}], посл=[{}])",
                 first_inter_diag.as_deref().unwrap_or("пусто"),
                 last_inter_diag
-            ),
+            );
+            if is_financial {
+                OpenKkmError::Indeterminate(format!(
+                    "{text}; исход операции неизвестен, требуется сверка"
+                ))
+            } else {
+                OpenKkmError::Protocol {
+                    protocol: "INPAS-SA".to_string(),
+                    message: text,
+                }
+            }
         })?;
 
         if !accumulated_slip.is_empty() && reply.get_str(tags::RECEIPT_DATA_90).is_none() {
@@ -724,6 +790,93 @@ impl DeviceDriver for InpasDriver {
     }
 
     async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
+        let direct = matches!(self.backend, InpasBackend::DirectSa(_));
+        if direct && Self::is_new_money_command(&request.command) {
+            if let Some(reason) = &self.reconcile_required {
+                return Err(OpenKkmError::AcquiringDevice {
+                    code: "RECONCILE".to_string(),
+                    message: format!(
+                        "Исход предыдущей финансовой операции на терминале INPAS неизвестен ({reason}). Новая операция не начата: выполните сверку итогов (Settlement) или отчёт терминала (TerminalReport), проверьте прошлую операцию и при необходимости отмените её."
+                    ),
+                });
+            }
+        }
+        let res = self.execute_inner(request).await;
+        if direct {
+            match &res {
+                Err(OpenKkmError::Indeterminate(msg))
+                    if Self::is_financial_command(&request.command) =>
+                {
+                    tracing::warn!(
+                        command = %request.command,
+                        "INPAS: неизвестный исход финансовой операции — до сверки новые операции блокируются"
+                    );
+                    self.reconcile_required = Some(Self::redact(msg));
+                }
+                Ok(resp)
+                    if resp.status == ExecuteStatus::Ok
+                        && matches!(request.command.as_str(), "Settlement" | "TerminalReport") =>
+                {
+                    self.reconcile_required = None;
+                }
+                _ => {}
+            }
+        }
+        res
+    }
+
+    fn list_item(&self, active: bool) -> UnitListItem {
+        let (ip, port) = match &self.config.transport {
+            openkkm_core::TransportConfig::Tcp { host, port, .. } => {
+                (host.clone(), port.to_string())
+            }
+            openkkm_core::TransportConfig::Serial {
+                port, baud_rate, ..
+            } => (String::new(), format!("{port}@{baud_rate}")),
+            openkkm_core::TransportConfig::UsbAuto => (String::new(), "USB (auto)".to_string()),
+            openkkm_core::TransportConfig::Http { url, .. } => {
+                (url.clone(), "DualConnector-HTTP".to_string())
+            }
+            openkkm_core::TransportConfig::DualConnectorDll { dll_path, .. } => (
+                dll_path
+                    .clone()
+                    .unwrap_or_else(|| "DualConnector.dll".to_string()),
+                "DualConnector-DLL".to_string(),
+            ),
+            openkkm_core::TransportConfig::Virtual => (String::new(), "virtual".to_string()),
+        };
+        UnitListItem {
+            num_device: self.config.num_device,
+            id_device: self.config.id_device.clone(),
+            on_off: self.config.enabled,
+            active,
+            type_device: self.config.kind.kkm_type_device().to_string(),
+            id_type_device: self.config.kind.kkm_id_type_device().to_string(),
+            firmware_version: match &self.backend {
+                InpasBackend::DirectSa(_) => "INPAS-SA-2.2".to_string(),
+                InpasBackend::DualConnectorHttp(_) => "INPAS-DC-2.0-HTTP".to_string(),
+                InpasBackend::DualConnectorDll(_) => "INPAS-DC-DLL".to_string(),
+            },
+            ip,
+            port,
+            name_device: self.config.name.clone(),
+            unit_name: self.config.name.clone(),
+            kkt_number: self.settings.terminal_id.clone(),
+            add_date: Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+            ..Default::default()
+        }
+    }
+
+    async fn reset_connection(&mut self) {
+        self.dll_verified = false;
+        if let InpasBackend::DirectSa(transport) = &mut self.backend {
+            transport.disconnect().await;
+        }
+    }
+}
+
+impl InpasDriver {
+    async fn execute_inner(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
         if matches!(self.backend, InpasBackend::DualConnectorDll(_)) && !self.dll_verified {
             self.init().await?;
         }
@@ -773,7 +926,7 @@ impl DeviceDriver for InpasDriver {
                     )
                 })?;
                 let mut msg = self.base_message(ops::SALE);
-                msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount));
+                msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount)?);
                 if request.on_sbp == Some(true) {
                     // INPAS SmartSale SBP QR mode (tag 26 = "1" / SBP indicator)
                     msg.set_str(tags::COMMAND_MODE, "1");
@@ -790,7 +943,7 @@ impl DeviceDriver for InpasDriver {
                     OpenKkmError::InvalidRequest("Не указана сумма Amount для возврата".into())
                 })?;
                 let mut msg = self.base_message(ops::RETURN);
-                msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount));
+                msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount)?);
                 Self::apply_universal_id(&mut msg, request);
                 let reply = self.exchange(&msg, cmd_timeout).await?;
                 Ok(self.map_response(request, &reply))
@@ -798,7 +951,7 @@ impl DeviceDriver for InpasDriver {
             "CancelPaymentByPaymentCard" => {
                 let mut msg = self.base_message(ops::CANCEL);
                 if let Some(amount) = request.amount {
-                    msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount));
+                    msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount)?);
                 }
                 Self::apply_universal_id(&mut msg, request);
                 let reply = self.exchange(&msg, cmd_timeout).await?;
@@ -811,7 +964,7 @@ impl DeviceDriver for InpasDriver {
                     )
                 })?;
                 let mut msg = self.base_message(ops::PRE_AUTH);
-                msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount));
+                msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount)?);
                 msg.set_str(tags::COMMAND_MODE, "1");
                 let reply = self.exchange(&msg, cmd_timeout).await?;
                 Ok(self.map_response(request, &reply))
@@ -821,7 +974,7 @@ impl DeviceDriver for InpasDriver {
                     OpenKkmError::InvalidRequest("Не указана сумма Amount для подтверждения".into())
                 })?;
                 let mut msg = self.base_message(ops::PRE_AUTH);
-                msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount));
+                msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount)?);
                 msg.set_str(tags::COMMAND_MODE, "2");
                 Self::apply_universal_id(&mut msg, request);
                 let reply = self.exchange(&msg, cmd_timeout).await?;
@@ -830,7 +983,7 @@ impl DeviceDriver for InpasDriver {
             "CancelAuthorisationByPaymentCard" => {
                 let mut msg = self.base_message(ops::CANCEL);
                 if let Some(amount) = request.amount {
-                    msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount));
+                    msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount)?);
                 }
                 Self::apply_universal_id(&mut msg, request);
                 let reply = self.exchange(&msg, cmd_timeout).await?;
@@ -839,7 +992,7 @@ impl DeviceDriver for InpasDriver {
             "EmergencyReversal" => {
                 let mut msg = self.base_message(ops::EMERGENCY_REVERSAL);
                 if let Some(amount) = request.amount {
-                    msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount));
+                    msg.set_str(tags::AMOUNT, &Self::format_kopecks(amount)?);
                 }
                 Self::apply_universal_id(&mut msg, request);
                 let reply = self.exchange(&msg, cmd_timeout).await?;
@@ -871,55 +1024,6 @@ impl DeviceDriver for InpasDriver {
             other => Err(OpenKkmError::UnsupportedCommand(format!(
                 "Терминал INPAS не поддерживает команду {other}"
             ))),
-        }
-    }
-
-    fn list_item(&self, active: bool) -> UnitListItem {
-        let (ip, port) = match &self.config.transport {
-            openkkm_core::TransportConfig::Tcp { host, port, .. } => {
-                (host.clone(), port.to_string())
-            }
-            openkkm_core::TransportConfig::Serial {
-                port, baud_rate, ..
-            } => (String::new(), format!("{port}@{baud_rate}")),
-            openkkm_core::TransportConfig::UsbAuto => (String::new(), "USB (auto)".to_string()),
-            openkkm_core::TransportConfig::Http { url, .. } => {
-                (url.clone(), "DualConnector-HTTP".to_string())
-            }
-            openkkm_core::TransportConfig::DualConnectorDll { dll_path, .. } => (
-                dll_path
-                    .clone()
-                    .unwrap_or_else(|| "DualConnector.dll".to_string()),
-                "DualConnector-DLL".to_string(),
-            ),
-            openkkm_core::TransportConfig::Virtual => (String::new(), "virtual".to_string()),
-        };
-        UnitListItem {
-            num_device: self.config.num_device,
-            id_device: self.config.id_device.clone(),
-            on_off: self.config.enabled,
-            active,
-            type_device: self.config.kind.kkm_type_device().to_string(),
-            id_type_device: self.config.kind.kkm_id_type_device().to_string(),
-            firmware_version: match &self.backend {
-                InpasBackend::DirectSa(_) => "INPAS-SA-2.2".to_string(),
-                InpasBackend::DualConnectorHttp(_) => "INPAS-DC-2.0-HTTP".to_string(),
-                InpasBackend::DualConnectorDll(_) => "INPAS-DC-DLL".to_string(),
-            },
-            ip,
-            port,
-            name_device: self.config.name.clone(),
-            unit_name: self.config.name.clone(),
-            kkt_number: self.settings.terminal_id.clone(),
-            add_date: Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
-            ..Default::default()
-        }
-    }
-
-    async fn reset_connection(&mut self) {
-        self.dll_verified = false;
-        if let InpasBackend::DirectSa(transport) = &mut self.backend {
-            transport.disconnect().await;
         }
     }
 }
@@ -1538,5 +1642,293 @@ mod tests {
             resp.universal_id.as_deref(),
             Some("RRN:999888777666;AC:B98765")
         );
+    }
+
+    async fn dc_http_server(body: &'static str, connections: usize) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let addr = listener
+            .local_addr()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        tokio::spawn(async move {
+            for _ in 0..connections {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/xml;charset=windows-1251\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                }
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn dc_driver(url: String) -> InpasDriver {
+        let mut cfg = test_inpas_cfg("95039854");
+        cfg.transport = TransportConfig::Http {
+            url: url.clone(),
+            timeout_ms: 15_000,
+        };
+        InpasDriver::new_dualconnector_http(cfg, url).unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    #[tokio::test]
+    async fn dualconnector_timeout_system_and_connect_errors_are_indeterminate_for_sale() {
+        for body in [
+            "<response><errorcode>1</errorcode></response>",
+            "<response><errorcode>3</errorcode></response>",
+            "<response><errorcode>13</errorcode></response>",
+            "<response><garbage/></response>",
+        ] {
+            let mut drv = dc_driver(dc_http_server(body, 1).await);
+            let res = drv
+                .execute(&CommandRequest {
+                    command: "PayByPaymentCard".to_string(),
+                    num_device: 2,
+                    amount: Some(10.0),
+                    ..Default::default()
+                })
+                .await;
+            assert!(
+                matches!(res, Err(OpenKkmError::Indeterminate(_))),
+                "{body}: {res:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dualconnector_errors_keep_device_error_for_info_ops_and_definite_codes() {
+        let mut drv =
+            dc_driver(dc_http_server("<response><errorcode>1</errorcode></response>", 1).await);
+        let res = drv
+            .execute(&CommandRequest {
+                command: "DeviceTest".to_string(),
+                num_device: 2,
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(res, Err(OpenKkmError::AcquiringDevice { ref code, .. }) if code == "1"),
+            "{res:?}"
+        );
+        // REQUEST_ERROR (4) — операция точно не начиналась.
+        let mut drv =
+            dc_driver(dc_http_server("<response><errorcode>4</errorcode></response>", 1).await);
+        let res = drv
+            .execute(&CommandRequest {
+                command: "PayByPaymentCard".to_string(),
+                num_device: 2,
+                amount: Some(10.0),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(res, Err(OpenKkmError::AcquiringDevice { ref code, .. }) if code == "4"),
+            "{res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn negative_nan_and_infinite_amounts_are_rejected_without_sending() {
+        let mock = MockTransport::with_responder("inpas-neg", |_| vec![]);
+        let state = Arc::clone(&mock.state);
+        let mut drv = InpasDriver::new(test_inpas_cfg("95039854"), Box::new(mock));
+        for cmd in [
+            "PayByPaymentCard",
+            "ReturnPaymentByPaymentCard",
+            "CancelPaymentByPaymentCard",
+            "AuthorisationByPaymentCard",
+            "AuthConfirmationByPaymentCard",
+            "EmergencyReversal",
+        ] {
+            for amt in [-1500.0, f64::NAN, f64::INFINITY, 0.0] {
+                let res = drv
+                    .execute(&CommandRequest {
+                        command: cmd.to_string(),
+                        num_device: 2,
+                        amount: Some(amt),
+                        ..Default::default()
+                    })
+                    .await;
+                assert!(
+                    matches!(res, Err(OpenKkmError::InvalidRequest(_))),
+                    "{cmd} {amt}: {res:?}"
+                );
+            }
+        }
+        let sent = state
+            .lock()
+            .map(|s| s.sent_frames.len())
+            .unwrap_or(usize::MAX);
+        assert_eq!(
+            sent, 0,
+            "ни один кадр не должен уйти при некорректной сумме"
+        );
+    }
+
+    fn intermediate_frame() -> Vec<u8> {
+        let mut inter = SmartSaleMessage::new();
+        inter.set_str(tags::OPERATION_CODE, ops::SERVICE);
+        inter.set_str(tags::TEXT_RESPONSE, "ПРИЛОЖИТЕ КАРТУ");
+        inter.encode_frame().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn too_many_intermediate_frames_during_sale_is_indeterminate() {
+        let mock = MockTransport::with_responder("inpas-64", |written| {
+            if written.len() == 1 {
+                // ACK от кассы на очередной кадр — терминал шлёт следующий промежуточный.
+                return vec![MockAction::Bytes(intermediate_frame())];
+            }
+            let mut bytes = vec![protocol::ACK];
+            bytes.extend_from_slice(&intermediate_frame());
+            vec![MockAction::Bytes(bytes)]
+        });
+        let mut drv = InpasDriver::new(test_inpas_cfg("95039854"), Box::new(mock));
+        let res = drv
+            .execute(&CommandRequest {
+                command: "PayByPaymentCard".to_string(),
+                num_device: 2,
+                amount: Some(10.0),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(res, Err(OpenKkmError::Indeterminate(_))),
+            "{res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn host_proxy_request_during_sale_is_indeterminate() {
+        let mock = MockTransport::with_responder("inpas-proxy", |written| {
+            if written.len() == 1 {
+                return vec![];
+            }
+            let mut proxy = SmartSaleMessage::new();
+            proxy.set_str(tags::OPERATION_CODE, ops::SERVICE);
+            proxy.set_str(tags::COMMAND_MODE, "1");
+            proxy.set_str(tags::COMMAND_MODE_2, "16");
+            proxy.set_str(tags::FILE_DATA, "10.0.0.1;443;");
+            let mut bytes = vec![protocol::ACK];
+            bytes.extend_from_slice(&proxy.encode_frame().unwrap_or_default());
+            vec![MockAction::Bytes(bytes)]
+        });
+        let mut drv = InpasDriver::new(test_inpas_cfg("95039854"), Box::new(mock));
+        let res = drv
+            .execute(&CommandRequest {
+                command: "PayByPaymentCard".to_string(),
+                num_device: 2,
+                amount: Some(10.0),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(res, Err(OpenKkmError::Indeterminate(_))),
+            "{res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn after_indeterminate_sale_new_payment_requires_reconciliation() {
+        let silent_after_ack = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = Arc::clone(&silent_after_ack);
+        let mock = MockTransport::with_responder("inpas-reconcile", move |written| {
+            if written.len() == 1 {
+                return vec![];
+            }
+            if flag.load(Ordering::SeqCst) {
+                // Терминал принял кадр и замолчал — исход неизвестен.
+                return vec![MockAction::Bytes(vec![protocol::ACK])];
+            }
+            let mut resp = SmartSaleMessage::new();
+            resp.set_str(tags::OPERATION_CODE, ops::SETTLEMENT);
+            resp.set_str(tags::STATUS, "1");
+            resp.set_str(tags::TERMINAL_ID, "95039854");
+            resp.set_str(tags::RESPONSE_CODE_HOST, "00");
+            let mut bytes = vec![protocol::ACK];
+            bytes.extend_from_slice(&resp.encode_frame().unwrap_or_default());
+            vec![MockAction::Bytes(bytes)]
+        });
+        let state = Arc::clone(&mock.state);
+        let mut cfg = test_inpas_cfg("95039854");
+        if let Some(ref mut s) = cfg.inpas {
+            s.command_timeout_ms = 300;
+        }
+        let mut drv = InpasDriver::new(cfg, Box::new(mock));
+        let pay = CommandRequest {
+            command: "PayByPaymentCard".to_string(),
+            num_device: 2,
+            amount: Some(15.0),
+            ..Default::default()
+        };
+        let first = drv.execute(&pay).await;
+        assert!(
+            matches!(first, Err(OpenKkmError::Indeterminate(_))),
+            "{first:?}"
+        );
+        assert!(drv.reconcile_required().is_some());
+
+        let sent_before = state.lock().map(|s| s.sent_frames.len()).unwrap_or(0);
+        let second = drv.execute(&pay).await;
+        assert!(
+            matches!(second, Err(OpenKkmError::AcquiringDevice { ref code, .. }) if code == "RECONCILE"),
+            "{second:?}"
+        );
+        let sent_after = state.lock().map(|s| s.sent_frames.len()).unwrap_or(0);
+        assert_eq!(
+            sent_before, sent_after,
+            "новая продажа не должна уходить на терминал"
+        );
+
+        silent_after_ack.store(false, Ordering::SeqCst);
+        let settle = drv
+            .execute(&CommandRequest {
+                command: "Settlement".to_string(),
+                num_device: 2,
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(settle.status, ExecuteStatus::Ok);
+        assert!(drv.reconcile_required().is_none());
+    }
+
+    #[tokio::test]
+    async fn sale_succeeds_when_purge_detects_eof_before_sending() {
+        let mock = MockTransport::with_responder("inpas-eof", |written| {
+            if written.len() == 1 {
+                return vec![];
+            }
+            let mut resp = SmartSaleMessage::new();
+            resp.set_str(tags::OPERATION_CODE, ops::SALE);
+            resp.set_str(tags::AMOUNT, "1000");
+            resp.set_str(tags::TERMINAL_ID, "95039854");
+            resp.set_str(tags::STATUS, "1");
+            resp.set_str(tags::RESPONSE_CODE_HOST, "00");
+            resp.set_str(tags::RECEIPT_DATA_90, "ОДОБРЕНО");
+            let mut bytes = vec![protocol::ACK];
+            bytes.extend_from_slice(&resp.encode_frame().unwrap_or_default());
+            vec![MockAction::Bytes(bytes)]
+        });
+        let _ = mock.state.lock().map(|mut s| s.connected = true);
+        mock.set_disconnect_on_purge(true);
+        let mut drv = InpasDriver::new(test_inpas_cfg("95039854"), Box::new(mock));
+        let resp = drv
+            .execute(&CommandRequest {
+                command: "PayByPaymentCard".to_string(),
+                num_device: 2,
+                amount: Some(10.0),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(resp.status, ExecuteStatus::Ok);
     }
 }
