@@ -36,6 +36,10 @@ pub struct IdempotencyEntry {
     pub record: CommandRecord,
     #[serde(default)]
     pub fingerprint: Option<String>,
+    /// Версия алгоритма отпечатка ([`FINGERPRINT_VERSION`]). У записей прежних версий поля
+    /// нет — для них действует 1 (хешировался весь запрос целиком).
+    #[serde(default = "legacy_fingerprint_version")]
+    pub fingerprint_version: u32,
     #[serde(default)]
     pub stage: Option<CommandStage>,
     #[serde(default)]
@@ -50,6 +54,14 @@ impl IdempotencyEntry {
             || r.response.indeterminate
             || r.response.requires_reconciliation
     }
+}
+
+/// Текущая версия алгоритма [`command_fingerprint`]:
+/// 1 — хешировался весь запрос; 2 — без транспортных полей и `null` верхнего уровня.
+pub const FINGERPRINT_VERSION: u32 = 2;
+
+fn legacy_fingerprint_version() -> u32 {
+    1
 }
 
 /// Поля запроса, не влияющие на фискальный документ или оплату: идентификатор команды,
@@ -406,7 +418,11 @@ impl Shared {
                 .target
                 .clone()
                 .unwrap_or_else(|| (response.command.clone(), response.num_device));
-            if previous != target || old.fingerprint != fingerprint {
+            // Отпечаток записи другой версии алгоритма несравним с новым: повтор той же
+            // команды после обновления сервера получает сохранённый результат, а не конфликт
+            // (иначе учётная система повторила бы операцию с новым IdCommand — двойной чек).
+            let same_algorithm = old.fingerprint_version == FINGERPRINT_VERSION;
+            if previous != target || (same_algorithm && old.fingerprint != fingerprint) {
                 return Err(OpenKkmError::Conflict(format!(
                     "IdCommand={id} уже использован для другой команды, устройства или тела запроса. \
                      Результат исходной команды не изменён — запросите GetRezult"
@@ -426,6 +442,7 @@ impl Shared {
             },
             target: Some(target),
             fingerprint,
+            fingerprint_version: FINGERPRINT_VERSION,
             stage: None,
         })?;
         Ok(None)
@@ -443,6 +460,7 @@ impl Shared {
             None => IdempotencyEntry {
                 record,
                 fingerprint: None,
+                fingerprint_version: FINGERPRINT_VERSION,
                 stage: None,
                 target: None,
             },
@@ -777,6 +795,63 @@ mod tests {
         let c = hash(serde_json::json!({"Command":"RegisterCheck","Cash":101.0}))?;
         assert_eq!(a, b);
         assert_ne!(a, c);
+        Ok(())
+    }
+
+    // Запись WAL прежней версии (отпечаток всего запроса, без поля версии) после обновления
+    // сервера: повтор того же IdCommand получает сохранённый результат, а не конфликт.
+    #[tokio::test]
+    async fn legacy_fingerprint_entry_returns_cached_result_not_conflict() -> TestResult {
+        let path = path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut response = CommandResponse::ok("RegisterCheck", "legacy-1", 1);
+        response.check_number = Some(17);
+        // Формат строки журнала прежней версии: запись + fingerprint + target, без версии.
+        let legacy = serde_json::json!({
+            "id_command": "legacy-1",
+            "status": ExecuteStatus::Ok,
+            "updated_at": Utc::now(),
+            "response": response,
+            "fingerprint": "c3RhcmF5YS12ZXJzaXlh",
+            "target": ["RegisterCheck", 1],
+        });
+        std::fs::write(&path, format!("{legacy}\n"))?;
+        let store = CommandStore::open(Some(path.clone()), 10)?;
+        assert_eq!(
+            store.get_entry("legacy-1")?.map(|e| e.fingerprint_version),
+            Some(1)
+        );
+        let replay = store
+            .try_begin_with_fingerprint("legacy-1", "RegisterCheck", 1, Some("novyi".into()))
+            .await?
+            .ok_or("повтор не распознан")?;
+        assert_eq!(replay.status, ExecuteStatus::Ok);
+        assert_eq!(replay.response.check_number, Some(17));
+        // Другая команда или устройство — по-прежнему конфликт.
+        assert!(matches!(
+            store
+                .try_begin_with_fingerprint("legacy-1", "RegisterCheck", 2, Some("novyi".into()))
+                .await,
+            Err(OpenKkmError::Conflict(_))
+        ));
+        // Новые записи пишутся с текущей версией и сравниваются строго.
+        store
+            .try_begin_with_fingerprint("fresh", "RegisterCheck", 1, Some("a".into()))
+            .await?;
+        assert_eq!(
+            store.get_entry("fresh")?.map(|e| e.fingerprint_version),
+            Some(FINGERPRINT_VERSION)
+        );
+        assert!(matches!(
+            store
+                .try_begin_with_fingerprint("fresh", "RegisterCheck", 1, Some("b".into()))
+                .await,
+            Err(OpenKkmError::Conflict(_))
+        ));
+        drop(store);
+        cleanup(&path);
         Ok(())
     }
 
