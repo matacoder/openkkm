@@ -251,11 +251,45 @@ impl LegacyKey {
         if let Some((field, ..)) = fields.into_iter().find(|(_, s, r)| differs(*s, *r)) {
             return Some(field);
         }
+        if !receipt {
+            return None;
+        }
+        let requested = self.type_check.unwrap_or(0);
         match check {
-            Some(c) if receipt && self.type_check.unwrap_or(0) != c.type_check => Some("TypeCheck"),
-            _ => None,
+            Some(c) => (requested != c.type_check).then_some("TypeCheck"),
+            None => {
+                // Чека в ответе нет (обычный ответ ККТ): признак расчёта (тег 1054) берётся
+                // из QR-кода чека (параметр `n`). Расходится с запросом — конфликт.
+                let stored_sign = response.qr_code.as_deref().and_then(qr_calc_sign);
+                if stored_sign.is_some() && stored_sign != calc_sign(requested) {
+                    return Some("TypeCheck");
+                }
+                // Признак расчёта не отличает обычный чек от чека коррекции, а без QR тип не
+                // подтверждается вовсе: подтверждённым считается только приход (TypeCheck 0),
+                // иначе возврат на ту же сумму принимался бы за ранее выполненную продажу.
+                (requested != 0).then_some("TypeCheck")
+            }
         }
     }
+}
+
+/// Признак расчёта (тег 1054: 1 — приход, 2 — возврат прихода, 3 — расход, 4 — возврат
+/// расхода), соответствующий `TypeCheck` запроса.
+fn calc_sign(type_check: i32) -> Option<u8> {
+    match type_check {
+        0 | 2 => Some(1),
+        1 | 3 => Some(2),
+        10 | 12 => Some(3),
+        11 | 13 => Some(4),
+        _ => None,
+    }
+}
+
+/// Признак расчёта из QR-кода чека (параметр `n`).
+fn qr_calc_sign(qr: &str) -> Option<u8> {
+    qr.split('&')
+        .find_map(|part| part.trim().strip_prefix("n="))
+        .and_then(|n| n.trim().parse().ok())
 }
 
 /// Параметры регистрации команды в журнале.
@@ -1278,6 +1312,89 @@ mod tests {
         drop(store);
         cleanup(&path);
         Ok(())
+    }
+
+    // Ревью: обычный ответ АТОЛ не содержит сохранённого чека (`Check`), и TypeCheck не
+    // сверялся — возврат на ту же сумму с IdCommand прежней продажи принимался за повтор.
+    #[tokio::test]
+    async fn legacy_replay_without_stored_check_confirms_type_check() -> TestResult {
+        let path = path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let atol_reply = |id: &str, qr: Option<&str>| {
+            let mut r = CommandResponse::ok("RegisterCheck", id, 1);
+            r.cash = Some(100.0);
+            r.electronic_payment = Some(0.0);
+            r.check_number = Some(7);
+            r.qr_code = qr.map(str::to_string);
+            r
+        };
+        let sale_qr = "t=20261223T2200&s=100.00&fn=999&i=7&fp=12345&n=1";
+        let return_qr = "t=20261223T2200&s=100.00&fn=999&i=7&fp=12345&n=2";
+        let lines = [
+            legacy_line(
+                "sale",
+                &atol_reply("sale", Some(sale_qr)),
+                Utc::now(),
+                "djE=",
+            ),
+            legacy_line(
+                "sale-noqr",
+                &atol_reply("sale-noqr", None),
+                Utc::now(),
+                "djI=",
+            ),
+            legacy_line(
+                "ret",
+                &atol_reply("ret", Some(return_qr)),
+                Utc::now(),
+                "djM=",
+            ),
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n")?;
+        let store = CommandStore::open(Some(path.clone()), 10)?;
+        let conflict =
+            |r: Result<Option<CommandRecord>>| matches!(r, Err(OpenKkmError::Conflict(_)));
+        // Продажа в журнале версии 1, повтор того же IdCommand как возврат на ту же сумму.
+        for id in ["sale", "sale-noqr"] {
+            assert!(
+                conflict(
+                    store
+                        .try_begin_with(id, "RegisterCheck", 1, check_key(100.0, 1))
+                        .await
+                ),
+                "{id}"
+            );
+            assert!(conflict(
+                store
+                    .try_begin_with(id, "RegisterCheck", 1, check_key(100.0, 11))
+                    .await
+            ));
+        }
+        // Сохранён возврат (QR n=2), повтор как продажа — конфликт.
+        assert!(conflict(
+            store
+                .try_begin_with("ret", "RegisterCheck", 1, check_key(100.0, 0))
+                .await
+        ));
+        // Тот же приход — повтор.
+        for id in ["sale", "sale-noqr"] {
+            assert!(store
+                .try_begin_with(id, "RegisterCheck", 1, check_key(100.0, 0))
+                .await?
+                .is_some());
+        }
+        drop(store);
+        cleanup(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn qr_calc_sign_is_parsed() {
+        assert_eq!(qr_calc_sign("t=1&s=1.00&fn=1&i=1&fp=1&n=2"), Some(2));
+        assert_eq!(qr_calc_sign("t=1&s=1.00"), None);
+        assert_eq!(calc_sign(11), Some(4));
     }
 
     #[test]
