@@ -353,7 +353,7 @@ impl InpasDriver {
             }
         };
 
-        let deadline = tokio::time::Instant::now() + cmd_timeout;
+        let deadline = protocol::deadline_after(cmd_timeout);
         let mut accumulated_slip = String::new();
         let mut final_reply: Option<SmartSaleMessage> = None;
         let mut first_inter_diag: Option<String> = None;
@@ -885,7 +885,7 @@ impl InpasDriver {
             .filter(|&s| s > 0)
             .map(|s| s.saturating_mul(1000))
             .unwrap_or(self.settings.command_timeout_ms)
-            .max(5_000);
+            .clamp(5_000, protocol::MAX_TIMEOUT_SECS * 1000);
         let cmd_timeout = Duration::from_millis(timeout_ms);
         let id_cmd = request.id_command.clone().unwrap_or_default();
         let num = self.config.num_device;
@@ -1055,6 +1055,38 @@ mod tests {
             sberbank: None,
             scale: None,
         }
+    }
+
+    /// Timeout = u64::MAX не должен приводить к панике (переполнение Instant + Duration).
+    #[tokio::test]
+    async fn huge_timeout_does_not_panic() {
+        let mock = MockTransport::with_responder("inpas-huge-timeout", move |written| {
+            if written.len() == 1 && written[0] == protocol::ACK {
+                return vec![];
+            }
+            let mut fin = SmartSaleMessage::new();
+            fin.set_str(tags::OPERATION_CODE, ops::SETTLEMENT);
+            fin.set_str(tags::TERMINAL_ID, "95039854");
+            fin.set_str(tags::STATUS, "1");
+            fin.set_str(tags::RESPONSE_CODE_HOST, "00");
+            let mut bytes = vec![protocol::ACK];
+            bytes.extend_from_slice(&fin.encode_frame().unwrap_or_default());
+            vec![MockAction::Bytes(bytes)]
+        });
+        let mut drv = InpasDriver::new(test_inpas_cfg("95039854"), Box::new(mock));
+        let res = drv
+            .execute(&CommandRequest {
+                command: "Settlement".to_string(),
+                num_device: 2,
+                timeout: Some(u64::MAX),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(&res, Ok(r) if r.status == ExecuteStatus::Ok),
+            "{res:?}"
+        );
+        assert!(protocol::deadline_after(Duration::MAX) > tokio::time::Instant::now());
     }
 
     #[tokio::test]
@@ -1700,6 +1732,60 @@ mod tests {
                 "{body}: {res:?}"
             );
         }
+    }
+
+    /// Ответ с верными кодом операции, TID и суммой, но без статуса (39) и кода хоста (15)
+    /// — не отказ, а неизвестный исход: банк мог провести операцию.
+    #[tokio::test]
+    async fn dualconnector_reply_without_status_and_host_code_is_indeterminate() {
+        for (command, body) in [
+            (
+                "PayByPaymentCard",
+                "<response><field id=\"00\">1000</field><field id=\"25\">1</field><field id=\"27\">95039854</field></response>",
+            ),
+            (
+                "PayByPaymentCard",
+                "<response><field id=\"00\">1000</field><field id=\"15\"> </field><field id=\"25\">1</field><field id=\"27\">95039854</field><field id=\"39\"></field></response>",
+            ),
+            (
+                "ReturnPaymentByPaymentCard",
+                "<response><field id=\"00\">1000</field><field id=\"25\">29</field><field id=\"27\">95039854</field></response>",
+            ),
+        ] {
+            let mut drv = dc_driver(dc_http_server(body, 1).await);
+            let res = drv
+                .execute(&CommandRequest {
+                    command: command.to_string(),
+                    num_device: 2,
+                    amount: Some(10.0),
+                    ..Default::default()
+                })
+                .await;
+            assert!(
+                matches!(res, Err(OpenKkmError::Indeterminate(_))),
+                "{body}: {res:?}"
+            );
+        }
+        // Явный отказ со статусом по-прежнему окончательный.
+        let mut drv = dc_driver(
+            dc_http_server(
+                "<response><field id=\"00\">1000</field><field id=\"15\">05</field><field id=\"25\">1</field><field id=\"27\">95039854</field><field id=\"39\">16</field></response>",
+                1,
+            )
+            .await,
+        );
+        let res = drv
+            .execute(&CommandRequest {
+                command: "PayByPaymentCard".to_string(),
+                num_device: 2,
+                amount: Some(10.0),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(&res, Ok(r) if r.status == ExecuteStatus::Error),
+            "{res:?}"
+        );
     }
 
     #[tokio::test]

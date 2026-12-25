@@ -32,6 +32,16 @@ pub const MAX_PAYLOAD_LEN: usize = 16_383; // 14-bit length limit
 /// Внутренний код ошибки «TID занят чужим заданием» (не пересекается с кодами ККТ).
 pub const TID_BUSY_CODE: i32 = -0xFD;
 
+/// Верхняя граница тайм-аута команды, секунды (1 час): `Timeout` запроса больше не принимается.
+pub const MAX_TIMEOUT_SECS: u64 = 3600;
+
+/// Крайний срок ожидания без переполнения `Instant + Duration` (тайм-аут ограничен сверху).
+pub fn deadline_after(timeout: Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(timeout.min(Duration::from_secs(MAX_TIMEOUT_SECS)))
+        .unwrap_or(now)
+}
+
 /// Отправляет ACK; ошибка записи не прерывает операцию, но логируется:
 /// неосвобождённый слот буфера приведёт к переполнению (0xFE) на следующих заданиях.
 async fn send_ack(transport: &mut dyn ByteTransport, task_id: u8, io_timeout: Duration) {
@@ -168,7 +178,7 @@ pub async fn read_frame(
     transport: &mut dyn ByteTransport,
     timeout: Duration,
 ) -> Result<DecodedFrame> {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = deadline_after(timeout);
 
     // 1. Resynchronize on STX (0xFE), ignoring leading noise
     let mut skipped = 0usize;

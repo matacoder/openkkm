@@ -210,9 +210,14 @@ fn parse_correction_date(raw: &str) -> Result<u32> {
                 "CorrectionBaseDate: не удалось разобрать дату «{s}» (ожидается ГГГГ-ММ-ДД или ДД.ММ.ГГГГ)"
             ))
         })?;
-    let ts = date.and_hms_opt(0, 0, 0).map(|dt| dt.and_utc().timestamp()).unwrap_or(-1);
+    let ts = date
+        .and_hms_opt(0, 0, 0)
+        .map(|dt| dt.and_utc().timestamp())
+        .unwrap_or(-1);
     u32::try_from(ts).map_err(|_| {
-        OpenKkmError::InvalidRequest(format!("CorrectionBaseDate: дата «{s}» вне допустимого диапазона"))
+        OpenKkmError::InvalidRequest(format!(
+            "CorrectionBaseDate: дата «{s}» вне допустимого диапазона"
+        ))
     })
 }
 
@@ -339,7 +344,11 @@ impl ShtrihDriver {
     }
 
     /// Receipt-level FFD 1.2 requisites sent with `0xFF 0x0C` after the receipt is opened.
-    fn build_receipt_tlv(&self, request: &CommandRequest, is_correction: bool) -> Result<Vec<Vec<u8>>> {
+    fn build_receipt_tlv(
+        &self,
+        request: &CommandRequest,
+        is_correction: bool,
+    ) -> Result<Vec<Vec<u8>>> {
         let pwd = self.admin_pwd_le();
         let mut fields = Vec::new();
         if let Some(addr) = non_empty(request.client_address.as_deref()) {
@@ -389,7 +398,10 @@ impl ShtrihDriver {
                     "Для чека коррекции обязательна дата корректируемого расчёта CorrectionBaseDate (тег 1178)".into(),
                 )
             })?;
-            let mut base = vec![TlvField::u32(tags::CORRECTION_BASE_DATE, parse_correction_date(date_raw)?)];
+            let mut base = vec![TlvField::u32(
+                tags::CORRECTION_BASE_DATE,
+                parse_correction_date(date_raw)?,
+            )];
             match non_empty(request.correction_base_number.as_deref()) {
                 Some(number) => base.push(text_tlv(tags::CORRECTION_BASE_NUMBER, number)),
                 None if corr_type == 1 => {
@@ -465,7 +477,9 @@ impl ShtrihDriver {
             ])?,
             None => Vec::new(),
         };
-        let km_len = u8::try_from(km.len()).ok().filter(|_| 2 + 4 + 4 + km.len() + tlv.len() <= MAX_FRAME_PAYLOAD);
+        let km_len = u8::try_from(km.len())
+            .ok()
+            .filter(|_| 2 + 4 + 4 + km.len() + tlv.len() <= MAX_FRAME_PAYLOAD);
         let (Some(km_len), Ok(tlv_len)) = (km_len, u8::try_from(tlv.len())) else {
             return Err(OpenKkmError::Marking(format!(
                 "Позиция «{}»: код маркировки длиной {} байт не помещается в команду Штрих-М",
@@ -510,21 +524,42 @@ impl ShtrihDriver {
             fields.push(TlvField::u8(tags::MEASURE_OF_QUANTITY_2108, m));
         }
         if let Some(sign) = reg.agent_sign {
-            let bit = u32::try_from(sign).ok().filter(|&b| b <= 6).ok_or_else(|| {
-                OpenKkmError::InvalidRequest(format!("Неизвестный тип агента: {sign}"))
-            })?;
+            let bit = u32::try_from(sign)
+                .ok()
+                .filter(|&b| b <= 6)
+                .ok_or_else(|| {
+                    OpenKkmError::InvalidRequest(format!("Неизвестный тип агента: {sign}"))
+                })?;
             fields.push(TlvField::u8(tags::AGENT_SIGN, 1u8 << bit));
         }
         if let Some(ad) = reg.agent_data.as_ref() {
             let mut children = Vec::new();
             for (tag, value) in [
-                (tags::PAYING_AGENT_OPERATION, ad.paying_agent_operation.as_deref()),
+                (
+                    tags::PAYING_AGENT_OPERATION,
+                    ad.paying_agent_operation.as_deref(),
+                ),
                 (tags::PAYING_AGENT_PHONE, ad.paying_agent_phone.as_deref()),
-                (tags::RECEIVE_PAYMENTS_OPERATOR_PHONE, ad.receive_payments_operator_phone.as_deref()),
-                (tags::MONEY_TRANSFER_OPERATOR_PHONE, ad.money_transfer_operator_phone.as_deref()),
-                (tags::MONEY_TRANSFER_OPERATOR_NAME, ad.money_transfer_operator_name.as_deref()),
-                (tags::MONEY_TRANSFER_OPERATOR_ADDRESS, ad.money_transfer_operator_address.as_deref()),
-                (tags::MONEY_TRANSFER_OPERATOR_VATIN, ad.money_transfer_operator_vatin.as_deref()),
+                (
+                    tags::RECEIVE_PAYMENTS_OPERATOR_PHONE,
+                    ad.receive_payments_operator_phone.as_deref(),
+                ),
+                (
+                    tags::MONEY_TRANSFER_OPERATOR_PHONE,
+                    ad.money_transfer_operator_phone.as_deref(),
+                ),
+                (
+                    tags::MONEY_TRANSFER_OPERATOR_NAME,
+                    ad.money_transfer_operator_name.as_deref(),
+                ),
+                (
+                    tags::MONEY_TRANSFER_OPERATOR_ADDRESS,
+                    ad.money_transfer_operator_address.as_deref(),
+                ),
+                (
+                    tags::MONEY_TRANSFER_OPERATOR_VATIN,
+                    ad.money_transfer_operator_vatin.as_deref(),
+                ),
             ] {
                 if let Some(v) = non_empty(value) {
                     children.push(text_tlv(tag, v));
@@ -556,7 +591,10 @@ impl ShtrihDriver {
             fields.push(text_tlv(tags::CUSTOMS_DECLARATION, v));
         }
         if let Some(excise) = reg.excise_amount {
-            fields.push(TlvField::vln(tags::EXCISE_AMOUNT, kopecks(excise, "Акциз (тег 1229)")?));
+            fields.push(TlvField::vln(
+                tags::EXCISE_AMOUNT,
+                kopecks(excise, "Акциз (тег 1229)")?,
+            ));
         }
         if let Some(v) = non_empty(reg.additional_attribute.as_deref()) {
             fields.push(text_tlv(tags::ITEM_ADDITIONAL_ATTRIBUTE, v));
@@ -567,9 +605,18 @@ impl ShtrihDriver {
                 let industry = TlvField::stlv(
                     tags::INDUSTRY_ITEM_STLV,
                     &[
-                        text_tlv(tags::INDUSTRY_FOIV_ID, non_empty(gc.props1262.as_deref()).unwrap_or("030")),
-                        text_tlv(tags::INDUSTRY_DOC_DATE, non_empty(gc.props1263.as_deref()).unwrap_or("21.11.2023")),
-                        text_tlv(tags::INDUSTRY_DOC_NUMBER, non_empty(gc.props1264.as_deref()).unwrap_or("1944")),
+                        text_tlv(
+                            tags::INDUSTRY_FOIV_ID,
+                            non_empty(gc.props1262.as_deref()).unwrap_or("030"),
+                        ),
+                        text_tlv(
+                            tags::INDUSTRY_DOC_DATE,
+                            non_empty(gc.props1263.as_deref()).unwrap_or("21.11.2023"),
+                        ),
+                        text_tlv(
+                            tags::INDUSTRY_DOC_NUMBER,
+                            non_empty(gc.props1264.as_deref()).unwrap_or("1944"),
+                        ),
                         text_tlv(tags::INDUSTRY_VALUE, value),
                     ],
                 )?;
@@ -583,14 +630,23 @@ impl ShtrihDriver {
             .collect()
     }
 
-    fn build_position(&self, reg: &RegisterItem, type_check: i32, fn_op: u8) -> Result<PositionPlan> {
+    fn build_position(
+        &self,
+        reg: &RegisterItem,
+        type_check: i32,
+        fn_op: u8,
+    ) -> Result<PositionPlan> {
         let what = |field: &str| format!("Позиция «{}»: {field}", reg.name);
         if !reg.quantity.is_finite() || reg.quantity <= 0.0 {
-            return Err(OpenKkmError::InvalidRequest(what("количество должно быть положительным")));
+            return Err(OpenKkmError::InvalidRequest(what(
+                "количество должно быть положительным",
+            )));
         }
         let qty = (reg.quantity * 1_000_000.0).round();
         if qty < 1.0 || qty > U48_MAX as f64 {
-            return Err(OpenKkmError::InvalidRequest(what("недопустимое количество")));
+            return Err(OpenKkmError::InvalidRequest(what(
+                "недопустимое количество",
+            )));
         }
         let price = kopecks(reg.price, &what("цена"))?;
         // Сервер передаёт итоговую сумму позиции с учётом скидки: 0 при цене > 0 — скидка 100%.
@@ -620,7 +676,11 @@ impl ShtrihDriver {
     }
 
     /// Correction receipt without items: one position per non-zero `SumTax*` bucket.
-    fn build_correction_positions(&self, request: &CommandRequest, fn_op: u8) -> Result<Vec<PositionPlan>> {
+    fn build_correction_positions(
+        &self,
+        request: &CommandRequest,
+        fn_op: u8,
+    ) -> Result<Vec<PositionPlan>> {
         let buckets: [(Option<f64>, i32, &str); 14] = [
             (request.sum_tax22, 22, "Коррекция (НДС 22%)"),
             (request.sum_tax20, 20, "Коррекция (НДС 20%)"),
@@ -646,7 +706,17 @@ impl ShtrihDriver {
             let name = non_empty(request.correction_description.as_deref()).unwrap_or(label);
             out.push(PositionPlan {
                 marking: None,
-                operation: self.build_operation(fn_op, 1_000_000, sum, sum, map_tax_code(Some(tax))?, 1, 4, 1, name),
+                operation: self.build_operation(
+                    fn_op,
+                    1_000_000,
+                    sum,
+                    sum,
+                    map_tax_code(Some(tax))?,
+                    1,
+                    4,
+                    1,
+                    name,
+                ),
                 after: Vec::new(),
             });
         }
@@ -669,7 +739,9 @@ impl ShtrihDriver {
             elec_total = elec_total
                 .checked_add(opt_kopecks(v, what)?)
                 .filter(|&s| s <= U40_MAX)
-                .ok_or_else(|| OpenKkmError::InvalidRequest("Переполнение суммы безналичной оплаты".into()))?;
+                .ok_or_else(|| {
+                    OpenKkmError::InvalidRequest("Переполнение суммы безналичной оплаты".into())
+                })?;
         }
         let mut close = Vec::with_capacity(182);
         close.extend_from_slice(&CMD_CLOSE_RECEIPT);
@@ -679,9 +751,15 @@ impl ShtrihDriver {
         for _ in 3..=13 {
             push_le_u40(&mut close, 0); // payment types 3..13
         }
-        push_le_u40(&mut close, opt_kopecks(request.advance_payment, "AdvancePayment")?);
+        push_le_u40(
+            &mut close,
+            opt_kopecks(request.advance_payment, "AdvancePayment")?,
+        );
         push_le_u40(&mut close, opt_kopecks(request.credit, "Credit")?);
-        push_le_u40(&mut close, opt_kopecks(request.cash_provision, "CashProvision")?);
+        push_le_u40(
+            &mut close,
+            opt_kopecks(request.cash_provision, "CashProvision")?,
+        );
         close.push(0); // rounding
         for _ in 0..6 {
             push_le_u40(&mut close, 0); // tax sums auto
@@ -710,7 +788,11 @@ impl ShtrihDriver {
         let mut open = vec![CMD_OPEN_RECEIPT];
         open.extend_from_slice(&self.pwd_le());
         // ФФД 1.2: чек коррекции открывается тем же 0x8D с типом 0x80 | базовый тип.
-        open.push(if is_correction { 0x80 | doc_type } else { doc_type });
+        open.push(if is_correction {
+            0x80 | doc_type
+        } else {
+            doc_type
+        });
 
         let receipt_tlv = self.build_receipt_tlv(request, is_correction)?;
         let mut positions = Vec::new();
@@ -724,7 +806,9 @@ impl ShtrihDriver {
         }
         if positions.is_empty() {
             if !is_correction {
-                return Err(OpenKkmError::InvalidRequest("Чек не содержит позиций".into()));
+                return Err(OpenKkmError::InvalidRequest(
+                    "Чек не содержит позиций".into(),
+                ));
             }
             positions = self.build_correction_positions(request, fn_op)?;
         }
@@ -802,7 +886,11 @@ impl ShtrihDriver {
         }
     }
 
-    async fn print_non_fiscal(&mut self, request: &CommandRequest, timeout: Duration) -> Result<()> {
+    async fn print_non_fiscal(
+        &mut self,
+        request: &CommandRequest,
+        timeout: Duration,
+    ) -> Result<()> {
         // Non-fiscal text lines (`0x17`) + cut (`0x25`)
         let copies = request.number_copies.unwrap_or(1).clamp(1, 5);
         let Some(lines) = request.check_strings.as_ref() else {
@@ -828,6 +916,11 @@ impl ShtrihDriver {
         Ok(())
     }
 
+    /// Фискальный ли это чек (`RegisterCheck` с `IsFiscalCheck` ≠ false).
+    fn is_fiscal_request(request: &CommandRequest) -> bool {
+        request.is_fiscal_check.unwrap_or(true) && request.command == "RegisterCheck"
+    }
+
     async fn execute_register_check(
         &mut self,
         request: &CommandRequest,
@@ -835,7 +928,7 @@ impl ShtrihDriver {
     ) -> Result<CommandResponse> {
         let id_cmd = request.id_command.clone().unwrap_or_default();
         let num = self.config.num_device;
-        let is_fiscal = request.is_fiscal_check.unwrap_or(true) && request.command == "RegisterCheck";
+        let is_fiscal = Self::is_fiscal_request(request);
 
         if !is_fiscal {
             self.print_non_fiscal(request, timeout).await?;
@@ -877,18 +970,27 @@ impl ShtrihDriver {
         resp.cash_provision = request.cash_provision;
         // Bytes 8..12 = Fiscal document number (u32 LE) when present
         if close_resp.len() >= 12 {
-            let fd = u32::from_le_bytes([close_resp[8], close_resp[9], close_resp[10], close_resp[11]]);
+            let fd =
+                u32::from_le_bytes([close_resp[8], close_resp[9], close_resp[10], close_resp[11]]);
             resp.check_number = Some(u64::from(fd));
         }
         Ok(resp)
     }
 }
 
-
 #[async_trait]
 impl DeviceDriver for ShtrihDriver {
     fn config(&self) -> &DeviceConfig {
         &self.config
+    }
+
+    /// Вся сборка чека (типы операций, ставки, TLV, маркировка, суммы, СНО) выполняется
+    /// той же чистой функцией, что и при пробитии, но без обмена с ККТ — до эквайринга.
+    fn validate_check(&self, request: &CommandRequest) -> Result<()> {
+        if !Self::is_fiscal_request(request) {
+            return Ok(());
+        }
+        self.build_receipt_plan(request).map(|_| ())
     }
 
     async fn init(&mut self) -> Result<()> {
@@ -899,7 +1001,12 @@ impl DeviceDriver for ShtrihDriver {
     }
 
     async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
-        let timeout = Duration::from_secs(request.timeout.unwrap_or(30).max(5));
+        let timeout = Duration::from_secs(
+            request
+                .timeout
+                .unwrap_or(30)
+                .clamp(5, protocol::MAX_TIMEOUT_SECS),
+        );
         let id_cmd = request.id_command.clone().unwrap_or_default();
         let num = self.config.num_device;
 
@@ -978,7 +1085,9 @@ impl DeviceDriver for ShtrihDriver {
                 resp.cash = Some(amount);
                 Ok(resp)
             }
-            "RegisterCheck" | "PrintDocument" => self.execute_register_check(request, timeout).await,
+            "RegisterCheck" | "PrintDocument" => {
+                self.execute_register_check(request, timeout).await
+            }
             other => Err(OpenKkmError::UnsupportedCommand(format!(
                 "ККТ Штрих-М не поддерживает команду {other}"
             ))),
@@ -990,9 +1099,9 @@ impl DeviceDriver for ShtrihDriver {
             openkkm_core::TransportConfig::Tcp { host, port, .. } => {
                 (host.clone(), port.to_string())
             }
-            openkkm_core::TransportConfig::Serial { port, baud_rate, .. } => {
-                (String::new(), format!("{port}@{baud_rate}"))
-            }
+            openkkm_core::TransportConfig::Serial {
+                port, baud_rate, ..
+            } => (String::new(), format!("{port}@{baud_rate}")),
             openkkm_core::TransportConfig::UsbAuto => (String::new(), "USB (auto)".to_string()),
             openkkm_core::TransportConfig::Http { url, .. } => (url.clone(), "HTTP".to_string()),
             openkkm_core::TransportConfig::Virtual
@@ -1029,7 +1138,6 @@ impl DeviceDriver for ShtrihDriver {
         self.transport.disconnect().await;
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1149,7 +1257,11 @@ mod tests {
 
     /// Fields of `0xFF 0x46`: (operation type, quantity, price, amount, tax byte).
     fn op_fields(p: &[u8]) -> (u8, u64, u64, u64, u8) {
-        let le = |b: &[u8]| b.iter().rev().fold(0u64, |acc, &x| (acc << 8) | u64::from(x));
+        let le = |b: &[u8]| {
+            b.iter()
+                .rev()
+                .fold(0u64, |acc, &x| (acc << 8) | u64::from(x))
+        };
         (p[6], le(&p[7..13]), le(&p[13..18]), le(&p[18..23]), p[28])
     }
 
@@ -1166,7 +1278,10 @@ mod tests {
         assert!(drv.init().await.is_ok());
         let mut req = receipt(0, vec![item("Яблоки 1 кг", 1.0, 250.0, 250.0, 22)]);
         req.electronic_payment = Some(250.0);
-        let resp = drv.execute(&req).await.unwrap_or_else(|e| unreachable!("{e}"));
+        let resp = drv
+            .execute(&req)
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(resp.status, ExecuteStatus::Ok);
         assert_eq!(resp.check_number, Some(77));
     }
@@ -1193,7 +1308,9 @@ mod tests {
     async fn sale_return_and_purchase_use_correct_operation_types() {
         for (tc, doc, op) in [(0, 0u8, 1u8), (1, 2, 2), (10, 1, 3), (11, 3, 4)] {
             let (mut drv, log) = driver();
-            let res = drv.execute(&receipt(tc, vec![item("Товар", 1.0, 10.0, 10.0, 20)])).await;
+            let res = drv
+                .execute(&receipt(tc, vec![item("Товар", 1.0, 10.0, 10.0, 20)]))
+                .await;
             assert!(res.is_ok(), "{res:?}");
             let log = sent(&log);
             let open = with_code(&log, &[0x8D]).next().cloned().unwrap_or_default();
@@ -1218,10 +1335,15 @@ mod tests {
     #[tokio::test]
     async fn position_sum_uses_stable_rounding() {
         let (mut drv, log) = driver();
-        let res = drv.execute(&receipt(0, vec![item("Развес", 0.95, 0.3, 0.3 * 0.95, 20)])).await;
+        let res = drv
+            .execute(&receipt(0, vec![item("Развес", 0.95, 0.3, 0.3 * 0.95, 20)]))
+            .await;
         assert!(res.is_ok(), "{res:?}");
         let log = sent(&log);
-        let op = with_code(&log, &CMD_OPERATION_V2).next().cloned().unwrap_or_default();
+        let op = with_code(&log, &CMD_OPERATION_V2)
+            .next()
+            .cloned()
+            .unwrap_or_default();
         let (_, qty, price, amount, _) = op_fields(&op);
         assert_eq!((qty, price, amount), (950_000, 30, 29));
     }
@@ -1230,23 +1352,38 @@ mod tests {
     #[tokio::test]
     async fn full_discount_keeps_zero_amount_and_negative_is_rejected() {
         let (mut drv, log) = driver();
-        let res = drv.execute(&receipt(0, vec![item("Подарок", 2.0, 100.0, 0.0, 20)])).await;
+        let res = drv
+            .execute(&receipt(0, vec![item("Подарок", 2.0, 100.0, 0.0, 20)]))
+            .await;
         assert!(res.is_ok(), "{res:?}");
         let log = sent(&log);
-        let op = with_code(&log, &CMD_OPERATION_V2).next().cloned().unwrap_or_default();
+        let op = with_code(&log, &CMD_OPERATION_V2)
+            .next()
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(op_fields(&op).3, 0);
 
         let (mut drv, log) = driver();
-        let res = drv.execute(&receipt(0, vec![item("Минус", 1.0, 100.0, -5.0, 20)])).await;
-        assert!(matches!(res, Err(OpenKkmError::InvalidRequest(_))), "{res:?}");
-        assert!(sent(&log).iter().all(|p| p.first() != Some(&0x8D)), "чек не должен открываться");
+        let res = drv
+            .execute(&receipt(0, vec![item("Минус", 1.0, 100.0, -5.0, 20)]))
+            .await;
+        assert!(
+            matches!(res, Err(OpenKkmError::InvalidRequest(_))),
+            "{res:?}"
+        );
+        assert!(
+            sent(&log).iter().all(|p| p.first() != Some(&0x8D)),
+            "чек не должен открываться"
+        );
     }
 
     // Находка 4: ошибки открытия чека не проглатываются.
     #[tokio::test]
     async fn open_receipt_protocol_error_is_propagated() {
         let (mut drv, log) = driver_with(Box::new(|p| (p.first() == Some(&0x8D)).then(Vec::new)));
-        let res = drv.execute(&receipt(0, vec![item("Товар", 1.0, 10.0, 10.0, 20)])).await;
+        let res = drv
+            .execute(&receipt(0, vec![item("Товар", 1.0, 10.0, 10.0, 20)]))
+            .await;
         assert!(res.is_err(), "{res:?}");
         assert_eq!(with_code(&sent(&log), &CMD_OPERATION_V2).count(), 0);
     }
@@ -1254,20 +1391,41 @@ mod tests {
     // Находка 4: при ошибке позиции чек аннулируется, возвращается исходная ошибка.
     #[tokio::test]
     async fn failed_position_cancels_receipt_and_returns_original_error() {
-        let (mut drv, log) = driver_with(Box::new(|p| p.starts_with(&CMD_OPERATION_V2).then(|| vec![0xFF, 0x46, 0x33])));
-        let res = drv.execute(&receipt(0, vec![item("Товар", 1.0, 10.0, 10.0, 20)])).await;
-        assert!(matches!(res, Err(OpenKkmError::FiscalDevice { code: 0x33, .. })), "{res:?}");
+        let (mut drv, log) = driver_with(Box::new(|p| {
+            p.starts_with(&CMD_OPERATION_V2)
+                .then(|| vec![0xFF, 0x46, 0x33])
+        }));
+        let res = drv
+            .execute(&receipt(0, vec![item("Товар", 1.0, 10.0, 10.0, 20)]))
+            .await;
+        assert!(
+            matches!(res, Err(OpenKkmError::FiscalDevice { code: 0x33, .. })),
+            "{res:?}"
+        );
         let log = sent(&log);
-        let open_at = log.iter().position(|p| p.first() == Some(&0x8D)).unwrap_or(usize::MAX);
-        assert!(log.iter().skip(open_at).any(|p| p.first() == Some(&0x88)), "{log:?}");
+        let open_at = log
+            .iter()
+            .position(|p| p.first() == Some(&0x8D))
+            .unwrap_or(usize::MAX);
+        assert!(
+            log.iter().skip(open_at).any(|p| p.first() == Some(&0x88)),
+            "{log:?}"
+        );
         assert_eq!(with_code(&log, &CMD_CLOSE_RECEIPT).count(), 0);
     }
 
     #[tokio::test]
     async fn short_ff_error_response_is_reported_as_device_error() {
-        let (mut drv, _) = driver_with(Box::new(|p| p.starts_with(&CMD_CLOSE_RECEIPT).then(|| vec![0xFF, 0x4B])));
-        let res = drv.execute(&receipt(0, vec![item("Товар", 1.0, 10.0, 10.0, 20)])).await;
-        assert!(matches!(res, Err(OpenKkmError::FiscalDevice { code: 0x4B, .. })), "{res:?}");
+        let (mut drv, _) = driver_with(Box::new(|p| {
+            p.starts_with(&CMD_CLOSE_RECEIPT).then(|| vec![0xFF, 0x4B])
+        }));
+        let res = drv
+            .execute(&receipt(0, vec![item("Товар", 1.0, 10.0, 10.0, 20)]))
+            .await;
+        assert!(
+            matches!(res, Err(OpenKkmError::FiscalDevice { code: 0x4B, .. })),
+            "{res:?}"
+        );
     }
 
     // Находки 5, 1178/1174: типы TLV, чек коррекции, автооткрытие смены.
@@ -1295,15 +1453,27 @@ mod tests {
         req.correction_base_number = Some("АКТ-9".to_string());
         req.sum_tax22 = Some(122.0);
         req.cash_less_type1 = Some(122.0);
-        let resp = drv.execute(&req).await.unwrap_or_else(|e| unreachable!("{e}"));
+        let resp = drv
+            .execute(&req)
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(resp.check_number, Some(77));
         assert!(shift_open.load(Ordering::SeqCst));
 
         let log = sent(&log);
         let opens: Vec<_> = with_code(&log, &[0x8D]).collect();
-        assert_eq!(opens.last().and_then(|p| p.get(5)), Some(&0x80), "коррекция прихода");
+        assert_eq!(
+            opens.last().and_then(|p| p.get(5)),
+            Some(&0x80),
+            "коррекция прихода"
+        );
         let fields = tlvs(&log, CMD_SEND_TLV);
-        let get = |tag: u16| fields.iter().find(|f| f.tag == tag).map(|f| f.value.clone());
+        let get = |tag: u16| {
+            fields
+                .iter()
+                .find(|f| f.tag == tag)
+                .map(|f| f.value.clone())
+        };
         assert_eq!(get(1125), Some(vec![1]));
         assert_eq!(get(1011), Some(vec![2]));
         assert_eq!(get(2040), Some(500u32.to_le_bytes().to_vec()));
@@ -1324,7 +1494,10 @@ mod tests {
         let mut req = receipt(2, vec![]);
         req.sum_tax20 = Some(10.0);
         let res = drv.execute(&req).await;
-        assert!(matches!(res, Err(OpenKkmError::InvalidRequest(_))), "{res:?}");
+        assert!(
+            matches!(res, Err(OpenKkmError::InvalidRequest(_))),
+            "{res:?}"
+        );
         assert!(sent(&log).is_empty());
     }
 
@@ -1334,17 +1507,25 @@ mod tests {
         let mut req = receipt(0, vec![item("Товар", 1.0, 10.0, 10.0, 20)]);
         req.client_address = Some("a".repeat(300));
         let res = drv.execute(&req).await;
-        assert!(matches!(&res, Err(OpenKkmError::InvalidRequest(m)) if m.contains("1008")), "{res:?}");
+        assert!(
+            matches!(&res, Err(OpenKkmError::InvalidRequest(m)) if m.contains("1008")),
+            "{res:?}"
+        );
         assert!(sent(&log).is_empty());
     }
 
     #[tokio::test]
     async fn tlv_rejected_by_kkt_aborts_receipt() {
-        let (mut drv, log) = driver_with(Box::new(|p| p.starts_with(&CMD_SEND_TLV).then(|| vec![0xFF, 0x0C, 0x33])));
+        let (mut drv, log) = driver_with(Box::new(|p| {
+            p.starts_with(&CMD_SEND_TLV).then(|| vec![0xFF, 0x0C, 0x33])
+        }));
         let mut req = receipt(0, vec![item("Товар", 1.0, 10.0, 10.0, 20)]);
         req.client_address = Some("client@example.com".to_string());
         let res = drv.execute(&req).await;
-        assert!(matches!(res, Err(OpenKkmError::FiscalDevice { code: 0x33, .. })), "{res:?}");
+        assert!(
+            matches!(res, Err(OpenKkmError::FiscalDevice { code: 0x33, .. })),
+            "{res:?}"
+        );
         let log = sent(&log);
         assert_eq!(with_code(&log, &CMD_OPERATION_V2).count(), 0);
         assert!(log.iter().any(|p| p.first() == Some(&0x88)));
@@ -1420,19 +1601,29 @@ mod tests {
         let res = drv.execute(&receipt(1, vec![it])).await;
         assert!(res.is_ok(), "{res:?}");
         let log = sent(&log);
-        let idx = |code: &[u8]| log.iter().position(|p| p.starts_with(code)).unwrap_or(usize::MAX);
+        let idx = |code: &[u8]| {
+            log.iter()
+                .position(|p| p.starts_with(code))
+                .unwrap_or(usize::MAX)
+        };
         let (check, accept, op, bind) = (
             idx(&CMD_CHECK_MARKING),
             idx(&CMD_ACCEPT_MARKING),
             idx(&CMD_OPERATION_V2),
             idx(&CMD_BIND_MARKING),
         );
-        assert!(check < accept && accept < op && op < bind && bind < idx(&CMD_CLOSE_RECEIPT), "{log:?}");
+        assert!(
+            check < accept && accept < op && op < bind && bind < idx(&CMD_CLOSE_RECEIPT),
+            "{log:?}"
+        );
         let check_cmd = &log[check];
         assert_eq!(check_cmd[6], 3, "тег 2003: штучный товар возвращён");
         assert_eq!(check_cmd[7], 0, "тег 2102");
         assert_eq!(usize::from(check_cmd[8]), MARKING_CODE.len());
-        assert_eq!(&check_cmd[10..10 + MARKING_CODE.len()], MARKING_CODE.as_bytes());
+        assert_eq!(
+            &check_cmd[10..10 + MARKING_CODE.len()],
+            MARKING_CODE.as_bytes()
+        );
         assert_eq!(&log[bind][7..], MARKING_CODE.as_bytes());
         let industry = tlvs(&log, CMD_SEND_TLV_OPERATION)
             .into_iter()
@@ -1446,7 +1637,10 @@ mod tests {
 
     #[tokio::test]
     async fn negative_marking_result_cancels_receipt() {
-        let (mut drv, log) = driver_with(Box::new(|p| p.starts_with(&CMD_ACCEPT_MARKING).then(|| vec![0xFF, 0x69, 0x00, 0x05])));
+        let (mut drv, log) = driver_with(Box::new(|p| {
+            p.starts_with(&CMD_ACCEPT_MARKING)
+                .then(|| vec![0xFF, 0x69, 0x00, 0x05])
+        }));
         let mut it = item("Молоко", 1.0, 89.9, 89.9, 10);
         it.good_code_data = Some(GoodCodeData {
             try_bar_code: Some(MARKING_CODE.to_string()),
@@ -1484,7 +1678,9 @@ mod tests {
     // Находка 10: нефискальная печать пробрасывает ошибки.
     #[tokio::test]
     async fn non_fiscal_print_error_is_propagated() {
-        let (mut drv, _) = driver_with(Box::new(|p| (p.first() == Some(&0x17)).then(|| vec![0x17, 0x6B])));
+        let (mut drv, _) = driver_with(Box::new(|p| {
+            (p.first() == Some(&0x17)).then(|| vec![0x17, 0x6B])
+        }));
         let req = CommandRequest {
             command: "PrintDocument".to_string(),
             num_device: 1,
@@ -1498,6 +1694,107 @@ mod tests {
             ..Default::default()
         };
         let res = drv.execute(&req).await;
-        assert!(matches!(res, Err(OpenKkmError::FiscalDevice { code: 0x6B, .. })), "{res:?}");
+        assert!(
+            matches!(res, Err(OpenKkmError::FiscalDevice { code: 0x6B, .. })),
+            "{res:?}"
+        );
+    }
+
+    /// Находка ревью: validate_check (вызывается ДО эквайринга) отклоняет всё, что отклонит
+    /// пробитие, и не обращается к ККТ.
+    #[test]
+    fn validate_check_rejects_invalid_receipts_without_io() {
+        let (drv, log) = driver();
+        let good = || {
+            let mut r = receipt(0, vec![item("Товар", 1.0, 10.0, 10.0, 20)]);
+            r.cash = Some(10.0);
+            r
+        };
+        assert!(drv.validate_check(&good()).is_ok());
+
+        let mut cases: Vec<(&str, CommandRequest)> = Vec::new();
+        let mut marked = item("Обувь", 1.0, 10.0, 10.0, 20);
+        marked.package_quantity = Some(2);
+        marked.good_code_data = Some(GoodCodeData {
+            try_bar_code: Some(MARKING_CODE.to_string()),
+            ..Default::default()
+        });
+        cases.push(("PackageQuantity", receipt(0, vec![marked])));
+        let mut short_code = item("Обувь", 1.0, 10.0, 10.0, 20);
+        short_code.good_code_data = Some(GoodCodeData {
+            cis: Some("0104630106789996215Mfu".to_string()),
+            ..Default::default()
+        });
+        cases.push(("неполный КМ", receipt(0, vec![short_code])));
+        let mut tax_variant = good();
+        tax_variant.tax_variant = Some("7".to_string());
+        cases.push(("TaxVariant", tax_variant));
+        cases.push((
+            "TypeCheck",
+            receipt(5, vec![item("Товар", 1.0, 10.0, 10.0, 20)]),
+        ));
+        cases.push((
+            "ставка НДС",
+            receipt(0, vec![item("Товар", 1.0, 10.0, 10.0, 33)]),
+        ));
+        cases.push((
+            "цена",
+            receipt(0, vec![item("Товар", 1.0, -10.0, 10.0, 20)]),
+        ));
+        cases.push((
+            "количество",
+            receipt(0, vec![item("Товар", 0.0, 10.0, 10.0, 20)]),
+        ));
+        cases.push(("нет позиций", receipt(0, vec![])));
+        cases.push((
+            "коррекция без даты",
+            receipt(2, vec![item("Товар", 1.0, 10.0, 10.0, 20)]),
+        ));
+        let mut agent = item("Товар", 1.0, 10.0, 10.0, 20);
+        agent.agent_sign = Some(9);
+        cases.push(("признак агента", receipt(0, vec![agent])));
+        let mut tz = good();
+        tz.time_zone = Some(12);
+        cases.push(("TimeZone", tz));
+        let mut cash = good();
+        cash.cash = Some(f64::NAN);
+        cases.push(("Cash", cash));
+
+        for (what, req) in &cases {
+            let res = drv.validate_check(req);
+            assert!(res.is_err(), "{what}: {res:?}");
+            assert_eq!(
+                res.as_ref().err().map(ToString::to_string),
+                drv.build_receipt_plan(req).err().map(|e| e.to_string()),
+                "{what}: та же проверка, что и при пробитии"
+            );
+        }
+        // Нефискальная печать и прочие команды чеком не проверяются.
+        let mut non_fiscal = receipt(5, vec![]);
+        non_fiscal.is_fiscal_check = Some(false);
+        assert!(drv.validate_check(&non_fiscal).is_ok());
+        assert!(drv
+            .validate_check(&CommandRequest {
+                command: "PayByPaymentCard".into(),
+                tax_variant: Some("9".into()),
+                ..Default::default()
+            })
+            .is_ok());
+        assert!(sent(&log).is_empty(), "validate_check обращался к ККТ");
+    }
+
+    /// Timeout = u64::MAX не должен приводить к панике (переполнение Instant + Duration).
+    #[tokio::test]
+    async fn huge_timeout_does_not_panic() {
+        let (mut drv, _) = driver();
+        let req = CommandRequest {
+            command: "OpenShift".to_string(),
+            num_device: 1,
+            timeout: Some(u64::MAX),
+            ..Default::default()
+        };
+        let res = drv.execute(&req).await;
+        assert!(res.is_ok(), "{res:?}");
+        assert!(protocol::deadline_after(Duration::MAX) > tokio::time::Instant::now());
     }
 }

@@ -1,4 +1,5 @@
 pub mod dto10;
+pub mod native_path;
 pub mod protocol;
 
 use async_trait::async_trait;
@@ -50,8 +51,6 @@ pub struct Atol5Driver {
     indeterminate_fiscal_op: AtomicBool,
     /// Номер последнего ФД перед неподтверждённой фискальной операцией.
     fd_before_pending: Option<u64>,
-    /// Последний известный номер ФД (из getFnStatus или реквизитов документа).
-    last_known_fd: Option<u64>,
     /// Номер ФД, пробитого неподтверждённой операцией (по результату сверки).
     last_reconciled: Option<u64>,
     next_tid: u8,
@@ -69,7 +68,6 @@ impl Atol5Driver {
             backend: AtolBackend::Native(transport),
             indeterminate_fiscal_op: AtomicBool::new(false),
             fd_before_pending: None,
-            last_known_fd: None,
             last_reconciled: None,
             next_tid: Self::next_initial_tid(),
             cached_info,
@@ -91,7 +89,6 @@ impl Atol5Driver {
                 backend: AtolBackend::Dto10(Arc::new(Mutex::new(session))),
                 indeterminate_fiscal_op: AtomicBool::new(false),
                 fd_before_pending: None,
-                last_known_fd: None,
                 last_reconciled: None,
                 next_tid: Self::next_initial_tid(),
                 cached_info,
@@ -131,11 +128,11 @@ impl Atol5Driver {
             return self.dispatch_json(task, total_timeout).await;
         }
         self.ensure_reconciled().await?;
-        // Номер последнего ФД до операции — основа последующей сверки.
-        let fd_before = match self.query_last_fd().await {
-            Some(n) => Some(n),
-            None => self.last_known_fd,
-        };
+        // Номер последнего ФД до операции — основа последующей сверки. Он читается только
+        // в этой же операции: ранее известный номер мог устареть (другой клиент пробил
+        // документ), и рост номера ложно «подтвердил» бы чужой ФД. Не прочитан — сверка
+        // невозможна, при потере ответа операция блокируется до ручного подтверждения.
+        let fd_before = self.query_last_fd().await;
         // Флаг остаётся установленным и при внешней отмене будущего во время вызова DLL.
         self.indeterminate_fiscal_op.store(true, Ordering::SeqCst);
         self.fd_before_pending = fd_before;
@@ -155,9 +152,6 @@ impl Atol5Driver {
             }
             Ok(out) => {
                 self.clear_pending();
-                if let Some(fd) = Self::fiscal_document_number(&out) {
-                    self.last_known_fd = Some(fd);
-                }
                 Ok(out)
             }
             Err(e @ (OpenKkmError::FiscalDevice { .. } | OpenKkmError::InvalidRequest(_))) => {
@@ -213,7 +207,6 @@ impl Atol5Driver {
             return Err(Self::blocked("номер ФД до операции неизвестен"));
         };
         self.clear_pending();
-        self.last_known_fd = Some(now);
         if now > before {
             self.last_reconciled = Some(now);
             tracing::warn!(
@@ -1479,7 +1472,12 @@ impl DeviceDriver for Atol5Driver {
     async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
         let id_cmd = request.id_command.clone().unwrap_or_default();
         let num = self.config.num_device;
-        let timeout = Duration::from_secs(request.timeout.unwrap_or(60).max(5));
+        let timeout = Duration::from_secs(
+            request
+                .timeout
+                .unwrap_or(60)
+                .clamp(5, protocol::MAX_TIMEOUT_SECS),
+        );
 
         match request.command.as_str() {
             "DeviceTest" | "GetDataKKT" => {
@@ -2232,6 +2230,80 @@ mod tests {
             1
         );
         Ok(())
+    }
+
+    /// Номер ФД до операции не прочитан в этой же операции: ранее известный номер (100) мог
+    /// устареть — другой клиент пробил ФД 101. Сверка не должна считать рост номера
+    /// подтверждением нашей продажи: только блокировка до ручного подтверждения.
+    #[tokio::test]
+    async fn stale_fd_number_never_confirms_lost_sale() -> Result<()> {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        let fd = Arc::new(AtomicU64::new(99));
+        let fn_calls = Arc::new(AtomicUsize::new(0));
+        let sells = Arc::new(AtomicUsize::new(0));
+        let (fd_c, calls_c, sells_c) = (Arc::clone(&fd), Arc::clone(&fn_calls), Arc::clone(&sells));
+        let (mock, _) = scripted_kkt(move |kind, _| match kind {
+            // Второе чтение состояния ФН (перед второй продажей) не удаётся.
+            "getFnStatus" if calls_c.fetch_add(1, Ordering::SeqCst) == 1 => Some(json!({})),
+            "getFnStatus" => {
+                Some(json!({"fnStatus":{"fiscalDocumentNumber": fd_c.load(Ordering::SeqCst)}}))
+            }
+            "sell" if sells_c.fetch_add(1, Ordering::SeqCst) == 0 => {
+                let n = fd_c.fetch_add(1, Ordering::SeqCst) + 1;
+                Some(json!({"fiscalParams":{"fiscalDocumentNumber": n, "fiscalDocumentSign": "1"}}))
+            }
+            "sell" => {
+                // Ответ на нашу продажу потерян, а ФД 101 пробит другим клиентом.
+                fd_c.store(101, Ordering::SeqCst);
+                None
+            }
+            _ => Some(json!({})),
+        });
+        let mut drv = Atol5Driver::new(test_driver().config, Box::new(mock));
+        let short = Duration::from_millis(200);
+        let first = drv.run_json_task(&json!({"type":"sell"}), short).await?;
+        assert_eq!(Atol5Driver::fiscal_document_number(&first), Some(100));
+        assert!(matches!(
+            drv.run_json_task(&json!({"type":"sell"}), short).await,
+            Err(OpenKkmError::Indeterminate(_))
+        ));
+        let status = drv
+            .execute(&CommandRequest {
+                command: "GetDataKKT".into(),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(&status, Err(OpenKkmError::DeviceInactive(m)) if !m.contains("101")),
+            "{status:?}"
+        );
+        assert!(drv.indeterminate_fiscal_op.load(Ordering::SeqCst));
+        let retry = drv.run_json_task(&json!({"type":"sell"}), short).await;
+        assert!(
+            matches!(retry, Err(OpenKkmError::DeviceInactive(_))),
+            "{retry:?}"
+        );
+        assert_eq!(sells.load(Ordering::SeqCst), 2, "повтор не отправлялся");
+        Ok(())
+    }
+
+    /// Timeout = u64::MAX не должен приводить к панике (переполнение Instant + Duration).
+    #[tokio::test]
+    async fn huge_timeout_does_not_panic() {
+        let (mock, _) = scripted_kkt(|kind, _| match kind {
+            "getFnStatus" => Some(json!({"fnStatus":{"fiscalDocumentNumber": 1}})),
+            _ => Some(json!({})),
+        });
+        let mut drv = Atol5Driver::new(test_driver().config, Box::new(mock));
+        let res = drv
+            .execute(&CommandRequest {
+                command: "OpenShift".into(),
+                timeout: Some(u64::MAX),
+                ..Default::default()
+            })
+            .await;
+        assert!(res.is_ok(), "{res:?}");
+        assert!(protocol::deadline_after(Duration::MAX) > tokio::time::Instant::now());
     }
 
     /// п.10: rc == 0 / пустой ответ без реквизитов чека — сверка по номеру ФД, а не «успех».

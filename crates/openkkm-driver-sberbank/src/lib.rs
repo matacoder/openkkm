@@ -127,36 +127,36 @@ pub struct SberbankDriverInfo {
     pub note: String,
 }
 
+pub mod native_path;
+
+/// Штатные каталоги установки UPOS / SC552 (автопоиск): только абсолютные пути.
+/// Голое имя файла (поиск в каталоге приложения, текущем каталоге и `PATH`) не используется —
+/// защита от подмены DLL.
+#[cfg(windows)]
+pub const AUTO_PILOT_PATHS: &[&str] = &[
+    r"C:\sc552\pilot_nt.dll",
+    r"C:\Program Files\Sberbank\UPOS\pilot_nt.dll",
+    r"C:\Program Files (x86)\Sberbank\UPOS\pilot_nt.dll",
+    r"C:\Sberbank\pilot_nt.dll",
+    r"C:\upos\pilot_nt.dll",
+];
+/// Штатные каталоги установки UPOS (автопоиск): только `/opt`, `/usr/local/lib`, `/usr/lib`.
+#[cfg(not(windows))]
+pub const AUTO_PILOT_PATHS: &[&str] = &[
+    "/opt/sberbank/libpilot_nt.so",
+    "/usr/local/lib/libpilot_nt.so",
+    "/usr/lib/libpilot_nt.so",
+];
+
 /// Candidate paths where Sberbank UPOS / SC552 installs `pilot_nt.dll` / `libpilot_nt.so`.
+///
+/// Путь из настроек перед загрузкой проходит [`native_path::check_library_path`].
 pub fn candidate_pilot_paths(custom: Option<&str>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(c) = custom.filter(|s| !s.trim().is_empty()) {
         out.push(PathBuf::from(c.trim()));
     }
-    #[cfg(windows)]
-    {
-        for p in [
-            r"C:\sc552\pilot_nt.dll",
-            r"C:\Program Files\Sberbank\UPOS\pilot_nt.dll",
-            r"C:\Program Files (x86)\Sberbank\UPOS\pilot_nt.dll",
-            r"C:\Sberbank\pilot_nt.dll",
-            r"C:\upos\pilot_nt.dll",
-            "pilot_nt.dll",
-        ] {
-            out.push(PathBuf::from(p));
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        for p in [
-            "/opt/sberbank/libpilot_nt.so",
-            "/usr/local/lib/libpilot_nt.so",
-            "/usr/lib/libpilot_nt.so",
-            "libpilot_nt.so",
-        ] {
-            out.push(PathBuf::from(p));
-        }
-    }
+    out.extend(AUTO_PILOT_PATHS.iter().map(PathBuf::from));
     out
 }
 
@@ -434,10 +434,13 @@ impl PilotLibrary {
         let mut last_err = String::from("pilot_nt.dll не найден");
 
         for cand in candidates {
-            if let Ok(lib) = Self::try_load_one(&cand) {
-                return Ok(lib);
-            } else if cand.exists() {
-                last_err = format!("Не удалось загрузить {}", cand.display());
+            match Self::try_load_one(&cand) {
+                Ok(lib) => return Ok(lib),
+                Err(OpenKkmError::InvalidRequest(reason)) => last_err = reason,
+                Err(_) if cand.exists() => {
+                    last_err = format!("Не удалось загрузить {}", cand.display());
+                }
+                Err(_) => {}
             }
         }
 
@@ -451,21 +454,9 @@ impl PilotLibrary {
 
     #[cfg(windows)]
     fn try_load_one(path: &Path) -> Result<Self> {
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
-        if handle == 0 {
-            return Err(OpenKkmError::Transport {
-                endpoint: path.display().to_string(),
-                message: "LoadLibraryW вернул NULL".to_string(),
-            });
-        }
+        let handle = native_path::load_library_windows(path)?;
 
         unsafe {
             let resolve = |names: &[&CStr]| -> *const c_void {
@@ -502,16 +493,7 @@ impl PilotLibrary {
 
     #[cfg(unix)]
     fn try_load_one(path: &Path) -> Result<Self> {
-        let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).map_err(|_| {
-            OpenKkmError::InvalidRequest("Некорректный путь к libpilot_nt.so".into())
-        })?;
-        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW) };
-        if handle.is_null() {
-            return Err(OpenKkmError::Transport {
-                endpoint: path.display().to_string(),
-                message: "dlopen вернул NULL".to_string(),
-            });
-        }
+        let handle = native_path::load_library_unix(path, libc::RTLD_NOW)?;
         unsafe {
             let resolve = |names: &[&CStr]| -> *const c_void {
                 for n in names {
@@ -785,13 +767,19 @@ pub fn plan_operation(req: &CommandRequest) -> Result<PilotOp> {
     }
 }
 
+/// Итог функции `pilot_nt`, которая возвращает только код возврата (`TestPinpad`,
+/// `rollback_trx`) и не передаёт код ответа банка.
+///
+/// Код возврата хранится только в `exit_code`; `r_code` (код ответа банка) остаётся пустым при
+/// ошибке — иначе классификатор принял бы ошибку связи за подтверждённый отказ банка.
+/// При коде `0` библиотека сама подтверждает выполнение, это отражается как `00`.
 fn simple_outcome(code: i32, ok_msg: &str, err_msg: String) -> PilotCallOutcome {
     PilotCallOutcome {
         exit_code: code,
         r_code: if code == 0 {
             "00".to_string()
         } else {
-            code.to_string()
+            String::new()
         },
         message: if code == 0 {
             ok_msg.to_string()
@@ -879,10 +867,31 @@ pub struct LateOperationResult {
     pub outcome: std::result::Result<PilotCallOutcome, String>,
 }
 
+/// Сколько поздних результатов хранится до вызова `GetRezult` (старые вытесняются).
+pub const LATE_RESULTS_LIMIT: usize = 32;
+
 #[derive(Default)]
 struct OpState {
     busy: AtomicBool,
-    late: Mutex<Option<LateOperationResult>>,
+    /// Очередь поздних результатов (ключ — `IdCommand` операции): следующий поздний результат
+    /// не перезаписывает предыдущий, пока тот не забран.
+    late: Mutex<std::collections::VecDeque<LateOperationResult>>,
+}
+
+impl OpState {
+    fn push_late(&self, result: LateOperationResult) {
+        let mut queue = lock_ignore_poison(&self.late);
+        while queue.len() >= LATE_RESULTS_LIMIT {
+            if let Some(dropped) = queue.pop_front() {
+                tracing::warn!(
+                    command = %dropped.command,
+                    id_command = %dropped.id_command,
+                    "Сбербанк: очередь поздних результатов переполнена, самый старый результат вытеснен"
+                );
+            }
+        }
+        queue.push_back(result);
+    }
 }
 
 /// Снимает флаг «занято» при любом завершении фоновой операции (в том числе при панике потока).
@@ -918,9 +927,10 @@ impl SberbankDriver {
         }
     }
 
-    /// Забирает результат операции, которая завершилась на PIN-pad после тайм-аута.
+    /// Забирает самый ранний из ещё не забранных результатов операций, завершившихся на PIN-pad
+    /// после тайм-аута (по одному за вызов, в порядке завершения).
     pub fn take_late_operation(&self) -> Option<LateOperationResult> {
-        lock_ignore_poison(&self.state.late).take()
+        lock_ignore_poison(&self.state.late).pop_front()
     }
 
     /// Ответ кассе по операции, завершившейся на PIN-pad после тайм-аута.
@@ -1011,7 +1021,7 @@ impl SberbankDriver {
                         "Сбербанк: операция завершилась ошибкой после тайм-аута"
                     ),
                 }
-                *lock_ignore_poison(&state.late) = Some(LateOperationResult {
+                state.push_late(LateOperationResult {
                     command: cmd,
                     id_command: idc,
                     finished_at: Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
@@ -1468,6 +1478,137 @@ mod tests {
             matches!(odd, Some(ref r) if r.id_command == "id-odd" && r.indeterminate),
             "{odd:?}"
         );
+    }
+
+    /// Второй поздний результат не затирает первый, пока тот не забран через GetRezult.
+    #[tokio::test]
+    async fn late_results_are_queued_not_overwritten() {
+        let mut d = SberbankDriver::new(cfg());
+        for id in ["id-a", "id-b"] {
+            let res = d
+                .run_blocking("PayByPaymentCard", id, true, 20, || {
+                    std::thread::sleep(Duration::from_millis(150));
+                    Ok(outcome(0, "00"))
+                })
+                .await;
+            assert!(
+                matches!(res, Err(OpenKkmError::Indeterminate(_))),
+                "{res:?}"
+            );
+            for _ in 0..100 {
+                if !d.is_busy() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(!d.is_busy());
+        }
+        let first = DeviceDriver::take_late_result(&mut d);
+        let second = DeviceDriver::take_late_result(&mut d);
+        assert!(
+            matches!(first, Some(ref r) if r.id_command == "id-a"),
+            "{first:?}"
+        );
+        assert!(
+            matches!(second, Some(ref r) if r.id_command == "id-b"),
+            "{second:?}"
+        );
+        assert!(DeviceDriver::take_late_result(&mut d).is_none());
+    }
+
+    #[test]
+    fn late_results_queue_is_bounded() {
+        let state = OpState::default();
+        for i in 0..(LATE_RESULTS_LIMIT + 5) {
+            state.push_late(LateOperationResult {
+                command: "PayByPaymentCard".into(),
+                id_command: format!("id-{i}"),
+                finished_at: String::new(),
+                outcome: Err("x".into()),
+            });
+        }
+        let queue = lock_ignore_poison(&state.late);
+        assert_eq!(queue.len(), LATE_RESULTS_LIMIT);
+        assert_eq!(queue.front().map(|r| r.id_command.as_str()), Some("id-5"));
+    }
+
+    /// Ненулевой код возврата rollback_trx — не код ответа банка: исход отмены неизвестен.
+    #[test]
+    fn rollback_error_code_is_not_treated_as_bank_decline() -> Result<()> {
+        let d = SberbankDriver::new(cfg());
+        let rev = req("EmergencyReversal", Some(10.0));
+        for code in [1, 4, 2000, -1] {
+            let out = simple_outcome(code, "ok", format!("Ошибка rollback_trx (код {code})"));
+            assert_eq!(out.exit_code, code);
+            assert!(out.r_code.is_empty(), "код {code} попал в r_code");
+            assert_eq!(classify_outcome(true, &out), PilotVerdict::Indeterminate);
+            assert!(matches!(
+                d.map_outcome(&rev, out),
+                Err(OpenKkmError::Indeterminate(_))
+            ));
+        }
+        let done = d.map_outcome(
+            &rev,
+            simple_outcome(0, "Аварийная отмена выполнена", String::new()),
+        )?;
+        assert_eq!(done.status, ExecuteStatus::Ok);
+        // Сервисная проверка PIN-pad с ошибкой — обычная ошибка, не «неизвестный исход».
+        let test = d.map_outcome(
+            &req("DeviceTest", None),
+            simple_outcome(3, "ok", "PIN-pad не отвечает (код 3)".into()),
+        )?;
+        assert_eq!(test.status, ExecuteStatus::Error);
+        Ok(())
+    }
+
+    /// Автопоиск pilot_nt — только абсолютные пути из штатных каталогов установки.
+    #[test]
+    fn auto_search_uses_only_absolute_trusted_paths() {
+        let auto = candidate_pilot_paths(None);
+        assert!(!auto.is_empty());
+        for p in &auto {
+            let s = p.to_string_lossy();
+            assert!(native_path::check_library_path(p).is_ok(), "{s}");
+            #[cfg(windows)]
+            assert!(
+                [
+                    r"C:\Program Files\",
+                    r"C:\Program Files (x86)\",
+                    r"C:\sc552\",
+                    r"C:\Sberbank\",
+                    r"C:\upos\"
+                ]
+                .iter()
+                .any(|r| s.starts_with(r)),
+                "{s}"
+            );
+            #[cfg(not(windows))]
+            assert!(
+                ["/usr/lib/", "/usr/local/lib/", "/opt/"]
+                    .iter()
+                    .any(|r| s.starts_with(r)),
+                "{s}"
+            );
+        }
+    }
+
+    /// Голое имя, относительный и UNC-путь отклоняются до вызова загрузчика ОС.
+    #[test]
+    fn load_rejects_bare_relative_and_unc_paths() {
+        for bad in [
+            "pilot_nt.dll",
+            "libpilot_nt.so",
+            r"sc552\pilot_nt.dll",
+            r"\\server\share\pilot_nt.dll",
+        ] {
+            assert!(
+                matches!(
+                    PilotLibrary::try_load_one(Path::new(bad)),
+                    Err(OpenKkmError::InvalidRequest(_))
+                ),
+                "{bad}"
+            );
+        }
     }
 
     #[tokio::test]

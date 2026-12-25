@@ -547,8 +547,30 @@ impl DualConnectorHttpClient {
 
         let reply = parse_xml_response(&raw_bytes).map_err(|e| (true, e))?;
         crate::protocol::validate_reply(msg, &reply).map_err(|e| (true, e))?;
+        require_explicit_outcome(msg, &reply).map_err(|e| (true, e))?;
         Ok(reply)
     }
+}
+
+/// Для финансовой операции ответ без явного статуса (поле 39) и без кода ответа хоста
+/// (поле 15) не является ни одобрением, ни отказом: банк мог провести операцию,
+/// поэтому исход — `Indeterminate` (как и в варианте через DualConnector.dll).
+pub(crate) fn require_explicit_outcome(
+    req: &SmartSaleMessage,
+    reply: &SmartSaleMessage,
+) -> Result<()> {
+    use crate::protocol::tags;
+    let op = req.get_str(tags::OPERATION_CODE).unwrap_or_default();
+    if !crate::protocol::is_financial_op(&op) {
+        return Ok(());
+    }
+    let present = |tag| reply.get_str(tag).is_some_and(|v| !v.trim().is_empty());
+    if present(tags::STATUS) || present(tags::RESPONSE_CODE_HOST) {
+        return Ok(());
+    }
+    Err(OpenKkmError::Indeterminate(format!(
+        "INPAS DualConnector: в ответе на операцию {op} нет статуса (поле 39) и кода ответа хоста (поле 15); исход операции неизвестен, не повторяйте её до сверки с терминалом"
+    )))
 }
 
 #[cfg(test)]

@@ -165,17 +165,11 @@ pub fn probe_driver_info(custom_path: Option<&str>) -> AtolDriverInfo {
 #[cfg(windows)]
 fn probe_single_library(path: &std::path::Path) -> Option<(Option<String>, String)> {
     use std::ffi::{c_char, CStr};
-    use windows_sys::Win32::System::LibraryLoader::{
-        GetModuleFileNameW, GetProcAddress, LoadLibraryW,
-    };
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress};
 
     type FnGetVersionString = unsafe extern "C" fn() -> *const c_char;
 
-    let wide = to_wide_nul(&path.to_string_lossy());
-    let module = unsafe { LoadLibraryW(wide.as_ptr()) };
-    if module == 0 {
-        return None;
-    }
+    let module = crate::native_path::load_library_windows(path).ok()?;
 
     let mut path_buf = vec![0u16; 512];
     let len = unsafe { GetModuleFileNameW(module, path_buf.as_mut_ptr(), path_buf.len() as u32) };
@@ -206,15 +200,11 @@ fn probe_single_library(path: &std::path::Path) -> Option<(Option<String>, Strin
 
 #[cfg(unix)]
 fn probe_single_library(path: &std::path::Path) -> Option<(Option<String>, String)> {
-    use std::ffi::{c_char, CStr, CString};
+    use std::ffi::{c_char, CStr};
 
     type FnGetVersionString = unsafe extern "C" fn() -> *const c_char;
 
-    let c_path = CString::new(path.to_string_lossy().as_bytes()).ok()?;
-    let module = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_LAZY) };
-    if module.is_null() {
-        return None;
-    }
+    let module = crate::native_path::load_library_unix(path, libc::RTLD_LAZY).ok()?;
 
     let version = unsafe {
         let sym = libc::dlsym(module, c"libfptr_get_version_string".as_ptr());
@@ -240,43 +230,33 @@ fn probe_single_library(path: &std::path::Path) -> Option<(Option<String>, Strin
     ))
 }
 
-/// Candidate paths searched automatically when locating ATOL Driver v10 on the host OS.
+/// Штатные каталоги установки ДТО 10 (автопоиск): только абсолютные пути в каталогах,
+/// куда без прав администратора писать нельзя. Голое имя файла, каталог приложения,
+/// текущий каталог и `PATH` не используются (защита от подмены DLL).
+#[cfg(windows)]
+pub const AUTO_LIBRARY_PATHS: &[&str] = &[
+    r"C:\Program Files\ATOL\Drivers10\KKT\bin\fptr10.dll",
+    r"C:\Program Files (x86)\ATOL\Drivers10\KKT\bin\fptr10.dll",
+];
+/// Штатные каталоги установки ДТО 10 (автопоиск): только `/usr/lib`, `/usr/local/lib`, `/opt`.
+#[cfg(not(windows))]
+pub const AUTO_LIBRARY_PATHS: &[&str] = &["/usr/lib/libfptr10.so", "/usr/local/lib/libfptr10.so"];
+
+/// Candidate paths searched when locating ATOL Driver v10 on the host OS.
+///
+/// Путь из настроек и `OPENKKM_FPTR10_PATH` берутся как есть, но перед загрузкой проходят
+/// [`crate::native_path::check_library_path`] (абсолютный локальный путь, без UNC и `..`).
 pub fn candidate_library_paths(custom_path: Option<&str>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(p) = custom_path.filter(|s| !s.trim().is_empty()) {
-        paths.push(PathBuf::from(p));
+        paths.push(PathBuf::from(p.trim()));
     }
     if let Ok(env_p) = std::env::var("OPENKKM_FPTR10_PATH") {
         if !env_p.trim().is_empty() {
-            paths.push(PathBuf::from(env_p));
+            paths.push(PathBuf::from(env_p.trim()));
         }
     }
-    #[cfg(windows)]
-    {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                paths.push(dir.join("fptr10.dll"));
-            }
-        }
-        paths.push(PathBuf::from("fptr10.dll"));
-        paths.push(PathBuf::from(
-            r"C:\Program Files\ATOL\Drivers10\KKT\bin\fptr10.dll",
-        ));
-        paths.push(PathBuf::from(
-            r"C:\Program Files (x86)\ATOL\Drivers10\KKT\bin\fptr10.dll",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                paths.push(dir.join("libfptr10.so"));
-            }
-        }
-        paths.push(PathBuf::from("libfptr10.so"));
-        paths.push(PathBuf::from("/usr/lib/libfptr10.so"));
-        paths.push(PathBuf::from("/usr/local/lib/libfptr10.so"));
-    }
+    paths.extend(AUTO_LIBRARY_PATHS.iter().map(PathBuf::from));
     paths
 }
 
@@ -293,15 +273,8 @@ impl DynLib {
 
     #[cfg(windows)]
     fn load_path(path: &std::path::Path) -> Result<Self> {
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        let wide = to_wide_nul(&path.to_string_lossy());
-        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
-        if module == 0 {
-            return Err(OpenKkmError::Transport {
-                endpoint: path.display().to_string(),
-                message: "Не удалось загрузить fptr10.dll".to_string(),
-            });
-        }
+        use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+        let module = crate::native_path::load_library_windows(path)?;
         macro_rules! sym {
             ($name:literal, $ty:ty) => {{
                 let ptr = unsafe { GetProcAddress(module, concat!($name, "\0").as_ptr()) };
@@ -338,17 +311,7 @@ impl DynLib {
 
     #[cfg(unix)]
     fn load_path(path: &std::path::Path) -> Result<Self> {
-        use std::ffi::CString;
-        let c_path = CString::new(path.to_string_lossy().as_bytes()).map_err(|e| {
-            OpenKkmError::InvalidRequest(format!("Некорректный путь к libfptr10.so: {e}"))
-        })?;
-        let module = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_LAZY) };
-        if module.is_null() {
-            return Err(OpenKkmError::Transport {
-                endpoint: path.display().to_string(),
-                message: "Не удалось загрузить libfptr10.so".to_string(),
-            });
-        }
+        let module = crate::native_path::load_library_unix(path, libc::RTLD_LAZY)?;
         macro_rules! sym {
             ($name:literal, $ty:ty) => {{
                 let ptr = unsafe { libc::dlsym(module, concat!($name, "\0").as_ptr().cast()) };
@@ -602,5 +565,53 @@ mod tests {
             Err(OpenKkmError::FiscalDevice { code: 5, .. })
         ));
         Ok(())
+    }
+
+    /// Автопоиск не содержит голых имён/относительных путей и путей вне каталогов установки.
+    #[test]
+    fn auto_search_uses_only_absolute_trusted_paths() {
+        for p in candidate_library_paths(None).iter().filter(|p| {
+            std::env::var_os("OPENKKM_FPTR10_PATH")
+                .map(PathBuf::from)
+                .as_ref()
+                != Some(*p)
+        }) {
+            let s = p.to_string_lossy();
+            assert!(crate::native_path::check_library_path(p).is_ok(), "{s}");
+            #[cfg(windows)]
+            assert!(
+                s.starts_with(r"C:\Program Files\") || s.starts_with(r"C:\Program Files (x86)\"),
+                "{s}"
+            );
+            #[cfg(not(windows))]
+            assert!(
+                ["/usr/lib/", "/usr/local/lib/", "/opt/"]
+                    .iter()
+                    .any(|r| s.starts_with(r)),
+                "{s}"
+            );
+        }
+        assert!(!candidate_library_paths(None)
+            .iter()
+            .any(|p| p.as_os_str() == "fptr10.dll" || p.as_os_str() == "libfptr10.so"));
+    }
+
+    /// Голое имя файла / относительный / UNC путь отклоняется до вызова загрузчика ОС.
+    #[test]
+    fn load_path_rejects_bare_relative_and_unc_paths() {
+        for bad in [
+            "fptr10.dll",
+            "libfptr10.so",
+            r"bin\fptr10.dll",
+            r"\\server\share\fptr10.dll",
+        ] {
+            assert!(
+                matches!(
+                    DynLib::load_path(std::path::Path::new(bad)),
+                    Err(OpenKkmError::InvalidRequest(_))
+                ),
+                "{bad}"
+            );
+        }
     }
 }
