@@ -95,8 +95,120 @@ pub async fn read_response_frame(
     Ok(payload)
 }
 
-/// Execute a full Shtrih-M transaction with ENQ resynchronization and retries.
-/// Returns the raw response payload (starting with command byte(s) + error code + fields).
+/// Command code prefix of a Shtrih-M request: one byte, or two bytes for `0xFF <subcmd>`.
+pub fn command_code(payload: &[u8]) -> &[u8] {
+    match payload {
+        [0xFF, _, ..] => &payload[..2],
+        [_, ..] => &payload[..1],
+        [] => &[],
+    }
+}
+
+/// `true` when a response to a `0xFF xx` command came in the short error form `[0xFF, error]`
+/// (protocol: on a non-zero error code only the command code and the error code are sent).
+fn is_short_ff_error(request: &[u8], response: &[u8]) -> bool {
+    matches!((command_code(request), response), ([0xFF, sub], [0xFF, err]) if err != sub && *err != 0)
+}
+
+/// Error code byte of a response that already passed [`check_response_code`].
+pub fn response_error_code(request: &[u8], response: &[u8]) -> u8 {
+    if is_short_ff_error(request, response) {
+        return response.get(1).copied().unwrap_or(0xFF);
+    }
+    let offset = command_code(request).len();
+    response.get(offset).copied().unwrap_or(0xFF)
+}
+
+/// Verify that a response payload answers the given request (same command code).
+pub fn check_response_code(request: &[u8], response: &[u8]) -> Result<()> {
+    let expected = command_code(request);
+    if expected.is_empty()
+        || !(response.starts_with(expected) || is_short_ff_error(request, response))
+    {
+        return Err(OpenKkmError::Protocol {
+            protocol: "ShtrihM".to_string(),
+            message: format!(
+                "Ответ ККТ Штрих-М относится к другой команде: ожидался код {}, получен {}",
+                hex(expected),
+                hex(&response[..response.len().min(expected.len().max(1))])
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Number of ENQ probes used to recover the response once the command frame has left the host.
+const RECOVERY_ENQ_ATTEMPTS: usize = 5;
+/// Number of times an unconfirmed (`NAK`-rejected) command frame may be re-sent.
+const SEND_ATTEMPTS: usize = 3;
+
+/// Outcome of the ENQ probe sent after the command frame.
+enum Probe {
+    /// The KKT has a response ready (ENQ -> ACK) and it was read successfully.
+    Response(Vec<u8>),
+    /// The KKT answered NAK: it has no pending response and waits for a new command.
+    Idle,
+}
+
+/// Send ENQ until the KKT either returns the pending response or reports it is idle.
+async fn probe_after_send(
+    transport: &mut dyn ByteTransport,
+    io_timeout: Duration,
+) -> Result<Probe> {
+    let mut last_err = None;
+    for attempt in 1..=RECOVERY_ENQ_ATTEMPTS {
+        transport.purge_rx().await;
+        if let Err(e) = transport.write_all(&[ENQ], io_timeout).await {
+            last_err = Some(e);
+            continue;
+        }
+        match transport.read_byte(io_timeout).await {
+            Ok(ACK) => match read_response_frame(transport, io_timeout).await {
+                Ok(resp) => return Ok(Probe::Response(resp)),
+                Err(e) => {
+                    tracing::warn!(attempt, error = %e, "Повторное чтение ответа Штрих-М после ENQ не удалось");
+                    last_err = Some(e);
+                }
+            },
+            Ok(NAK) => return Ok(Probe::Idle),
+            Ok(other) => {
+                last_err = Some(OpenKkmError::Protocol {
+                    protocol: "ShtrihM".to_string(),
+                    message: format!("Неожиданный ответ Штрих-М на ENQ: 0x{other:02X}"),
+                });
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| OpenKkmError::Protocol {
+        protocol: "ShtrihM".to_string(),
+        message: "ККТ Штрих-М не ответила на ENQ".into(),
+    }))
+}
+
+fn indeterminate(payload: &[u8], reason: impl std::fmt::Display) -> OpenKkmError {
+    OpenKkmError::Indeterminate(format!(
+        "ККТ Штрих-М: команда {} могла быть выполнена, но ответ не получен ({reason}). \
+         Не повторяйте операцию до проверки состояния ККТ",
+        hex(command_code(payload))
+    ))
+}
+
+/// Execute a full Shtrih-M transaction with ENQ resynchronization.
+///
+/// A command frame is re-sent only when the KKT provably did not accept it (no `ACK` on the
+/// frame and `NAK` on the follow-up `ENQ`). Once the frame has been sent the response is
+/// recovered through `ENQ` -> `ACK` -> response; if this is impossible the error is
+/// [`OpenKkmError::Indeterminate`], because the command may already have been executed.
+/// Returns the raw response payload (command byte(s) + error code + fields).
 pub async fn exchange_command(
     transport: &mut dyn ByteTransport,
     payload: &[u8],
@@ -105,9 +217,9 @@ pub async fn exchange_command(
     let frame = encode_frame(payload)?;
     let mut last_err = None;
 
-    for attempt in 1..=3 {
+    for attempt in 1..=SEND_ATTEMPTS {
+        // 1. Handshake before sending: NAK = ready; ACK = a stale response of a previous command.
         transport.purge_rx().await;
-        // 1. Send ENQ (0x05): KKT replies NAK (0x15) when ready, or ACK (0x06) if a stale response is pending
         if let Err(e) = transport.write_all(&[ENQ], io_timeout).await {
             last_err = Some(e);
             continue;
@@ -115,36 +227,25 @@ pub async fn exchange_command(
         match transport.read_byte(io_timeout).await {
             Ok(NAK) => {}
             Ok(ACK) => {
-                // Drain stale previous response frame so KKT returns to idle state
-                let _ = read_response_frame(transport, io_timeout).await;
-            }
-            Ok(other) => {
-                tracing::debug!(attempt, byte = other, "Unexpected Shtrih-M ENQ byte");
-            }
-            Err(e) => {
-                last_err = Some(e);
-                continue;
-            }
-        }
-
-        // 2. Send command frame and expect ACK (0x06)
-        if let Err(e) = transport.write_all(&frame, io_timeout).await {
-            last_err = Some(e);
-            continue;
-        }
-        match transport.read_byte(io_timeout).await {
-            Ok(ACK) => {}
-            Ok(NAK) => {
-                last_err = Some(OpenKkmError::Protocol {
-                    protocol: "ShtrihM".to_string(),
-                    message: "ККТ Штрих-М ответила NAK на команду".into(),
-                });
-                continue;
+                // The command has not been sent yet, so the pending response belongs to an
+                // earlier command: read it to return the KKT to the idle state and drop it.
+                match read_response_frame(transport, io_timeout).await {
+                    Ok(stale) => tracing::warn!(
+                        attempt,
+                        code = %hex(command_code(&stale)),
+                        "Отброшен неполученный ранее ответ ККТ Штрих-М"
+                    ),
+                    Err(e) => {
+                        tracing::warn!(attempt, error = %e, "Не удалось прочитать устаревший ответ Штрих-М");
+                        last_err = Some(e);
+                        continue;
+                    }
+                }
             }
             Ok(other) => {
                 last_err = Some(OpenKkmError::Protocol {
                     protocol: "ShtrihM".to_string(),
-                    message: format!("Неожиданный байт подтверждения Штрих-М: 0x{other:02X}"),
+                    message: format!("Неожиданный ответ Штрих-М на ENQ: 0x{other:02X}"),
                 });
                 continue;
             }
@@ -154,18 +255,76 @@ pub async fn exchange_command(
             }
         }
 
-        // 3. Read response frame
-        match read_response_frame(transport, io_timeout).await {
-            Ok(resp) => return Ok(resp),
+        // 2. From here on the frame may reach the KKT: never re-send it blindly.
+        let write_res = transport.write_all(&frame, io_timeout).await;
+        let accepted = match write_res {
+            Ok(()) => match transport.read_byte(io_timeout).await {
+                Ok(ACK) => true,
+                Ok(NAK) => {
+                    // Explicit rejection of the frame: the command was not accepted.
+                    last_err = Some(OpenKkmError::Protocol {
+                        protocol: "ShtrihM".to_string(),
+                        message: "ККТ Штрих-М ответила NAK на команду".into(),
+                    });
+                    continue;
+                }
+                Ok(other) => {
+                    tracing::warn!(attempt, byte = other, "Неожиданный байт подтверждения Штрих-М");
+                    false
+                }
+                Err(e) => {
+                    tracing::warn!(attempt, error = %e, "Нет подтверждения приёма команды Штрих-М");
+                    false
+                }
+            },
             Err(e) => {
-                last_err = Some(e);
+                tracing::warn!(attempt, error = %e, "Ошибка отправки команды Штрих-М");
+                false
             }
+        };
+
+        // 3. Read the response directly if the frame was confirmed.
+        if accepted {
+            match read_response_frame(transport, io_timeout).await {
+                Ok(resp) => {
+                    return check_response_code(payload, &resp)
+                        .map(|()| resp)
+                        .map_err(|e| indeterminate(payload, e));
+                }
+                Err(e) => {
+                    tracing::warn!(attempt, error = %e, "Ответ Штрих-М не получен, запрашиваем через ENQ");
+                }
+            }
+        }
+
+        // 4. Recover the response via ENQ.
+        match probe_after_send(transport, io_timeout).await {
+            Ok(Probe::Response(resp)) => {
+                return check_response_code(payload, &resp)
+                    .map(|()| resp)
+                    .map_err(|e| indeterminate(payload, e));
+            }
+            Ok(Probe::Idle) if !accepted => {
+                // No ACK on the frame and the KKT is idle: the command was not received.
+                last_err = Some(OpenKkmError::Protocol {
+                    protocol: "ShtrihM".to_string(),
+                    message: "ККТ Штрих-М не подтвердила приём команды".into(),
+                });
+                continue;
+            }
+            Ok(Probe::Idle) => {
+                return Err(indeterminate(
+                    payload,
+                    "ККТ подтвердила приём команды, но ответа не имеет",
+                ));
+            }
+            Err(e) => return Err(indeterminate(payload, e)),
         }
     }
 
     Err(last_err.unwrap_or_else(|| OpenKkmError::Protocol {
         protocol: "ShtrihM".to_string(),
-        message: "ККТ Штрих-М не ответила после 3 попыток".into(),
+        message: format!("ККТ Штрих-М не приняла команду после {SEND_ATTEMPTS} попыток"),
     }))
 }
 
@@ -229,5 +388,171 @@ mod tests {
             .await
             .unwrap_or_default();
         assert_eq!(resp, vec![0x11, 0x00, 30, 0x02, 0x00]);
+    }
+
+    fn framed(payload: &[u8]) -> Vec<u8> {
+        encode_frame(payload).unwrap_or_default()
+    }
+
+    fn ack_then(payload: &[u8]) -> Vec<u8> {
+        let mut v = vec![ACK];
+        v.extend_from_slice(&framed(payload));
+        v
+    }
+
+    fn command_sends(mock: &MockTransport) -> usize {
+        mock.sent_frames()
+            .iter()
+            .filter(|f| f.first() == Some(&STX))
+            .count()
+    }
+
+    const CMD: [u8; 5] = [0x8D, 30, 0, 0, 0];
+    const RESP: [u8; 3] = [0x8D, 0x00, 30];
+
+    #[tokio::test]
+    async fn timeout_after_ack_reads_response_via_enq_without_resending() {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let sc = Arc::clone(&sent);
+        let mut mock = MockTransport::with_responder("shtrih-ack-timeout", move |w| {
+            if w == [ENQ] {
+                if sc.load(Ordering::SeqCst) == 0 {
+                    vec![MockAction::Bytes(vec![NAK])]
+                } else {
+                    vec![MockAction::Bytes(ack_then(&RESP))]
+                }
+            } else if w.first() == Some(&STX) {
+                sc.fetch_add(1, Ordering::SeqCst);
+                vec![MockAction::Bytes(vec![ACK]), MockAction::Timeout]
+            } else {
+                vec![]
+            }
+        });
+        let _ = mock.connect().await;
+        let res = exchange_command(&mut mock, &CMD, Duration::from_millis(200)).await;
+        assert_eq!(res.ok(), Some(RESP.to_vec()));
+        assert_eq!(command_sends(&mock), 1, "команда не должна отправляться повторно");
+    }
+
+    #[tokio::test]
+    async fn nak_after_accepted_command_is_indeterminate() {
+        let mut mock = MockTransport::with_responder("shtrih-ack-nak", |w| {
+            if w == [ENQ] {
+                vec![MockAction::Bytes(vec![NAK])]
+            } else if w.first() == Some(&STX) {
+                vec![MockAction::Bytes(vec![ACK]), MockAction::Timeout]
+            } else {
+                vec![]
+            }
+        });
+        let _ = mock.connect().await;
+        let res = exchange_command(&mut mock, &CMD, Duration::from_millis(200)).await;
+        assert!(matches!(res, Err(OpenKkmError::Indeterminate(_))), "{res:?}");
+        assert_eq!(command_sends(&mock), 1);
+    }
+
+    #[tokio::test]
+    async fn bad_lrc_after_ack_is_recovered_via_enq_without_resending() {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let sc = Arc::clone(&sent);
+        let mut mock = MockTransport::with_responder("shtrih-bad-lrc", move |w| {
+            if w == [ENQ] {
+                if sc.load(Ordering::SeqCst) == 0 {
+                    vec![MockAction::Bytes(vec![NAK])]
+                } else {
+                    vec![MockAction::Bytes(ack_then(&RESP))]
+                }
+            } else if w.first() == Some(&STX) {
+                sc.fetch_add(1, Ordering::SeqCst);
+                let mut bad = ack_then(&RESP);
+                if let Some(l) = bad.last_mut() {
+                    *l ^= 0xFF;
+                }
+                vec![MockAction::Bytes(bad)]
+            } else {
+                vec![]
+            }
+        });
+        let _ = mock.connect().await;
+        let res = exchange_command(&mut mock, &CMD, Duration::from_millis(200)).await;
+        assert_eq!(res.ok(), Some(RESP.to_vec()));
+        assert_eq!(command_sends(&mock), 1);
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_command_is_resent_only_when_kkt_is_idle() {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let sc = Arc::clone(&sent);
+        let mut mock = MockTransport::with_responder("shtrih-no-ack", move |w| {
+            if w == [ENQ] {
+                vec![MockAction::Bytes(vec![NAK])]
+            } else if w.first() == Some(&STX) {
+                if sc.fetch_add(1, Ordering::SeqCst) == 0 {
+                    vec![MockAction::Timeout]
+                } else {
+                    vec![MockAction::Bytes(ack_then(&RESP))]
+                }
+            } else {
+                vec![]
+            }
+        });
+        let _ = mock.connect().await;
+        let res = exchange_command(&mut mock, &CMD, Duration::from_millis(200)).await;
+        assert_eq!(res.ok(), Some(RESP.to_vec()));
+        assert_eq!(command_sends(&mock), 2);
+    }
+
+    #[tokio::test]
+    async fn stale_response_before_sending_is_discarded() {
+        let enq = Arc::new(AtomicUsize::new(0));
+        let ec = Arc::clone(&enq);
+        let mut mock = MockTransport::with_responder("shtrih-stale", move |w| {
+            if w == [ENQ] {
+                if ec.fetch_add(1, Ordering::SeqCst) == 0 {
+                    vec![MockAction::Bytes(ack_then(&[0x11, 0x00, 30]))]
+                } else {
+                    vec![MockAction::Bytes(vec![NAK])]
+                }
+            } else if w.first() == Some(&STX) {
+                vec![MockAction::Bytes(ack_then(&RESP))]
+            } else {
+                vec![]
+            }
+        });
+        let _ = mock.connect().await;
+        let res = exchange_command(&mut mock, &CMD, Duration::from_millis(200)).await;
+        assert_eq!(res.ok(), Some(RESP.to_vec()));
+        assert_eq!(command_sends(&mock), 1);
+    }
+
+    #[tokio::test]
+    async fn response_with_other_command_code_is_rejected() {
+        let mut mock = MockTransport::with_responder("shtrih-mismatch", |w| {
+            if w == [ENQ] {
+                vec![MockAction::Bytes(vec![NAK])]
+            } else if w.first() == Some(&STX) {
+                vec![MockAction::Bytes(ack_then(&[0x10, 0x00, 30]))]
+            } else {
+                vec![]
+            }
+        });
+        let _ = mock.connect().await;
+        let res = exchange_command(&mut mock, &CMD, Duration::from_millis(200)).await;
+        assert!(res.is_err(), "{res:?}");
+        assert_eq!(command_sends(&mock), 1);
+    }
+
+    #[test]
+    fn two_byte_command_codes_are_compared_fully() {
+        assert!(check_response_code(&[0xFF, 0x46, 1], &[0xFF, 0x46, 0]).is_ok());
+        assert!(check_response_code(&[0xFF, 0x46, 1], &[0xFF, 0x45, 0]).is_err());
+        assert!(check_response_code(&[0x8D, 1], &[0x8D, 0]).is_ok());
+        assert!(check_response_code(&[0x8D, 1], &[0x88, 0]).is_err());
+        assert!(check_response_code(&[0x8D, 1], &[]).is_err());
+        // Short error form of a 0xFF command: [0xFF, error].
+        assert!(check_response_code(&[0xFF, 0x46, 1], &[0xFF, 0x33]).is_ok());
+        assert_eq!(response_error_code(&[0xFF, 0x46, 1], &[0xFF, 0x33]), 0x33);
+        assert_eq!(response_error_code(&[0xFF, 0x46, 1], &[0xFF, 0x46, 0x00]), 0x00);
+        assert_eq!(response_error_code(&[0x8D, 1], &[0x8D, 0x4A]), 0x4A);
     }
 }
