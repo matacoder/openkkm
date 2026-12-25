@@ -288,7 +288,62 @@ const OMITTED_FIELD: &str =
 /// Строки короче этого не урезаются: реквизиты ответа (Status, IdCommand, суммы, RRN) малы.
 const SHRINK_MIN_FIELD_LEN: usize = 256;
 
+/// Служебные поля и реквизиты операции, которые при урезании ответа не трогаются ни на
+/// каком уровне вложенности (в том числе в `RezultProcessing` и `Rezult`): по ним учётная
+/// система сопоставляет ответ с командой и узнаёт исход операции.
+const PROTECTED_FIELDS: &[&str] = &[
+    "IdCommand",
+    "Status",
+    "Error",
+    "Command",
+    "NumDevice",
+    "ErrorKind",
+    "Indeterminate",
+    "RequiresReconciliation",
+    "Warning",
+    "CheckNumber",
+    "SessionNumber",
+    "SessionCheckNumber",
+    "QRCode",
+    "FiscalNumber",
+    "FiscalDocumentNumber",
+    "FiscalSign",
+    "RRN",
+    "RRNCode",
+    "UniversalID",
+    "AuthorizationCode",
+    "Amount",
+];
+
+fn is_protected(path: &[serde_json::Value]) -> bool {
+    path.iter()
+        .filter_map(serde_json::Value::as_str)
+        .any(|k| PROTECTED_FIELDS.contains(&k))
+}
+
+/// Массивы ответа (строки слипа, данные чека): длина в JSON и путь к ним.
+fn arrays(
+    value: &serde_json::Value,
+    path: &mut Vec<serde_json::Value>,
+    out: &mut Vec<(usize, Vec<serde_json::Value>)>,
+) {
+    if let serde_json::Value::Object(map) = value {
+        for (k, v) in map {
+            path.push(serde_json::Value::String(k.clone()));
+            if v.is_array() {
+                if !is_protected(path) {
+                    out.push((encoded_len(v), path.clone()));
+                }
+            } else {
+                arrays(v, path, out);
+            }
+            path.pop();
+        }
+    }
+}
+
 /// Крупные строки ответа (не короче [`SHRINK_MIN_FIELD_LEN`]): длина в JSON и путь к ним.
+/// Служебные поля ([`PROTECTED_FIELDS`]) не учитываются.
 fn large_strings(
     value: &serde_json::Value,
     path: &mut Vec<serde_json::Value>,
@@ -296,7 +351,9 @@ fn large_strings(
 ) {
     match value {
         serde_json::Value::String(s) if s.len() >= SHRINK_MIN_FIELD_LEN => {
-            out.push((encoded_len(value), path.clone()));
+            if !is_protected(path) {
+                out.push((encoded_len(value), path.clone()));
+            }
         }
         serde_json::Value::Object(map) => {
             for (k, v) in map {
@@ -348,14 +405,33 @@ fn append_warning(value: &mut serde_json::Value, note: &str) {
 }
 
 /// Урезает разобранный ответ сервера до лимита сообщения Native Messaging (1 МиБ):
-/// крупные строки (слип, данные чека) заменяются пометкой — от самых длинных, а Status,
-/// IdCommand и реквизиты операции сохраняются: учётная система не принимает выполненную
-/// операцию за ошибку.
+/// сначала целиком отбрасываются массивы (строки слипа, данные чека), затем крупные строки
+/// заменяются пометкой — от самых длинных. Служебные поля и реквизиты операции
+/// ([`PROTECTED_FIELDS`]) не урезаются никогда: учётная система не принимает выполненную
+/// операцию за ошибку и сопоставляет ответ с командой.
 pub fn shrink_response(mut value: serde_json::Value, limit: usize) -> Vec<u8> {
     let note = "Ответ сервера OpenKKM превышает лимит браузерного расширения (1 МиБ): крупные \
                 поля (слип) не переданы — получите их через GetRezult или печать";
     append_warning(&mut value, note);
     let mut size = encoded_len(&value);
+    let mut lists = Vec::new();
+    arrays(&value, &mut Vec::new(), &mut lists);
+    lists.sort_by_key(|c| std::cmp::Reverse(c.0));
+    for (len, path) in lists {
+        if size <= limit {
+            break;
+        }
+        let Some((serde_json::Value::String(key), parent)) = path.split_last() else {
+            continue;
+        };
+        if let Some(obj) = value_at(&mut value, parent).and_then(|p| p.as_object_mut()) {
+            if obj.remove(key.as_str()).is_some() {
+                // Удаляется и ключ с двоеточием, кавычками и запятой.
+                size = size.saturating_sub(len + key.len() + 4);
+            }
+        }
+    }
+    size = encoded_len(&value);
     let mut candidates = Vec::new();
     large_strings(&value, &mut Vec::new(), &mut candidates);
     candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
@@ -373,14 +449,13 @@ pub fn shrink_response(mut value: serde_json::Value, limit: usize) -> Vec<u8> {
             size = size.saturating_sub(len.saturating_sub(marker.len() + 2));
         }
     }
-    // Остались крупные массивы или объекты мелких значений: сначала отбрасываются массивы,
-    // затем вложенные объекты — скалярные реквизиты (Status, IdCommand, суммы) остаются.
-    for drop_objects in [false, true] {
-        if encoded_len(&value) <= limit {
-            break;
-        }
+    // Остались объекты из множества мелких значений: отбрасываются вложенные объекты,
+    // кроме результата операции, — служебные поля и реквизиты остаются.
+    if encoded_len(&value) > limit {
         if let Some(obj) = value.as_object_mut() {
-            obj.retain(|_, v| !v.is_array() && !(drop_objects && v.is_object()));
+            obj.retain(|k, v| {
+                !v.is_object() || matches!(k.as_str(), "RezultProcessing" | "Rezult")
+            });
         }
     }
     serde_json::to_vec(&value).unwrap_or_default()
@@ -961,6 +1036,52 @@ mod tests {
         assert_eq!(parsed["Status"], 1, "{parsed}");
         assert_eq!(parsed["Indeterminate"], true, "{parsed}");
         assert_eq!(parsed["IdCommand"], "big-1", "{parsed}");
+    }
+
+    // Ревью: урезание крупного ответа заменяло пометкой длинный IdCommand (строка ≥256 байт),
+    // а ответ состоял из массива коротких строк. Служебные поля и реквизиты не урезаются,
+    // массив отбрасывается целиком в первую очередь.
+    #[test]
+    fn shrink_never_touches_service_fields() {
+        let request = br#"{"Command":"RegisterCheck","NumDevice":1}"#;
+        let long_id = format!("id-{}", "7".repeat(300));
+        let long_error = format!("ошибка {}", "е".repeat(300));
+        let qr = format!(
+            "t=20260101T1200&s=10.00&fn={}&i=12&fp=34&n=1",
+            "9".repeat(300)
+        );
+        let rrn = "R".repeat(300);
+        let big = serde_json::to_vec(&serde_json::json!({
+            "Status": 0, "IdCommand": long_id, "Command": "RegisterCheck", "NumDevice": 1,
+            "Error": long_error, "CheckNumber": 12, "SessionNumber": 3, "QRCode": qr,
+            "CheckStrings": vec!["строка слипа"; MAX_RESPONSE_LEN / 8],
+            "RezultProcessing": {
+                "RRNCode": rrn, "UniversalID": "U".repeat(300), "AuthorizationCode": "A1",
+                "Amount": 10.0, "Slip": "s".repeat(1000),
+            },
+        }))
+        .unwrap_or_default();
+        assert!(big.len() > MAX_RESPONSE_LEN);
+        let out = limit_response(big, request);
+        assert!(out.len() <= MAX_RESPONSE_LEN, "{}", out.len());
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+        assert_eq!(parsed["IdCommand"], long_id.as_str());
+        assert_eq!(parsed["Error"], long_error.as_str());
+        assert_eq!(parsed["QRCode"], qr.as_str());
+        assert_eq!(parsed["CheckNumber"], 12);
+        assert_eq!(parsed["SessionNumber"], 3);
+        assert_eq!(parsed["RezultProcessing"]["RRNCode"], rrn.as_str());
+        assert_eq!(
+            parsed["RezultProcessing"]["UniversalID"],
+            "U".repeat(300).as_str()
+        );
+        assert_eq!(parsed["RezultProcessing"]["Amount"], 10.0);
+        // Массив снят целиком, мелкий слип в результате операции не тронут: лимит уже соблюдён.
+        assert!(parsed.get("CheckStrings").is_none(), "{parsed}");
+        assert_eq!(
+            parsed["RezultProcessing"]["Slip"],
+            "s".repeat(1000).as_str()
+        );
     }
 
     // То же через HTTP: сервер отдаёт ответ 2 МиБ — браузер получает Status=0 и IdCommand.
