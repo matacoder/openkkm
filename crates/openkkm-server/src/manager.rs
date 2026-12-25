@@ -662,12 +662,79 @@ const IN_FLIGHT_POLL: Duration = Duration::from_secs(1);
 
 /// Сколько остановка сервера ждёт завершения фоновых банковских операций.
 const IN_FLIGHT_SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+/// Период проверки банковской операции, пока актор ждёт её завершения перед остановкой.
+const SHUTDOWN_IN_FLIGHT_POLL: Duration = Duration::from_millis(100);
 
-/// Переносит поздние результаты драйвера в хранилище актора (с записью в журнал).
-fn stash_late_results(
+/// Записывает поздний результат в журнал команд, объединяя его с записью «исход неизвестен»
+/// (так же, как это делает GetRezult). Возвращает итоговый ответ.
+async fn apply_late_result(
+    store: &CommandStore,
+    audit: &AuditLogger,
+    id_cmd: &str,
+    current: &CommandResponse,
+    late: CommandResponse,
+    standalone: bool,
+) -> CommandResponse {
+    let mut merged = merge_late_result(id_cmd, current, late, standalone);
+    audit.log_system(
+        "WARN",
+        &format!(
+            "Получен поздний результат операции IdCommand={id_cmd} (статус {:?})",
+            merged.status
+        ),
+    );
+    if let Err(e) = store.update(id_cmd, merged.clone()).await {
+        merged.requires_reconciliation = true;
+        merged.warning = format!(
+            "Не удалось сохранить поздний результат в журнале. Требуется сверка: {e}. {}",
+            merged.warning
+        );
+        if let Err(e) = store.publish_unpersisted(id_cmd, merged.clone()).await {
+            tracing::error!(%e, "Не удалось опубликовать поздний результат в памяти");
+        }
+    }
+    merged
+}
+
+/// Поздний результат, собранный актором устройства `num`, сразу записывается в журнал
+/// команды, к которой он относится (оплата в составе чека — `X␟acq` → запись `X`), если её
+/// исход ещё неизвестен. `false` — подходящей записи нет (результат остаётся у актора).
+async fn persist_late_result(
+    store: &CommandStore,
+    audit: &AuditLogger,
+    num: u32,
+    late: &CommandResponse,
+) -> bool {
+    let suffix = sub_command_id("", "acq");
+    let (id_cmd, standalone) = match late.id_command.strip_suffix(suffix.as_str()) {
+        Some(check_id) => (check_id, false),
+        None => (late.id_command.as_str(), true),
+    };
+    let Some(rec) = store.get(id_cmd) else {
+        return false;
+    };
+    let current = rec.response;
+    let applies = current.indeterminate
+        && if standalone {
+            current.command == late.command && current.num_device == num
+        } else {
+            current.command == "RegisterCheck"
+        };
+    if !applies {
+        return false;
+    }
+    apply_late_result(store, audit, id_cmd, &current, late.clone(), standalone).await;
+    true
+}
+
+/// Переносит поздние результаты драйвера в хранилище актора и сразу записывает в журнал
+/// команд те, чья запись уже есть: результат не теряется при остановке или замене устройства.
+async fn stash_late_results(
     num: u32,
     driver: &mut dyn DeviceDriver,
     late_stash: &mut Vec<CommandResponse>,
+    store: &CommandStore,
+    audit: &AuditLogger,
 ) {
     while let Some(late) = driver.take_late_result() {
         tracing::warn!(
@@ -678,6 +745,11 @@ fn stash_late_results(
             "Поздний результат операции после тайм-аута"
         );
         late_stash.push(late);
+    }
+    for late in std::mem::take(late_stash) {
+        if !persist_late_result(store, audit, num, &late).await {
+            late_stash.push(late);
+        }
     }
     if late_stash.len() > LATE_RESULT_STASH_LIMIT {
         let extra = late_stash.len() - LATE_RESULT_STASH_LIMIT;
@@ -872,6 +944,9 @@ impl DeviceManager {
         let idle_close_secs = cfg.atol.as_ref().map(|a| a.idle_close_secs).unwrap_or(0);
         let mut enabled = cfg.enabled;
         let telemetry = self.telemetry.clone();
+        let store = Arc::clone(&self.store);
+        let audit = Arc::clone(&self.audit);
+        let shutdown_wait = IN_FLIGHT_SHUTDOWN_WAIT;
 
         tokio::spawn(async move {
             let mut total_commands = 0u64;
@@ -935,7 +1010,14 @@ impl DeviceManager {
                                     num_device = num,
                                     "Фоновая операция на устройстве завершилась"
                                 );
-                                stash_late_results(num, driver.as_mut(), &mut late_stash);
+                                stash_late_results(
+                                    num,
+                                    driver.as_mut(),
+                                    &mut late_stash,
+                                    &store,
+                                    &audit,
+                                )
+                                .await;
                             }
                             continue;
                         }
@@ -961,7 +1043,8 @@ impl DeviceManager {
                         let _ = reply.send(driver.validate_check(&request));
                     }
                     ActorMsg::TakeLateResult { key, reply } => {
-                        stash_late_results(num, driver.as_mut(), &mut late_stash);
+                        stash_late_results(num, driver.as_mut(), &mut late_stash, &store, &audit)
+                            .await;
                         let found = late_stash
                             .iter()
                             .position(|r| key.matches(r))
@@ -972,6 +1055,43 @@ impl DeviceManager {
                         }
                     }
                     ActorMsg::Shutdown(done) => {
+                        // Shutdown мог встать в очередь, пока драйвер ещё выполнял команду
+                        // (признак фоновой операции тогда ещё не выставлен). Если операция
+                        // продолжается — ждём её завершения, забираем поздний результат и
+                        // только потом закрываем соединение.
+                        if driver.operation_in_flight() {
+                            busy_flag.store(true, Ordering::SeqCst);
+                            tracing::warn!(
+                                num_device = num,
+                                "Остановка устройства во время банковской операции: ожидание её завершения"
+                            );
+                            let deadline = tokio::time::Instant::now() + shutdown_wait;
+                            while driver.operation_in_flight()
+                                && tokio::time::Instant::now() < deadline
+                            {
+                                tokio::time::sleep(SHUTDOWN_IN_FLIGHT_POLL).await;
+                            }
+                            if driver.operation_in_flight() {
+                                tracing::warn!(
+                                    num_device = num,
+                                    "Банковская операция не завершилась — соединение с устройством не закрывается. Проверьте результат операции на терминале"
+                                );
+                                // Остановка не подтверждается: вызывающий получит ошибку,
+                                // актор продолжает следить за операцией.
+                                drop(done);
+                                continue;
+                            }
+                            busy_flag.store(false, Ordering::SeqCst);
+                        }
+                        stash_late_results(num, driver.as_mut(), &mut late_stash, &store, &audit)
+                            .await;
+                        if !late_stash.is_empty() {
+                            tracing::warn!(
+                                num_device = num,
+                                count = late_stash.len(),
+                                "Остановка устройства: поздние результаты без записи в журнале команд не сохранены"
+                            );
+                        }
                         driver.reset_connection().await;
                         drop(driver);
                         let _ = done.send(());
@@ -1388,6 +1508,9 @@ impl DeviceManager {
         &self,
         next: openkkm_core::config::PermitRegimConfig,
     ) -> Result<()> {
+        // Сохранение и применение — одна операция: параллельные сохранения не применятся
+        // клиенту разрешительного режима в обратном порядке.
+        let _save = self.permit_save_lock.lock().await;
         // Сначала на диск, потом в память: при ошибке записи настройки не меняются.
         let mut app_cfg = self.config.write().await;
         let mut candidate = app_cfg.clone();
@@ -3783,26 +3906,12 @@ impl DeviceManager {
             };
             (key, None)
         };
-        let late = self.collect_late_result(&key, device).await?;
-        let mut merged = merge_late_result(id_cmd, current, late, standalone);
-        self.audit.log_system(
-            "WARN",
-            &format!(
-                "Получен поздний результат операции IdCommand={id_cmd} (статус {:?})",
-                merged.status
-            ),
-        );
-        if let Err(e) = self.store.update(id_cmd, merged.clone()).await {
-            merged.requires_reconciliation = true;
-            merged.warning = format!(
-                "Не удалось сохранить поздний результат в журнале. Требуется сверка: {e}. {}",
-                merged.warning
-            );
-            if let Err(e) = self.store.publish_unpersisted(id_cmd, merged.clone()).await {
-                tracing::error!(%e, "Не удалось опубликовать поздний результат в памяти");
-            }
-        }
-        Some(merged)
+        let Some(late) = self.collect_late_result(&key, device).await else {
+            // Актор мог только что записать поздний результат в журнал сам — берём
+            // актуальную запись журнала.
+            return self.store.get(id_cmd).map(|r| r.response);
+        };
+        Some(apply_late_result(&self.store, &self.audit, id_cmd, current, late, standalone).await)
     }
 
     async fn handle_get_rezult(&self, id_cmd: &str) -> CommandResponse {
@@ -5689,5 +5798,185 @@ mod late_result_tests {
             crate::http::request_timeout("/api/devices"),
             Duration::from_secs(330)
         );
+    }
+
+    // Ревью 4 п.7: сохранение и применение настроек разрешительного режима — одна операция
+    // под отдельной блокировкой: параллельные сохранения применяются в порядке записи,
+    // итоговые настройки клиента совпадают с конфигурацией.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn permit_settings_saves_are_serialized() -> Result<()> {
+        let h = harness(7, DeviceKind::KktEmulator, None)?;
+        // Пока идёт другое сохранение, новое не применяется ни к конфигурации, ни к клиенту.
+        let held = h.mgr.permit_save_lock.lock().await;
+        let mgr = Arc::clone(&h.mgr);
+        let mut next = mgr.permit_regim_config().await;
+        next.timeout_ms = 4242;
+        let pending = tokio::spawn(async move { mgr.update_permit_regim(next).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!pending.is_finished());
+        assert_ne!(h.mgr.config_snapshot().await.permit_regim.timeout_ms, 4242);
+        drop(held);
+        pending
+            .await
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))??;
+        assert_eq!(h.mgr.permit_regim_config().await.timeout_ms, 4242);
+
+        for round in 0..20u64 {
+            let mut tasks = Vec::new();
+            for i in 0..4u64 {
+                let mgr = Arc::clone(&h.mgr);
+                tasks.push(tokio::spawn(async move {
+                    let mut next = mgr.config_snapshot().await.permit_regim;
+                    next.timeout_ms = 1000 + round * 10 + i;
+                    mgr.update_permit_regim(next).await
+                }));
+            }
+            for t in tasks {
+                t.await
+                    .map_err(|e| OpenKkmError::Internal(e.to_string()))??;
+            }
+            assert_eq!(
+                h.mgr.permit_regim_config().await.timeout_ms,
+                h.mgr.config_snapshot().await.permit_regim.timeout_ms,
+                "раунд {round}"
+            );
+        }
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // Ревью 4 п.4: Shutdown встал в очередь актора, пока драйвер выполнял оплату; драйвер
+    // вернул тайм-аут с продолжающейся операцией — актор не уничтожает драйвер, а ждёт
+    // завершения операции, забирает поздний результат (с записью в журнал) и только потом
+    // останавливается.
+    #[tokio::test]
+    async fn shutdown_queued_during_execute_waits_for_in_flight_operation() -> Result<()> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let h = harness(7, DeviceKind::SberbankPilot, Some(Arc::clone(&gate)))?;
+        push(
+            &h.script,
+            Err(OpenKkmError::Indeterminate("тайм-аут PIN-pad".into())),
+        );
+        let mgr = Arc::clone(&h.mgr);
+        let req = request(serde_json::json!({
+            "Command":"PayByPaymentCard","NumDevice":7,"Amount":10.0,"IdCommand":"sd-1"
+        }))?;
+        let pay = tokio::spawn(async move { mgr.execute_command(req).await });
+        assert!(wait_until(|| seen_count(&h) == 1, 5).await);
+        // Остановка: фоновой операции ещё нет, Shutdown встаёт в очередь за Execute.
+        let mgr = Arc::clone(&h.mgr);
+        let stop = tokio::spawn(async move { mgr.shutdown_all().await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Драйвер вернул тайм-аут, операция на PIN-pad продолжается.
+        h.busy.store(true, Ordering::SeqCst);
+        gate.notify_one();
+        let first = pay
+            .await
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        assert!(first.indeterminate, "{first:?}");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            !stop.is_finished(),
+            "актор остановлен во время банковской операции"
+        );
+        let tx = h.mgr.actors.get(&7).map(|a| a.tx.clone());
+        assert!(tx.is_some_and(|tx| !tx.is_closed()));
+
+        // Операция завершилась: поздний результат забран, актор остановился.
+        push_late(&h.late, approved("sd-1", 7));
+        h.busy.store(false, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .map_err(|_| OpenKkmError::Internal("остановка не завершилась".into()))?
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        assert!(h.late.lock().map(|q| q.is_empty()).unwrap_or(false));
+        let rec = h
+            .mgr
+            .store
+            .get("sd-1")
+            .ok_or_else(|| OpenKkmError::Internal("нет записи".into()))?;
+        assert_eq!(rec.response.status, ExecuteStatus::Ok, "{rec:?}");
+        assert_eq!(rec.response.rrn_code.as_deref(), Some("RRN-777"));
+        Ok(())
+    }
+
+    // Ревью 4 п.5: поздний результат, собранный актором без GetRezult, сразу пишется в журнал:
+    // после остановки и перезапуска GetRezult возвращает RRN.
+    #[tokio::test]
+    async fn late_result_collected_by_actor_survives_restart() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openkkm-late-{}", uuid::Uuid::new_v4()));
+        let h = harness_with(
+            7,
+            DeviceKind::SberbankPilot,
+            None,
+            temp_data_dir(&dir),
+            |_| {},
+        )?;
+        h.busy.store(true, Ordering::SeqCst);
+        push(
+            &h.script,
+            Err(OpenKkmError::Indeterminate("тайм-аут PIN-pad".into())),
+        );
+        let first = h
+            .mgr
+            .execute_command(request(serde_json::json!({
+                "Command":"PayByPaymentCard","NumDevice":7,"Amount":10.0,"IdCommand":"lr-1"
+            }))?)
+            .await;
+        assert!(first.indeterminate, "{first:?}");
+        push_late(&h.late, approved("lr-1", 7));
+        h.busy.store(false, Ordering::SeqCst);
+        let store = Arc::clone(&h.mgr.store);
+        let persisted = wait_until(
+            || {
+                store
+                    .get("lr-1")
+                    .is_some_and(|r| r.response.rrn_code.as_deref() == Some("RRN-777"))
+            },
+            5,
+        )
+        .await;
+        assert!(persisted, "поздний результат не записан в журнал");
+        h.mgr.shutdown_all().await;
+        drop(store);
+        drop(h);
+
+        let restarted = harness_with(
+            7,
+            DeviceKind::SberbankPilot,
+            None,
+            temp_data_dir(&dir),
+            |_| {},
+        )?;
+        let done = get_rezult(&restarted.mgr, "lr-1").await?;
+        assert_eq!(done.status, ExecuteStatus::Ok, "{done:?}");
+        assert_eq!(done.rrn_code.as_deref(), Some("RRN-777"));
+        assert!(!done.indeterminate);
+        restarted.mgr.shutdown_all().await;
+        drop(restarted);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    // Ревью 4 п.5: поздняя оплата в составе чека тоже пишется в журнал записи чека.
+    #[tokio::test]
+    async fn late_check_payment_is_persisted_without_get_rezult() -> Result<()> {
+        let h = harness(7, DeviceKind::SberbankPilot, None)?;
+        let late = approved(&acquiring_id_for("chk-1"), 7);
+        assert!(!persist_late_result(&h.mgr.store, &h.mgr.audit, 7, &late).await);
+        let mut indeterminate = CommandResponse::ok("RegisterCheck", "chk-1", 1);
+        indeterminate.mark_indeterminate("тайм-аут оплаты".to_string());
+        h.mgr.store.try_begin("chk-1", "RegisterCheck", 1).await?;
+        h.mgr.store.update("chk-1", indeterminate).await?;
+        assert!(persist_late_result(&h.mgr.store, &h.mgr.audit, 7, &late).await);
+        let rec = h
+            .mgr
+            .store
+            .get("chk-1")
+            .ok_or_else(|| OpenKkmError::Internal("нет записи".into()))?;
+        assert!(rec.response.requires_reconciliation || rec.response.indeterminate);
+        assert!(rec.response.warning.contains("RRN-777"), "{rec:?}");
+        h.mgr.shutdown_all().await;
+        Ok(())
     }
 }
