@@ -370,6 +370,15 @@ fn legacy_replay_accepted(old: &IdempotencyEntry, legacy: &LegacyKey, command: &
     if legacy.fingerprint_v1.is_some() && old.fingerprint == legacy.fingerprint_v1 {
         return true;
     }
+    // Возврат, отмена, подтверждение и чек не прихода ссылаются на исходную операцию
+    // (RRNCode/UniversalID, исходный чек), которая по сохранённым суммам не сверяется:
+    // второй возврат на ту же сумму по другому платежу получил бы результат первого.
+    if references_original_operation(command)
+        || (command == "RegisterCheck" && legacy.type_check.unwrap_or(0) != 0)
+    {
+        tracing::warn!(id_command = %id, command, "Повтор IdCommand прежней версии журнала для операции по исходной операции без совпадения отпечатка — конфликт");
+        return false;
+    }
     if let Some(field) = legacy.mismatch(&old.record.response, command == "RegisterCheck") {
         tracing::warn!(id_command = %id, field, "Повтор IdCommand прежней версии журнала с другими реквизитами — конфликт");
         return false;
@@ -380,6 +389,21 @@ fn legacy_replay_accepted(old: &IdempotencyEntry, legacy: &LegacyKey, command: &
         tracing::warn!(id_command = %id, "Повтор IdCommand прежней версии журнала старше окна сверки — конфликт");
     }
     fresh
+}
+
+/// Команды, выполняемые по ранее проведённой операции (возврат, отмена, подтверждение):
+/// их реквизиты (RRNCode, UniversalID) в записях прежней версии журнала не сверяются.
+fn references_original_operation(command: &str) -> bool {
+    matches!(
+        command,
+        "ReturnPaymentByPaymentCard"
+            | "CancelPaymentByPaymentCard"
+            | "AuthConfirmationByPaymentCard"
+            | "CancelAuthorisationByPaymentCard"
+            | "EmergencyReversal"
+    ) || command.starts_with("Return")
+        || command.starts_with("Cancel")
+        || command.starts_with("AuthConfirmation")
 }
 
 /// Данные одобренной оплаты переносятся в ответ, чтобы GetRezult вернул RRN/UniversalID.
@@ -401,6 +425,11 @@ fn attach_processing(response: &mut CommandResponse, stage: &CommandStage) {
 fn recover_interrupted(entry: &mut IdempotencyEntry) {
     let rec = &mut entry.record;
     if !matches!(rec.status, ExecuteStatus::Run | ExecuteStatus::NotRun) {
+        return;
+    }
+    // Уже сохранённый «исход неизвестен» — не прерванная команда: его причина и поля
+    // (номер ФД для сверки, реквизиты оплаты) сохраняются как есть.
+    if rec.response.is_indeterminate() {
         return;
     }
     let reason = match &entry.stage {
@@ -1585,6 +1614,139 @@ mod tests {
             );
         }
         drop(reopened);
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Ревью: сохранённый «исход неизвестен» после перезапуска не считается прерванной
+    /// командой — исходная причина и поля ответа не перетираются.
+    #[tokio::test]
+    async fn stored_indeterminate_keeps_reason_after_restart() -> TestResult {
+        let path = path();
+        let store = CommandStore::open(Some(path.clone()), 10)?;
+        for (id, stage) in [("ind-plain", false), ("ind-stage", true)] {
+            store
+                .try_begin_with_fingerprint(id, "RegisterCheck", 1, Some("f".into()))
+                .await?;
+            if stage {
+                let proc_res = ProcessingResult {
+                    rrn_code: "RRN-1".into(),
+                    amount: 10.0,
+                    ..Default::default()
+                };
+                store
+                    .record_stage(
+                        id,
+                        CommandStage::AcquiringApproved(serde_json::to_value(&proc_res)?),
+                    )
+                    .await?;
+            }
+            let mut unknown = CommandResponse::ok("RegisterCheck", id, 1);
+            unknown.check_number = Some(42);
+            unknown.mark_indeterminate("АТОЛ: сверьте вручную ФД №42");
+            store.update(id, unknown).await?;
+        }
+        drop(store);
+        for _ in 0..2 {
+            let reopened = CommandStore::open(Some(path.clone()), 10)?;
+            for id in ["ind-plain", "ind-stage"] {
+                let r = reopened.get(id).ok_or("нет записи")?.response;
+                assert_eq!(r.status, ExecuteStatus::Run);
+                assert!(r.indeterminate);
+                assert_eq!(r.error, "АТОЛ: сверьте вручную ФД №42", "{id}");
+                assert_eq!(r.check_number, Some(42));
+            }
+            drop(reopened);
+        }
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Ревью: для записи прежней версии журнала возврат/отмена/подтверждение и чек
+    /// не прихода без совпадения отпечатка версии 1 — всегда конфликт, даже при совпадении
+    /// сумм в окне сверки (исходная операция по суммам не сверяется).
+    #[tokio::test]
+    async fn legacy_refund_without_v1_match_is_conflict() -> TestResult {
+        let path = path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut lines = Vec::new();
+        for cmd in [
+            "ReturnPaymentByPaymentCard",
+            "CancelPaymentByPaymentCard",
+            "AuthConfirmationByPaymentCard",
+            "CancelAuthorisationByPaymentCard",
+            "EmergencyReversal",
+            "PayByPaymentCard",
+        ] {
+            let mut acq = CommandResponse::ok(cmd, cmd, 2);
+            acq.amount = Some(50.0);
+            lines.push(legacy_line(cmd, &acq, Utc::now(), "djE="));
+        }
+        let mut ret = CommandResponse::ok("RegisterCheck", "legacy-ret", 1);
+        ret.electronic_payment = Some(100.0);
+        ret.check = Some(crate::api::StoredCheck {
+            type_check: 1,
+            electronic_payment: 100.0,
+            amount: 100.0,
+            ..Default::default()
+        });
+        lines.push(legacy_line("legacy-ret", &ret, Utc::now(), "cmV0"));
+        std::fs::write(&path, lines.join("\n") + "\n")?;
+        let store = CommandStore::open(Some(path.clone()), 10)?;
+        let acq_key = |fp: Option<&str>| BeginOptions {
+            legacy: LegacyKey {
+                amount: Some(5_000),
+                fingerprint_v1: fp.map(str::to_string),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for cmd in [
+            "ReturnPaymentByPaymentCard",
+            "CancelPaymentByPaymentCard",
+            "AuthConfirmationByPaymentCard",
+            "CancelAuthorisationByPaymentCard",
+            "EmergencyReversal",
+        ] {
+            assert!(
+                matches!(
+                    store
+                        .try_begin_with(cmd, cmd, 2, acq_key(Some("drugoi")))
+                        .await,
+                    Err(OpenKkmError::Conflict(_))
+                ),
+                "{cmd}"
+            );
+            // Тот же запрос байт в байт (совпал отпечаток версии 1) — сохранённый результат.
+            assert!(store
+                .try_begin_with(cmd, cmd, 2, acq_key(Some("djE=")))
+                .await?
+                .is_some());
+        }
+        // Оплата сверяется по сумме, как прежде.
+        assert!(store
+            .try_begin_with("PayByPaymentCard", "PayByPaymentCard", 2, acq_key(None))
+            .await?
+            .is_some());
+        // Чек возврата прихода (TypeCheck 1) с теми же суммами — конфликт.
+        let ret_key = BeginOptions {
+            legacy: LegacyKey {
+                electronic_total: Some(10_000),
+                receipt_total: Some(10_000),
+                type_check: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(matches!(
+            store
+                .try_begin_with("legacy-ret", "RegisterCheck", 1, ret_key)
+                .await,
+            Err(OpenKkmError::Conflict(_))
+        ));
+        drop(store);
         cleanup(&path);
         Ok(())
     }
