@@ -43,6 +43,7 @@ pub fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
     bytes
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn write_utf16le_with_bom(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::write(path, encode_utf16le_with_bom(text))
 }

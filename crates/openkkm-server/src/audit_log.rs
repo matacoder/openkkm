@@ -488,7 +488,7 @@ mod tests {
         }
         fs::remove_dir_all(&root)?;
         assert_eq!(dir_mode, 0o700);
-        assert!(!modes.is_empty() && modes.iter().all(|m| *m == 0o600), "{modes:o?}");
+        assert!(!modes.is_empty() && modes.iter().all(|m| *m == 0o600), "{modes:?}");
         Ok(())
     }
 

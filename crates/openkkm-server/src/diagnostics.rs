@@ -199,6 +199,7 @@ fn decode_windows_console(bytes: &[u8]) -> String {
 }
 
 /// Parse `sc query` output (works for both English and Russian Windows locales).
+#[cfg_attr(not(windows), allow(dead_code))]
 fn parse_sc_query_output(text: &str) -> Vec<WindowsServiceInfo> {
     let mut services = Vec::new();
     let mut cur_name: Option<String> = None;
