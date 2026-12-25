@@ -12,15 +12,26 @@ use openkkm_core::api::{
 use openkkm_core::config::{AtolDeviceSettings, DeviceConfig};
 use openkkm_core::driver::DeviceDriver;
 use openkkm_core::marking::parse_marking_code;
+use openkkm_core::money;
 use openkkm_core::{OpenKkmError, Result};
 use openkkm_transport::ByteTransport;
 use serde_json::{json, Value};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     Arc,
 };
 use std::time::Duration;
 use tokio::sync::Mutex;
+
+/// Код ошибки: сверка показала, что предыдущая операция пробита, новая не выполнялась.
+pub const RECONCILED_PRINTED_CODE: i32 = -1001;
+/// Код ошибки: ККТ ответила без реквизитов, номер ФД не изменился — чек не пробит.
+pub const NOT_PRINTED_CODE: i32 = -1002;
+
+enum Reconciled {
+    Printed(u64),
+    NotPrinted,
+}
 
 enum AtolBackend {
     /// Isolated ATOL Driver v10 (`fptr10.dll` / `libfptr10.so`) running on a timeout-guarded blocking thread.
@@ -37,6 +48,12 @@ pub struct Atol5Driver {
     settings: AtolDeviceSettings,
     backend: AtolBackend,
     indeterminate_fiscal_op: AtomicBool,
+    /// Номер последнего ФД перед неподтверждённой фискальной операцией.
+    fd_before_pending: Option<u64>,
+    /// Последний известный номер ФД (из getFnStatus или реквизитов документа).
+    last_known_fd: Option<u64>,
+    /// Номер ФД, пробитого неподтверждённой операцией (по результату сверки).
+    last_reconciled: Option<u64>,
     next_tid: u8,
     cached_info: KktInfo,
 }
@@ -51,7 +68,10 @@ impl Atol5Driver {
             settings,
             backend: AtolBackend::Native(transport),
             indeterminate_fiscal_op: AtomicBool::new(false),
-            next_tid: 1,
+            fd_before_pending: None,
+            last_known_fd: None,
+            last_reconciled: None,
+            next_tid: Self::next_initial_tid(),
             cached_info,
         }
     }
@@ -70,7 +90,10 @@ impl Atol5Driver {
                 settings,
                 backend: AtolBackend::Dto10(Arc::new(Mutex::new(session))),
                 indeterminate_fiscal_op: AtomicBool::new(false),
-                next_tid: 1,
+                fd_before_pending: None,
+                last_known_fd: None,
+                last_reconciled: None,
+                next_tid: Self::next_initial_tid(),
                 cached_info,
             });
         }
@@ -107,26 +130,172 @@ impl Atol5Driver {
         if !fiscal {
             return self.dispatch_json(task, total_timeout).await;
         }
+        self.ensure_reconciled().await?;
+        // Номер последнего ФД до операции — основа последующей сверки.
+        let fd_before = match self.query_last_fd().await {
+            Some(n) => Some(n),
+            None => self.last_known_fd,
+        };
         // Флаг остаётся установленным и при внешней отмене будущего во время вызова DLL.
-        if self.indeterminate_fiscal_op.swap(true, Ordering::SeqCst) {
-            return Err(Self::uncertain("предыдущая операция не сверена"));
-        }
+        self.indeterminate_fiscal_op.store(true, Ordering::SeqCst);
+        self.fd_before_pending = fd_before;
         let result = self.dispatch_json(task, total_timeout).await;
-        match &result {
-            Ok(out)
-                if receipt
-                    && matches!(self.backend, AtolBackend::Native(_))
-                    && !Self::has_fiscal_params(out) =>
-            {
-                return Err(Self::uncertain("нет фискальных реквизитов чека"));
+        match result {
+            // Проверка единая для DTO10 и прямого протокола: rc == 0 без реквизитов чека
+            // не означает, что чек пробит.
+            Ok(out) if receipt && !Self::has_fiscal_params(&out) => {
+                match self.reconcile_pending().await {
+                    Ok(Reconciled::Printed(fd)) => Ok(self.reconciled_params(out, fd).await),
+                    Ok(Reconciled::NotPrinted) => Err(OpenKkmError::FiscalDevice {
+                        code: NOT_PRINTED_CODE,
+                        message: "АТОЛ: ККТ не вернула фискальные реквизиты, номер последнего ФД не изменился — чек не пробит".into(),
+                    }),
+                    Err(_) => Err(Self::uncertain("нет фискальных реквизитов чека")),
+                }
             }
-            Err(OpenKkmError::FiscalDevice { .. } | OpenKkmError::InvalidRequest(_)) | Ok(_) => {
-                self.indeterminate_fiscal_op.store(false, Ordering::SeqCst);
+            Ok(out) => {
+                self.clear_pending();
+                if let Some(fd) = Self::fiscal_document_number(&out) {
+                    self.last_known_fd = Some(fd);
+                }
+                Ok(out)
             }
-            Err(OpenKkmError::Indeterminate(reason)) => return Err(Self::uncertain(reason)),
-            Err(e) => return Err(Self::uncertain(&e.to_string())),
+            Err(e @ (OpenKkmError::FiscalDevice { .. } | OpenKkmError::InvalidRequest(_))) => {
+                self.clear_pending();
+                Err(e)
+            }
+            Err(OpenKkmError::Indeterminate(reason)) => Err(Self::uncertain(&reason)),
+            Err(e) => Err(Self::uncertain(&e.to_string())),
         }
-        result
+    }
+
+    fn clear_pending(&mut self) {
+        self.indeterminate_fiscal_op.store(false, Ordering::SeqCst);
+        self.fd_before_pending = None;
+    }
+
+    /// Ошибка «новая фискальная операция не начата, т.к. предыдущая не сверена».
+    /// Исход НОВОЙ операции определён (она не выполнялась), поэтому не Indeterminate.
+    fn blocked(reason: &str) -> OpenKkmError {
+        OpenKkmError::DeviceInactive(format!(
+            "АТОЛ: предыдущая фискальная операция не сверена ({reason}). Новые фискальные \
+             операции не выполняются: проверьте последний документ на ККТ и выполните GetDataKKT; \
+             если номер ФД до операции неизвестен — после ручной сверки выполните \
+             DoAdditionalAction с AdditionalActions = \"ConfirmFiscalReconciled\""
+        ))
+    }
+
+    /// Если предыдущая фискальная операция не сверена — сверяет её по номеру последнего ФД.
+    /// Документ пробит → новая операция не выполняется (её мог прислать повтор той же продажи).
+    async fn ensure_reconciled(&mut self) -> Result<()> {
+        if !self.indeterminate_fiscal_op.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        match self.reconcile_pending().await? {
+            Reconciled::NotPrinted => Ok(()),
+            Reconciled::Printed(fd) => Err(OpenKkmError::FiscalDevice {
+                code: RECONCILED_PRINTED_CODE,
+                message: format!(
+                    "АТОЛ: сверка показала, что предыдущая фискальная операция завершена (ФД №{fd}). \
+                     Новая операция не выполнялась — повторите её, только если это действительно новая операция"
+                ),
+            }),
+        }
+    }
+
+    /// Сверка по номеру последнего ФД: вырос — документ пробит, нет — не пробит.
+    /// Блокировка снимается только по результату сверки.
+    async fn reconcile_pending(&mut self) -> Result<Reconciled> {
+        let Some(now) = self.query_last_fd().await else {
+            return Err(Self::blocked("не удалось прочитать номер последнего ФД"));
+        };
+        let Some(before) = self.fd_before_pending else {
+            return Err(Self::blocked("номер ФД до операции неизвестен"));
+        };
+        self.clear_pending();
+        self.last_known_fd = Some(now);
+        if now > before {
+            self.last_reconciled = Some(now);
+            tracing::warn!(
+                fd = now,
+                before,
+                "АТОЛ: сверка — неподтверждённая операция пробита"
+            );
+            Ok(Reconciled::Printed(now))
+        } else {
+            tracing::info!(
+                fd = now,
+                "АТОЛ: сверка — неподтверждённая операция не пробита"
+            );
+            Ok(Reconciled::NotPrinted)
+        }
+    }
+
+    /// Реквизиты пробитого документа, если ККТ не вернула их в ответе на задание.
+    async fn reconciled_params(&mut self, mut out: Value, fd: u64) -> Value {
+        let last = self
+            .dispatch_json(
+                &json!({ "type": "getLastFiscalParams" }),
+                Duration::from_secs(5),
+            )
+            .await
+            .ok()
+            .and_then(|v| v.get("fiscalParams").cloned().or(Some(v)))
+            .filter(|p| Self::fiscal_document_number(p) == Some(fd));
+        let params = last.unwrap_or_else(|| json!({ "fiscalDocumentNumber": fd }));
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("fiscalParams".into(), params);
+            out
+        } else {
+            json!({ "fiscalParams": params })
+        }
+    }
+
+    async fn query_last_fd(&mut self) -> Option<u64> {
+        let out = self
+            .dispatch_json(&json!({ "type": "getFnStatus" }), Duration::from_secs(5))
+            .await
+            .ok()?;
+        Self::last_fd_number(&out)
+    }
+
+    fn as_number(v: &Value) -> Option<u64> {
+        v.as_u64().or_else(|| v.as_str()?.trim().parse().ok())
+    }
+
+    /// Номер последнего ФД из ответа `getFnStatus`.
+    fn last_fd_number(out: &Value) -> Option<u64> {
+        let st = out.get("fnStatus").unwrap_or(out);
+        [
+            "fiscalDocumentNumber",
+            "lastDocumentNumber",
+            "documentNumber",
+        ]
+        .iter()
+        .find_map(|key| Self::as_number(&st[*key]))
+    }
+
+    fn fiscal_document_number(out: &Value) -> Option<u64> {
+        let params = out.get("fiscalParams").unwrap_or(out);
+        Self::as_number(&params["fiscalDocumentNumber"]).filter(|n| *n > 0)
+    }
+
+    fn next_initial_tid() -> u8 {
+        // После перезапуска TID не начинается с 1: иначе REQ мог бы вернуть результат
+        // задания прошлого сеанса с тем же номером.
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let clock = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() ^ (d.as_secs() as u32).rotate_left(16))
+            .unwrap_or(0);
+        let mixed = clock.wrapping_add(SEQ.fetch_add(0x9E37_79B9, Ordering::Relaxed));
+        (mixed % 0xDF) as u8 + 1
+    }
+
+    fn bump_tid(next: &mut u8) -> u8 {
+        let tid = *next;
+        *next = if tid >= 0xDF { 1 } else { tid + 1 };
+        tid
     }
 
     fn uncertain(reason: &str) -> OpenKkmError {
@@ -191,32 +360,43 @@ impl Atol5Driver {
             }
             AtolBackend::Native(transport) => {
                 transport.ensure_connected(3).await?;
-                let tid = self.next_tid;
-                self.next_tid = if self.next_tid >= 0xDF {
-                    1
-                } else {
-                    self.next_tid + 1
-                };
                 let payload = serde_json::to_vec(task).map_err(|e| {
                     OpenKkmError::Internal(format!("Ошибка сериализации JSON-задания АТОЛ: {e}"))
                 })?;
                 let io_timeout = Duration::from_secs(5);
 
-                let result_bytes = match protocol::execute_task_buffer(
-                    transport.as_mut(),
-                    tid,
-                    &payload,
-                    io_timeout,
-                    total_timeout,
-                )
-                .await
-                {
-                    Ok(b) => b,
-                    Err(e) => {
-                        if e.is_retryable_transport() {
-                            transport.disconnect().await;
+                // TID, занятый заданием прошлого сеанса, ККТ не принимает (задание не создано),
+                // поэтому однократный повтор с новым TID безопасен.
+                let mut attempt = 0;
+                let result_bytes = loop {
+                    attempt += 1;
+                    let tid = Self::bump_tid(&mut self.next_tid);
+                    match protocol::execute_task_buffer(
+                        transport.as_mut(),
+                        tid,
+                        &payload,
+                        io_timeout,
+                        total_timeout,
+                    )
+                    .await
+                    {
+                        Ok(b) => break b,
+                        Err(OpenKkmError::FiscalDevice {
+                            code: protocol::TID_BUSY_CODE,
+                            ..
+                        }) if attempt < 2 => {
+                            tracing::warn!(
+                                tid,
+                                "АТОЛ: TID занят заданием прошлого сеанса, повтор с новым TID"
+                            );
+                            continue;
                         }
-                        return Err(e);
+                        Err(e) => {
+                            if e.is_retryable_transport() {
+                                transport.disconnect().await;
+                            }
+                            return Err(e);
+                        }
                     }
                 };
 
@@ -502,13 +682,8 @@ impl Atol5Driver {
     }
 
     fn kopecks(value: f64) -> Result<i64> {
-        let cents = (value * 100.0).round();
-        if !cents.is_finite() || cents.abs() >= i64::MAX as f64 {
-            return Err(OpenKkmError::InvalidRequest(
-                "Недопустимая денежная сумма".into(),
-            ));
-        }
-        Ok(cents as i64)
+        money::to_kopecks_signed(value)
+            .ok_or_else(|| OpenKkmError::InvalidRequest("Недопустимая денежная сумма".into()))
     }
 
     fn fraction(quantity: f64, package: u32) -> Result<(u32, u32)> {
@@ -545,7 +720,10 @@ impl Atol5Driver {
         let cents = if reg.amount != 0.0 {
             Self::kopecks(reg.amount)?
         } else {
-            Self::kopecks(reg.price * quantity)?
+            money::line_kopecks(quantity, reg.price)
+                .ok_or_else(|| {
+                    OpenKkmError::InvalidRequest("Недопустимая цена или количество".into())
+                })?
                 .checked_sub(Self::kopecks(reg.skidka.unwrap_or_default())?)
                 .ok_or_else(|| OpenKkmError::InvalidRequest("Переполнение суммы позиции".into()))?
         };
@@ -873,7 +1051,7 @@ impl Atol5Driver {
                     .filter(|p| p.sum > 0.0)
                     .map(|p| {
                         let mut entry = json!({
-                            "sum": (p.sum * 100.0).round() / 100.0,
+                            "sum": money::round_rub(p.sum).unwrap_or_default(),
                             "method": p.method,
                         });
                         if let Some(id) = p.id.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1054,6 +1232,20 @@ impl DeviceDriver for Atol5Driver {
         &self.config
     }
 
+    /// Та же сборка JSON-задания, что и в RegisterCheck, но без отправки в ККТ:
+    /// все проверки (признак агента, ставки НДС, коррекция, маркировка) срабатывают
+    /// до эквайринга.
+    fn validate_check(&self, request: &CommandRequest) -> Result<()> {
+        if !matches!(request.command.as_str(), "RegisterCheck" | "") {
+            return Ok(());
+        }
+        let task = self.build_register_check_task(request)?;
+        if task["type"] != "nonFiscal" && self.indeterminate_fiscal_op.load(Ordering::SeqCst) {
+            return Err(Self::blocked("чек не будет принят до сверки"));
+        }
+        Ok(())
+    }
+
     async fn init(&mut self) -> Result<()> {
         let status = self
             .run_json_task(
@@ -1062,24 +1254,9 @@ impl DeviceDriver for Atol5Driver {
             )
             .await?;
         if self.indeterminate_fiscal_op.load(Ordering::SeqCst) {
-            let state = status
-                .get("deviceStatus")
-                .or_else(|| status.get("status"))
-                .filter(|v| v.is_object())
-                .unwrap_or(&status);
-            if ![
-                "shiftState",
-                "paperPresent",
-                "mode",
-                "documentType",
-                "isFiscalized",
-            ]
-            .iter()
-            .any(|key| !state[*key].is_null())
-            {
-                return Err(Self::uncertain("касса не подтвердила состояние"));
-            }
-            self.indeterminate_fiscal_op.store(false, Ordering::SeqCst);
+            // Блокировка снимается только сверкой номера последнего ФД, а не любым
+            // ответом о состоянии кассы.
+            self.reconcile_pending().await?;
         }
         let root = status.get("deviceInfo").unwrap_or(&status);
         if let Some(sn) = root
@@ -1308,6 +1485,11 @@ impl DeviceDriver for Atol5Driver {
             "DeviceTest" | "GetDataKKT" => {
                 self.init().await?;
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
+                if let Some(fd) = self.last_reconciled.take() {
+                    resp.message = format!(
+                        "Сверка АТОЛ: неподтверждённая фискальная операция пробита, ФД №{fd}"
+                    );
+                }
                 resp.line_length = Some(self.settings.line_length);
                 resp.info = Some(self.cached_info.clone());
                 Ok(resp)
@@ -1406,8 +1588,9 @@ impl DeviceDriver for Atol5Driver {
             "RegisterCheck" | "PrintDocument" => {
                 let task = self.build_register_check_task(request)?;
                 let fiscal = task["type"] != "nonFiscal";
-                if fiscal && self.indeterminate_fiscal_op.load(Ordering::SeqCst) {
-                    return Err(Self::uncertain("предыдущая операция не сверена"));
+                if fiscal {
+                    // До отмены «зависшего» документа: сначала сверка предыдущей операции.
+                    self.ensure_reconciled().await?;
                 }
                 if fiscal
                     && request
@@ -1574,6 +1757,14 @@ impl DeviceDriver for Atol5Driver {
             "DoAdditionalAction" => {
                 let action = request.additional_actions.as_deref().unwrap_or("");
                 match action {
+                    "ConfirmFiscalReconciled" => {
+                        // Явное подтверждение оператора после ручной сверки по ФН.
+                        if self.indeterminate_fiscal_op.load(Ordering::SeqCst) {
+                            tracing::warn!("АТОЛ: блокировка фискальных операций снята оператором");
+                        }
+                        self.clear_pending();
+                        Ok(CommandResponse::ok(&request.command, id_cmd, num))
+                    }
                     "CancelOpenedCheck" | "ClearCheck" => {
                         let _ = self
                             .run_json_task(&json!({ "type": "cancelDocument" }), timeout)
@@ -1845,43 +2036,363 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn timeout_or_empty_result_blocks_replay_until_status() -> Result<()> {
-        use crate::protocol::{encode_frame, CMD_ADD, STATE_RESULT};
+    /// Скриптовая ККТ: обработчик получает тип задания и JSON, `None` — потеря ответа.
+    /// Возвращает транспорт и журнал типов принятых заданий.
+    fn scripted_kkt(
+        handler: impl Fn(&str, &Value) -> Option<Value> + Send + Sync + 'static,
+    ) -> (MockTransport, Arc<std::sync::Mutex<Vec<String>>>) {
+        use crate::protocol::{encode_frame, unescape_bytes, CMD_ADD, STATE_RESULT};
         use openkkm_transport::mock::MockAction;
-        for missing in [true, false] {
-            let mock = MockTransport::with_responder("fiscal", move |bytes| {
-                if bytes[4] != CMD_ADD {
-                    return vec![];
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let mock = MockTransport::with_responder("scripted-atol", move |written| {
+            let frame = unescape_bytes(&written[3..]).unwrap_or_default();
+            if frame.len() < 2 || frame[1] != CMD_ADD {
+                return vec![];
+            }
+            let task: Value =
+                serde_json::from_slice(&frame[3..frame.len() - 1]).unwrap_or(Value::Null);
+            let kind = task["type"].as_str().unwrap_or_default().to_string();
+            if let Ok(mut g) = log.lock() {
+                g.push(kind.clone());
+            }
+            match handler(&kind, &task) {
+                Some(reply) => {
+                    let mut body = vec![STATE_RESULT];
+                    body.extend_from_slice(reply.to_string().as_bytes());
+                    vec![MockAction::Bytes(
+                        encode_frame(frame[0], &body).unwrap_or_default(),
+                    )]
                 }
-                let mut body = vec![STATE_RESULT];
-                match bytes[3] {
-                    1 if missing => body.extend_from_slice(b"{}"),
-                    1 => return vec![MockAction::Timeout],
-                    2 => body.extend_from_slice(br#"{"deviceStatus":{"shiftState":"opened"}}"#),
-                    _ => body.extend_from_slice(br#"{"fiscalDocumentNumber":7}"#),
-                }
-                vec![MockAction::Bytes(
-                    encode_frame(bytes[3], &body).unwrap_or_default(),
-                )]
-            });
-            let mut drv = Atol5Driver::new(test_driver().config, Box::new(mock));
-            let sale = json!({"type":"sell"});
-            let timeout = Duration::from_millis(25);
-            assert!(matches!(
-                drv.run_json_task(&sale, timeout).await,
-                Err(OpenKkmError::Indeterminate(_))
-            ));
-            drv.reset_connection().await;
-            assert!(drv.run_json_task(&sale, timeout).await.is_err());
-            assert_eq!(drv.next_tid, 2);
-            drv.execute(&CommandRequest {
+                None => vec![MockAction::Timeout],
+            }
+        });
+        (mock, seen)
+    }
+
+    fn sale_request() -> CommandRequest {
+        CommandRequest {
+            command: "RegisterCheck".into(),
+            cash: Some(10.0),
+            check_strings: Some(vec![CheckString {
+                register: Some(RegisterItem {
+                    name: "Кофе".into(),
+                    quantity: 1.0,
+                    price: 10.0,
+                    amount: 10.0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+            timeout: Some(1),
+            ..Default::default()
+        }
+    }
+
+    /// п.9: после потери ответа на чек блокировка снимается только сверкой номера ФД.
+    /// Сценарий «чек на самом деле пробит»: повтор с новым IdCommand не пробивает второй чек.
+    #[tokio::test]
+    async fn lost_receipt_reply_reconciled_by_fd_number_printed() -> Result<()> {
+        use std::sync::atomic::AtomicU64;
+        let fd = Arc::new(AtomicU64::new(10));
+        let fd_c = Arc::clone(&fd);
+        let (mock, seen) = scripted_kkt(move |kind, _| match kind {
+            "getFnStatus" => {
+                Some(json!({"fnStatus":{"fiscalDocumentNumber": fd_c.load(Ordering::SeqCst)}}))
+            }
+            "getDeviceStatus" => {
+                Some(json!({"deviceStatus":{"shiftState":"opened","paperPresent":true}}))
+            }
+            "sell" => {
+                // Чек пробит, но ответ потерян.
+                fd_c.fetch_add(1, Ordering::SeqCst);
+                None
+            }
+            _ => Some(json!({})),
+        });
+        let mut drv = Atol5Driver::new(test_driver().config, Box::new(mock));
+        let sale = json!({"type":"sell"});
+        let short = Duration::from_millis(200);
+        assert!(matches!(
+            drv.run_json_task(&sale, short).await,
+            Err(OpenKkmError::Indeterminate(_))
+        ));
+        // Ответ getDeviceStatus с полями состояния больше НЕ снимает блокировку сам по себе:
+        // снимает сверка номера ФД (11 > 10) и сообщает о пробитом документе.
+        let resp = drv
+            .execute(&CommandRequest {
                 command: "GetDataKKT".into(),
                 ..Default::default()
             })
             .await?;
-            assert!(drv.run_json_task(&sale, timeout).await.is_ok());
+        assert!(resp.message.contains("ФД №11"), "{}", resp.message);
+        assert!(!drv.indeterminate_fiscal_op.load(Ordering::SeqCst));
+        assert_eq!(fd.load(Ordering::SeqCst), 11);
+        assert_eq!(
+            seen.lock()
+                .map(|g| g.iter().filter(|k| *k == "sell").count())
+                .unwrap_or(0),
+            1
+        );
+        Ok(())
+    }
+
+    /// п.9: повтор продажи сразу после неопределённого исхода (без GetDataKKT):
+    /// документ пробит → новая продажа не отправляется; не пробит → продажа выполняется.
+    #[tokio::test]
+    async fn retry_after_uncertain_sale_reconciles_before_sending() -> Result<()> {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        for printed in [true, false] {
+            let fd = Arc::new(AtomicU64::new(5));
+            let sells = Arc::new(AtomicUsize::new(0));
+            let (fd_c, sells_c) = (Arc::clone(&fd), Arc::clone(&sells));
+            let (mock, _) = scripted_kkt(move |kind, _| match kind {
+                "getFnStatus" => {
+                    Some(json!({"fnStatus":{"fiscalDocumentNumber": fd_c.load(Ordering::SeqCst)}}))
+                }
+                "sell" if sells_c.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    if printed {
+                        fd_c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    None
+                }
+                "sell" => {
+                    let n = fd_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    Some(json!({"fiscalParams":{"fiscalDocumentNumber": n}}))
+                }
+                _ => Some(json!({})),
+            });
+            let mut drv = Atol5Driver::new(test_driver().config, Box::new(mock));
+            let short = Duration::from_millis(200);
+            assert!(matches!(
+                drv.run_json_task(&json!({"type":"sell"}), short).await,
+                Err(OpenKkmError::Indeterminate(_))
+            ));
+            let second = drv.run_json_task(&json!({"type":"sell"}), short).await;
+            if printed {
+                assert!(matches!(
+                    second,
+                    Err(OpenKkmError::FiscalDevice {
+                        code: RECONCILED_PRINTED_CODE,
+                        ..
+                    })
+                ));
+                assert_eq!(sells.load(Ordering::SeqCst), 1, "второй чек не отправлялся");
+            } else {
+                assert_eq!(Atol5Driver::fiscal_document_number(&second?), Some(6));
+                assert_eq!(sells.load(Ordering::SeqCst), 2);
+            }
+            assert!(!drv.indeterminate_fiscal_op.load(Ordering::SeqCst));
         }
+        Ok(())
+    }
+
+    /// п.9: если номер ФД прочитать нельзя, ответ о состоянии кассы не снимает блокировку;
+    /// снимает только явное подтверждение оператора.
+    #[tokio::test]
+    async fn status_fields_alone_do_not_unblock_fiscal_ops() -> Result<()> {
+        let (mock, seen) = scripted_kkt(|kind, _| match kind {
+            "getDeviceStatus" => {
+                Some(json!({"deviceStatus":{"shiftState":"opened","paperPresent":true,"mode":0}}))
+            }
+            "sell" => None,
+            _ => Some(json!({})),
+        });
+        let mut drv = Atol5Driver::new(test_driver().config, Box::new(mock));
+        let short = Duration::from_millis(200);
+        assert!(drv
+            .run_json_task(&json!({"type":"sell"}), short)
+            .await
+            .is_err());
+        let status = drv
+            .execute(&CommandRequest {
+                command: "GetDataKKT".into(),
+                ..Default::default()
+            })
+            .await;
+        assert!(matches!(status, Err(OpenKkmError::DeviceInactive(_))));
+        assert!(drv.indeterminate_fiscal_op.load(Ordering::SeqCst));
+        let blocked = drv.run_json_task(&json!({"type":"sell"}), short).await;
+        assert!(
+            matches!(&blocked, Err(OpenKkmError::DeviceInactive(m)) if m.contains("не сверена")),
+            "{blocked:?}"
+        );
+        assert!(drv.validate_check(&sale_request()).is_err());
+        drv.execute(&CommandRequest {
+            command: "DoAdditionalAction".into(),
+            additional_actions: Some("ConfirmFiscalReconciled".into()),
+            ..Default::default()
+        })
+        .await?;
+        assert!(!drv.indeterminate_fiscal_op.load(Ordering::SeqCst));
+        assert_eq!(
+            seen.lock()
+                .map(|g| g.iter().filter(|k| *k == "sell").count())
+                .unwrap_or(0),
+            1
+        );
+        Ok(())
+    }
+
+    /// п.10: rc == 0 / пустой ответ без реквизитов чека — сверка по номеру ФД, а не «успех».
+    #[tokio::test]
+    async fn empty_receipt_reply_is_reconciled_not_trusted() -> Result<()> {
+        use std::sync::atomic::AtomicU64;
+        for printed in [true, false] {
+            let fd = Arc::new(AtomicU64::new(20));
+            let fd_c = Arc::clone(&fd);
+            let (mock, _) = scripted_kkt(move |kind, _| match kind {
+                "getFnStatus" => {
+                    Some(json!({"fnStatus":{"fiscalDocumentNumber": fd_c.load(Ordering::SeqCst)}}))
+                }
+                "sell" => {
+                    if printed {
+                        fd_c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Some(json!({}))
+                }
+                "getLastFiscalParams" => Some(json!({"fiscalParams":{
+                    "fiscalDocumentNumber": fd_c.load(Ordering::SeqCst),
+                    "fiscalDocumentSign": "123456"
+                }})),
+                _ => Some(json!({})),
+            });
+            let mut drv = Atol5Driver::new(test_driver().config, Box::new(mock));
+            let out = drv
+                .run_json_task(&json!({"type":"sell"}), Duration::from_secs(1))
+                .await;
+            if printed {
+                let out = out?;
+                assert_eq!(Atol5Driver::fiscal_document_number(&out), Some(21));
+                assert_eq!(out["fiscalParams"]["fiscalDocumentSign"], "123456");
+            } else {
+                assert!(matches!(
+                    out,
+                    Err(OpenKkmError::FiscalDevice {
+                        code: NOT_PRINTED_CODE,
+                        ..
+                    })
+                ));
+            }
+            assert!(!drv.indeterminate_fiscal_op.load(Ordering::SeqCst));
+        }
+        // Без возможности сверки — неопределённый исход и блокировка.
+        let (mock, _) = scripted_kkt(|_, _| Some(json!({})));
+        let mut drv = Atol5Driver::new(test_driver().config, Box::new(mock));
+        assert!(matches!(
+            drv.run_json_task(&json!({"type":"sell"}), Duration::from_secs(1))
+                .await,
+            Err(OpenKkmError::Indeterminate(_))
+        ));
+        assert!(drv.indeterminate_fiscal_op.load(Ordering::SeqCst));
+        Ok(())
+    }
+
+    /// п.7: validate_check выполняет все проверки сборки чека без обмена с ККТ.
+    #[test]
+    fn validate_check_runs_receipt_checks_without_io() -> Result<()> {
+        let (mock, seen) = scripted_kkt(|_, _| Some(json!({})));
+        let drv = Atol5Driver::new(test_driver().config, Box::new(mock));
+        drv.validate_check(&sale_request())?;
+        let mut bad = sale_request();
+        bad.agent_sign = Some(7);
+        assert!(matches!(
+            drv.validate_check(&bad),
+            Err(OpenKkmError::InvalidRequest(_))
+        ));
+        let mut bad_item = sale_request();
+        if let Some(reg) = bad_item
+            .check_strings
+            .as_mut()
+            .and_then(|l| l.first_mut())
+            .and_then(|l| l.register.as_mut())
+        {
+            reg.agent_sign = Some(-1);
+        }
+        assert!(drv.validate_check(&bad_item).is_err());
+        // Не чековые команды не проверяются.
+        drv.validate_check(&CommandRequest {
+            command: "PayByPaymentCard".into(),
+            agent_sign: Some(7),
+            ..Default::default()
+        })?;
+        assert!(seen.lock().map(|g| g.is_empty()).unwrap_or(false));
+        Ok(())
+    }
+
+    /// п.6: сумма позиции без f64-погрешности, половина вверх.
+    #[test]
+    fn line_amount_uses_integer_kopecks() -> Result<()> {
+        for (quantity, price, expected) in
+            [(0.3, 0.95, 0.29), (0.5, 0.57, 0.29), (3.0, 33.33, 99.99)]
+        {
+            let item = RegisterItem {
+                quantity,
+                price,
+                ..Default::default()
+            };
+            let (pos, _) = Atol5Driver::build_atol_position(&item, 0)?;
+            assert_eq!(pos["amount"], expected, "{quantity} x {price}");
+        }
+        let req = CommandRequest {
+            non_cash_payments: Some(vec![openkkm_core::api::NonCashPaymentDetail {
+                sum: 0.285,
+                method: 1,
+                ..Default::default()
+            }]),
+            ..sale_request()
+        };
+        let task = test_driver().build_register_check_task(&req)?;
+        assert_eq!(task["nonCashPayments"][0]["sum"], 0.29);
+        Ok(())
+    }
+
+    /// п.11: TID после создания драйвера не начинается всегда с 1.
+    #[test]
+    fn initial_tid_is_not_fixed() {
+        let tids: Vec<u8> = (0..8).map(|_| test_driver().next_tid).collect();
+        assert!(tids.iter().all(|t| (1..=0xDF).contains(t)));
+        assert!(tids.iter().any(|t| *t != tids[0]), "{tids:?}");
+    }
+
+    /// п.11: TID занят заданием прошлого сеанса → ABORT и повтор с новым TID,
+    /// чужой результат не возвращается.
+    #[tokio::test]
+    async fn busy_tid_is_aborted_and_retried_with_new_tid() -> Result<()> {
+        use crate::protocol::{
+            encode_frame, unescape_bytes, CMD_ABORT, CMD_ADD, CMD_REQ, ERR_ALREADY_EXISTS,
+            STATE_ERROR, STATE_RESULT,
+        };
+        use openkkm_transport::mock::MockAction;
+        let mock = MockTransport::with_responder("busy-tid", move |written| {
+            let frame = unescape_bytes(&written[3..]).unwrap_or_default();
+            let (tid, cmd) = (frame[0], frame[1]);
+            let body = match cmd {
+                CMD_ADD if tid == 50 => vec![STATE_ERROR, ERR_ALREADY_EXISTS],
+                CMD_ADD => {
+                    let mut b = vec![STATE_RESULT];
+                    b.extend_from_slice(br#"{"mine":true}"#);
+                    b
+                }
+                CMD_REQ => {
+                    let mut b = vec![STATE_RESULT];
+                    b.extend_from_slice(br#"{"foreign":true}"#);
+                    b
+                }
+                CMD_ABORT => vec![0],
+                _ => return vec![],
+            };
+            vec![MockAction::Bytes(
+                encode_frame(tid, &body).unwrap_or_default(),
+            )]
+        });
+        let mut drv = Atol5Driver::new(test_driver().config, Box::new(mock));
+        drv.next_tid = 50;
+        let out = drv
+            .dispatch_json(&json!({"type":"getDeviceStatus"}), Duration::from_secs(2))
+            .await?;
+        assert_eq!(out, json!({"mine": true}));
+        assert_eq!(drv.next_tid, 52);
         Ok(())
     }
 

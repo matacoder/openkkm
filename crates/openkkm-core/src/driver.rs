@@ -39,6 +39,15 @@ pub trait DeviceDriver: Send + Sync {
     /// Execute a JSON API command on this device.
     async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse>;
 
+    /// Предварительная проверка фискального документа без обращения к устройству.
+    ///
+    /// Вызывается менеджером ДО эквайринга: если чек заведомо не будет принят ККТ
+    /// (например, некорректный признак агента), оплата по карте не должна проводиться.
+    /// Реализация по умолчанию ничего не проверяет.
+    fn validate_check(&self, _request: &CommandRequest) -> Result<()> {
+        Ok(())
+    }
+
     /// Build a `List` entry snapshot for this device.
     fn list_item(&self, active: bool) -> UnitListItem;
 

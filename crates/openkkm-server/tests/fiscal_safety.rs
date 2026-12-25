@@ -1,0 +1,493 @@
+//! Регрессионные тесты безопасности фискальных операций: неизвестный исход, повторы,
+//! дедупликация без IdCommand, перепривязка слотов, журнал команд.
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use openkkm_core::api::{CommandResponse, ExecuteStatus};
+use openkkm_core::config::{AppConfig, DeviceConfig, DeviceKind, TransportConfig};
+use openkkm_server::http::{build_router, AppState};
+use openkkm_server::manager::DeviceManager;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+use tower::ServiceExt;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+async fn post_at(
+    app: &axum::Router,
+    path: &str,
+    payload: Value,
+) -> Result<CommandResponse, Box<dyn std::error::Error>> {
+    let req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("Content-Type", "application/json")
+        .body(Body::from(payload.to_string()))?;
+    let resp = app.clone().oneshot(req).await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+async fn post(
+    app: &axum::Router,
+    payload: Value,
+) -> Result<CommandResponse, Box<dyn std::error::Error>> {
+    post_at(app, "/Execute", payload).await
+}
+
+fn router(manager: Arc<DeviceManager>) -> axum::Router {
+    build_router(AppState {
+        manager,
+        updater: openkkm_server::updater::AutoUpdater::new(Default::default()),
+        auth_user: String::new(),
+        auth_password: String::new(),
+        shutdown_tx: None,
+    })
+}
+
+fn base_config(data_dir: &str) -> AppConfig {
+    let mut cfg = AppConfig::default();
+    cfg.server.allow_emulator = true;
+    cfg.server.data_dir = data_dir.to_owned();
+    cfg.telemetry.enabled = false;
+    cfg
+}
+
+fn temp_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("openkkm-fs-{}", uuid::Uuid::new_v4()))
+}
+
+fn sale() -> Value {
+    json!({"Command":"RegisterCheck","NumDevice":1,"PayByProcessing":true,"TaxVariant":0,
+        "ElectronicPayment":10.0,"PrintSlipAfterCheck":false,
+        "CheckStrings":[{"Register":{"Name":"Товар","Quantity":2,"Price":5,"Tax":22}}]})
+}
+
+fn total_commands(mgr: &DeviceManager, num: u32) -> u64 {
+    mgr.snapshots()
+        .iter()
+        .find(|s| s.num_device == num)
+        .map(|s| s.total_commands)
+        .unwrap_or_default()
+}
+
+/// Слот 1 — АТОЛ на несуществующем COM-порту (проверка чека работает, связи нет).
+fn atol_without_port(cfg: &mut AppConfig) {
+    if let Some(d) = cfg.devices.iter_mut().find(|d| d.num_device == 1) {
+        d.kind = DeviceKind::Atol5;
+        d.transport = TransportConfig::Serial {
+            port: "COM250".into(),
+            baud_rate: 115200,
+            timeout_ms: 300,
+        };
+    }
+}
+
+/// АТОЛ на TCP-порту, который принимает соединение и никогда не отвечает.
+fn hung_atol(num: u32, port: u16, timeout_ms: u64) -> DeviceConfig {
+    DeviceConfig {
+        num_device: num,
+        id_device: format!("hung-{num}"),
+        name: "Зависшая ККТ".into(),
+        kind: DeviceKind::Atol5,
+        enabled: true,
+        hardware_id: None,
+        auto_managed: false,
+        transport: TransportConfig::Tcp {
+            host: "127.0.0.1".into(),
+            port,
+            timeout_ms,
+        },
+        atol: None,
+        shtrih: None,
+        inpas: None,
+        sberbank: None,
+        scale: None,
+    }
+}
+
+// П.1: незавершённая команда после перезапуска — Status=1 + Indeterminate, а не Status=2.
+#[tokio::test]
+async fn interrupted_command_is_indeterminate_not_error() -> TestResult {
+    let dir = temp_dir();
+    {
+        let store = openkkm_core::idempotency::CommandStore::open(
+            Some(dir.join("commands_wal.jsonl")),
+            100,
+        )?;
+        store.try_begin("lost", "RegisterCheck", 1).await?;
+    }
+    let mgr = DeviceManager::new(base_config(&dir.to_string_lossy()), None)?;
+    let app = router(mgr.clone());
+    let r = post(&app, json!({"Command":"GetRezult","IdCommand":"lost"})).await?;
+    let inner = r.rezult.ok_or("нет Rezult")?;
+    assert_eq!(inner.status, ExecuteStatus::Run);
+    assert!(inner.indeterminate && inner.requires_reconciliation);
+    assert_eq!(inner.error_kind.as_deref(), Some("Indeterminate"));
+    // Сериализация: добавочные поля видны клиенту.
+    let raw = serde_json::to_value(&*inner)?;
+    assert_eq!(raw["Indeterminate"], json!(true));
+    assert_eq!(raw["Status"], json!(1));
+    // Конфликт IdCommand отличим от прочих ошибок.
+    let conflict = post(&app, json!({"Command":"OpenShift","IdCommand":"lost"})).await?;
+    assert_eq!(conflict.error_kind.as_deref(), Some("IdCommandConflict"));
+    assert!(!conflict.indeterminate);
+    mgr.shutdown_all().await;
+    drop(app);
+    drop(mgr);
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+// П.2: повтор того же чека с другим ожиданием (и через /Execute/async) — не конфликт.
+#[tokio::test]
+async fn retry_with_other_wait_timeout_is_not_a_conflict() -> TestResult {
+    let mgr = DeviceManager::new(base_config(""), None)?;
+    let app = router(mgr.clone());
+    let mut body = sale();
+    body["IdCommand"] = json!("same-check");
+    body["WaitTimeout"] = json!(5);
+    let first = post_at(&app, "/Execute/async", body.clone()).await?;
+    assert!(first.error.is_empty(), "{}", first.error);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let r = post(
+                &app,
+                json!({"Command":"GetRezult","IdCommand":"same-check"}),
+            )
+            .await;
+            if r.is_ok_and(|r| r.rezult.is_some_and(|v| v.status == ExecuteStatus::Ok)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    body["WaitTimeout"] = json!(60);
+    body["Timeout"] = json!(90);
+    let retry = post(&app, body).await?;
+    assert_eq!(retry.status, ExecuteStatus::Ok, "{}", retry.error);
+    assert!(retry.check_number.is_some());
+    assert_eq!(total_commands(&mgr, 1), 1);
+    mgr.shutdown_all().await;
+    Ok(())
+}
+
+// П.4: рестарт между одобрением банка и фискализацией — GetRezult и повтор с тем же IdCommand
+// возвращают Indeterminate с RRN/UniversalID, оплата и чек не повторяются.
+#[tokio::test]
+async fn restart_after_bank_approval_returns_payment_data() -> TestResult {
+    let dir = temp_dir();
+    let cfg = base_config(&dir.to_string_lossy());
+    let mgr = DeviceManager::new(cfg.clone(), None)?;
+    let mut body = sale();
+    body["IdCommand"] = json!("approved-1");
+    let req: openkkm_core::CommandRequest = serde_json::from_value(body.clone())?;
+    let done = mgr.execute_command(req).await;
+    assert_eq!(done.status, ExecuteStatus::Ok, "{}", done.error);
+    mgr.shutdown_all().await;
+    drop(mgr);
+    // Обрезаем журнал до записи стадии AcquiringApproved (как при падении до фискализации).
+    let wal_path = dir.join("commands_wal.jsonl");
+    let wal = std::fs::read_to_string(&wal_path)?;
+    let mut kept = String::new();
+    for line in wal.lines() {
+        kept.push_str(line);
+        kept.push('\n');
+        if line.contains("AcquiringApproved") {
+            break;
+        }
+    }
+    assert!(kept.contains("AcquiringApproved"));
+    std::fs::write(&wal_path, kept)?;
+
+    let restored = DeviceManager::new(cfg, None)?;
+    let app = router(restored.clone());
+    let rez = post(
+        &app,
+        json!({"Command":"GetRezult","IdCommand":"approved-1"}),
+    )
+    .await?;
+    let replay = post(&app, body).await?;
+    for r in [rez.rezult.as_deref().ok_or("нет Rezult")?, &replay] {
+        assert_eq!(r.status, ExecuteStatus::Run);
+        assert!(r.indeterminate && r.requires_reconciliation);
+        assert!(
+            r.error.contains("оплата одобрена банком, чек не пробит"),
+            "{}",
+            r.error
+        );
+        assert_eq!(r.rrn_code, done.rrn_code);
+        assert_eq!(r.universal_id, done.universal_id);
+        assert!(r.rezult_processing.is_some());
+    }
+    assert_eq!(total_commands(&restored, 1), 0);
+    assert_eq!(total_commands(&restored, 2), 0);
+    restored.shutdown_all().await;
+    drop(app);
+    drop(restored);
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+// П.5: идентичная денежная команда без IdCommand, пока первая выполняется, не запускается второй раз.
+#[tokio::test]
+async fn duplicate_without_id_while_in_flight_is_not_executed_twice() -> TestResult {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let mgr = DeviceManager::new(base_config(""), None)?;
+    mgr.upsert_device(hung_atol(3, port, 3000)).await?;
+    let app = router(mgr.clone());
+    let body = json!({"Command":"RegisterCheck","NumDevice":3,"TaxVariant":0,"Cash":10.0,
+        "CheckStrings":[{"Register":{"Name":"Кофе","Quantity":1,"Price":10,"Tax":22}}]});
+    let first = post_at(&app, "/Execute/async", body.clone()).await?;
+    let second = post_at(&app, "/Execute/async", body).await?;
+    assert_eq!(second.status, ExecuteStatus::Run);
+    assert_eq!(
+        second.id_command, first.id_command,
+        "второй запрос запустил новую операцию"
+    );
+    assert!(
+        second.warning.contains("без IdCommand"),
+        "{}",
+        second.warning
+    );
+    drop(listener);
+    mgr.shutdown_all().await;
+    Ok(())
+}
+
+// П.5: завершённая идентичная команда без IdCommand выполняется (два одинаковых кофе),
+// но ответ предупреждает о возможном дубле.
+#[tokio::test]
+async fn repeated_completed_sale_without_id_warns() -> TestResult {
+    let mgr = DeviceManager::new(base_config(""), None)?;
+    let app = router(mgr.clone());
+    let mut body = sale();
+    body["PayByProcessing"] = json!(false);
+    let first = post(&app, body.clone()).await?;
+    assert_eq!(first.status, ExecuteStatus::Ok, "{}", first.error);
+    assert!(first.warning.is_empty(), "{}", first.warning);
+    let second = post(&app, body).await?;
+    assert_eq!(second.status, ExecuteStatus::Ok);
+    assert_ne!(second.id_command, first.id_command);
+    assert!(
+        second.warning.contains("Идентичный запрос без IdCommand"),
+        "{}",
+        second.warning
+    );
+    mgr.shutdown_all().await;
+    Ok(())
+}
+
+// П.7: чек, который ККТ не примет (неверный AgentSign), отклоняется ДО списания с карты.
+#[tokio::test]
+async fn invalid_check_is_rejected_before_acquiring() -> TestResult {
+    let mut cfg = base_config("");
+    atol_without_port(&mut cfg);
+    let mgr = DeviceManager::new(cfg, None)?;
+    let app = router(mgr.clone());
+    let mut body = sale();
+    body["AgentSign"] = json!(7);
+    let resp = post(&app, body).await?;
+    assert_eq!(resp.status, ExecuteStatus::Error);
+    assert_eq!(
+        resp.error_kind.as_deref(),
+        Some("InvalidRequest"),
+        "{}",
+        resp.error
+    );
+    assert!(resp.rezult_processing.is_none());
+    assert_eq!(
+        total_commands(&mgr, 2),
+        0,
+        "эквайринг выполнен до проверки чека"
+    );
+    mgr.shutdown_all().await;
+    Ok(())
+}
+
+// П.7: оплата одобрена, ККТ не пробила чек — Indeterminate с данными оплаты, а не «ошибка».
+#[tokio::test]
+async fn fiscal_failure_after_approval_requires_reconciliation() -> TestResult {
+    let mut cfg = base_config("");
+    atol_without_port(&mut cfg);
+    let mgr = DeviceManager::new(cfg, None)?;
+    let app = router(mgr.clone());
+    let mut body = sale();
+    body["IdCommand"] = json!("paid-no-check");
+    let resp = post(&app, body).await?;
+    assert_eq!(total_commands(&mgr, 2), 1);
+    assert_eq!(resp.status, ExecuteStatus::Run, "{}", resp.error);
+    assert!(resp.indeterminate && resp.requires_reconciliation);
+    assert!(resp.rezult_processing.is_some());
+    assert!(resp.rrn_code.is_some());
+    mgr.shutdown_all().await;
+    Ok(())
+}
+
+// П.8: отрицательная/нулевая сумма прямой эквайринговой команды — до вызова терминала.
+#[tokio::test]
+async fn bad_acquiring_amount_never_reaches_terminal() -> TestResult {
+    let mgr = DeviceManager::new(base_config(""), None)?;
+    let app = router(mgr.clone());
+    for (cmd, amount) in [
+        ("PayByPaymentCard", json!(-5.0)),
+        ("ReturnPaymentByPaymentCard", json!(-0.01)),
+        ("PayByPaymentCard", json!(0)),
+        ("CancelPaymentByPaymentCard", json!(-1)),
+    ] {
+        let r = post(&app, json!({"Command":cmd,"NumDevice":2,"Amount":amount})).await?;
+        assert_eq!(r.status, ExecuteStatus::Error, "{cmd} {amount}");
+        assert_eq!(r.error_kind.as_deref(), Some("InvalidRequest"));
+    }
+    assert_eq!(total_commands(&mgr, 2), 0);
+    let ok = post(
+        &app,
+        json!({"Command":"PayByPaymentCard","NumDevice":2,"Amount":12.5}),
+    )
+    .await?;
+    assert_eq!(ok.status, ExecuteStatus::Ok, "{}", ok.error);
+    mgr.shutdown_all().await;
+    Ok(())
+}
+
+// П.12: терминал с чужим TID не перехватывает офлайн-слот 2.
+#[tokio::test]
+async fn foreign_tid_does_not_take_over_slot() -> TestResult {
+    let mgr = DeviceManager::new(base_config(""), None)?;
+    let terminal = |tid: &str, host: &str| openkkm_discovery::DiscoveredDevice {
+        kind: DeviceKind::InpasSmartSale,
+        display_name: format!("INPAS (TID {tid})"),
+        hardware_id: format!("inpas:{tid}"),
+        transport: TransportConfig::Tcp {
+            host: host.into(),
+            port: 5555,
+            timeout_ms: 300,
+        },
+        serial_number: None,
+        terminal_id: Some(tid.into()),
+        mac_address: None,
+        usb_vid_pid: None,
+        firmware_version: None,
+    };
+    assert_eq!(
+        mgr.apply_discovered_devices(&[terminal("11111111", "192.0.2.10")])
+            .await,
+        vec![2]
+    );
+    // Слот 2 офлайн (адрес недоступен). Найден другой терминал на другом адресе.
+    let slots = mgr
+        .apply_discovered_devices(&[terminal("22222222", "192.0.2.20")])
+        .await;
+    assert_ne!(slots, vec![2], "чужой TID перепривязал слот 2");
+    let snap = mgr.config_snapshot().await;
+    let slot2 = snap
+        .devices
+        .iter()
+        .find(|d| d.num_device == 2)
+        .ok_or("нет слота 2")?;
+    assert_eq!(slot2.hardware_id.as_deref(), Some("inpas:11111111"));
+    assert!(matches!(&slot2.transport, TransportConfig::Tcp { host, .. } if host == "192.0.2.10"));
+    mgr.shutdown_all().await;
+    Ok(())
+}
+
+// П.12: слот с временным идентификатором уточняется на том же транспорте без дубликата.
+#[tokio::test]
+async fn provisional_slot_is_upgraded_in_place() -> TestResult {
+    let mgr = DeviceManager::new(base_config(""), None)?;
+    let transport = TransportConfig::Tcp {
+        host: "192.0.2.30".into(),
+        port: 5555,
+        timeout_ms: 300,
+    };
+    let dev = |hw: &str, tid: Option<&str>| openkkm_discovery::DiscoveredDevice {
+        kind: DeviceKind::InpasSmartSale,
+        display_name: "INPAS".into(),
+        hardware_id: hw.into(),
+        transport: transport.clone(),
+        serial_number: None,
+        terminal_id: tid.map(Into::into),
+        mac_address: None,
+        usb_vid_pid: None,
+        firmware_version: None,
+    };
+    assert_eq!(
+        mgr.apply_discovered_devices(&[dev("inpas:tcp://192.0.2.30:5555", None)])
+            .await,
+        vec![2]
+    );
+    assert_eq!(
+        mgr.apply_discovered_devices(&[dev("inpas:33333333", Some("33333333"))])
+            .await,
+        vec![2]
+    );
+    let snap = mgr.config_snapshot().await;
+    assert_eq!(snap.devices.len(), 2);
+    assert_eq!(
+        snap.devices
+            .iter()
+            .find(|d| d.num_device == 2)
+            .and_then(|d| d.hardware_id.as_deref()),
+        Some("inpas:33333333")
+    );
+    mgr.shutdown_all().await;
+    Ok(())
+}
+
+// П.13: OnOffUnut не блокирует сервер, пока идёт долгая операция, — быстрый отказ «занято».
+#[tokio::test]
+async fn on_off_unit_times_out_with_busy_error() -> TestResult {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let mgr = DeviceManager::new(base_config(""), None)?;
+    mgr.upsert_device(hung_atol(3, port, 4_000)).await?;
+    let app = router(mgr.clone());
+    let long = post_at(
+        &app,
+        "/Execute/async",
+        json!({"Command":"OpenShift","NumDevice":3,"IdCommand":"long-op"}),
+    )
+    .await?;
+    assert_eq!(long.status, ExecuteStatus::Run);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(6),
+        post(
+            &app,
+            json!({"Command":"OnOffUnut","NumDevice":2,"OnOff":false}),
+        ),
+    )
+    .await??;
+    assert_eq!(resp.status, ExecuteStatus::Error);
+    assert_eq!(
+        resp.error_kind.as_deref(),
+        Some("DeviceBusy"),
+        "{}",
+        resp.error
+    );
+    assert!(resp.error.contains("занято"));
+    drop(listener);
+    mgr.shutdown_all().await;
+    Ok(())
+}
+
+// П.14в: второй экземпляр сервера с тем же data_dir не стартует.
+#[tokio::test]
+async fn second_manager_with_same_data_dir_fails() -> TestResult {
+    let dir = temp_dir();
+    let cfg = base_config(&dir.to_string_lossy());
+    let first = DeviceManager::new(cfg.clone(), None)?;
+    let second = DeviceManager::new(cfg, None);
+    assert!(
+        matches!(&second, Err(e) if e.to_string().contains("другим процессом")),
+        "второй экземпляр открыл тот же журнал"
+    );
+    first.shutdown_all().await;
+    drop(first);
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}

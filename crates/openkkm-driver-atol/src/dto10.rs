@@ -543,31 +543,38 @@ impl AtolDto10Session {
             });
         }
 
-        if resp_str.trim().is_empty() {
-            return Ok(serde_json::json!({ "status": "ok" }));
-        }
-
-        let response: Value =
-            serde_json::from_str(&resp_str).map_err(|e| OpenKkmError::Protocol {
-                protocol: "ATOL-DTO10".to_string(),
-                message: format!("Невалидный JSON от fptr10: {e}"),
-            })?;
-        if let Some(code) = response
-            .get("errorCode")
-            .and_then(Value::as_i64)
-            .filter(|code| *code != 0)
-        {
-            return Err(OpenKkmError::FiscalDevice {
-                code: code as i32,
-                message: response
-                    .get("errorDescription")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Ошибка задания АТОЛ DTO10")
-                    .to_owned(),
-            });
-        }
-        Ok(response)
+        parse_dll_response(&resp_str)
     }
+}
+
+/// Разбор JSON-ответа `processJson` при rc == 0.
+///
+/// Пустой ответ возвращается как пустой объект без каких-либо «синтетических»
+/// признаков успеха: для фискальных заданий отсутствие реквизитов проверяется
+/// драйвером единообразно для DTO10 и прямого протокола (см. `Atol5Driver::run_json_task`).
+pub(crate) fn parse_dll_response(resp_str: &str) -> Result<Value> {
+    if resp_str.trim().is_empty() {
+        return Ok(Value::Object(serde_json::Map::new()));
+    }
+    let response: Value = serde_json::from_str(resp_str).map_err(|e| OpenKkmError::Protocol {
+        protocol: "ATOL-DTO10".to_string(),
+        message: format!("Невалидный JSON от fptr10: {e}"),
+    })?;
+    if let Some(code) = response
+        .get("errorCode")
+        .and_then(Value::as_i64)
+        .filter(|code| *code != 0)
+    {
+        return Err(OpenKkmError::FiscalDevice {
+            code: code as i32,
+            message: response
+                .get("errorDescription")
+                .and_then(Value::as_str)
+                .unwrap_or("Ошибка задания АТОЛ DTO10")
+                .to_owned(),
+        });
+    }
+    Ok(response)
 }
 
 /// Quick check whether ATOL DTO10 is installed and can auto-connect to a USB ATOL KKT.
@@ -578,4 +585,22 @@ pub fn probe_usb_atol_dto10(custom_lib_path: Option<&str>) -> Option<Value> {
         .ok()?;
     session.close();
     Some(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_dll_response_is_not_reported_as_success() -> Result<()> {
+        // Раньше пустой ответ превращался в {"status":"ok"}.
+        let parsed = parse_dll_response("  ")?;
+        assert!(parsed.get("status").is_none());
+        assert_eq!(parsed, Value::Object(serde_json::Map::new()));
+        assert!(matches!(
+            parse_dll_response(r#"{"errorCode":5,"errorDescription":"x"}"#),
+            Err(OpenKkmError::FiscalDevice { code: 5, .. })
+        ));
+        Ok(())
+    }
 }

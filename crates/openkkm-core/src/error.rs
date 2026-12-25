@@ -55,9 +55,13 @@ impl OpenKkmError {
         )
     }
 
+    /// Код статуса `/Execute`. Неизвестный исход — `Run` (1), а не `Error` (2):
+    /// статус 2 клиенты трактуют как «не выполнено» и повторяют с новым IdCommand,
+    /// что даёт двойной чек/списание. Подробности — `CommandResponse::mark_indeterminate`.
     pub fn to_execute_status(&self) -> crate::api::ExecuteStatus {
         match self {
             OpenKkmError::DeviceNotFound(_) => crate::api::ExecuteStatus::NotFound,
+            OpenKkmError::Indeterminate(_) => crate::api::ExecuteStatus::Run,
             _ => crate::api::ExecuteStatus::Error,
         }
     }
