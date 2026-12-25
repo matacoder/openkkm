@@ -678,46 +678,76 @@ async fn apply_late_result(
     merged
 }
 
+/// Итог попытки записать поздний результат в журнал команд.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LatePersist {
+    /// Записан в журнал.
+    Applied,
+    /// Запись команды есть, но ещё в состоянии «выполняется» (исход «неизвестен» ещё не
+    /// записан): результат остаётся у актора, попытка повторяется при следующем опросе.
+    Pending,
+    /// Подходящей записи нет.
+    NoRecord,
+}
+
 /// Поздний результат, собранный актором устройства `num`, сразу записывается в журнал
 /// команды, к которой он относится (оплата в составе чека — `X␟acq` → запись `X`), если её
-/// исход ещё неизвестен. `false` — подходящей записи нет (результат остаётся у актора).
+/// исход ещё неизвестен.
 async fn persist_late_result(
     store: &CommandStore,
     audit: &AuditLogger,
     num: u32,
     late: &CommandResponse,
 ) -> bool {
+    try_persist_late_result(store, audit, num, late).await == LatePersist::Applied
+}
+
+async fn try_persist_late_result(
+    store: &CommandStore,
+    audit: &AuditLogger,
+    num: u32,
+    late: &CommandResponse,
+) -> LatePersist {
     let suffix = sub_command_id("", "acq");
     let (id_cmd, standalone) = match late.id_command.strip_suffix(suffix.as_str()) {
         Some(check_id) => (check_id, false),
         None => (late.id_command.as_str(), true),
     };
     let Some(rec) = store.get(id_cmd) else {
-        return false;
+        return LatePersist::NoRecord;
     };
     let current = rec.response;
-    let applies = current.indeterminate
-        && if standalone {
-            current.command == late.command && current.num_device == num
+    let same_command = if standalone {
+        current.command == late.command && current.num_device == num
+    } else {
+        current.command == "RegisterCheck"
+    };
+    if !same_command {
+        return LatePersist::NoRecord;
+    }
+    if !current.indeterminate {
+        // Терминал завершил операцию раньше, чем в журнал записан «исход неизвестен»:
+        // запись ещё «выполняется» — повторим, когда исполнитель запишет итог.
+        return if matches!(rec.status, ExecuteStatus::Run | ExecuteStatus::NotRun) {
+            LatePersist::Pending
         } else {
-            current.command == "RegisterCheck"
+            LatePersist::NoRecord
         };
-    if !applies {
-        return false;
     }
     apply_late_result(store, audit, id_cmd, &current, late.clone(), standalone).await;
-    true
+    LatePersist::Applied
 }
 
 /// Переносит поздние результаты драйвера в хранилище актора и сразу записывает в журнал
 /// команд те, чья запись уже есть: результат не теряется при остановке или замене устройства.
+/// `true` — есть результаты, ждущие записи «исход неизвестен» (актор повторит попытку).
 async fn stash_late_results(
     num: u32,
     driver: &mut dyn DeviceDriver,
     late_stash: &mut Vec<CommandResponse>,
     store: &CommandStore,
     audit: &AuditLogger,
-) {
+) -> bool {
     while let Some(late) = driver.take_late_result() {
         tracing::warn!(
             num_device = num,
@@ -728,15 +758,22 @@ async fn stash_late_results(
         );
         late_stash.push(late);
     }
+    let mut pending = false;
     for late in std::mem::take(late_stash) {
-        if !persist_late_result(store, audit, num, &late).await {
-            late_stash.push(late);
+        match try_persist_late_result(store, audit, num, &late).await {
+            LatePersist::Applied => {}
+            LatePersist::Pending => {
+                pending = true;
+                late_stash.push(late);
+            }
+            LatePersist::NoRecord => late_stash.push(late),
         }
     }
     if late_stash.len() > LATE_RESULT_STASH_LIMIT {
         let extra = late_stash.len() - LATE_RESULT_STASH_LIMIT;
         late_stash.drain(..extra);
     }
+    pending
 }
 
 /// Central supervisor coordinating per-device actors, idempotency journal,
@@ -941,6 +978,8 @@ impl DeviceManager {
             let mut last_ok_at: Option<DateTime<Utc>> = None;
             let mut health = initial_health;
             let mut late_stash: Vec<CommandResponse> = Vec::new();
+            // В хранилище есть поздние результаты, ждущие записи «исход неизвестен» в журнал.
+            let mut late_pending = false;
             let mut in_flight_tick = tokio::time::interval(IN_FLIGHT_POLL);
             in_flight_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -984,19 +1023,24 @@ impl DeviceManager {
             }
 
             loop {
-                let maybe_msg = if busy_flag.load(Ordering::SeqCst) {
+                let maybe_msg = if busy_flag.load(Ordering::SeqCst) || late_pending {
                     // Фоновая операция: актор сам следит за её завершением, не дожидаясь
                     // GetRezult, и в это время не закрывает соединение по простою.
+                    // Поздний результат, пришедший раньше записи «исход неизвестен»,
+                    // повторно применяется к журналу на каждом такте.
                     tokio::select! {
                         m = rx.recv() => m,
                         _ = in_flight_tick.tick() => {
-                            if !driver.operation_in_flight() {
+                            let busy = busy_flag.load(Ordering::SeqCst);
+                            if busy && !driver.operation_in_flight() {
                                 busy_flag.store(false, Ordering::SeqCst);
                                 tracing::info!(
                                     num_device = num,
                                     "Фоновая операция на устройстве завершилась"
                                 );
-                                stash_late_results(
+                            }
+                            if !busy_flag.load(Ordering::SeqCst) {
+                                late_pending = stash_late_results(
                                     num,
                                     driver.as_mut(),
                                     &mut late_stash,
@@ -1029,8 +1073,14 @@ impl DeviceManager {
                         let _ = reply.send(driver.validate_check(&request));
                     }
                     ActorMsg::TakeLateResult { key, reply } => {
-                        stash_late_results(num, driver.as_mut(), &mut late_stash, &store, &audit)
-                            .await;
+                        late_pending = stash_late_results(
+                            num,
+                            driver.as_mut(),
+                            &mut late_stash,
+                            &store,
+                            &audit,
+                        )
+                        .await;
                         let found = late_stash
                             .iter()
                             .position(|r| key.matches(r))
@@ -5992,6 +6042,58 @@ mod late_result_tests {
             .ok_or_else(|| OpenKkmError::Internal("нет записи".into()))?;
         assert!(rec.response.requires_reconciliation || rec.response.indeterminate);
         assert!(rec.response.warning.contains("RRN-777"), "{rec:?}");
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // Ревью 5 п.2: терминал завершил операцию раньше, чем в журнал записан «исход
+    // неизвестен» (запись ещё «выполняется»). Актор не бросает результат в хранилище,
+    // а повторяет попытку и записывает его в журнал сразу после записи Indeterminate.
+    #[tokio::test]
+    async fn late_result_before_indeterminate_record_is_persisted() -> Result<()> {
+        let h = harness(7, DeviceKind::SberbankPilot, None)?;
+        // Фоновая операция на устройстве: актор следит за её завершением.
+        h.busy.store(true, Ordering::SeqCst);
+        push(
+            &h.script,
+            Err(OpenKkmError::Indeterminate("тайм-аут PIN-pad".into())),
+        );
+        let first = h
+            .mgr
+            .execute_command(request(serde_json::json!({
+                "Command":"PayByPaymentCard","NumDevice":7,"Amount":10.0,"IdCommand":"lr-0"
+            }))?)
+            .await;
+        assert!(first.indeterminate, "{first:?}");
+        // Запись lr-2 зарегистрирована, но итог «исход неизвестен» ещё не записан.
+        h.mgr.store.try_begin("lr-2", "PayByPaymentCard", 7).await?;
+        push_late(&h.late, approved("lr-2", 7));
+        h.busy.store(false, Ordering::SeqCst);
+        tokio::time::sleep(IN_FLIGHT_POLL * 2 + Duration::from_millis(300)).await;
+        let rec = h
+            .mgr
+            .store
+            .get("lr-2")
+            .ok_or_else(|| OpenKkmError::Internal("нет записи".into()))?;
+        assert_eq!(rec.status, ExecuteStatus::Run, "{rec:?}");
+
+        let mut indeterminate = CommandResponse::ok("PayByPaymentCard", "lr-2", 7);
+        indeterminate.mark_indeterminate("тайм-аут PIN-pad".to_string());
+        h.mgr.store.update("lr-2", indeterminate).await?;
+        let store = Arc::clone(&h.mgr.store);
+        let persisted = wait_until(
+            || {
+                store
+                    .get("lr-2")
+                    .is_some_and(|r| r.response.rrn_code.as_deref() == Some("RRN-777"))
+            },
+            5,
+        )
+        .await;
+        assert!(
+            persisted,
+            "поздний результат не записан в журнал без GetRezult"
+        );
         h.mgr.shutdown_all().await;
         Ok(())
     }
