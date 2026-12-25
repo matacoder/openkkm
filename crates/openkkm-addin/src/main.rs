@@ -139,13 +139,100 @@ pub fn still_running_json(request: &[u8]) -> Vec<u8> {
     serde_json::to_vec(&resp).unwrap_or_default()
 }
 
+/// Команды, повтор которых с новым IdCommand может дать второй чек или второе списание
+/// (тот же перечень, что и в сервере OpenKKM).
+pub fn is_money_command(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "RegisterCheck"
+            | "PayByPaymentCard"
+            | "ReturnPaymentByPaymentCard"
+            | "CancelPaymentByPaymentCard"
+            | "AuthorisationByPaymentCard"
+            | "AuthConfirmationByPaymentCard"
+            | "CancelAuthorisationByPaymentCard"
+            | "EmergencyReversal"
+            | "DepositingCash"
+            | "PaymentCash"
+    )
+}
+
+/// Подготавливает запрос к отправке: денежной команде без `IdCommand` присваивается
+/// идентификатор ДО отправки, чтобы при обрыве связи вернуть его учётной системе для опроса
+/// `GetRezult` (а не допустить повтор операции с новым идентификатором).
+pub fn prepare_request(msg: Vec<u8>) -> Vec<u8> {
+    let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_slice::<serde_json::Value>(&msg)
+    else {
+        return msg;
+    };
+    let is_money = obj
+        .get("Command")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(is_money_command);
+    let has_id = obj
+        .get("IdCommand")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty());
+    if !is_money || has_id {
+        return msg;
+    }
+    obj.insert(
+        "IdCommand".into(),
+        serde_json::Value::String(format!("addin-{}", uuid::Uuid::new_v4())),
+    );
+    serde_json::to_vec(&serde_json::Value::Object(obj)).unwrap_or(msg)
+}
+
+/// Ответ при обрыве связи ПОСЛЕ начала отправки запроса (запись тела, чтение или разбор
+/// ответа): сервер мог принять и выполнить команду, поэтому `Status=1` + `Indeterminate`
+/// и IdCommand из запроса — учётная система опрашивает `GetRezult`, а не повторяет операцию.
+pub fn connection_lost_json(request: &[u8], reason: &str) -> Vec<u8> {
+    let parsed: serde_json::Value = serde_json::from_slice(request).unwrap_or_default();
+    let field = |name: &str| {
+        parsed
+            .get(name)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let (command, id) = (field("Command"), field("IdCommand"));
+    let num = parsed
+        .get("NumDevice")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    let mut resp = CommandResponse::ok(command, id.clone(), num);
+    resp.status = ExecuteStatus::Run;
+    resp.indeterminate = true;
+    resp.error_kind = Some(openkkm_core::api::ERROR_KIND_INDETERMINATE.into());
+    resp.error = format!(
+        "Связь с сервером OpenKKM прервана после отправки запроса, исход неизвестен: {reason}"
+    );
+    resp.message = if id.is_empty() {
+        "Связь с сервером прервана: не повторяйте операцию, опросите GetRezult \
+         и выполните сверку с ККТ/терминалом"
+            .into()
+    } else {
+        format!(
+            "Связь с сервером прервана, опросите GetRezult с тем же IdCommand={id}. \
+             Не повторяйте операцию с новым IdCommand"
+        )
+    };
+    serde_json::to_vec(&resp).unwrap_or_default()
+}
+
 /// Отправляет запрос расширения серверу и возвращает ответ для браузера.
+///
+/// Ошибка до отправки (соединение не установлено) — `Status=2`: команда точно не дошла.
+/// Любая ошибка после начала отправки — `Status=1` + `Indeterminate` с IdCommand запроса
+/// (денежной команде он присваивается заранее, см. [`prepare_request`]).
 pub async fn forward(
     client: &reqwest::Client,
     url: &str,
     auth: Option<&str>,
     msg: Vec<u8>,
 ) -> Vec<u8> {
+    let msg = prepare_request(msg);
     let mut request = client
         .post(url)
         .header("Content-Type", "application/json; charset=UTF-8")
@@ -155,9 +242,13 @@ pub async fn forward(
     }
     match request.send().await {
         Ok(resp) => read_limited(resp, &msg).await,
-        // Соединение не установлено — запрос до сервера не дошёл, это определённая ошибка.
-        Err(e) if e.is_timeout() && !e.is_connect() => still_running_json(&msg),
-        Err(e) => error_json(format!("Сервер OpenKKM недоступен ({url}): {e}")),
+        // Соединение не установлено (или запрос не сформирован) — до сервера не дошёл.
+        Err(e) if e.is_connect() || e.is_builder() => {
+            error_json(format!("Сервер OpenKKM недоступен ({url}): {e}"))
+        }
+        Err(e) if e.is_timeout() => still_running_json(&msg),
+        // Запрос (частично) отправлен, ответ не получен — исход неизвестен.
+        Err(e) => connection_lost_json(&msg, &e.to_string()),
     }
 }
 
@@ -181,6 +272,7 @@ async fn read_limited(mut resp: reqwest::Response, request: &[u8]) -> Vec<u8> {
     {
         return limit_response(vec![0; MAX_RESPONSE_LEN + 1]);
     }
+    let http_status = resp.status();
     let mut buf = Vec::new();
     loop {
         match resp.chunk().await {
@@ -190,11 +282,31 @@ async fn read_limited(mut resp: reqwest::Response, request: &[u8]) -> Vec<u8> {
                     return limit_response(buf);
                 }
             }
-            Ok(None) => return buf,
+            Ok(None) => break,
             Err(e) if e.is_timeout() => return still_running_json(request),
-            Err(e) => return error_json(format!("Ошибка чтения ответа OpenKKM: {e}")),
+            Err(e) => return connection_lost_json(request, &format!("ошибка чтения ответа: {e}")),
         }
     }
+    // Отказ в доступе: сервер отклонил запрос до выполнения команды.
+    if matches!(
+        http_status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        return error_json(format!(
+            "Сервер OpenKKM отклонил запрос (HTTP {http_status}): проверьте логин и пароль"
+        ));
+    }
+    // Ответ не разобран (обрезан или повреждён) — исход команды неизвестен.
+    if serde_json::from_slice::<serde_json::Value>(&buf).is_err() {
+        return connection_lost_json(
+            request,
+            &format!(
+                "ответ сервера не разобран (HTTP {http_status}, {} байт)",
+                buf.len()
+            ),
+        );
+    }
+    buf
 }
 // Read one length-prefixed Native Messaging JSON frame (4-byte LE uint32 + UTF-8 JSON).
 pub fn read_native_message<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
@@ -462,7 +574,13 @@ mod tests {
         .await;
         let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
         assert_eq!(parsed["Status"], 1, "{parsed}");
-        assert_eq!(parsed["IdCommand"], "", "{parsed}");
+        // Денежной команде без IdCommand хост присваивает идентификатор до отправки.
+        assert!(
+            parsed["IdCommand"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("addin-")),
+            "{parsed}"
+        );
         server.abort();
 
         // Сервер недоступен (соединение не установлено) — определённая ошибка Status=2.
@@ -474,6 +592,128 @@ mod tests {
         let out = forward(&client, "http://127.0.0.1:1/Execute", None, b"{}".to_vec()).await;
         let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
         assert_eq!(parsed["Status"], 2, "{parsed}");
+    }
+
+    /// Мок-сервер: читает запрос целиком (заголовки + тело по Content-Length), передаёт его
+    /// в канал и отвечает `reply` (пусто — просто закрывает соединение).
+    async fn mock_server(
+        reply: &'static [u8],
+    ) -> Option<(String, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+        let addr = listener.local_addr().ok()?.to_string();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = sock.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(pos) = text.find("\r\n\r\n") {
+                        let len = text[..pos]
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= pos + 4 + len {
+                            let _ = tx.send(buf[pos + 4..pos + 4 + len].to_vec());
+                            break;
+                        }
+                    }
+                }
+                if !reply.is_empty() {
+                    let _ = sock.write_all(reply).await;
+                }
+                drop(sock);
+            }
+        });
+        Some((format!("http://{addr}/Execute"), rx))
+    }
+
+    // Ревью 5 п.1: сервер прочитал запрос и разорвал соединение, не ответив, — команда могла
+    // выполниться. Status=1 + Indeterminate + IdCommand из запроса, а не Status=2.
+    #[tokio::test]
+    async fn connection_closed_after_request_is_indeterminate() {
+        let Some((url, mut rx)) = mock_server(b"").await else {
+            panic_free_fail();
+            return;
+        };
+        let client = reqwest::Client::new();
+        let msg = br#"{"Command":"PayByPaymentCard","NumDevice":3,"IdCommand":"ext-7"}"#.to_vec();
+        let out = forward(&client, &url, None, msg).await;
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+        assert_eq!(parsed["Status"], 1, "{parsed}");
+        assert_eq!(parsed["IdCommand"], "ext-7", "{parsed}");
+        assert_eq!(parsed["NumDevice"], 3, "{parsed}");
+        assert_eq!(parsed["Indeterminate"], true, "{parsed}");
+        assert!(parsed["Message"]
+            .as_str()
+            .is_some_and(|m| m.contains("GetRezult") && m.contains("ext-7")));
+        assert!(rx.recv().await.is_some(), "сервер получил запрос");
+    }
+
+    // Ревью 5 п.1: денежная команда без IdCommand — хост присваивает идентификатор до отправки,
+    // сервер получает его в запросе, а при обрыве он возвращается учётной системе.
+    #[tokio::test]
+    async fn money_command_without_id_gets_id_before_sending() {
+        let Some((url, mut rx)) = mock_server(b"").await else {
+            panic_free_fail();
+            return;
+        };
+        let client = reqwest::Client::new();
+        let out = forward(
+            &client,
+            &url,
+            None,
+            br#"{"Command":"RegisterCheck","NumDevice":1}"#.to_vec(),
+        )
+        .await;
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+        assert_eq!(parsed["Status"], 1, "{parsed}");
+        let id = parsed["IdCommand"].as_str().unwrap_or_default().to_owned();
+        assert!(id.starts_with("addin-"), "{parsed}");
+        let sent: serde_json::Value =
+            serde_json::from_slice(&rx.recv().await.unwrap_or_default()).unwrap_or_default();
+        assert_eq!(sent["IdCommand"], id.as_str(), "{sent}");
+
+        // Обрезанный ответ (заголовки есть, тело короче Content-Length) — тоже Indeterminate.
+        let Some((url, _rx)) = mock_server(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{\"Status\":",
+        )
+        .await
+        else {
+            panic_free_fail();
+            return;
+        };
+        let out = forward(
+            &client,
+            &url,
+            None,
+            br#"{"Command":"PaymentCash","IdCommand":"c-1"}"#.to_vec(),
+        )
+        .await;
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+        assert_eq!(parsed["Status"], 1, "{parsed}");
+        assert_eq!(parsed["IdCommand"], "c-1", "{parsed}");
+
+        // Чтение без IdCommand не получает идентификатор, существующий IdCommand не меняется.
+        let plain = br#"{"Command":"GetDataKKT"}"#.to_vec();
+        assert_eq!(prepare_request(plain.clone()), plain);
+        let with_id = br#"{"Command":"RegisterCheck","IdCommand":"x"}"#.to_vec();
+        assert_eq!(prepare_request(with_id.clone()), with_id);
+    }
+
+    fn panic_free_fail() {
+        let started: Option<()> = None;
+        assert!(started.is_some(), "не удалось запустить мок-сервер");
     }
 
     #[test]

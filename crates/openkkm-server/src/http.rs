@@ -1329,7 +1329,27 @@ async fn set_permit_regim(
     State(state): State<AppState>,
     Json(body): Json<PermitRegimUpdateBody>,
 ) -> Response {
-    let current = state.manager.permit_regim_config().await;
+    // Текущие настройки и замаскированные секреты берутся под блокировкой сохранения.
+    match state
+        .manager
+        .patch_permit_regim(move |current| permit_from_body(body, current.clone()))
+        .await
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// Новые настройки разрешительного режима из тела запроса: незаданные поля и замаскированные
+/// секреты берутся из `current`.
+fn permit_from_body(
+    body: PermitRegimUpdateBody,
+    current: openkkm_core::config::PermitRegimConfig,
+) -> openkkm_core::config::PermitRegimConfig {
     let api_key = match body.api_key {
         Some(ref k) if k == "••••••••" => current.api_key,
         Some(k) if !k.trim().is_empty() => Some(k.trim().to_string()),
@@ -1340,7 +1360,7 @@ async fn set_permit_regim(
         Some(p) => p,
         None => current.lm_chz_password,
     };
-    let next = openkkm_core::config::PermitRegimConfig {
+    openkkm_core::config::PermitRegimConfig {
         enabled: body.enabled,
         sandbox: body.sandbox,
         api_key,
@@ -1364,14 +1384,6 @@ async fn set_permit_regim(
             .timeout_ms
             .unwrap_or(current.timeout_ms)
             .clamp(500, 10000),
-    };
-    match state.manager.update_permit_regim(next).await {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": e.to_string() })),
-        )
-            .into_response(),
     }
 }
 

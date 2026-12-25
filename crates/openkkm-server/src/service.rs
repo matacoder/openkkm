@@ -209,6 +209,29 @@ pub async fn run_server_with_desktop(
     http_res.map_err(|e| OpenKkmError::Internal(format!("HTTP server error: {e}")))
 }
 
+/// Сколько завершение runtime ждёт незавершённые блокирующие задачи (например, зависший
+/// вызов библиотеки терминала): по истечении процесс завершается без них.
+pub const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Выполняет `fut` на новом многопоточном runtime и завершает runtime с ограничением
+/// ожидания блокирующих задач (`Runtime::shutdown_timeout`), а не бессрочным `drop`.
+pub fn block_on_with_bounded_shutdown<F: std::future::Future>(fut: F) -> Result<F::Output> {
+    block_on_bounded_within(fut, RUNTIME_SHUTDOWN_TIMEOUT)
+}
+
+fn block_on_bounded_within<F: std::future::Future>(
+    fut: F,
+    limit: std::time::Duration,
+) -> Result<F::Output> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| OpenKkmError::Internal(format!("Tokio runtime error: {e}")))?;
+    let out = rt.block_on(fut);
+    rt.shutdown_timeout(limit);
+    Ok(out)
+}
+
 /// Сколько graceful shutdown ждёт закрытия HTTP-соединений после сигнала остановки:
 /// по истечении сервер останавливается, а устройства — освобождаются.
 const GRACEFUL_SHUTDOWN_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -566,10 +589,13 @@ pub mod win_service {
         // Already managed by Windows Service Control Manager, skip per-user HKCU Run.
         config.server.auto_start = false;
 
-        let rt = tokio::runtime::Runtime::new().map_err(|e| {
-            openkkm_core::OpenKkmError::Internal(format!("Tokio runtime error: {e}"))
-        })?;
-        let res = rt.block_on(run_server(config, Some(cfg_path), shutdown_rx));
+        // Зависшая блокирующая задача (вызов библиотеки терминала) не держит остановку службы.
+        let res = crate::service::block_on_with_bounded_shutdown(run_server(
+            config,
+            Some(cfg_path),
+            shutdown_rx,
+        ))
+        .and_then(|r| r);
 
         let _ = status_handle.set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
@@ -591,6 +617,28 @@ pub mod win_service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Ревью 5 п.3: незавершённая блокирующая задача не держит завершение runtime дольше
+    // предела (обычный drop runtime ждал бы её бессрочно).
+    #[test]
+    fn runtime_shutdown_does_not_wait_for_stuck_blocking_task() {
+        let t0 = std::time::Instant::now();
+        let res = block_on_bounded_within(
+            async {
+                drop(tokio::task::spawn_blocking(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                }));
+                7
+            },
+            std::time::Duration::from_millis(200),
+        );
+        assert_eq!(res.ok(), Some(7));
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(3),
+            "{:?}",
+            t0.elapsed()
+        );
+    }
 
     // Ревью 4 п.8: незакрытое HTTP-соединение не блокирует остановку дольше лимита.
     #[tokio::test]

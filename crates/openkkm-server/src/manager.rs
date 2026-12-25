@@ -615,18 +615,71 @@ enum ActorMsg {
         key: LateResultKey,
         reply: oneshot::Sender<Option<CommandResponse>>,
     },
-    Shutdown(oneshot::Sender<()>),
+    /// Остановка актора: `started` — актор взялся за остановку (текущая команда завершена),
+    /// `done` — соединение закрыто.
+    Shutdown {
+        started: oneshot::Sender<()>,
+        done: oneshot::Sender<()>,
+    },
 }
 
+/// Сколько ждать подтверждения остановки после того, как актор за неё взялся (сверх ожидания
+/// фоновой банковской операции): зависший драйвер (например, `Done()` библиотеки терминала)
+/// не должен останавливать сервер навсегда.
+const SHUTDOWN_ACK_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(1500)
+} else {
+    Duration::from_secs(15)
+};
+/// Предел закрытия соединения драйвером при остановке актора.
+const SHUTDOWN_RESET_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(10)
+};
+
 async fn stop_actor_and_wait(tx: &mpsc::Sender<ActorMsg>) -> Result<()> {
+    stop_actor_within(tx, IN_FLIGHT_SHUTDOWN_WAIT + SHUTDOWN_ACK_TIMEOUT).await
+}
+
+/// Останавливает актор и ждёт подтверждения. Ожидание очереди (актор дорабатывает текущую
+/// команду) не ограничивается: команда ограничена своим тайм-аутом, а прерывать её нельзя.
+/// После того как актор взялся за остановку, подтверждение ждём не дольше `limit`.
+async fn stop_actor_within(tx: &mpsc::Sender<ActorMsg>, limit: Duration) -> Result<()> {
+    let (started_tx, started_rx) = oneshot::channel();
     let (done_tx, done_rx) = oneshot::channel();
-    if tx.send(ActorMsg::Shutdown(done_tx)).await.is_ok() {
+    let msg = ActorMsg::Shutdown {
+        started: started_tx,
+        done: done_tx,
+    };
+    if tx.send(msg).await.is_err() {
+        return Ok(());
+    }
+    if started_rx.await.is_err() {
+        // Актор завершился, не взявшись за остановку.
+        tx.closed().await;
+        return Ok(());
+    }
+    let wait = async {
         done_rx
             .await
             .map_err(|_| OpenKkmError::DeviceInactive("Не подтверждено закрытие порта".into()))?;
+        tx.closed().await;
+        Ok(())
+    };
+    match tokio::time::timeout(limit, wait).await {
+        Ok(res) => res,
+        Err(_) => {
+            tracing::error!(
+                limit_secs = limit.as_secs_f64(),
+                "Устройство не подтвердило остановку в срок (драйвер завис при закрытии соединения) — продолжаем без него"
+            );
+            Err(OpenKkmError::DeviceInactive(format!(
+                "Устройство не подтвердило закрытие соединения за {} с",
+                limit.as_secs()
+            )))
+        }
     }
-    tx.closed().await;
-    Ok(())
 }
 
 struct DeviceHandle {
@@ -678,46 +731,77 @@ async fn apply_late_result(
     merged
 }
 
+/// Итог попытки записать поздний результат в журнал команд.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LatePersist {
+    /// Записан в журнал.
+    Applied,
+    /// Запись команды есть, но ещё в состоянии «выполняется» (исход «неизвестен» ещё не
+    /// записан): результат остаётся у актора, попытка повторяется при следующем опросе.
+    Pending,
+    /// Подходящей записи нет.
+    NoRecord,
+}
+
 /// Поздний результат, собранный актором устройства `num`, сразу записывается в журнал
 /// команды, к которой он относится (оплата в составе чека — `X␟acq` → запись `X`), если её
-/// исход ещё неизвестен. `false` — подходящей записи нет (результат остаётся у актора).
+/// исход ещё неизвестен.
+#[cfg(test)]
 async fn persist_late_result(
     store: &CommandStore,
     audit: &AuditLogger,
     num: u32,
     late: &CommandResponse,
 ) -> bool {
+    try_persist_late_result(store, audit, num, late).await == LatePersist::Applied
+}
+
+async fn try_persist_late_result(
+    store: &CommandStore,
+    audit: &AuditLogger,
+    num: u32,
+    late: &CommandResponse,
+) -> LatePersist {
     let suffix = sub_command_id("", "acq");
     let (id_cmd, standalone) = match late.id_command.strip_suffix(suffix.as_str()) {
         Some(check_id) => (check_id, false),
         None => (late.id_command.as_str(), true),
     };
     let Some(rec) = store.get(id_cmd) else {
-        return false;
+        return LatePersist::NoRecord;
     };
     let current = rec.response;
-    let applies = current.indeterminate
-        && if standalone {
-            current.command == late.command && current.num_device == num
+    let same_command = if standalone {
+        current.command == late.command && current.num_device == num
+    } else {
+        current.command == "RegisterCheck"
+    };
+    if !same_command {
+        return LatePersist::NoRecord;
+    }
+    if !current.indeterminate {
+        // Терминал завершил операцию раньше, чем в журнал записан «исход неизвестен»:
+        // запись ещё «выполняется» — повторим, когда исполнитель запишет итог.
+        return if matches!(rec.status, ExecuteStatus::Run | ExecuteStatus::NotRun) {
+            LatePersist::Pending
         } else {
-            current.command == "RegisterCheck"
+            LatePersist::NoRecord
         };
-    if !applies {
-        return false;
     }
     apply_late_result(store, audit, id_cmd, &current, late.clone(), standalone).await;
-    true
+    LatePersist::Applied
 }
 
 /// Переносит поздние результаты драйвера в хранилище актора и сразу записывает в журнал
 /// команд те, чья запись уже есть: результат не теряется при остановке или замене устройства.
+/// `true` — есть результаты, ждущие записи «исход неизвестен» (актор повторит попытку).
 async fn stash_late_results(
     num: u32,
     driver: &mut dyn DeviceDriver,
     late_stash: &mut Vec<CommandResponse>,
     store: &CommandStore,
     audit: &AuditLogger,
-) {
+) -> bool {
     while let Some(late) = driver.take_late_result() {
         tracing::warn!(
             num_device = num,
@@ -728,15 +812,22 @@ async fn stash_late_results(
         );
         late_stash.push(late);
     }
+    let mut pending = false;
     for late in std::mem::take(late_stash) {
-        if !persist_late_result(store, audit, num, &late).await {
-            late_stash.push(late);
+        match try_persist_late_result(store, audit, num, &late).await {
+            LatePersist::Applied => {}
+            LatePersist::Pending => {
+                pending = true;
+                late_stash.push(late);
+            }
+            LatePersist::NoRecord => late_stash.push(late),
         }
     }
     if late_stash.len() > LATE_RESULT_STASH_LIMIT {
         let extra = late_stash.len() - LATE_RESULT_STASH_LIMIT;
         late_stash.drain(..extra);
     }
+    pending
 }
 
 /// Central supervisor coordinating per-device actors, idempotency journal,
@@ -779,6 +870,9 @@ pub struct DeviceManager {
     /// конфигурации (в том числе пустая) действует вместо стартовой.
     security_updated: std::sync::atomic::AtomicBool,
     started_at: DateTime<Utc>,
+    /// Ссылка на себя: изменение набора устройств выполняется в отдельной задаче
+    /// (см. [`DeviceManager::run_detached`]).
+    self_ref: std::sync::Weak<DeviceManager>,
 }
 
 impl DeviceManager {
@@ -802,7 +896,8 @@ impl DeviceManager {
         let dedup_completed_without_id = config.server.dedup_completed_without_id;
         let auto_ids = restore_auto_ids(&store, auto_id_dedup_window, dedup_completed_without_id);
 
-        let mgr = Arc::new(Self {
+        let mgr = Arc::new_cyclic(|self_ref| Self {
+            self_ref: self_ref.clone(),
             config_path,
             config: RwLock::new(config.clone()),
             lifecycle: Arc::new(RwLock::new(())),
@@ -941,6 +1036,8 @@ impl DeviceManager {
             let mut last_ok_at: Option<DateTime<Utc>> = None;
             let mut health = initial_health;
             let mut late_stash: Vec<CommandResponse> = Vec::new();
+            // В хранилище есть поздние результаты, ждущие записи «исход неизвестен» в журнал.
+            let mut late_pending = false;
             let mut in_flight_tick = tokio::time::interval(IN_FLIGHT_POLL);
             in_flight_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -984,19 +1081,24 @@ impl DeviceManager {
             }
 
             loop {
-                let maybe_msg = if busy_flag.load(Ordering::SeqCst) {
+                let maybe_msg = if busy_flag.load(Ordering::SeqCst) || late_pending {
                     // Фоновая операция: актор сам следит за её завершением, не дожидаясь
                     // GetRezult, и в это время не закрывает соединение по простою.
+                    // Поздний результат, пришедший раньше записи «исход неизвестен»,
+                    // повторно применяется к журналу на каждом такте.
                     tokio::select! {
                         m = rx.recv() => m,
                         _ = in_flight_tick.tick() => {
-                            if !driver.operation_in_flight() {
+                            let busy = busy_flag.load(Ordering::SeqCst);
+                            if busy && !driver.operation_in_flight() {
                                 busy_flag.store(false, Ordering::SeqCst);
                                 tracing::info!(
                                     num_device = num,
                                     "Фоновая операция на устройстве завершилась"
                                 );
-                                stash_late_results(
+                            }
+                            if !busy_flag.load(Ordering::SeqCst) {
+                                late_pending = stash_late_results(
                                     num,
                                     driver.as_mut(),
                                     &mut late_stash,
@@ -1029,8 +1131,14 @@ impl DeviceManager {
                         let _ = reply.send(driver.validate_check(&request));
                     }
                     ActorMsg::TakeLateResult { key, reply } => {
-                        stash_late_results(num, driver.as_mut(), &mut late_stash, &store, &audit)
-                            .await;
+                        late_pending = stash_late_results(
+                            num,
+                            driver.as_mut(),
+                            &mut late_stash,
+                            &store,
+                            &audit,
+                        )
+                        .await;
                         let found = late_stash
                             .iter()
                             .position(|r| key.matches(r))
@@ -1040,7 +1148,8 @@ impl DeviceManager {
                             late_stash.push(unclaimed);
                         }
                     }
-                    ActorMsg::Shutdown(done) => {
+                    ActorMsg::Shutdown { started, done } => {
+                        let _ = started.send(());
                         // Shutdown мог встать в очередь, пока драйвер ещё выполнял команду
                         // (признак фоновой операции тогда ещё не выставлен). Если операция
                         // продолжается — ждём её завершения, забираем поздний результат и
@@ -1078,7 +1187,15 @@ impl DeviceManager {
                                 "Остановка устройства: поздние результаты без записи в журнале команд не сохранены"
                             );
                         }
-                        driver.reset_connection().await;
+                        if tokio::time::timeout(SHUTDOWN_RESET_TIMEOUT, driver.reset_connection())
+                            .await
+                            .is_err()
+                        {
+                            tracing::error!(
+                                num_device = num,
+                                "Остановка устройства: драйвер не закрыл соединение в срок, актор завершается без ожидания"
+                            );
+                        }
                         drop(driver);
                         let _ = done.send(());
                         break;
@@ -1438,7 +1555,6 @@ impl DeviceManager {
             new_configs.push(cfg);
         }
 
-        let _guard = self.lock_devices().await?;
         let mut slots = std::collections::HashSet::new();
         for cfg in &new_configs {
             if !slots.insert(cfg.num_device) {
@@ -1448,7 +1564,11 @@ impl DeviceManager {
             }
         }
         let count = new_configs.len();
-        self.replace_slots(new_configs, None).await?;
+        self.run_detached(move |mgr| async move {
+            let _guard = mgr.lock_devices().await?;
+            mgr.replace_slots(new_configs, None).await
+        })
+        .await?;
         Ok(count)
     }
 
@@ -1495,9 +1615,23 @@ impl DeviceManager {
         &self,
         next: openkkm_core::config::PermitRegimConfig,
     ) -> Result<()> {
+        self.patch_permit_regim(move |_| next).await
+    }
+
+    /// Изменение настроек разрешительного режима патчем: текущие настройки читаются
+    /// (в том числе для восстановления замаскированных секретов) и патч применяется под той
+    /// же блокировкой, что и сохранение, — параллельные изменения разных полей не теряются.
+    pub async fn patch_permit_regim<F>(&self, patch: F) -> Result<()>
+    where
+        F: FnOnce(
+            &openkkm_core::config::PermitRegimConfig,
+        ) -> openkkm_core::config::PermitRegimConfig,
+    {
         // Сохранение и применение — одна операция: параллельные сохранения не применятся
         // клиенту разрешительного режима в обратном порядке.
         let _save = self.permit_save_lock.lock().await;
+        let current = self.permit_client.config_snapshot().await;
+        let next = patch(&current);
         // Сначала на диск, потом в память: при ошибке записи настройки не меняются.
         let mut app_cfg = self.config.write().await;
         let mut candidate = app_cfg.clone();
@@ -1715,19 +1849,59 @@ impl DeviceManager {
         Ok(true)
     }
 
+    /// Выполняет изменение набора устройств в отдельной задаче: отмена вызывающего future
+    /// (тайм-аут или обрыв HTTP-запроса) не прерывает замену посередине — после остановки
+    /// прежних акторов новые запускаются или выполняется откат.
+    async fn run_detached<T, F, Fut>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(Arc<Self>) -> Fut,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let mgr = self
+            .self_ref
+            .upgrade()
+            .ok_or_else(|| OpenKkmError::Internal("Менеджер устройств остановлен".into()))?;
+        tokio::spawn(f(mgr)).await.map_err(|e| {
+            OpenKkmError::Internal(format!("Задача изменения устройств прервана: {e}"))
+        })?
+    }
+
     pub async fn upsert_device(&self, cfg: DeviceConfig) -> Result<()> {
-        let _guard = self.lock_devices().await?;
-        self.upsert_locked(cfg).await
+        self.run_detached(move |mgr| async move {
+            let _guard = mgr.lock_devices().await?;
+            mgr.upsert_locked(cfg).await
+        })
+        .await
     }
 
     async fn upsert_locked(&self, cfg: DeviceConfig) -> Result<()> {
         let num = cfg.num_device;
-        self.replace_slots(vec![cfg], Some(num)).await
+        self.replace_slots(vec![cfg], Some(&[num])).await
     }
 
-    async fn replace_slots(&self, mut devices: Vec<DeviceConfig>, slot: Option<u32>) -> Result<()> {
+    /// Перенос устройства в другой слот одной операцией [`Self::replace_slots`]: при ошибке
+    /// запуска на новом номере прежнее устройство возвращается на старый.
+    async fn move_slot_locked(
+        &self,
+        old_num: u32,
+        mut cfg: DeviceConfig,
+        new_num: u32,
+    ) -> Result<()> {
+        cfg.num_device = new_num;
+        self.replace_slots(vec![cfg], Some(&[old_num, new_num]))
+            .await
+    }
+
+    /// Заменяет устройства слотов `slots` (все слоты — `None`) на `devices` с откатом
+    /// при ошибке.
+    async fn replace_slots(
+        &self,
+        mut devices: Vec<DeviceConfig>,
+        slots: Option<&[u32]>,
+    ) -> Result<()> {
         let previous = self.config.read().await.devices.clone();
-        let affected = |num: u32| slot.is_none_or(|n| n == num);
+        let affected = |num: u32| slots.is_none_or(|s| s.contains(&num));
         for cfg in &mut devices {
             // Пути к нативным библиотекам (ДТО 10 АТОЛ, pilot_nt Сбербанка) принимаются только из
             // доверенных системных каталогов: иначе через API можно загрузить чужую DLL.
@@ -1838,19 +2012,28 @@ impl DeviceManager {
         }
         .await;
         if result.is_err() {
+            // Откат выполняется полностью: ошибка на одном слоте не прерывает остальные.
             for d in devices {
-                self.stop_slot(d.num_device).await?;
+                if let Err(err) = self.stop_slot(d.num_device).await {
+                    tracing::error!(num_device = d.num_device, %err, "Откат замены: не удалось остановить новое устройство");
+                }
             }
             for old in previous.into_iter().filter(|d| affected(d.num_device)) {
-                self.spawn_device_actor(old)?;
+                let num = old.num_device;
+                if let Err(err) = self.spawn_device_actor(old) {
+                    tracing::error!(num_device = num, %err, "Откат замены: не удалось вернуть устройство");
+                }
             }
         }
         result
     }
 
     pub async fn remove_device(&self, num_device: u32) -> Result<bool> {
-        let _guard = self.lock_devices().await?;
-        self.remove_locked(num_device).await
+        self.run_detached(move |mgr| async move {
+            let _guard = mgr.lock_devices().await?;
+            mgr.remove_locked(num_device).await
+        })
+        .await
     }
 
     async fn remove_locked(&self, num_device: u32) -> Result<bool> {
@@ -1957,6 +2140,11 @@ impl DeviceManager {
 
     pub async fn switch_inpas_to_dualconnector_http(&self, url: String) -> Result<u32> {
         let tid = Self::confirm_dc(&url).await?;
+        self.run_detached(move |mgr| async move { mgr.switch_inpas_http_locked(url, tid).await })
+            .await
+    }
+
+    async fn switch_inpas_http_locked(&self, url: String, tid: Option<String>) -> Result<u32> {
         let _guard = self.lock_devices().await?;
         let mut dev = Self::unique_terminal(&self.config.read().await.devices, tid.as_deref())
             .filter(|d| {
@@ -1982,6 +2170,11 @@ impl DeviceManager {
     /// Switch an existing Serial INPAS slot to the installed official `DualConnector.dll`
     /// (releases COM port immediately and uses the bank-configured PC Host-Proxy automatically).
     pub async fn switch_inpas_to_dualconnector_dll(&self, num_device: u32) -> Result<u32> {
+        self.run_detached(move |mgr| async move { mgr.switch_inpas_dll_locked(num_device).await })
+            .await
+    }
+
+    async fn switch_inpas_dll_locked(&self, num_device: u32) -> Result<u32> {
         let _guard = self.lock_devices().await?;
         let mut dev = self
             .config
@@ -2014,6 +2207,12 @@ impl DeviceManager {
     /// Normalize standard POS slot numbers when a sole real KKT drifted off slot 1
     /// or a sole real acquiring terminal drifted off slot 2 (e.g. onto slot 3).
     pub async fn normalize_standard_slots(&self) -> usize {
+        self.run_detached(|mgr| async move { Ok(mgr.normalize_standard_slots_inner().await) })
+            .await
+            .unwrap_or(0)
+    }
+
+    async fn normalize_standard_slots_inner(&self) -> usize {
         let Ok(_guard) = self.lock_devices().await else {
             return 0;
         };
@@ -2028,11 +2227,8 @@ impl DeviceManager {
             let slot_1_free = !snapshot.iter().any(|d| d.num_device == 1);
             if slot_1_free {
                 let old_num = real_fiscals[0].num_device;
-                let mut moved_cfg = real_fiscals[0].clone();
-                moved_cfg.num_device = 1;
-                if self.remove_locked(old_num).await.is_ok()
-                    && self.upsert_locked(moved_cfg).await.is_ok()
-                {
+                let moved_cfg = real_fiscals[0].clone();
+                if self.move_slot_locked(old_num, moved_cfg, 1).await.is_ok() {
                     moved += 1;
                 }
             }
@@ -2047,11 +2243,8 @@ impl DeviceManager {
             let slot_2_free = !snapshot2.iter().any(|d| d.num_device == 2);
             if slot_2_free {
                 let old_num = real_acqs[0].num_device;
-                let mut moved_cfg = real_acqs[0].clone();
-                moved_cfg.num_device = 2;
-                if self.remove_locked(old_num).await.is_ok()
-                    && self.upsert_locked(moved_cfg).await.is_ok()
-                {
+                let moved_cfg = real_acqs[0].clone();
+                if self.move_slot_locked(old_num, moved_cfg, 2).await.is_ok() {
                     moved += 1;
                 }
             }
@@ -5816,6 +6009,70 @@ mod late_result_tests {
         );
     }
 
+    // Ревью 5 п.5: два параллельных изменения разных полей разрешительного режима через API
+    // не теряют друг друга, замаскированный ключ восстанавливается из актуальных настроек.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_permit_patches_of_different_fields_are_not_lost() -> Result<()> {
+        use tower::ServiceExt;
+        let h = harness(7, DeviceKind::KktEmulator, None)?;
+        let mut initial = h.mgr.permit_regim_config().await;
+        initial.api_key = Some("secret-key".into());
+        initial.lm_chz_url = "http://lm-old:5995".into();
+        initial.timeout_ms = 3000;
+        h.mgr.update_permit_regim(initial).await?;
+        let app = crate::http::build_router(crate::http::AppState {
+            manager: Arc::clone(&h.mgr),
+            updater: crate::updater::AutoUpdater::new(Default::default()),
+            auth_user: String::new(),
+            auth_password: String::new(),
+            shutdown_tx: None,
+        });
+        let post = |body: serde_json::Value| {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/permit-regim")
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+                match app.oneshot(req).await {
+                    Ok(r) => Ok::<_, OpenKkmError>(r.status()),
+                    Err(never) => match never {},
+                }
+            })
+        };
+        // Другое сохранение ещё идёт: оба запроса ждут блокировку.
+        let held = h.mgr.permit_save_lock.lock().await;
+        let a = post(serde_json::json!({
+            "enabled": false, "sandbox": false, "api_key": "••••••••",
+            "lm_chz_url": "http://lm-new:5995"
+        }));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let b = post(serde_json::json!({
+            "enabled": false, "sandbox": false, "api_key": "••••••••",
+            "timeout_ms": 7777
+        }));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        drop(held);
+        for t in [a, b] {
+            let status = t
+                .await
+                .map_err(|e| OpenKkmError::Internal(e.to_string()))??;
+            assert_eq!(status, axum::http::StatusCode::OK);
+        }
+        let cfg = h.mgr.permit_regim_config().await;
+        assert_eq!(cfg.lm_chz_url, "http://lm-new:5995", "{cfg:?}");
+        assert_eq!(cfg.timeout_ms, 7777, "{cfg:?}");
+        assert_eq!(cfg.api_key.as_deref(), Some("secret-key"));
+        assert_eq!(
+            h.mgr.config_snapshot().await.permit_regim.lm_chz_url,
+            "http://lm-new:5995"
+        );
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
     // Ревью 4 п.7: сохранение и применение настроек разрешительного режима — одна операция
     // под отдельной блокировкой: параллельные сохранения применяются в порядке записи,
     // итоговые настройки клиента совпадают с конфигурацией.
@@ -5996,6 +6253,143 @@ mod late_result_tests {
         Ok(())
     }
 
+    // Ревью 5 п.2: терминал завершил операцию раньше, чем в журнал записан «исход
+    // неизвестен» (запись ещё «выполняется»). Актор не бросает результат в хранилище,
+    // а повторяет попытку и записывает его в журнал сразу после записи Indeterminate.
+    #[tokio::test]
+    async fn late_result_before_indeterminate_record_is_persisted() -> Result<()> {
+        let h = harness(7, DeviceKind::SberbankPilot, None)?;
+        // Фоновая операция на устройстве: актор следит за её завершением.
+        h.busy.store(true, Ordering::SeqCst);
+        push(
+            &h.script,
+            Err(OpenKkmError::Indeterminate("тайм-аут PIN-pad".into())),
+        );
+        let first = h
+            .mgr
+            .execute_command(request(serde_json::json!({
+                "Command":"PayByPaymentCard","NumDevice":7,"Amount":10.0,"IdCommand":"lr-0"
+            }))?)
+            .await;
+        assert!(first.indeterminate, "{first:?}");
+        // Запись lr-2 зарегистрирована, но итог «исход неизвестен» ещё не записан.
+        h.mgr.store.try_begin("lr-2", "PayByPaymentCard", 7).await?;
+        push_late(&h.late, approved("lr-2", 7));
+        h.busy.store(false, Ordering::SeqCst);
+        tokio::time::sleep(IN_FLIGHT_POLL * 2 + Duration::from_millis(300)).await;
+        let rec = h
+            .mgr
+            .store
+            .get("lr-2")
+            .ok_or_else(|| OpenKkmError::Internal("нет записи".into()))?;
+        assert_eq!(rec.status, ExecuteStatus::Run, "{rec:?}");
+
+        let mut indeterminate = CommandResponse::ok("PayByPaymentCard", "lr-2", 7);
+        indeterminate.mark_indeterminate("тайм-аут PIN-pad".to_string());
+        h.mgr.store.update("lr-2", indeterminate).await?;
+        let store = Arc::clone(&h.mgr.store);
+        let persisted = wait_until(
+            || {
+                store
+                    .get("lr-2")
+                    .is_some_and(|r| r.response.rrn_code.as_deref() == Some("RRN-777"))
+            },
+            5,
+        )
+        .await;
+        assert!(
+            persisted,
+            "поздний результат не записан в журнал без GetRezult"
+        );
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    /// Драйвер, зависающий при закрытии соединения: асинхронно навсегда или блокируя поток.
+    struct HangingResetDriver {
+        cfg: DeviceConfig,
+        block_thread: Option<Duration>,
+    }
+
+    #[async_trait::async_trait]
+    impl DeviceDriver for HangingResetDriver {
+        fn config(&self) -> &DeviceConfig {
+            &self.cfg
+        }
+        async fn init(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
+            Ok(CommandResponse::ok(
+                &request.command,
+                "",
+                self.cfg.num_device,
+            ))
+        }
+        fn list_item(&self, _active: bool) -> UnitListItem {
+            UnitListItem::default()
+        }
+        async fn reset_connection(&mut self) {
+            match self.block_thread {
+                Some(d) => std::thread::sleep(d),
+                None => std::future::pending::<()>().await,
+            }
+        }
+    }
+
+    // Ревью 5 п.3: драйвер завис в закрытии соединения (например, Done() библиотеки
+    // терминала) — остановка сервера всё равно завершается в ограниченное время.
+    #[tokio::test]
+    async fn shutdown_does_not_hang_on_stuck_driver_reset() -> Result<()> {
+        let mut cfg = AppConfig::default();
+        cfg.server.allow_emulator = true;
+        cfg.server.data_dir.clear();
+        cfg.telemetry.enabled = false;
+        let mgr = DeviceManager::new(cfg, None)?;
+        let dcfg = mock_cfg(9, DeviceKind::SberbankPilot);
+        mgr.spawn_actor_with_driver(
+            dcfg.clone(),
+            Box::new(HangingResetDriver {
+                cfg: dcfg,
+                block_thread: None,
+            }),
+        )?;
+        let t0 = std::time::Instant::now();
+        let done = tokio::time::timeout(Duration::from_secs(10), mgr.shutdown_all()).await;
+        assert!(done.is_ok(), "остановка зависла на драйвере");
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        Ok(())
+    }
+
+    // Ревью 5 п.3: драйвер заблокировал поток в закрытии соединения — ожидание
+    // подтверждения остановки ограничено, вызывающий получает ошибку и продолжает.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_ack_wait_is_bounded_when_driver_blocks_thread() -> Result<()> {
+        let mut cfg = AppConfig::default();
+        cfg.server.allow_emulator = true;
+        cfg.server.data_dir.clear();
+        cfg.telemetry.enabled = false;
+        let mgr = DeviceManager::new(cfg, None)?;
+        let dcfg = mock_cfg(9, DeviceKind::SberbankPilot);
+        mgr.spawn_actor_with_driver(
+            dcfg.clone(),
+            Box::new(HangingResetDriver {
+                cfg: dcfg,
+                block_thread: Some(Duration::from_secs(3)),
+            }),
+        )?;
+        let tx = mgr
+            .actors
+            .get(&9)
+            .map(|h| h.tx.clone())
+            .ok_or_else(|| OpenKkmError::Internal("нет актора".into()))?;
+        let t0 = std::time::Instant::now();
+        let res = stop_actor_within(&tx, Duration::from_millis(300)).await;
+        assert!(res.is_err(), "зависание драйвера должно вернуть ошибку");
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        Ok(())
+    }
+
     fn spawn_mock(mgr: &Arc<DeviceManager>, num: u32, kind: DeviceKind) -> Result<()> {
         let cfg = mock_cfg(num, kind);
         mgr.spawn_actor_with_driver(
@@ -6038,6 +6432,99 @@ mod late_result_tests {
             a.in_flight.store(false, Ordering::SeqCst);
         }
         h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // Ревью 5 п.4: отмена вызывающего future (тайм-аут или обрыв HTTP-запроса) после остановки
+    // прежнего актора не оставляет слот без устройства: замена доводится до конца.
+    #[tokio::test]
+    async fn cancelled_upsert_still_leaves_devices_consistent_with_config() -> Result<()> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let h = harness(7, DeviceKind::SberbankPilot, Some(Arc::clone(&gate)))?;
+        // Актор занят командой (драйвер ждёт сигнала): остановка встаёт в очередь за ней.
+        let tx = h
+            .mgr
+            .actors
+            .get(&7)
+            .map(|a| a.tx.clone())
+            .ok_or_else(|| OpenKkmError::Internal("нет актора".into()))?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let busy_cmd = request(serde_json::json!({"Command":"GetDataKKT","NumDevice":7}))?;
+        tx.send(ActorMsg::Execute {
+            request: Box::new(busy_cmd),
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| OpenKkmError::Internal("актор закрыт".into()))?;
+        let replacement = mock_cfg(7, DeviceKind::KktEmulator);
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(400), h.mgr.upsert_device(replacement))
+                .await;
+        assert!(
+            cancelled.is_err(),
+            "замена должна была ждать остановки актора: {cancelled:?}"
+        );
+        // Команда завершилась — актор берётся за остановку уже после отмены запроса.
+        gate.notify_one();
+        let _ = reply_rx.await;
+        let mgr = Arc::clone(&h.mgr);
+        let replaced = wait_until(
+            || {
+                mgr.actors
+                    .get(&7)
+                    .is_some_and(|a| a.config.kind == DeviceKind::KktEmulator && !a.tx.is_closed())
+            },
+            5,
+        )
+        .await;
+        assert!(
+            replaced,
+            "после отмены запроса слот 7 остался без устройства"
+        );
+        let cfg = h.mgr.config_snapshot().await;
+        assert!(
+            cfg.devices
+                .iter()
+                .any(|d| d.num_device == 7 && d.kind == DeviceKind::KktEmulator),
+            "конфигурация не соответствует запущенному устройству"
+        );
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // Ревью 5 п.6: перенос устройства в стандартный слот — одна операция с откатом:
+    // ошибка на втором шаге (здесь — сохранение конфигурации) не теряет исходное устройство.
+    #[tokio::test]
+    async fn failed_slot_normalization_keeps_original_device() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openkkm-norm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let mut cfg = AppConfig::default();
+        cfg.server.allow_emulator = true;
+        cfg.server.data_dir.clear();
+        cfg.telemetry.enabled = false;
+        let mut acq = mock_cfg(5, DeviceKind::SberbankPilot);
+        acq.id_device = "sber-5".into();
+        cfg.devices = vec![acq];
+        // Путь конфигурации — каталог: сохранение завершится ошибкой.
+        let mgr = DeviceManager::new(cfg, Some(dir.clone()))?;
+        assert!(mgr.actors.contains_key(&5));
+        let moved = mgr.normalize_standard_slots().await;
+        assert_eq!(moved, 0);
+        let snapshot = mgr.config_snapshot().await;
+        assert!(
+            snapshot.devices.iter().any(|d| d.num_device == 5),
+            "исходное устройство пропало из конфигурации: {:?}",
+            snapshot.devices
+        );
+        assert!(!snapshot.devices.iter().any(|d| d.num_device == 2));
+        assert!(
+            mgr.actors.get(&5).is_some_and(|a| !a.tx.is_closed()),
+            "исходное устройство не запущено"
+        );
+        assert!(!mgr.actors.contains_key(&2));
+        mgr.shutdown_all().await;
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }
 
