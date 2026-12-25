@@ -625,7 +625,7 @@ enum ActorMsg {
 }
 
 /// Сколько ждать подтверждения остановки после того, как актор за неё взялся (сверх ожидания
-/// фоновой банковской операции): зависший драйвер (например, `Done()` библиотеки терминала)
+/// фоновой операции на устройстве): зависший драйвер (например, `Done()` библиотеки терминала)
 /// не должен останавливать сервер навсегда.
 const SHUTDOWN_ACK_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_millis(1500)
@@ -740,9 +740,9 @@ struct DeviceHandle {
 /// Период опроса драйвера, пока на устройстве идёт фоновая операция.
 const IN_FLIGHT_POLL: Duration = Duration::from_secs(1);
 
-/// Сколько остановка сервера ждёт завершения фоновых банковских операций.
+/// Сколько остановка сервера ждёт завершения фоновых операций на устройствах.
 const IN_FLIGHT_SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
-/// Период проверки банковской операции, пока актор ждёт её завершения перед остановкой.
+/// Период проверки операции на устройстве, пока актор ждёт её завершения перед остановкой.
 const SHUTDOWN_IN_FLIGHT_POLL: Duration = Duration::from_millis(100);
 
 /// Записывает поздний результат в журнал команд, объединяя его с записью «исход неизвестен»
@@ -1126,11 +1126,16 @@ impl DeviceManager {
             }
 
             loop {
-                let maybe_msg = if busy_flag.load(Ordering::SeqCst) || late_pending {
+                let maybe_msg = if busy_flag.load(Ordering::SeqCst)
+                    || late_pending
+                    || driver.has_pending_late_results()
+                {
                     // Фоновая операция: актор сам следит за её завершением, не дожидаясь
                     // GetRezult, и в это время не закрывает соединение по простою.
                     // Поздний результат, пришедший раньше записи «исход неизвестен»,
-                    // повторно применяется к журналу на каждом такте.
+                    // повторно применяется к журналу на каждом такте. Несобранные поздние
+                    // результаты драйвера забираются независимо от признака операции:
+                    // его могла сбросить следующая команда, завершившаяся раньше.
                     tokio::select! {
                         m = rx.recv() => m,
                         _ = in_flight_tick.tick() => {
@@ -1142,7 +1147,9 @@ impl DeviceManager {
                                     "Фоновая операция на устройстве завершилась"
                                 );
                             }
-                            if !busy_flag.load(Ordering::SeqCst) {
+                            if !busy_flag.load(Ordering::SeqCst)
+                                || driver.has_pending_late_results()
+                            {
                                 late_pending = stash_late_results(
                                     num,
                                     driver.as_mut(),
@@ -1203,7 +1210,7 @@ impl DeviceManager {
                             busy_flag.store(true, Ordering::SeqCst);
                             tracing::warn!(
                                 num_device = num,
-                                "Остановка устройства во время банковской операции: ожидание её завершения"
+                                "Остановка устройства во время фоновой операции: ожидание её завершения"
                             );
                             let deadline = tokio::time::Instant::now() + shutdown_wait;
                             while driver.operation_in_flight()
@@ -1214,7 +1221,7 @@ impl DeviceManager {
                             if driver.operation_in_flight() {
                                 tracing::warn!(
                                     num_device = num,
-                                    "Банковская операция не завершилась — соединение с устройством не закрывается. Проверьте результат операции на терминале"
+                                    "Операция на устройстве не завершилась — соединение с устройством не закрывается. Проверьте результат операции на устройстве"
                                 );
                                 // Остановка не подтверждается: вызывающий получит ошибку,
                                 // актор продолжает следить за операцией.
@@ -1256,7 +1263,7 @@ impl DeviceManager {
                         if driver.operation_in_flight() {
                             busy_flag.store(true, Ordering::SeqCst);
                             let _ = reply.send(Err(OpenKkmError::DeviceInactive(format!(
-                                "На устройстве №{num} ещё идёт банковская операция — переподключение отложено"
+                                "На устройстве №{num} ещё идёт операция — переподключение отложено"
                             ))));
                             continue;
                         }
@@ -1297,7 +1304,7 @@ impl DeviceManager {
                             if driver.operation_in_flight() {
                                 tracing::warn!(
                                     num_device = num,
-                                    "Устройство отключено во время фоновой банковской операции — соединение не закрывается до её завершения"
+                                    "Устройство отключено во время фоновой операции — соединение не закрывается до её завершения"
                                 );
                             } else {
                                 driver.reset_connection().await;
@@ -1381,6 +1388,19 @@ impl DeviceManager {
                         if busy_now {
                             in_flight_tick.reset();
                         }
+                        // Поздний результат прежней операции, завершившейся до этой команды или
+                        // во время неё, забирается сразу: признак операции эта команда уже
+                        // сбросила, и иначе результат остался бы в очереди драйвера.
+                        if driver.has_pending_late_results() {
+                            late_pending = stash_late_results(
+                                num,
+                                driver.as_mut(),
+                                &mut late_stash,
+                                &store,
+                                &audit,
+                            )
+                            .await;
+                        }
 
                         match &res {
                             Ok(resp) if resp.status == ExecuteStatus::Ok => {
@@ -1451,7 +1471,7 @@ impl DeviceManager {
         self.shutdown_all_within(IN_FLIGHT_SHUTDOWN_WAIT).await;
     }
 
-    /// Остановка акторов. Устройство с фоновой банковской операцией ждём не дольше `wait`;
+    /// Остановка акторов. Устройство с фоновой операцией ждём не дольше `wait`;
     /// если операция так и не завершилась, соединение с ним не закрывается (закрытие
     /// прервало бы оплату на PIN-pad), а в журнал пишется предупреждение.
     ///
@@ -1475,7 +1495,7 @@ impl DeviceManager {
             if busy {
                 tracing::warn!(
                     num_device = num,
-                    "Остановка сервера: на устройстве ещё идёт банковская операция, соединение не закрывается. Проверьте результат операции на терминале"
+                    "Остановка сервера: на устройстве ещё идёт операция, соединение не закрывается. Проверьте результат операции на устройстве"
                 );
                 continue;
             }
@@ -1904,7 +1924,7 @@ impl DeviceManager {
         };
         if self.slot_in_flight(num) {
             return Err(OpenKkmError::DeviceInactive(format!(
-                "На устройстве №{num} ещё идёт банковская операция — дождитесь её завершения"
+                "На устройстве №{num} ещё идёт операция — дождитесь её завершения"
             )));
         }
         stop_actor_and_wait(&tx).await?;
@@ -2018,11 +2038,11 @@ impl DeviceManager {
             .filter(|n| affected(*n))
             .collect();
         old_nums.sort_unstable();
-        // Банковская операция на любом из затрагиваемых слотов — ничего не останавливаем:
+        // Фоновая операция на любом из затрагиваемых слотов — ничего не останавливаем:
         // иначе свободные слоты были бы остановлены, а конфигурация осталась прежней.
         if let Some(busy) = old_nums.iter().find(|n| self.slot_in_flight(**n)) {
             return Err(OpenKkmError::DeviceInactive(format!(
-                "На устройстве №{busy} ещё идёт банковская операция — дождитесь её завершения"
+                "На устройстве №{busy} ещё идёт операция — дождитесь её завершения"
             )));
         }
         let mut stopped = Vec::new();
@@ -4333,9 +4353,7 @@ impl DeviceManager {
                 id_cmd,
                 num,
                 ExecuteStatus::Error,
-                format!(
-                    "На устройстве №{num} ещё идёт банковская операция — дождитесь её завершения"
-                ),
+                format!("На устройстве №{num} ещё идёт операция — дождитесь её завершения"),
             );
         }
 
@@ -4689,6 +4707,9 @@ mod late_result_tests {
         }
         fn operation_in_flight(&self) -> bool {
             self.busy.load(Ordering::SeqCst)
+        }
+        fn has_pending_late_results(&self) -> bool {
+            self.late.lock().map(|q| !q.is_empty()).unwrap_or(false)
         }
     }
 
@@ -6374,6 +6395,54 @@ mod late_result_tests {
         // Свободное устройство остановлено, несмотря на зависшее.
         assert!(other.is_closed());
         gate.notify_one();
+        Ok(())
+    }
+
+    // Ревью: после того как актор увидел фоновую операцию, пришла и завершилась следующая
+    // команда (PrintSlipOnTerminal) — она сбросила признак операции. Поздний результат
+    // прежней операции всё равно забирается из очереди драйвера и пишется в журнал.
+    #[tokio::test]
+    async fn late_result_is_collected_after_next_command_clears_busy_flag() -> Result<()> {
+        let h = harness(7, DeviceKind::SberbankPilot, None)?;
+        h.busy.store(true, Ordering::SeqCst);
+        push(
+            &h.script,
+            Err(OpenKkmError::Indeterminate("тайм-аут PIN-pad".into())),
+        );
+        let first = h
+            .mgr
+            .execute_command(request(serde_json::json!({
+                "Command":"PayByPaymentCard","NumDevice":7,"Amount":10.0,"IdCommand":"nx-1"
+            }))?)
+            .await;
+        assert!(first.indeterminate, "{first:?}");
+        // Операция завершилась на терминале, и сразу выполнена следующая команда.
+        push_late(&h.late, approved("nx-1", 7));
+        h.busy.store(false, Ordering::SeqCst);
+        let slip = h
+            .mgr
+            .execute_command(request(serde_json::json!({
+                "Command":"PrintSlipOnTerminal","NumDevice":7,"IdCommand":"nx-2"
+            }))?)
+            .await;
+        assert_eq!(slip.status, ExecuteStatus::Ok, "{slip:?}");
+        let late = Arc::clone(&h.late);
+        assert!(
+            wait_until(|| late.lock().map(|q| q.is_empty()).unwrap_or(false), 4).await,
+            "поздний результат остался в очереди драйвера"
+        );
+        let store = Arc::clone(&h.mgr.store);
+        let persisted = wait_until(
+            || {
+                store
+                    .get("nx-1")
+                    .is_some_and(|r| r.response.rrn_code.as_deref() == Some("RRN-777"))
+            },
+            4,
+        )
+        .await;
+        assert!(persisted, "поздний результат не записан в журнал");
+        h.mgr.shutdown_all().await;
         Ok(())
     }
 

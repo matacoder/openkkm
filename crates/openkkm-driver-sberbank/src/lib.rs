@@ -952,13 +952,24 @@ struct OpState {
     /// Очередь поздних результатов (ключ — `IdCommand` операции): следующий поздний результат
     /// не перезаписывает предыдущий, пока тот не забран.
     late: Mutex<std::collections::VecDeque<LateOperationResult>>,
-    /// Поздний результат положен в очередь, а сервер об этом ещё не узнал: первый опрос
-    /// `operation_in_flight()` после завершения операции вернёт `true`, чтобы актор не
-    /// пропустил операцию, завершившуюся до его проверки, и забрал результат следующим тактом.
-    late_unseen: AtomicBool,
-    /// Сервер уже видел текущую фоновую операцию (`operation_in_flight()` вернул `true`):
-    /// тогда он сам заберёт её поздний результат после завершения.
-    observed: AtomicBool,
+    /// Вызывается ожидающей стороной после тайм-аута, до решения «результат не заберу»
+    /// (детерминированная проверка гонки с завершением операции в тестах).
+    #[cfg(test)]
+    before_abandon: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// Передача результата операции из рабочего потока ожидающей стороне.
+///
+/// Рабочий поток всегда сохраняет результат здесь, а сторона ожидания при тайм-ауте под
+/// той же блокировкой отказывается от него. Поэтому результат либо доставлен ожидающему,
+/// либо попадает в очередь поздних результатов — окна, где он теряется, нет.
+enum Handoff {
+    /// Ожидающая сторона ждёт результат.
+    Waiting,
+    /// Результат сохранён рабочим потоком и ещё не забран.
+    Done(Result<PilotCallOutcome>),
+    /// Ожидающая сторона отказалась от результата (тайм-аут или результат забран).
+    Abandoned,
 }
 
 impl OpState {
@@ -974,9 +985,6 @@ impl OpState {
             }
         }
         queue.push_back(result);
-        if !self.observed.swap(false, Ordering::SeqCst) {
-            self.late_unseen.store(true, Ordering::SeqCst);
-        }
     }
 }
 
@@ -1017,12 +1025,7 @@ impl SberbankDriver {
     /// Забирает самый ранний из ещё не забранных результатов операций, завершившихся на PIN-pad
     /// после тайм-аута (по одному за вызов, в порядке завершения).
     pub fn take_late_operation(&self) -> Option<LateOperationResult> {
-        let mut queue = lock_ignore_poison(&self.state.late);
-        let late = queue.pop_front();
-        if queue.is_empty() {
-            self.state.late_unseen.store(false, Ordering::SeqCst);
-        }
-        late
+        lock_ignore_poison(&self.state.late).pop_front()
     }
 
     /// Есть ли несобранные поздние результаты операций.
@@ -1074,19 +1077,11 @@ impl SberbankDriver {
     /// выполняется в DLL (в том числе в фоне после тайм-аута ответа кассе). Операция,
     /// отменённая по тайм-ауту до старта, не считается: DLL для неё вызвана не будет.
     ///
-    /// Фоновая операция могла завершиться (результат уже в очереди, «занято» снято) раньше,
-    /// чем сервер проверил этот признак после тайм-аута. Тогда первый опрос после появления
-    /// несобранного позднего результата (если сервер ещё не видел эту операцию «идущей»)
-    /// возвращает `true`: сервер продолжит слежение и на
-    /// следующем такте (признак уже `false`) заберёт результат через `take_late_result`.
-    /// Признак одноразовый — иначе сервер, собирающий результаты только после окончания
-    /// операции, ждал бы бесконечно.
+    /// Поздний результат завершившейся операции кладётся в очередь до снятия «занято»;
+    /// сервер забирает его по [`DeviceDriver::has_pending_late_results`], независимо от
+    /// этого признака.
     pub fn operation_in_flight(&self) -> bool {
-        if self.is_busy() && matches!(self.state.gate.phase(), PHASE_PENDING | PHASE_STARTED) {
-            self.state.observed.store(true, Ordering::SeqCst);
-            return true;
-        }
-        self.state.late_unseen.swap(false, Ordering::SeqCst)
+        self.is_busy() && matches!(self.state.gate.phase(), PHASE_PENDING | PHASE_STARTED)
     }
 
     /// Тайм-аут, который драйвер применит к команде (`None` — команда выполняется без PIN-pad).
@@ -1121,16 +1116,30 @@ impl SberbankDriver {
             return Err(busy_error());
         }
         self.state.gate.phase.store(PHASE_PENDING, Ordering::SeqCst);
-        self.state.observed.store(false, Ordering::SeqCst);
         let guard = BusyGuard(Arc::clone(&self.state));
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<PilotCallOutcome>>();
+        // Канал только будит ожидающую сторону; сам результат передаётся через `handoff`.
+        // Закрытие канала без результата — аварийное завершение потока.
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handoff = Arc::new(Mutex::new(Handoff::Waiting));
+        let worker_handoff = Arc::clone(&handoff);
         let state = Arc::clone(&self.state);
         let cmd = command.to_string();
         let idc = id_command.to_string();
 
         drop(tokio::task::spawn_blocking(move || {
             let res = job(&state.gate);
-            if let Err(unsent) = tx.send(res) {
+            let unsent = {
+                let mut slot = lock_ignore_poison(&worker_handoff);
+                match *slot {
+                    Handoff::Waiting => {
+                        *slot = Handoff::Done(res);
+                        None
+                    }
+                    Handoff::Done(_) | Handoff::Abandoned => Some(res),
+                }
+            };
+            let _ = tx.send(());
+            if let Some(unsent) = unsent {
                 if state.gate.phase() == PHASE_CANCELLED {
                     // Операция не начиналась: кассе уже ответили «не начиналась», DLL не вызывалась.
                     tracing::info!(
@@ -1168,8 +1177,31 @@ impl SberbankDriver {
             drop(guard);
         }));
 
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
-            Ok(Ok(res)) => res,
+        let waited = tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await;
+        #[cfg(test)]
+        if waited.is_err() {
+            let hook = lock_ignore_poison(&self.state.before_abandon).take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        // Результат, сохранённый рабочим потоком (в том числе одновременно с тайм-аутом),
+        // доставляется; иначе ожидающая сторона отказывается от него под той же
+        // блокировкой — рабочий поток положит его в очередь поздних результатов.
+        let delivered = {
+            let mut slot = lock_ignore_poison(&handoff);
+            match std::mem::replace(&mut *slot, Handoff::Abandoned) {
+                Handoff::Done(res) => Some(res),
+                Handoff::Waiting | Handoff::Abandoned => None,
+            }
+        };
+        if let Some(res) = delivered {
+            return res;
+        }
+        match waited {
+            Ok(Ok(())) => Err(OpenKkmError::Internal(format!(
+                "Sberbank worker error: поток операции {command} не передал результат"
+            ))),
             Ok(Err(_)) if financial => Err(OpenKkmError::Indeterminate(format!(
                 "Сбербанк: поток операции {command} завершился аварийно, исход неизвестен — требуется сверка"
             ))),
@@ -1302,6 +1334,10 @@ impl DeviceDriver for SberbankDriver {
     fn take_late_result(&mut self) -> Option<CommandResponse> {
         let late = self.take_late_operation()?;
         Some(self.late_to_response(late))
+    }
+
+    fn has_pending_late_results(&self) -> bool {
+        self.has_late_results()
     }
 
     async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
@@ -1644,8 +1680,8 @@ mod tests {
     }
 
     /// Гонка: операция завершилась после тайм-аута раньше, чем сервер проверил
-    /// `operation_in_flight()`. Сервер должен увидеть фоновую операцию и на следующем такте
-    /// забрать результат (логика актора: собирать, когда признак снова `false`).
+    /// `operation_in_flight()`. Признак операции — только «идёт операция», а несобранный
+    /// поздний результат сервер видит по `has_pending_late_results()` и забирает.
     #[tokio::test]
     async fn late_result_finished_before_in_flight_check_is_collected() {
         let mut d = SberbankDriver::new(cfg());
@@ -1667,30 +1703,63 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(!d.is_busy());
-        assert!(d.has_late_results());
-        // Проверка актора после ответа кассе: операция видна, актор начинает слежение.
-        let mut busy_flag = DeviceDriver::operation_in_flight(&d);
+        assert!(!DeviceDriver::operation_in_flight(&d));
         assert!(
-            busy_flag,
+            DeviceDriver::has_pending_late_results(&d),
             "несобранный поздний результат не должен быть потерян"
         );
-        // Такт слежения: операция завершилась — актор забирает поздние результаты.
         let mut collected = Vec::new();
-        for _ in 0..3 {
-            if busy_flag && !DeviceDriver::operation_in_flight(&d) {
-                busy_flag = false;
-            }
-            if !busy_flag {
-                while let Some(late) = DeviceDriver::take_late_result(&mut d) {
-                    collected.push(late);
-                }
-            }
+        while let Some(late) = DeviceDriver::take_late_result(&mut d) {
+            collected.push(late);
         }
-        assert!(!busy_flag);
         assert_eq!(collected.len(), 1);
         assert_eq!(collected[0].id_command, "id-race");
-        assert!(!d.has_late_results());
+        assert!(!DeviceDriver::has_pending_late_results(&d));
         assert!(!DeviceDriver::operation_in_flight(&d));
+    }
+
+    /// Ревью: тайм-аут ожидания уже наступил, а операция завершилась до того, как ожидающая
+    /// сторона отказалась от результата (получатель ещё жив). Результат не теряется: он либо
+    /// доставлен ожидающему, либо лежит в очереди поздних результатов.
+    #[tokio::test]
+    async fn result_finished_right_after_timeout_is_not_lost() {
+        let d = SberbankDriver::new(cfg());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let job_barrier = Arc::clone(&barrier);
+        let state = Arc::clone(&d.state);
+        *lock_ignore_poison(&d.state.before_abandon) = Some(Box::new(move || {
+            // Тайм-аут сработал: отпускаем операцию и ждём, пока рабочий поток завершится
+            // (результат сохранён, «занято» снято) — до решения «не заберу».
+            barrier.wait();
+            for _ in 0..500 {
+                if !state.busy.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }));
+        let res = d
+            .run_blocking(
+                "PayByPaymentCard",
+                "id-edge",
+                Some(10.0),
+                true,
+                20,
+                move |g| {
+                    assert!(g.try_start());
+                    job_barrier.wait();
+                    Ok(outcome(0, "00"))
+                },
+            )
+            .await;
+        assert!(!d.is_busy());
+        let late = d.take_late_operation();
+        let delivered = matches!(&res, Ok(o) if o.r_code == "00");
+        let queued = matches!(&late, Some(l) if l.id_command == "id-edge");
+        assert!(
+            delivered ^ queued,
+            "результат операции потерян или учтён дважды: {res:?} / {late:?}"
+        );
     }
 
     /// Результат, забранный до опроса признака (GetRezult), не оставляет ложной «операции».
