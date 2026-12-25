@@ -44,6 +44,10 @@ pub struct IdempotencyEntry {
     pub stage: Option<CommandStage>,
     #[serde(default)]
     target: Option<(String, u32)>,
+    /// IdCommand сгенерирован сервером (запрос пришёл без IdCommand). По такой записи
+    /// после перезапуска восстанавливается связь «отпечаток → IdCommand».
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_id: bool,
 }
 
 impl IdempotencyEntry {
@@ -96,6 +100,86 @@ pub fn command_fingerprint(
     let bytes = serde_json::to_vec(&(device, canonical))
         .map_err(|e| OpenKkmError::InvalidRequest(format!("Ошибка сериализации команды: {e}")))?;
     Ok(base64::engine::general_purpose::STANDARD.encode(sha256(&bytes)))
+}
+
+/// Отпечаток по алгоритму версии 1 (весь запрос целиком, включая транспортные поля) —
+/// для сверки повтора с записями журнала, сделанными прежней версией сервера.
+pub fn command_fingerprint_v1(
+    body: &serde_json::Value,
+    device: u32,
+    sha256: impl FnOnce(&[u8]) -> [u8; 32],
+) -> Result<String> {
+    use base64::Engine;
+    let mut canonical = body.clone();
+    canonical.sort_all_objects();
+    let bytes = serde_json::to_vec(&(device, canonical))
+        .map_err(|e| OpenKkmError::InvalidRequest(format!("Ошибка сериализации команды: {e}")))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(sha256(&bytes)))
+}
+
+/// Сколько запись прежней версии отпечатка без сравнимых реквизитов принимается как
+/// повтор (по времени её последнего изменения). Повтор после обновления сервера приходит
+/// сразу; старый IdCommand, использованный позже для новой операции, — конфликт.
+pub const LEGACY_REPLAY_WINDOW: chrono::TimeDelta = chrono::TimeDelta::hours(24);
+
+/// Ключевые реквизиты запроса (в копейках) для сверки с записью прежней версии отпечатка,
+/// где хранились только команда, устройство и ответ.
+#[derive(Debug, Clone, Default)]
+pub struct LegacyKey {
+    /// Отпечаток запроса по алгоритму версии 1 ([`command_fingerprint_v1`]).
+    pub fingerprint_v1: Option<String>,
+    /// Итог безналичной оплаты чека (ElectronicPayment + CashLessType1..3), сравнивается
+    /// с `ElectronicPayment` сохранённого ответа.
+    pub electronic_total: Option<i64>,
+    /// Оплата картой в составе чека (ElectronicPayment), сравнивается с суммой
+    /// `RezultProcessing.Amount` сохранённого ответа.
+    pub card_amount: Option<i64>,
+    /// Сумма операции эквайринга (`Amount`), сравнивается с `Amount` сохранённого ответа.
+    pub amount: Option<i64>,
+}
+
+impl LegacyKey {
+    /// Реквизиты сохранённого ответа, отличающиеся от запроса (сравниваются только сохранённые).
+    fn mismatch(&self, response: &CommandResponse) -> Option<&'static str> {
+        let differs = |stored: Option<f64>, requested: Option<i64>| {
+            stored.and_then(crate::money::to_kopecks).is_some_and(|s| {
+                requested.is_some_and(|r| r != s) || (requested.is_none() && s != 0)
+            })
+        };
+        if differs(response.electronic_payment, self.electronic_total) {
+            return Some("ElectronicPayment");
+        }
+        let card = response
+            .rezult_processing
+            .as_ref()
+            .map(|p| p.amount)
+            .filter(|a| *a > 0.0);
+        if differs(card, self.card_amount) {
+            return Some("сумма оплаты картой");
+        }
+        if differs(response.amount, self.amount) {
+            return Some("Amount");
+        }
+        None
+    }
+}
+
+/// Параметры регистрации команды в журнале.
+#[derive(Debug, Clone, Default)]
+pub struct BeginOptions {
+    /// Отпечаток запроса текущей версии ([`command_fingerprint`]).
+    pub fingerprint: Option<String>,
+    /// IdCommand сгенерирован сервером (запрос без IdCommand).
+    pub auto_id: bool,
+    /// Реквизиты для сверки с записями прежней версии отпечатка.
+    pub legacy: LegacyKey,
+}
+
+/// Запись команды без IdCommand для восстановления защиты от повтора после перезапуска.
+#[derive(Debug, Clone)]
+pub struct AutoIdRecord {
+    pub fingerprint: String,
+    pub record: CommandRecord,
 }
 
 struct Slot {
@@ -167,6 +251,29 @@ impl Index {
             .map(|slot| serde_json::from_slice(&slot.bytes).map_err(storage))
             .transpose()
     }
+}
+
+/// Повтор IdCommand, записанного прежней версией отпечатка (версия 1: хешировался весь
+/// запрос вместе с тайм-аутами, поэтому отпечатки несравнимы). Принимается, если:
+/// совпал отпечаток версии 1 (тот же запрос байт в байт), либо сохранённые в ответе
+/// реквизиты (суммы) совпадают с запросом и запись моложе [`LEGACY_REPLAY_WINDOW`].
+/// Иначе — конфликт: старый IdCommand, повторно использованный для новой операции,
+/// не должен получить чужой успешный результат (продажа осталась бы без чека).
+fn legacy_replay_accepted(old: &IdempotencyEntry, legacy: &LegacyKey) -> bool {
+    let id = &old.record.id_command;
+    if legacy.fingerprint_v1.is_some() && old.fingerprint == legacy.fingerprint_v1 {
+        return true;
+    }
+    if let Some(field) = legacy.mismatch(&old.record.response) {
+        tracing::warn!(id_command = %id, field, "Повтор IdCommand прежней версии журнала с другими реквизитами — конфликт");
+        return false;
+    }
+    let age = Utc::now().signed_duration_since(old.record.updated_at);
+    let fresh = age <= LEGACY_REPLAY_WINDOW;
+    if !fresh {
+        tracing::warn!(id_command = %id, "Повтор IdCommand прежней версии журнала старше окна сверки — конфликт");
+    }
+    fresh
 }
 
 /// Данные одобренной оплаты переносятся в ответ, чтобы GetRezult вернул RRN/UniversalID.
@@ -332,12 +439,46 @@ impl CommandStore {
         device: u32,
         fingerprint: Option<String>,
     ) -> Result<Option<CommandRecord>> {
+        let opts = BeginOptions {
+            fingerprint,
+            ..Default::default()
+        };
+        self.try_begin_with(id, command, device, opts).await
+    }
+
+    /// Регистрация команды с признаком автоматического IdCommand и реквизитами для сверки
+    /// с записями прежней версии отпечатка.
+    pub async fn try_begin_with(
+        &self,
+        id: &str,
+        command: &str,
+        device: u32,
+        opts: BeginOptions,
+    ) -> Result<Option<CommandRecord>> {
         if id.is_empty() {
             return Ok(None);
         }
         let (id, command) = (id.to_owned(), command.to_owned());
-        self.blocking(move |s| s.begin(&id, command, device, fingerprint))
+        self.blocking(move |s| s.begin(&id, command, device, opts))
             .await
+    }
+
+    /// Записи команд, пришедших без IdCommand (с отпечатком текущей версии), — для
+    /// восстановления защиты от повтора после перезапуска сервера.
+    pub fn auto_id_records(&self) -> Vec<AutoIdRecord> {
+        let index = self.shared.index.read().unwrap_or_else(|e| e.into_inner());
+        index
+            .entries
+            .keys()
+            .filter_map(|id| index.lookup(id).ok().flatten())
+            .filter(|e| e.auto_id && e.fingerprint_version == FINGERPRINT_VERSION)
+            .filter_map(|e| {
+                Some(AutoIdRecord {
+                    fingerprint: e.fingerprint?,
+                    record: e.record,
+                })
+            })
+            .collect()
     }
 
     pub async fn update(&self, id: &str, response: CommandResponse) -> Result<()> {
@@ -408,8 +549,13 @@ impl Shared {
         id: &str,
         command: String,
         device: u32,
-        fingerprint: Option<String>,
+        opts: BeginOptions,
     ) -> Result<Option<CommandRecord>> {
+        let BeginOptions {
+            fingerprint,
+            auto_id,
+            legacy,
+        } = opts;
         let _w = self.writer.lock().map_err(storage)?;
         let target = (command, device);
         if let Some(old) = self.get_entry(id)? {
@@ -418,15 +564,21 @@ impl Shared {
                 .target
                 .clone()
                 .unwrap_or_else(|| (response.command.clone(), response.num_device));
-            // Отпечаток записи другой версии алгоритма несравним с новым: повтор той же
-            // команды после обновления сервера получает сохранённый результат, а не конфликт
-            // (иначе учётная система повторила бы операцию с новым IdCommand — двойной чек).
-            let same_algorithm = old.fingerprint_version == FINGERPRINT_VERSION;
-            if previous != target || (same_algorithm && old.fingerprint != fingerprint) {
-                return Err(OpenKkmError::Conflict(format!(
+            let conflict = || {
+                OpenKkmError::Conflict(format!(
                     "IdCommand={id} уже использован для другой команды, устройства или тела запроса. \
                      Результат исходной команды не изменён — запросите GetRezult"
-                )));
+                ))
+            };
+            if previous != target {
+                return Err(conflict());
+            }
+            if old.fingerprint_version == FINGERPRINT_VERSION {
+                if old.fingerprint != fingerprint {
+                    return Err(conflict());
+                }
+            } else if !legacy_replay_accepted(&old, &legacy) {
+                return Err(conflict());
             }
             return Ok(Some(old.record));
         }
@@ -444,6 +596,7 @@ impl Shared {
             fingerprint,
             fingerprint_version: FINGERPRINT_VERSION,
             stage: None,
+            auto_id,
         })?;
         Ok(None)
     }
@@ -463,6 +616,7 @@ impl Shared {
                 fingerprint_version: FINGERPRINT_VERSION,
                 stage: None,
                 target: None,
+                auto_id: false,
             },
         })
     }
@@ -798,41 +952,121 @@ mod tests {
         Ok(())
     }
 
+    fn legacy_line(id: &str, response: &CommandResponse, at: DateTime<Utc>, fp: &str) -> String {
+        // Формат строки журнала прежней версии: запись + fingerprint + target, без версии.
+        serde_json::json!({
+            "id_command": id,
+            "status": ExecuteStatus::Ok,
+            "updated_at": at,
+            "response": response,
+            "fingerprint": fp,
+            "target": [response.command, response.num_device],
+        })
+        .to_string()
+    }
+
+    fn legacy_key(electronic: Option<i64>) -> BeginOptions {
+        BeginOptions {
+            fingerprint: Some("novyi".into()),
+            auto_id: false,
+            legacy: LegacyKey {
+                electronic_total: electronic,
+                ..Default::default()
+            },
+        }
+    }
+
     // Запись WAL прежней версии (отпечаток всего запроса, без поля версии) после обновления
-    // сервера: повтор того же IdCommand получает сохранённый результат, а не конфликт.
+    // сервера: повтор того же IdCommand с теми же реквизитами получает сохранённый результат,
+    // а старый IdCommand, использованный для продажи на другую сумму, — конфликт.
     #[tokio::test]
-    async fn legacy_fingerprint_entry_returns_cached_result_not_conflict() -> TestResult {
+    async fn legacy_fingerprint_entry_checks_stored_amounts() -> TestResult {
         let path = path();
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let mut response = CommandResponse::ok("RegisterCheck", "legacy-1", 1);
         response.check_number = Some(17);
-        // Формат строки журнала прежней версии: запись + fingerprint + target, без версии.
-        let legacy = serde_json::json!({
-            "id_command": "legacy-1",
-            "status": ExecuteStatus::Ok,
-            "updated_at": Utc::now(),
-            "response": response,
-            "fingerprint": "c3RhcmF5YS12ZXJzaXlh",
-            "target": ["RegisterCheck", 1],
-        });
-        std::fs::write(&path, format!("{legacy}\n"))?;
+        response.electronic_payment = Some(100.0);
+        let mut acq = CommandResponse::ok("PayByPaymentCard", "legacy-acq", 2);
+        acq.amount = Some(50.0);
+        let old = Utc::now() - chrono::TimeDelta::hours(48);
+        let mut bare = CommandResponse::ok("RegisterCheck", "legacy-old", 1);
+        bare.check_number = Some(5);
+        let lines = [
+            legacy_line("legacy-1", &response, Utc::now(), "c3RhcmF5YS12ZXJzaXlh"),
+            legacy_line("legacy-acq", &acq, Utc::now(), "YWNx"),
+            legacy_line("legacy-old", &bare, old, "djEtdG9jaG5v"),
+            legacy_line("legacy-new", &bare, Utc::now(), "c3ZlemhpeQ=="),
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n")?;
         let store = CommandStore::open(Some(path.clone()), 10)?;
         assert_eq!(
             store.get_entry("legacy-1")?.map(|e| e.fingerprint_version),
             Some(1)
         );
+        // Сумма запроса отличается от сохранённой в ответе — конфликт, а не старый успех.
+        assert!(matches!(
+            store
+                .try_begin_with("legacy-1", "RegisterCheck", 1, legacy_key(Some(100_000)))
+                .await,
+            Err(OpenKkmError::Conflict(_))
+        ));
+        assert!(matches!(
+            store
+                .try_begin_with("legacy-1", "RegisterCheck", 1, legacy_key(None))
+                .await,
+            Err(OpenKkmError::Conflict(_))
+        ));
         let replay = store
-            .try_begin_with_fingerprint("legacy-1", "RegisterCheck", 1, Some("novyi".into()))
+            .try_begin_with("legacy-1", "RegisterCheck", 1, legacy_key(Some(10_000)))
             .await?
             .ok_or("повтор не распознан")?;
         assert_eq!(replay.status, ExecuteStatus::Ok);
         assert_eq!(replay.response.check_number, Some(17));
+        // Сумма операции эквайринга сверяется с Amount ответа.
+        let acq_key = |amount| BeginOptions {
+            legacy: LegacyKey {
+                amount: Some(amount),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(matches!(
+            store
+                .try_begin_with("legacy-acq", "PayByPaymentCard", 2, acq_key(50_000))
+                .await,
+            Err(OpenKkmError::Conflict(_))
+        ));
+        assert!(store
+            .try_begin_with("legacy-acq", "PayByPaymentCard", 2, acq_key(5_000))
+            .await?
+            .is_some());
+        // Сравнить нечего: свежая запись принимается, запись старше окна — конфликт.
+        assert!(store
+            .try_begin_with("legacy-new", "RegisterCheck", 1, legacy_key(Some(0)))
+            .await?
+            .is_some());
+        assert!(matches!(
+            store
+                .try_begin_with("legacy-old", "RegisterCheck", 1, legacy_key(Some(0)))
+                .await,
+            Err(OpenKkmError::Conflict(_))
+        ));
+        // Тот же запрос байт в байт (совпал отпечаток версии 1) принимается и после окна.
+        let mut exact = legacy_key(Some(0));
+        exact.legacy.fingerprint_v1 = Some("djEtdG9jaG5v".into());
+        assert_eq!(
+            store
+                .try_begin_with("legacy-old", "RegisterCheck", 1, exact)
+                .await?
+                .and_then(|r| r.response.check_number),
+            Some(5)
+        );
         // Другая команда или устройство — по-прежнему конфликт.
         assert!(matches!(
             store
-                .try_begin_with_fingerprint("legacy-1", "RegisterCheck", 2, Some("novyi".into()))
+                .try_begin_with("legacy-1", "RegisterCheck", 2, legacy_key(Some(10_000)))
                 .await,
             Err(OpenKkmError::Conflict(_))
         ));
@@ -1007,6 +1241,37 @@ mod tests {
         );
         drop(first);
         assert!(CommandStore::open(Some(path.clone()), 10).is_ok());
+        cleanup(&path);
+        Ok(())
+    }
+
+    // Признак автоматического IdCommand хранится в журнале и переживает перезапуск
+    // и последующее обновление результата.
+    #[tokio::test]
+    async fn auto_id_flag_survives_restart() -> TestResult {
+        let path = path();
+        let store = CommandStore::open(Some(path.clone()), 10)?;
+        let auto = BeginOptions {
+            fingerprint: Some("fp-auto".into()),
+            auto_id: true,
+            ..Default::default()
+        };
+        store.try_begin_with("auto-1", "Pay", 1, auto).await?;
+        store
+            .update("auto-1", CommandResponse::ok("Pay", "auto-1", 1))
+            .await?;
+        store
+            .try_begin_with_fingerprint("manual", "Pay", 1, Some("fp-manual".into()))
+            .await?;
+        drop(store);
+        let reopened = CommandStore::open(Some(path.clone()), 10)?;
+        let records = reopened.auto_id_records();
+        assert_eq!(records.len(), 1);
+        let rec = records.first().ok_or("нет записи")?;
+        assert_eq!(rec.fingerprint, "fp-auto");
+        assert_eq!(rec.record.id_command, "auto-1");
+        assert_eq!(rec.record.status, ExecuteStatus::Ok);
+        drop(reopened);
         cleanup(&path);
         Ok(())
     }

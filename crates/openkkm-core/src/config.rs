@@ -204,6 +204,12 @@ pub struct ServerConfig {
     /// IdCommand (даже если `max_command_history` меньше).
     #[serde(default = "default_min_dedup_retention")]
     pub min_dedup_retention: usize,
+    /// Политика повтора ЗАВЕРШЁННОЙ денежной операции по карте без IdCommand в окне
+    /// `auto_id_dedup_window_secs`. `false` (по умолчанию) — операция выполняется снова
+    /// с предупреждением о возможном дубле (два одинаковых чека подряд — обычная продажа);
+    /// `true` — возвращается сохранённый результат, повторная операция не выполняется.
+    #[serde(default)]
+    pub dedup_completed_without_id: bool,
 }
 
 /// Окно распознавания повтора денежной команды без IdCommand по умолчанию, с.
@@ -244,6 +250,7 @@ impl Default for ServerConfig {
             auto_id_dedup_window_secs: DEFAULT_AUTO_ID_DEDUP_WINDOW_SECS,
             lifecycle_lock_timeout_ms: DEFAULT_LIFECYCLE_LOCK_TIMEOUT_MS,
             min_dedup_retention: crate::idempotency::MIN_DEDUP_RETENTION,
+            dedup_completed_without_id: false,
         }
     }
 }
@@ -981,9 +988,11 @@ fn server_safety_windows_have_defaults_and_are_configurable() -> Result<(), toml
     assert_eq!(parsed.server.auto_id_dedup_window_secs, 120);
     assert_eq!(parsed.server.lifecycle_lock_timeout_ms, 2_000);
     assert_eq!(parsed.server.min_dedup_retention, 10_000);
+    assert!(!d.dedup_completed_without_id && !parsed.server.dedup_completed_without_id);
     let custom = toml::from_str::<AppConfig>(
-        "[server]\nauto_id_dedup_window_secs = 30\nlifecycle_lock_timeout_ms = 500\nmin_dedup_retention = 50",
+        "[server]\nauto_id_dedup_window_secs = 30\nlifecycle_lock_timeout_ms = 500\nmin_dedup_retention = 50\ndedup_completed_without_id = true",
     )?;
+    assert!(custom.server.dedup_completed_without_id);
     assert_eq!(custom.server.auto_id_dedup_window_secs, 30);
     assert_eq!(custom.server.lifecycle_lock_timeout_ms, 500);
     assert_eq!(custom.server.min_dedup_retention, 50);
@@ -998,7 +1007,9 @@ fn example_config_documents_new_settings() -> Result<(), toml::de::Error> {
     assert_eq!(cfg.server.auto_id_dedup_window_secs, 120);
     assert_eq!(cfg.server.lifecycle_lock_timeout_ms, 2_000);
     assert_eq!(cfg.server.min_dedup_retention, 10_000);
+    assert!(!cfg.server.dedup_completed_without_id);
     for key in [
+        "dedup_completed_without_id",
         "probe_unknown_serial",
         "probe_unknown_lan",
         "auto_id_dedup_window_secs",
