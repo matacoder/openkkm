@@ -48,6 +48,7 @@ pub const MAX_COMMAND_TIMEOUT_SECS: u64 = 3600;
 /// команды плюс запас на ожидание блокировки слота и регистрацию в журнале. По истечении
 /// клиент получает Status=1 «выполняется — опросите GetRezult», а команда продолжается.
 pub const EXECUTE_RESPONSE_DEADLINE_SECS: u64 = MAX_COMMAND_TIMEOUT_SECS + 60;
+const _: () = assert!(EXECUTE_RESPONSE_DEADLINE_SECS > MAX_COMMAND_TIMEOUT_SECS);
 
 /// Ответ «запрос выполняется, исход пока неизвестен»: внешний тайм-аут ожидания ответа
 /// сработал раньше, чем завершилась команда. Status=1 с IdCommand — клиент опрашивает GetRezult
@@ -5821,7 +5822,6 @@ mod late_result_tests {
     // максимального ожидания команды.
     #[test]
     fn execute_timeouts_cover_max_command_wait() {
-        assert!(EXECUTE_RESPONSE_DEADLINE_SECS > MAX_COMMAND_TIMEOUT_SECS);
         for path in ["/Execute", "/execute", "/Execute/sync", "/Execute/async"] {
             assert!(
                 crate::http::request_timeout(path)

@@ -20,6 +20,7 @@ pub const SERVER_EXECUTE_TIMEOUT_SECS: u64 = 3600 + 60 + 30;
 /// Тайм-аут ожидания ответа сервера: не меньше серверного, чтобы ответ «выполняется»
 /// или результат сервера дошёл до расширения раньше, чем хост прервёт ожидание.
 pub const ADDIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(SERVER_EXECUTE_TIMEOUT_SECS + 30);
+const _: () = assert!(SERVER_EXECUTE_TIMEOUT_SECS > 3600);
 
 #[derive(Parser)]
 #[command(
@@ -415,7 +416,6 @@ mod tests {
     // Ревью 4 п.3: тайм-аут хоста не короче серверного ожидания /Execute.
     #[test]
     fn addin_timeout_not_shorter_than_server() {
-        assert!(SERVER_EXECUTE_TIMEOUT_SECS > 3600);
         assert!(ADDIN_REQUEST_TIMEOUT > Duration::from_secs(SERVER_EXECUTE_TIMEOUT_SECS));
     }
 
