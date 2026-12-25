@@ -1,5 +1,5 @@
 use clap::Parser;
-use openkkm_core::api::{CommandResponse, ExecuteStatus};
+use openkkm_core::api::{CommandResponse, ExecuteStatus, AUTO_ID_HEADER};
 use serde_json::json;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -12,6 +12,10 @@ const MAX_NATIVE_MSG_LEN: usize = 400_000;
 
 /// Максимальный размер ответа хоста браузеру (ограничение Native Messaging — 1 МБ).
 pub const MAX_RESPONSE_LEN: usize = 1024 * 1024;
+
+/// Предельный размер ответа сервера, который хост читает целиком (крупный слип); больший
+/// ответ не читается — исход неизвестен (`Status=1`), а не ошибка.
+pub const MAX_SERVER_RESPONSE_LEN: usize = 16 * 1024 * 1024;
 
 /// HTTP-тайм-аут сервера для `/Execute`, с (`openkkm-server`: `EXECUTE_HTTP_TIMEOUT_SECS` =
 /// `MAX_COMMAND_TIMEOUT_SECS` 3600 + 60 + 30). Команда может выполняться до этого времени.
@@ -106,24 +110,35 @@ fn error_json(message: String) -> Vec<u8> {
     serde_json::to_vec(&err_resp).unwrap_or_default()
 }
 
-/// Ответ при тайм-ауте ожидания сервера: запрос отправлен и, возможно, выполняется —
-/// Status=1 с IdCommand из запроса (если был), чтобы учётная система опросила GetRezult,
-/// а не повторила операцию.
-pub fn still_running_json(request: &[u8]) -> Vec<u8> {
+/// Строковое поле запроса; `IdCommand` может быть и числом (учётная система передаёт число).
+fn request_field(parsed: &serde_json::Value, name: &str) -> String {
+    match parsed.get(name) {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Команда, IdCommand и NumDevice запроса — для ответа хоста без ответа сервера.
+fn request_identity(request: &[u8]) -> (String, String, u32) {
     let parsed: serde_json::Value = serde_json::from_slice(request).unwrap_or_default();
-    let field = |name: &str| {
-        parsed
-            .get(name)
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let (command, id) = (field("Command"), field("IdCommand"));
     let num = parsed
         .get("NumDevice")
         .and_then(serde_json::Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(0);
+    (
+        request_field(&parsed, "Command"),
+        request_field(&parsed, "IdCommand"),
+        num,
+    )
+}
+
+/// Ответ при тайм-ауте ожидания сервера: запрос отправлен и, возможно, выполняется —
+/// Status=1 с IdCommand из запроса (если был), чтобы учётная система опросила GetRezult,
+/// а не повторила операцию.
+pub fn still_running_json(request: &[u8]) -> Vec<u8> {
+    let (command, id, num) = request_identity(request);
     let mut resp = CommandResponse::ok(command, id.clone(), num);
     resp.status = ExecuteStatus::Run;
     resp.indeterminate = true;
@@ -157,50 +172,61 @@ pub fn is_money_command(cmd: &str) -> bool {
     )
 }
 
+/// Запрос, подготовленный к отправке серверу.
+pub struct PreparedRequest {
+    pub body: Vec<u8>,
+    /// IdCommand сгенерирован хостом (передаётся заголовок [`AUTO_ID_HEADER`]): сервер
+    /// распознаёт повтор такого запроса по отпечатку тела, как запрос без IdCommand.
+    pub auto_id: bool,
+}
+
+/// Есть ли в запросе IdCommand учётной системы: непустая строка или число.
+fn has_client_id(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    match obj.get("IdCommand") {
+        Some(serde_json::Value::String(id)) => !id.trim().is_empty(),
+        Some(serde_json::Value::Number(_)) => true,
+        _ => false,
+    }
+}
+
 /// Подготавливает запрос к отправке: денежной команде без `IdCommand` присваивается
 /// идентификатор ДО отправки, чтобы при обрыве связи вернуть его учётной системе для опроса
-/// `GetRezult` (а не допустить повтор операции с новым идентификатором).
-pub fn prepare_request(msg: Vec<u8>) -> Vec<u8> {
+/// `GetRezult` (а не допустить повтор операции с новым идентификатором). Существующий
+/// IdCommand (строка или число) не заменяется никогда.
+pub fn prepare_request(msg: Vec<u8>) -> PreparedRequest {
+    let keep = |body| PreparedRequest {
+        body,
+        auto_id: false,
+    };
     let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_slice::<serde_json::Value>(&msg)
     else {
-        return msg;
+        return keep(msg);
     };
     let is_money = obj
         .get("Command")
         .and_then(serde_json::Value::as_str)
         .is_some_and(is_money_command);
-    let has_id = obj
-        .get("IdCommand")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|id| !id.trim().is_empty());
-    if !is_money || has_id {
-        return msg;
+    if !is_money || has_client_id(&obj) {
+        return keep(msg);
     }
     obj.insert(
         "IdCommand".into(),
         serde_json::Value::String(format!("addin-{}", uuid::Uuid::new_v4())),
     );
-    serde_json::to_vec(&serde_json::Value::Object(obj)).unwrap_or(msg)
+    match serde_json::to_vec(&serde_json::Value::Object(obj)) {
+        Ok(body) => PreparedRequest {
+            body,
+            auto_id: true,
+        },
+        Err(_) => keep(msg),
+    }
 }
 
 /// Ответ при обрыве связи ПОСЛЕ начала отправки запроса (запись тела, чтение или разбор
 /// ответа): сервер мог принять и выполнить команду, поэтому `Status=1` + `Indeterminate`
 /// и IdCommand из запроса — учётная система опрашивает `GetRezult`, а не повторяет операцию.
 pub fn connection_lost_json(request: &[u8], reason: &str) -> Vec<u8> {
-    let parsed: serde_json::Value = serde_json::from_slice(request).unwrap_or_default();
-    let field = |name: &str| {
-        parsed
-            .get(name)
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let (command, id) = (field("Command"), field("IdCommand"));
-    let num = parsed
-        .get("NumDevice")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .unwrap_or(0);
+    let (command, id, num) = request_identity(request);
     let mut resp = CommandResponse::ok(command, id.clone(), num);
     resp.status = ExecuteStatus::Run;
     resp.indeterminate = true;
@@ -232,11 +258,14 @@ pub async fn forward(
     auth: Option<&str>,
     msg: Vec<u8>,
 ) -> Vec<u8> {
-    let msg = prepare_request(msg);
+    let PreparedRequest { body: msg, auto_id } = prepare_request(msg);
     let mut request = client
         .post(url)
         .header("Content-Type", "application/json; charset=UTF-8")
         .body(msg.clone());
+    if auto_id {
+        request = request.header(AUTO_ID_HEADER, "1");
+    }
     if let Some(value) = auth {
         request = request.header("Authorization", value);
     }
@@ -252,25 +281,145 @@ pub async fn forward(
     }
 }
 
-/// Ответ сервера, пригодный для передачи браузеру: больше 1 МБ — понятная ошибка.
-pub fn limit_response(body: Vec<u8>) -> Vec<u8> {
-    if body.len() > MAX_RESPONSE_LEN {
-        return error_json(format!(
-            "Ответ OpenKKM слишком большой для браузерного расширения ({} байт, допустимо не более {} байт). Запросите данные частями или используйте HTTP API напрямую.",
-            body.len(),
-            MAX_RESPONSE_LEN
-        ));
+/// Пометка вместо поля, не поместившегося в сообщение браузеру.
+const OMITTED_SLIP: &str = "слип не передан, слишком большой — получите через GetRezult/печать";
+const OMITTED_FIELD: &str =
+    "значение не передано, слишком большое для браузерного расширения — получите через GetRezult";
+/// Строки короче этого не урезаются: реквизиты ответа (Status, IdCommand, суммы, RRN) малы.
+const SHRINK_MIN_FIELD_LEN: usize = 256;
+
+/// Крупные строки ответа (не короче [`SHRINK_MIN_FIELD_LEN`]): длина в JSON и путь к ним.
+fn large_strings(
+    value: &serde_json::Value,
+    path: &mut Vec<serde_json::Value>,
+    out: &mut Vec<(usize, Vec<serde_json::Value>)>,
+) {
+    match value {
+        serde_json::Value::String(s) if s.len() >= SHRINK_MIN_FIELD_LEN => {
+            out.push((encoded_len(value), path.clone()));
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                path.push(serde_json::Value::String(k.clone()));
+                large_strings(v, path, out);
+                path.pop();
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (i, v) in items.iter().enumerate() {
+                path.push(serde_json::Value::from(i));
+                large_strings(v, path, out);
+                path.pop();
+            }
+        }
+        _ => {}
     }
-    body
 }
 
-/// Читает тело ответа, прекращая чтение после превышения лимита (не держит в памяти лишнее).
+fn value_at<'a>(
+    value: &'a mut serde_json::Value,
+    path: &[serde_json::Value],
+) -> Option<&'a mut serde_json::Value> {
+    path.iter().try_fold(value, |cur, key| match key {
+        serde_json::Value::String(k) => cur.get_mut(k.as_str()),
+        serde_json::Value::Number(i) => cur.get_mut(usize::try_from(i.as_u64()?).ok()?),
+        _ => None,
+    })
+}
+
+fn encoded_len(value: &serde_json::Value) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |v| v.len())
+}
+
+fn append_warning(value: &mut serde_json::Value, note: &str) {
+    if let Some(obj) = value.as_object_mut() {
+        let prev = obj
+            .get("Warning")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let text = if prev.is_empty() {
+            note.to_owned()
+        } else {
+            format!("{note}. {prev}")
+        };
+        obj.insert("Warning".into(), serde_json::Value::String(text));
+    }
+}
+
+/// Урезает разобранный ответ сервера до лимита сообщения Native Messaging (1 МиБ):
+/// крупные строки (слип, данные чека) заменяются пометкой — от самых длинных, а Status,
+/// IdCommand и реквизиты операции сохраняются: учётная система не принимает выполненную
+/// операцию за ошибку.
+pub fn shrink_response(mut value: serde_json::Value, limit: usize) -> Vec<u8> {
+    let note = "Ответ сервера OpenKKM превышает лимит браузерного расширения (1 МиБ): крупные \
+                поля (слип) не переданы — получите их через GetRezult или печать";
+    append_warning(&mut value, note);
+    let mut size = encoded_len(&value);
+    let mut candidates = Vec::new();
+    large_strings(&value, &mut Vec::new(), &mut candidates);
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
+    for (len, path) in candidates {
+        if size <= limit {
+            break;
+        }
+        let is_slip = path
+            .last()
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|k| k.to_ascii_lowercase().contains("slip"));
+        let marker = if is_slip { OMITTED_SLIP } else { OMITTED_FIELD };
+        if let Some(slot) = value_at(&mut value, &path) {
+            *slot = serde_json::Value::String(marker.into());
+            size = size.saturating_sub(len.saturating_sub(marker.len() + 2));
+        }
+    }
+    // Остались крупные массивы или объекты мелких значений: сначала отбрасываются массивы,
+    // затем вложенные объекты — скалярные реквизиты (Status, IdCommand, суммы) остаются.
+    for drop_objects in [false, true] {
+        if encoded_len(&value) <= limit {
+            break;
+        }
+        if let Some(obj) = value.as_object_mut() {
+            obj.retain(|_, v| !v.is_array() && !(drop_objects && v.is_object()));
+        }
+    }
+    serde_json::to_vec(&value).unwrap_or_default()
+}
+
+/// Ответ сервера, пригодный для передачи браузеру. Больше 1 МиБ — урезается с сохранением
+/// Status/IdCommand ([`shrink_response`]); не разбирается — `Status=1` + `Indeterminate`
+/// с IdCommand запроса: операция могла пройти.
+pub fn limit_response(body: Vec<u8>, request: &[u8]) -> Vec<u8> {
+    if body.len() <= MAX_RESPONSE_LEN {
+        return body;
+    }
+    match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(value) if value.is_object() => shrink_response(value, MAX_RESPONSE_LEN),
+        _ => connection_lost_json(
+            request,
+            &format!(
+                "ответ сервера слишком большой и не разобран ({} байт)",
+                body.len()
+            ),
+        ),
+    }
+}
+
+/// Читает тело ответа (не больше [`MAX_SERVER_RESPONSE_LEN`]) и готовит его для браузера.
 async fn read_limited(mut resp: reqwest::Response, request: &[u8]) -> Vec<u8> {
-    if resp
+    let too_big = |len: usize| {
+        connection_lost_json(
+            request,
+            &format!(
+                "ответ сервера больше {MAX_SERVER_RESPONSE_LEN} байт ({len} байт) не прочитан"
+            ),
+        )
+    };
+    if let Some(len) = resp
         .content_length()
-        .is_some_and(|len| len > MAX_RESPONSE_LEN as u64)
+        .filter(|len| *len > MAX_SERVER_RESPONSE_LEN as u64)
     {
-        return limit_response(vec![0; MAX_RESPONSE_LEN + 1]);
+        return too_big(usize::try_from(len).unwrap_or(usize::MAX));
     }
     let http_status = resp.status();
     let mut buf = Vec::new();
@@ -278,8 +427,8 @@ async fn read_limited(mut resp: reqwest::Response, request: &[u8]) -> Vec<u8> {
         match resp.chunk().await {
             Ok(Some(chunk)) => {
                 buf.extend_from_slice(&chunk);
-                if buf.len() > MAX_RESPONSE_LEN {
-                    return limit_response(buf);
+                if buf.len() > MAX_SERVER_RESPONSE_LEN {
+                    return too_big(buf.len());
                 }
             }
             Ok(None) => break,
@@ -306,7 +455,7 @@ async fn read_limited(mut resp: reqwest::Response, request: &[u8]) -> Vec<u8> {
             ),
         );
     }
-    buf
+    limit_response(buf, request)
 }
 // Read one length-prefixed Native Messaging JSON frame (4-byte LE uint32 + UTF-8 JSON).
 pub fn read_native_message<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
@@ -594,11 +743,14 @@ mod tests {
         assert_eq!(parsed["Status"], 2, "{parsed}");
     }
 
-    /// Мок-сервер: читает запрос целиком (заголовки + тело по Content-Length), передаёт его
-    /// в канал и отвечает `reply` (пусто — просто закрывает соединение).
+    /// Мок-сервер: читает запрос целиком (заголовки + тело по Content-Length), передаёт
+    /// заголовки и тело в канал и отвечает `reply` (пусто — просто закрывает соединение).
     async fn mock_server(
-        reply: &'static [u8],
-    ) -> Option<(String, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>)> {
+        reply: Vec<u8>,
+    ) -> Option<(
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<(String, Vec<u8>)>,
+    )> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
         let addr = listener.local_addr().ok()?.to_string();
@@ -624,13 +776,16 @@ mod tests {
                             })
                             .unwrap_or(0);
                         if buf.len() >= pos + 4 + len {
-                            let _ = tx.send(buf[pos + 4..pos + 4 + len].to_vec());
+                            let _ = tx.send((
+                                text[..pos].to_owned(),
+                                buf[pos + 4..pos + 4 + len].to_vec(),
+                            ));
                             break;
                         }
                     }
                 }
                 if !reply.is_empty() {
-                    let _ = sock.write_all(reply).await;
+                    let _ = sock.write_all(&reply).await;
                 }
                 drop(sock);
             }
@@ -638,11 +793,19 @@ mod tests {
         Some((format!("http://{addr}/Execute"), rx))
     }
 
+    fn has_auto_id_header(headers: &str) -> bool {
+        headers.lines().any(|l| {
+            l.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case(AUTO_ID_HEADER) && v.trim() == "1"
+            })
+        })
+    }
+
     // Ревью 5 п.1: сервер прочитал запрос и разорвал соединение, не ответив, — команда могла
     // выполниться. Status=1 + Indeterminate + IdCommand из запроса, а не Status=2.
     #[tokio::test]
     async fn connection_closed_after_request_is_indeterminate() {
-        let Some((url, mut rx)) = mock_server(b"").await else {
+        let Some((url, mut rx)) = mock_server(Vec::new()).await else {
             panic_free_fail();
             return;
         };
@@ -657,14 +820,17 @@ mod tests {
         assert!(parsed["Message"]
             .as_str()
             .is_some_and(|m| m.contains("GetRezult") && m.contains("ext-7")));
-        assert!(rx.recv().await.is_some(), "сервер получил запрос");
+        let sent = rx.recv().await;
+        assert!(sent.is_some(), "сервер получил запрос");
+        // IdCommand учётной системы — не автоматический: заголовка нет.
+        assert!(!sent.is_some_and(|(h, _)| has_auto_id_header(&h)));
     }
 
     // Ревью 5 п.1: денежная команда без IdCommand — хост присваивает идентификатор до отправки,
     // сервер получает его в запросе, а при обрыве он возвращается учётной системе.
     #[tokio::test]
     async fn money_command_without_id_gets_id_before_sending() {
-        let Some((url, mut rx)) = mock_server(b"").await else {
+        let Some((url, mut rx)) = mock_server(Vec::new()).await else {
             panic_free_fail();
             return;
         };
@@ -680,13 +846,16 @@ mod tests {
         assert_eq!(parsed["Status"], 1, "{parsed}");
         let id = parsed["IdCommand"].as_str().unwrap_or_default().to_owned();
         assert!(id.starts_with("addin-"), "{parsed}");
-        let sent: serde_json::Value =
-            serde_json::from_slice(&rx.recv().await.unwrap_or_default()).unwrap_or_default();
+        let (headers, body) = rx.recv().await.unwrap_or_default();
+        let sent: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
         assert_eq!(sent["IdCommand"], id.as_str(), "{sent}");
+        // Ревью: сервер должен знать, что IdCommand сгенерирован хостом, — иначе повтор
+        // из учётной системы с новым идентификатором выполнялся как новая операция.
+        assert!(has_auto_id_header(&headers), "{headers}");
 
         // Обрезанный ответ (заголовки есть, тело короче Content-Length) — тоже Indeterminate.
         let Some((url, _rx)) = mock_server(
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{\"Status\":",
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{\"Status\":".to_vec(),
         )
         .await
         else {
@@ -706,9 +875,32 @@ mod tests {
 
         // Чтение без IdCommand не получает идентификатор, существующий IdCommand не меняется.
         let plain = br#"{"Command":"GetDataKKT"}"#.to_vec();
-        assert_eq!(prepare_request(plain.clone()), plain);
+        let prepared = prepare_request(plain.clone());
+        assert_eq!((prepared.body, prepared.auto_id), (plain, false));
         let with_id = br#"{"Command":"RegisterCheck","IdCommand":"x"}"#.to_vec();
-        assert_eq!(prepare_request(with_id.clone()), with_id);
+        let prepared = prepare_request(with_id.clone());
+        assert_eq!((prepared.body, prepared.auto_id), (with_id, false));
+    }
+
+    // Ревью: числовой IdCommand (12345) хост молча заменял сгенерированным UUID — учётная
+    // система не находила результат по своему идентификатору.
+    #[tokio::test]
+    async fn numeric_id_command_is_kept() {
+        let numeric = br#"{"Command":"RegisterCheck","IdCommand":12345}"#.to_vec();
+        let prepared = prepare_request(numeric.clone());
+        assert_eq!((prepared.body, prepared.auto_id), (numeric.clone(), false));
+        let Some((url, mut rx)) = mock_server(Vec::new()).await else {
+            panic_free_fail();
+            return;
+        };
+        let out = forward(&reqwest::Client::new(), &url, None, numeric).await;
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+        assert_eq!(parsed["Status"], 1, "{parsed}");
+        assert_eq!(parsed["IdCommand"], "12345", "{parsed}");
+        let (headers, body) = rx.recv().await.unwrap_or_default();
+        let sent: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        assert_eq!(sent["IdCommand"], 12345, "{sent}");
+        assert!(!has_auto_id_header(&headers), "{headers}");
     }
 
     fn panic_free_fail() {
@@ -716,17 +908,175 @@ mod tests {
         assert!(started.is_some(), "не удалось запустить мок-сервер");
     }
 
+    // Ревью: ответ сервера больше 1 МиБ (крупный слип) превращался в Status=2 с пустым
+    // IdCommand, хотя оплата могла пройти. Теперь ответ урезается: Status, IdCommand и
+    // реквизиты сохраняются, слип заменяется пометкой.
     #[test]
-    fn oversized_response_is_replaced_with_error() {
+    fn oversized_response_keeps_status_and_id() {
+        let request = br#"{"Command":"PayByPaymentCard","IdCommand":"big-1","NumDevice":2}"#;
         let small = br#"{"Status":0}"#.to_vec();
-        assert_eq!(limit_response(small.clone()), small);
-        let big = vec![b'x'; MAX_RESPONSE_LEN + 1];
-        let out = limit_response(big);
-        assert!(out.len() < MAX_RESPONSE_LEN);
-        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
-        assert!(parsed["Error"]
-            .as_str()
-            .is_some_and(|e| e.contains("слишком большой")));
+        assert_eq!(limit_response(small.clone(), request), small);
+        let slip = "x".repeat(MAX_RESPONSE_LEN + 10);
+        let big = serde_json::to_vec(&serde_json::json!({
+            "Status": 0, "IdCommand": "big-1", "NumDevice": 2, "Command": "PayByPaymentCard",
+            "RRNCode": "123456789012", "Amount": 10.0,
+            "Slip": slip.clone(),
+            "RezultProcessing": {"Slip": slip, "RRNCode": "123456789012", "Amount": 10.0},
+        }))
+        .unwrap_or_default();
+        let out = limit_response(big, request);
+        assert!(out.len() <= MAX_RESPONSE_LEN, "{}", out.len());
         assert!(write_native_message(&mut Vec::new(), &out).is_ok());
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+        assert_eq!(parsed["Status"], 0, "{parsed}");
+        assert_eq!(parsed["IdCommand"], "big-1");
+        assert_eq!(parsed["RRNCode"], "123456789012");
+        assert_eq!(parsed["RezultProcessing"]["RRNCode"], "123456789012");
+        for slip in [&parsed["Slip"], &parsed["RezultProcessing"]["Slip"]] {
+            assert!(
+                slip.as_str().is_some_and(|s| s.contains("слип не передан")),
+                "{slip}"
+            );
+        }
+        assert!(parsed["Warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("GetRezult")));
+
+        // Ответ из множества мелких значений: остаются скалярные реквизиты.
+        let many = serde_json::to_vec(&serde_json::json!({
+            "Status": 0, "IdCommand": "big-1",
+            "Lines": vec!["a"; MAX_RESPONSE_LEN / 2],
+        }))
+        .unwrap_or_default();
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&limit_response(many, request)).unwrap_or_default();
+        assert_eq!(
+            (parsed["Status"].clone(), parsed["IdCommand"].clone()),
+            (0.into(), "big-1".into())
+        );
+
+        // Неразбираемый крупный ответ — исход неизвестен (Status=1) с IdCommand запроса.
+        let out = limit_response(vec![b'x'; MAX_RESPONSE_LEN + 1], request);
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+        assert_eq!(parsed["Status"], 1, "{parsed}");
+        assert_eq!(parsed["Indeterminate"], true, "{parsed}");
+        assert_eq!(parsed["IdCommand"], "big-1", "{parsed}");
+    }
+
+    // То же через HTTP: сервер отдаёт ответ 2 МиБ — браузер получает Status=0 и IdCommand.
+    #[tokio::test]
+    async fn oversized_http_response_is_shrunk() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "Status": 0, "IdCommand": "http-1", "Slip": "s".repeat(2 * MAX_RESPONSE_LEN),
+        }))
+        .unwrap_or_default();
+        let mut reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        reply.extend_from_slice(&body);
+        let Some((url, _rx)) = mock_server(reply).await else {
+            panic_free_fail();
+            return;
+        };
+        let out = forward(
+            &reqwest::Client::new(),
+            &url,
+            None,
+            br#"{"Command":"PayByPaymentCard","IdCommand":"http-1"}"#.to_vec(),
+        )
+        .await;
+        assert!(out.len() <= MAX_RESPONSE_LEN);
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+        assert_eq!(parsed["Status"], 0, "{parsed}");
+        assert_eq!(parsed["IdCommand"], "http-1", "{parsed}");
+    }
+
+    /// Сервер OpenKKM с зависшей ККТ в слоте 3 (АТОЛ на TCP-порту, который не отвечает).
+    async fn real_server() -> Option<(
+        String,
+        std::sync::Arc<openkkm_server::manager::DeviceManager>,
+        std::net::TcpListener,
+    )> {
+        use openkkm_core::config::{DeviceConfig, DeviceKind, TransportConfig};
+        let hung = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+        let port = hung.local_addr().ok()?.port();
+        let mut cfg = openkkm_core::AppConfig::default();
+        cfg.server.allow_emulator = true;
+        cfg.server.data_dir = String::new();
+        cfg.telemetry.enabled = false;
+        let mgr = openkkm_server::manager::DeviceManager::new(cfg, None).ok()?;
+        mgr.upsert_device(DeviceConfig {
+            num_device: 3,
+            id_device: "hung-3".into(),
+            name: "Зависшая ККТ".into(),
+            kind: DeviceKind::Atol5,
+            enabled: true,
+            hardware_id: None,
+            auto_managed: false,
+            transport: TransportConfig::Tcp {
+                host: "127.0.0.1".into(),
+                port,
+                timeout_ms: 3000,
+            },
+            atol: None,
+            shtrih: None,
+            inpas: None,
+            sberbank: None,
+            scale: None,
+        })
+        .await
+        .ok()?;
+        let router = openkkm_server::http::build_router(openkkm_server::http::AppState {
+            manager: mgr.clone(),
+            updater: openkkm_server::updater::AutoUpdater::new(Default::default()),
+            auth_user: String::new(),
+            auth_password: String::new(),
+            shutdown_tx: None,
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+        let addr = listener.local_addr().ok()?;
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        Some((format!("http://{addr}/Execute/async"), mgr, hung))
+    }
+
+    // Ревью (критично): хост генерировал новый IdCommand на каждый вызов без IdCommand,
+    // сервер считал его клиентским и не применял защиту от повтора по содержимому —
+    // повтор из учётной системы после потери ответа запускал второе списание/чек.
+    #[tokio::test]
+    async fn repeated_request_through_addin_runs_once() {
+        let Some((url, mgr, _hung)) = real_server().await else {
+            panic_free_fail();
+            return;
+        };
+        let client = reqwest::Client::new();
+        let check = r#"{"Command":"RegisterCheck","NumDevice":3,"TaxVariant":0,"Cash":10.0,
+            "CheckStrings":[{"Register":{"Name":"Кофе","Quantity":1,"Price":10,"Tax":22}}]}"#;
+        let first: serde_json::Value =
+            serde_json::from_slice(&forward(&client, &url, None, check.as_bytes().to_vec()).await)
+                .unwrap_or_default();
+        let second: serde_json::Value =
+            serde_json::from_slice(&forward(&client, &url, None, check.as_bytes().to_vec()).await)
+                .unwrap_or_default();
+        let id = first["IdCommand"].as_str().unwrap_or_default();
+        assert!(id.starts_with("addin-"), "{first}");
+        assert_eq!(second["Status"], 1, "{second}");
+        assert_eq!(
+            second["IdCommand"], first["IdCommand"],
+            "повтор запустил новую операцию: {second}"
+        );
+        assert!(second["Warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("без IdCommand")));
+        // Команду выполняет только устройство первой операции.
+        let total = mgr
+            .snapshots()
+            .iter()
+            .find(|s| s.num_device == 3)
+            .map(|s| s.total_commands)
+            .unwrap_or_default();
+        assert!(total <= 1, "устройство вызвано {total} раз");
+        mgr.shutdown_all().await;
     }
 }
