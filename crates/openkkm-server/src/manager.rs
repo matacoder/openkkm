@@ -10,8 +10,8 @@ use openkkm_core::api::{
 use openkkm_core::config::{AppConfig, DeviceConfig, DeviceKind, TransportConfig, UpdateConfig};
 use openkkm_core::driver::{DeviceDriver, DeviceHealth, DeviceStatusSnapshot};
 use openkkm_core::idempotency::{
-    command_fingerprint, command_fingerprint_v1, command_fingerprint_v2, BeginOptions,
-    CommandRecord, CommandStage, CommandStore, LegacyKey,
+    command_fingerprint, command_fingerprint_v1, BeginOptions, CommandRecord, CommandStage,
+    CommandStore, LegacyKey,
 };
 use openkkm_core::marking::{extract_unified_marking_code, parse_marking_code, PermitRegimClient};
 use openkkm_core::{OpenKkmError, Result};
@@ -112,15 +112,7 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 
 /// Реквизиты запроса для сверки с записью журнала прежней версии отпечатка.
 fn legacy_key(req: &CommandRequest, body: &serde_json::Value, device: u32) -> LegacyKey {
-    let mut key = LegacyKey::from_request(req, command_fingerprint_v1(body, device, sha256).ok());
-    key.fingerprint_v2 = command_fingerprint_v2(body, device, sha256).ok();
-    key
-}
-
-/// Ключ резерва команды без IdCommand для записи журнала версии 2 (отпечаток с номером
-/// слота): не пересекается с отпечатками текущей версии.
-fn compat_auto_id_key(fingerprint_v2: &str) -> String {
-    format!("v2:{fingerprint_v2}")
+    LegacyKey::from_request(req, command_fingerprint_v1(body, device, sha256).ok())
 }
 
 /// Восстанавливает после перезапуска связь «отпечаток запроса без IdCommand → IdCommand»:
@@ -151,11 +143,7 @@ fn restore_auto_ids(
         let better = |old: &CommandRecord| {
             (is_unresolved(&rec), rec.updated_at) > (is_unresolved(old), old.updated_at)
         };
-        let key = if item.fingerprint_version == openkkm_core::idempotency::FINGERPRINT_VERSION {
-            item.fingerprint
-        } else {
-            compat_auto_id_key(&item.fingerprint)
-        };
+        let key = item.fingerprint;
         if best.get(&key).is_none_or(better) {
             best.insert(key, rec);
         }
@@ -2933,13 +2921,6 @@ impl DeviceManager {
         let mut auto_warning = String::new();
         if auto_id && is_money_command(&cmd_name) {
             let repeat_completed = self.dedup_completed_without_id && is_card_money_request(&req);
-            // Резерв, восстановленный из записи журнала версии 2 (отпечаток с номером слота),
-            // переносится под отпечаток текущей версии: повтор после обновления распознаётся.
-            if let Some(v2) = legacy.fingerprint_v2.as_deref() {
-                if let Some((_, slot)) = self.auto_ids.remove(&compat_auto_id_key(v2)) {
-                    self.auto_ids.entry(fingerprint.clone()).or_insert(slot);
-                }
-            }
             match self.dedup_without_id(
                 &cmd_name,
                 &id_cmd,
@@ -5614,44 +5595,6 @@ mod late_result_tests {
         assert_eq!(seen_count(&restarted), 0);
         restarted.mgr.shutdown_all().await;
         drop(restarted);
-        let _ = std::fs::remove_dir_all(dir);
-        Ok(())
-    }
-
-    // Обновление сервера: операция без IdCommand с неизвестным исходом записана прежней
-    // версией (отпечаток версии 2 с номером слота). Повтор после обновления распознаётся.
-    #[tokio::test]
-    async fn auto_id_from_v2_journal_is_recognized_after_upgrade() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("openkkm-autoid-v2-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).map_err(|e| OpenKkmError::Internal(e.to_string()))?;
-        let req = pay_without_id(serde_json::json!({}))?;
-        let body = serde_json::to_value(&req).map_err(|e| OpenKkmError::Internal(e.to_string()))?;
-        let mut response = CommandResponse::ok("PayByPaymentCard", "old-auto", 7);
-        response.mark_indeterminate("тайм-аут PIN-pad".to_string());
-        let line = serde_json::json!({
-            "id_command": "old-auto",
-            "status": response.status,
-            "updated_at": Utc::now(),
-            "response": response,
-            "fingerprint": command_fingerprint_v2(&body, 7, sha256)?,
-            "fingerprint_version": 2,
-            "target": ["PayByPaymentCard", 7],
-            "auto_id": true,
-        });
-        std::fs::write(dir.join("commands_wal.jsonl"), format!("{line}\n"))
-            .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
-        let h = harness_with(
-            7,
-            DeviceKind::SberbankPilot,
-            None,
-            temp_data_dir(&dir),
-            |_| {},
-        )?;
-        let repeat = h.mgr.execute_command(req).await;
-        assert_eq!(repeat.id_command, "old-auto", "{repeat:?}");
-        assert_eq!(seen_count(&h), 0);
-        h.mgr.shutdown_all().await;
-        drop(h);
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }

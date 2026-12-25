@@ -61,10 +61,10 @@ impl IdempotencyEntry {
 }
 
 /// Текущая версия алгоритма [`command_fingerprint`]:
-/// 1 — хешировался весь запрос; 2 — без транспортных полей и `null` верхнего уровня,
-/// с номером слота, на который разрешён запрос; 3 — с адресом устройства так, как его
-/// передал клиент (`NumDevice`/`IdDevice`/`InnKkm`/`KktNumber`), а не с разрешённым слотом:
-/// перенос устройства в другой слот не меняет отпечаток идентичного повтора.
+/// 1 — хешировался весь запрос (выпущенные версии сервера); 3 — без транспортных полей и
+/// `null` верхнего уровня, с адресом устройства так, как его передал клиент
+/// (`NumDevice`/`IdDevice`/`InnKkm`/`KktNumber`), а не с разрешённым слотом: перенос
+/// устройства в другой слот не меняет отпечаток идентичного повтора. Версия 2 не выпускалась.
 pub const FINGERPRINT_VERSION: u32 = 3;
 
 fn legacy_fingerprint_version() -> u32 {
@@ -82,39 +82,6 @@ pub const FINGERPRINT_IGNORED_FIELDS: &[&str] = &[
     "UnitPassword",
 ];
 
-/// Поля, исключавшиеся из отпечатка версии 2 (адрес устройства учитывался номером слота).
-const FINGERPRINT_V2_IGNORED_FIELDS: &[&str] = &[
-    "IdCommand",
-    "Timeout",
-    "WaitTimeout",
-    "RunAsAddIn",
-    "NumDevice",
-    "IdDevice",
-    "InnKkm",
-    "KktNumber",
-    "UnitPassword",
-];
-
-fn canonical_hash(
-    body: &serde_json::Value,
-    ignored: &[&str],
-    device: Option<u32>,
-    sha256: impl FnOnce(&[u8]) -> [u8; 32],
-) -> Result<String> {
-    use base64::Engine;
-    let mut canonical = body.clone();
-    if let Some(obj) = canonical.as_object_mut() {
-        obj.retain(|k, v| !v.is_null() && !ignored.contains(&k.as_str()));
-    }
-    canonical.sort_all_objects();
-    let bytes = match device {
-        Some(device) => serde_json::to_vec(&(device, canonical)),
-        None => serde_json::to_vec(&canonical),
-    }
-    .map_err(|e| OpenKkmError::InvalidRequest(format!("Ошибка сериализации команды: {e}")))?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(sha256(&bytes)))
-}
-
 /// Отпечаток запроса текущей версии ([`FINGERPRINT_VERSION`]). Сервер передаёт SHA-256
 /// из ring. Сортируются также вложенные объекты JSON. Транспортные поля
 /// ([`FINGERPRINT_IGNORED_FIELDS`]) и `null` верхнего уровня исключаются, чтобы повтор
@@ -124,17 +91,15 @@ pub fn command_fingerprint(
     body: &serde_json::Value,
     sha256: impl FnOnce(&[u8]) -> [u8; 32],
 ) -> Result<String> {
-    canonical_hash(body, FINGERPRINT_IGNORED_FIELDS, None, sha256)
-}
-
-/// Отпечаток по алгоритму версии 2 (с номером разрешённого слота) — для сверки повтора
-/// с записями журнала, сделанными прежней версией сервера.
-pub fn command_fingerprint_v2(
-    body: &serde_json::Value,
-    device: u32,
-    sha256: impl FnOnce(&[u8]) -> [u8; 32],
-) -> Result<String> {
-    canonical_hash(body, FINGERPRINT_V2_IGNORED_FIELDS, Some(device), sha256)
+    use base64::Engine;
+    let mut canonical = body.clone();
+    if let Some(obj) = canonical.as_object_mut() {
+        obj.retain(|k, v| !v.is_null() && !FINGERPRINT_IGNORED_FIELDS.contains(&k.as_str()));
+    }
+    canonical.sort_all_objects();
+    let bytes = serde_json::to_vec(&canonical)
+        .map_err(|e| OpenKkmError::InvalidRequest(format!("Ошибка сериализации команды: {e}")))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(sha256(&bytes)))
 }
 
 /// Отпечаток по алгоритму версии 1 (весь запрос целиком, включая транспортные поля) —
@@ -163,8 +128,7 @@ pub const LEGACY_REPLAY_WINDOW: chrono::TimeDelta = chrono::TimeDelta::hours(24)
 pub struct LegacyKey {
     /// Отпечаток запроса по алгоритму версии 1 ([`command_fingerprint_v1`]).
     pub fingerprint_v1: Option<String>,
-    /// Отпечаток запроса по алгоритму версии 2 ([`command_fingerprint_v2`]).
-    pub fingerprint_v2: Option<String>,
+
     /// Итог безналичной оплаты чека (ElectronicPayment + CashLessType1..3), сравнивается
     /// с `ElectronicPayment` сохранённого ответа.
     pub electronic_total: Option<i64>,
@@ -204,7 +168,7 @@ impl LegacyKey {
         let only_check = |v: Option<i64>| v.filter(|_| check);
         Self {
             fingerprint_v1,
-            fingerprint_v2: None,
+
             electronic_total: only_check(sum(&[
                 req.electronic_payment,
                 req.cash_less_type1,
@@ -320,9 +284,6 @@ pub struct BeginOptions {
 #[derive(Debug, Clone)]
 pub struct AutoIdRecord {
     pub fingerprint: String,
-    /// Версия алгоритма отпечатка: текущая ([`FINGERPRINT_VERSION`]) или 2 — запись
-    /// прежней версии сервера (отпечаток с номером разрешённого слота).
-    pub fingerprint_version: u32,
     pub record: CommandRecord,
 }
 
@@ -608,7 +569,7 @@ impl CommandStore {
             .await
     }
 
-    /// Записи команд, пришедших без IdCommand (с отпечатком текущей версии или версии 2), — для
+    /// Записи команд, пришедших без IdCommand (с отпечатком текущей версии), — для
     /// восстановления защиты от повтора после перезапуска сервера.
     pub fn auto_id_records(&self) -> Vec<AutoIdRecord> {
         let index = self.shared.index.read().unwrap_or_else(|e| e.into_inner());
@@ -616,11 +577,10 @@ impl CommandStore {
             .entries
             .keys()
             .filter_map(|id| index.lookup(id).ok().flatten())
-            .filter(|e| e.auto_id && matches!(e.fingerprint_version, 2 | FINGERPRINT_VERSION))
+            .filter(|e| e.auto_id && e.fingerprint_version == FINGERPRINT_VERSION)
             .filter_map(|e| {
                 Some(AutoIdRecord {
                     fingerprint: e.fingerprint?,
-                    fingerprint_version: e.fingerprint_version,
                     record: e.record,
                 })
             })
@@ -727,8 +687,6 @@ impl Shared {
             }
             let accepted = match old.fingerprint_version {
                 FINGERPRINT_VERSION => old.fingerprint == fingerprint,
-                // Версия 2: отпечаток с номером разрешённого слота — сравнивается строго.
-                2 => legacy.fingerprint_v2.is_some() && old.fingerprint == legacy.fingerprint_v2,
                 _ => legacy_replay_accepted(&old, &legacy, &target.0),
             };
             if !accepted {
@@ -1132,11 +1090,6 @@ mod tests {
                 serde_json::json!({"Command":"PayByPaymentCard","NumDevice":0,"IdDevice":"t-1","Amount":10.0})
             )?
         );
-        // Отпечаток версии 2 зависел от разрешённого слота (так он и сверяется с журналом).
-        assert_ne!(
-            command_fingerprint_v2(&auto, 1, toy_sha)?,
-            command_fingerprint_v2(&auto, 2, toy_sha)?
-        );
         Ok(())
     }
 
@@ -1167,67 +1120,6 @@ mod tests {
                 .await,
             Err(OpenKkmError::Conflict(_))
         ));
-        Ok(())
-    }
-
-    // Запись журнала версии 2 (отпечаток с номером слота) после обновления сервера:
-    // повтор принимается только при совпадении отпечатка версии 2.
-    #[tokio::test]
-    async fn v2_entry_is_compared_by_v2_fingerprint() -> TestResult {
-        let path = path();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let body = serde_json::json!({"Command":"RegisterCheck","NumDevice":0,"Cash":5.0});
-        let v2 = command_fingerprint_v2(&body, 1, toy_sha)?;
-        let response = CommandResponse::ok("RegisterCheck", "v2-1", 1);
-        let line = serde_json::json!({
-            "id_command": "v2-1",
-            "status": ExecuteStatus::Ok,
-            "updated_at": Utc::now(),
-            "response": response,
-            "fingerprint": v2,
-            "fingerprint_version": 2,
-            "target": ["RegisterCheck", 1],
-            "auto_id": true,
-        });
-        std::fs::write(&path, format!("{line}\n"))?;
-        let store = CommandStore::open(Some(path.clone()), 10)?;
-        let key = |v2: Option<String>| BeginOptions {
-            fingerprint: command_fingerprint(&body, toy_sha).ok(),
-            legacy: LegacyKey {
-                fingerprint_v2: v2,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert!(store
-            .try_begin_with("v2-1", "RegisterCheck", 1, key(Some(v2.clone())))
-            .await?
-            .is_some());
-        assert!(matches!(
-            store
-                .try_begin_with("v2-1", "RegisterCheck", 1, key(Some("drugoi".into())))
-                .await,
-            Err(OpenKkmError::Conflict(_))
-        ));
-        assert!(matches!(
-            store
-                .try_begin_with("v2-1", "RegisterCheck", 1, key(None))
-                .await,
-            Err(OpenKkmError::Conflict(_))
-        ));
-        // Запись версии 2 без IdCommand восстанавливается для защиты от повтора.
-        let records = store.auto_id_records();
-        assert_eq!(
-            records
-                .iter()
-                .map(|r| (r.fingerprint_version, r.fingerprint.clone()))
-                .collect::<Vec<_>>(),
-            vec![(2, v2)]
-        );
-        drop(store);
-        cleanup(&path);
         Ok(())
     }
 
