@@ -18,8 +18,47 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
-use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
+
+/// Предельное время обработки HTTP-запроса, кроме `/Execute`, с.
+const API_HTTP_TIMEOUT_SECS: u64 = 330;
+/// Предельное время обработки HTTP-запроса `/Execute`, с: больше предельного времени ответа
+/// менеджера (`EXECUTE_RESPONSE_DEADLINE_SECS`), который сам отвечает «выполняется».
+pub const EXECUTE_HTTP_TIMEOUT_SECS: u64 = crate::manager::EXECUTE_RESPONSE_DEADLINE_SECS + 30;
+/// Запас ожидания ответа менеджера в обработчике `/Execute` сверх его предельного времени.
+const EXECUTE_HANDLER_MARGIN: Duration = Duration::from_secs(15);
+
+fn is_execute_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/Execute" | "/execute" | "/Execute/sync" | "/Execute/async"
+    )
+}
+
+/// Предельное время обработки запроса по пути: `/Execute` ждёт столько, сколько может
+/// выполняться команда (до `MAX_COMMAND_TIMEOUT_SECS`), остальные — `API_HTTP_TIMEOUT_SECS`.
+pub fn request_timeout(path: &str) -> Duration {
+    Duration::from_secs(if is_execute_path(path) {
+        EXECUTE_HTTP_TIMEOUT_SECS
+    } else {
+        API_HTTP_TIMEOUT_SECS
+    })
+}
+
+async fn request_timeout_layer(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let limit = request_timeout(request.uri().path());
+    match tokio::time::timeout(limit, next.run(request)).await {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::REQUEST_TIMEOUT,
+            "Превышено время обработки запроса",
+        )
+            .into_response(),
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -570,10 +609,7 @@ pub fn build_router(state: AppState) -> Router {
         .layer(cors)
         .layer(axum::middleware::from_fn(security_headers))
         .layer(TraceLayer::new_for_http())
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(330),
-        ))
+        .layer(axum::middleware::from_fn(request_timeout_layer))
         .with_state(state)
 }
 
@@ -936,7 +972,17 @@ async fn execute_handler(
     if uri.path() == "/Execute/async" {
         req.wait_timeout = Some(0);
     }
-    let resp = state.manager.execute_command(req).await;
+    // Менеджер сам отвечает «выполняется» по своему предельному времени; здесь — страховка:
+    // клиент не получает Status=2 с пустым IdCommand, пока операция продолжается.
+    let fallback = crate::manager::still_running_response(
+        req.command.clone(),
+        req.id_command.clone().unwrap_or_default(),
+        req.num_device,
+    );
+    let limit = state.manager.execute_deadline() + EXECUTE_HANDLER_MARGIN;
+    let resp = tokio::time::timeout(limit, state.manager.execute_command(req))
+        .await
+        .unwrap_or(fallback);
     (StatusCode::OK, Json(resp)).into_response()
 }
 
@@ -1142,18 +1188,30 @@ async fn events_sse_stream(
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = state.manager.subscribe_events();
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
-                    return Some((Ok(Event::default().event("openkkm").data(payload)), rx));
+    // Поток завершается по сигналу остановки сервера: иначе graceful shutdown ждал бы
+    // закрытия вкладки Web UI и не доходил до остановки устройств.
+    let stopping = state.manager.subscribe_stopping();
+    let stream =
+        futures_util::stream::unfold((rx, stopping), |(mut rx, mut stopping)| async move {
+            loop {
+                let next = tokio::select! {
+                    ev = rx.recv() => ev,
+                    _ = stopping.wait_for(|v| *v) => return None,
+                };
+                match next {
+                    Ok(ev) => {
+                        let payload =
+                            serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                        return Some((
+                            Ok(Event::default().event("openkkm").data(payload)),
+                            (rx, stopping),
+                        ));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
             }
-        }
-    });
+        });
     Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
