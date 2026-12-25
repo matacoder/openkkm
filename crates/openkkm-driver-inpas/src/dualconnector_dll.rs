@@ -402,6 +402,7 @@ impl DualConnectorDllClient {
             "trust" | "load" | "init" | "fields" | "input"
         );
         let failure = || {
+            let field = |key: &str| resp.fields.get(key).map(|v| v.trim());
             let stage = match resp.stage.as_str() {
                 "trust" => "доверие к DLL",
                 "load" => "загрузка",
@@ -411,7 +412,18 @@ impl DualConnectorDllClient {
                 _ => "мост",
             };
             if is_financial && !before {
-                Self::uncertain(&op)
+                Self::uncertain_diag(
+                    &op,
+                    if resp.stage == "exchange" {
+                        "exchange"
+                    } else {
+                        "bridge"
+                    },
+                    Some(resp.code),
+                    field("39"),
+                    field("15"),
+                    field("67"),
+                )
             } else {
                 OpenKkmError::Protocol {
                     protocol: "INPAS-DC-DLL".into(),
@@ -419,41 +431,78 @@ impl DualConnectorDllClient {
                 }
             }
         };
-        if !resp.ok || resp.code != 0 || resp.stage != "exchange" || resp.bad_image_format {
+        if resp.stage != "exchange"
+            || resp.bad_image_format
+            || (!is_financial && (!resp.ok || resp.code != 0))
+        {
             return Err(failure());
         }
         let mut out = SmartSaleMessage::new();
-        for (k, v) in resp.fields {
+        for (k, v) in &resp.fields {
             let tag = k.parse::<u8>().map_err(|_| failure())?;
-            if tag.to_string() != k {
+            if &tag.to_string() != k {
                 return Err(failure());
             }
-            out.set_str(tag, &v);
+            out.set_str(tag, v);
         }
         if out.fields.is_empty() {
             return Err(failure());
         }
-        validate_reply(req, &out)?;
+        validate_reply(req, &out).map_err(|e| if is_financial { failure() } else { e })?;
         if is_financial {
-            let host = out.get_str(tags::RESPONSE_CODE_HOST);
-            let declined = out.get_str(tags::STATUS).as_deref() == Some("16")
-                && host.as_deref().is_none_or(|h| {
-                    matches!(h.len(), 2 | 3)
-                        && h.bytes().all(|b| b.is_ascii_digit())
-                        && h != "00"
-                        && h != "000"
-                });
-            if out.get_str(tags::COMMAND_RESULT).is_some_and(|s| s != "0")
-                || (!declined && !crate::InpasDriver::is_reply_approved(&op, &out))
-            {
+            let field = |tag| out.get_str(tag).map(|v| v.trim().to_owned());
+            let status = field(tags::STATUS);
+            let host = field(tags::RESPONSE_CODE_HOST);
+            let cmd_res = field(tags::COMMAND_RESULT);
+            let host_is_ok = |h: &str| matches!(h, "00" | "000" | "R00" | "r00");
+            let host_is_valid_decline = |h: &str| {
+                matches!(h.len(), 2 | 3)
+                    && h.bytes().all(|b| b.is_ascii_alphanumeric())
+                    && !host_is_ok(h)
+            };
+            let approved = resp.ok
+                && resp.code == 0
+                && status.as_deref().is_some_and(|s| !s.is_empty())
+                && cmd_res.as_deref().is_none_or(|c| c == "0")
+                && crate::InpasDriver::is_reply_approved(&op, &out);
+            // При отмене и отказе терминал может заполнить SAPacket даже при ошибке Exchange.
+            let clear_decline = matches!(status.as_deref(), Some("16" | "34" | "53"))
+                && host.as_deref().is_none_or(host_is_valid_decline);
+            if !approved && !clear_decline {
                 return Err(failure());
             }
         }
         Ok(out)
     }
 
-    fn uncertain(op: &str) -> OpenKkmError {
-        OpenKkmError::Indeterminate(format!("INPAS: результат операции {op} неизвестен. Не повторяйте операцию до сверки с терминалом."))
+    fn uncertain_diag(
+        op: &str,
+        stage: &str,
+        code: Option<i32>,
+        status: Option<&str>,
+        host: Option<&str>,
+        cmd_res: Option<&str>,
+    ) -> OpenKkmError {
+        fn safe(value: Option<&str>) -> &str {
+            value
+                .filter(|v| {
+                    (1..=8).contains(&v.len())
+                        && v.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                })
+                .unwrap_or("-")
+        }
+        let op = safe(Some(op));
+        let diag = match code {
+            Some(ex) => format!(
+                "stage={stage}, ex={ex}, st={}, host={}, cr={}",
+                safe(status),
+                safe(host),
+                safe(cmd_res)
+            ),
+            None => format!("stage={stage}"),
+        };
+        OpenKkmError::Indeterminate(format!("INPAS: результат операции {op} неизвестен. Не повторяйте операцию до сверки с терминалом ({diag})."))
     }
 
     fn retry_load(resp: &BridgeResponse) -> bool {
@@ -465,6 +514,7 @@ impl DualConnectorDllClient {
         ps_exe: &Path,
         payload_json: &[u8],
         hard_timeout: Duration,
+        financial_op: Option<&str>,
     ) -> Result<BridgeResponse> {
         use tokio::io::AsyncWriteExt;
         use tokio::process::Command;
@@ -493,16 +543,16 @@ impl DualConnectorDllClient {
         .kill_on_drop(true)
         .creation_flags(CREATE_NO_WINDOW);
 
-        let mut child = cmd.spawn().map_err(|e| OpenKkmError::Transport {
-            endpoint: ps_exe.display().to_string(),
-            message: format!("Не удалось запустить мост DualConnector.dll: {e}"),
-        })?;
-
-        use tokio::io::AsyncReadExt;
-        let failed = || OpenKkmError::Protocol {
-            protocol: "INPAS-DC-DLL".into(),
-            message: "Сбой процесса или ответа моста INPAS".into(),
+        let worker_error = |stage: &'static str| match financial_op {
+            Some(op) => Self::uncertain_diag(op, stage, None, None, None, None),
+            None => OpenKkmError::Protocol {
+                protocol: "INPAS-DC-DLL".into(),
+                message: format!("Сбой моста INPAS (stage={stage})"),
+            },
         };
+        let mut child = cmd.spawn().map_err(|_| worker_error("worker_spawn"))?;
+        use tokio::io::AsyncReadExt;
+        let failed = || worker_error("worker_io");
         let result = tokio::time::timeout(hard_timeout, async {
             let mut stdin = child.stdin.take().ok_or_else(failed)?;
             stdin.write_all(payload_json).await.map_err(|_| failed())?;
@@ -518,17 +568,19 @@ impl DualConnectorDllClient {
                 .await
                 .map_err(|_| failed())?;
             if !child.wait().await.map_err(|_| failed())?.success() {
-                return Err(failed());
+                return Err(worker_error("worker_exit"));
             }
-            serde_json::from_slice(&stdout).map_err(|_| failed())
+            serde_json::from_slice(&stdout).map_err(|_| worker_error("worker_json"))
         })
         .await;
-        if let Ok(Ok(response)) = result {
-            return Ok(response);
-        }
+        let error = match result {
+            Ok(Ok(response)) => return Ok(response),
+            Ok(Err(error)) => error,
+            Err(_) => worker_error("worker_timeout"),
+        };
         let _ = child.start_kill();
-        child.wait().await.map_err(|_| failed())?;
-        Err(failed())
+        let _ = child.wait().await;
+        Err(error)
     }
 
     #[cfg(windows)]
@@ -591,19 +643,13 @@ impl DualConnectorDllClient {
                     ps_exe,
                     &payload_json,
                     deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    is_financial.then_some(req_op.as_str()),
                 )
-                .await
-                .map_err(|e| {
-                    if is_financial {
-                        Self::uncertain(&req_op)
-                    } else {
-                        e
-                    }
-                })?;
+                .await?;
                 if Self::retry_load(&resp) && idx + 1 < candidates.len() {
                     tracing::info!(
                         ps = %ps_exe.display(),
-                        "DualConnector.dll bitness mismatch; retrying with alternate PowerShell architecture"
+                        "Разрядность DualConnector.dll не совпала, повторяем загрузку в PowerShell другой разрядности"
                     );
                     last_resp = Some(resp);
                     continue;
@@ -693,6 +739,7 @@ mod tests {
             Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
             &payload,
             Duration::from_secs(15),
+            None,
         )
         .await?;
         assert!(!resp.ok && !resp.bad_image_format && resp.stage == "trust");
@@ -764,6 +811,84 @@ mod tests {
         assert!(DC_BRIDGE_PS_SCRIPT.contains("FreeResources"));
     }
 
+    fn sale_reply(
+        code: i32,
+        status: &str,
+        host: &str,
+        cr: &str,
+    ) -> (SmartSaleMessage, BridgeResponse) {
+        let mut req = SmartSaleMessage::new();
+        req.set_str(tags::OPERATION_CODE, ops::SALE);
+        req.set_str(tags::AMOUNT, "5000");
+        let fields = [
+            ("25", ops::SALE),
+            ("0", "5000"),
+            ("39", status),
+            ("15", host),
+            ("67", cr),
+            ("10", "4276111122223333"),
+            ("19", "Закрытый текст"),
+        ]
+        .into_iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        (
+            req,
+            BridgeResponse {
+                ok: code == 0,
+                code,
+                stage: "exchange".into(),
+                bad_image_format: false,
+                fields,
+            },
+        )
+    }
+
+    #[test]
+    fn clear_declines_and_cancellations_return_the_packet() -> Result<()> {
+        for (code, status, host, cr) in [
+            (0, "16", "51", ""),
+            (0, "16", "Z3", "16"),
+            (-1, "16", " N7 ", "16"),
+            (0, "53", "", ""),
+            (-12, "53", "", "53"),
+            (0, "34", "", ""),
+        ] {
+            let (req, resp) = sale_reply(code, status, host, cr);
+            let out = DualConnectorDllClient::parse_bridge_response(&req, resp, true)?;
+            assert_eq!(out.get_str(tags::STATUS).as_deref(), Some(status));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_replies_have_only_safe_diagnostics() {
+        for (code, status, host, cr, expected) in [
+            (0, "1", "51", "", "st=1, host=51, cr=-"),
+            (0, "16", "00", "", "st=16, host=00, cr=-"),
+            (-1, "53", "r00", "53", "st=53, host=r00, cr=53"),
+            (0, "1", "00", "16", "st=1, host=00, cr=16"),
+            (0, "0", "", "", "st=0, host=-, cr=-"),
+            (0, "", "00", "", "st=-, host=00, cr=-"),
+            (-1, "1", "00", "0", "st=1, host=00, cr=0"),
+            (0, "16", "Z!", "", "st=16, host=-, cr=-"),
+            (0, "4276111122223333", "Иван", "a,b", "st=-, host=-, cr=-"),
+        ] {
+            let (req, resp) = sale_reply(code, status, host, cr);
+            let result = DualConnectorDllClient::parse_bridge_response(&req, resp, true);
+            assert!(matches!(result, Err(OpenKkmError::Indeterminate(s))
+                if s.ends_with(&format!("(stage=exchange, ex={code}, {expected})."))
+                && !s.contains("4276111122223333") && !s.contains("Закрытый текст")));
+        }
+        let (req, mut resp) = sale_reply(-1, "53", "", "53");
+        resp.fields.insert("0".into(), "999".into());
+        assert!(
+            matches!(DualConnectorDllClient::parse_bridge_response(&req, resp, true),
+            Err(OpenKkmError::Indeterminate(s)) if s.contains("ex=-1, st=53"))
+        );
+    }
+
     #[test]
     fn ambiguous_exchange_failure_marks_financial_op_indeterminate() {
         let mut req = SmartSaleMessage::new();
@@ -781,6 +906,8 @@ mod tests {
             },
             true,
         );
-        assert!(matches!(res, Err(OpenKkmError::Indeterminate(_))));
+        assert!(
+            matches!(res, Err(OpenKkmError::Indeterminate(s)) if s.contains("stage=exchange, ex=-12, st=-, host=-, cr=-"))
+        );
     }
 }

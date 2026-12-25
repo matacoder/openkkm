@@ -100,11 +100,14 @@ impl AuditLogger {
             resp.status,
             ExecuteStatus::Ok | ExecuteStatus::AlreadyDone | ExecuteStatus::Run
         );
-        // Never flood the business audit log with 1Hz GetRezult status polls
-        if req.command.eq_ignore_ascii_case("GetRezult") && !is_err {
+        // Пропускаем частые успешные опросы состояния команды.
+        let poll = req.command.eq_ignore_ascii_case("GetRezult");
+        if poll && !is_err {
             return;
         }
-        let category = if is_err {
+        let category = if poll && resp.status == ExecuteStatus::NotFound {
+            "SYSTEM"
+        } else if is_err {
             "ERROR"
         } else {
             classify_command(&req.command)
@@ -473,6 +476,30 @@ mod tests {
         assert!(snapshot.files[0].name.ends_with(".31.log"));
         assert!(snapshot.files[21].name.ends_with(".10.log"));
         fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn missing_poll_is_neutral_but_errors_are_preserved() {
+        let tmp = std::env::temp_dir().join(format!("openkkm_poll_{}", uuid::Uuid::new_v4()));
+        let logger = AuditLogger::open(&tmp.to_string_lossy());
+        for (command, status) in [
+            ("getrezult", ExecuteStatus::NotFound),
+            ("GetRezult", ExecuteStatus::Error),
+            ("XReport", ExecuteStatus::NotFound),
+        ] {
+            let req = CommandRequest {
+                command: command.into(),
+                ..Default::default()
+            };
+            let resp = CommandResponse::error(command, "id", 1, status, "Нет результата");
+            logger.log_command("Сервер", &req, &resp, 0);
+        }
+        let system = logger.read_snapshot(None, "system", 50);
+        assert_eq!(system.lines.len(), 1);
+        assert!(system.lines[0].contains("[SYSTEM ] NOT_FOUND"));
+        assert!(system.lines[0].contains("cmd=getrezult"));
+        assert_eq!(logger.read_snapshot(None, "error", 50).lines.len(), 2);
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[test]

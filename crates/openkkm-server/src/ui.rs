@@ -2554,7 +2554,8 @@ function logEvent(line) {
   if (!match) return '<div class="log-row">' + esc(line) + '</div>';
   const [,time,cat,level,details] = match;
   const [name,color] = ({__proto__:null,CHECK:["Чек","info"],CARD:["Оплата","ok"],SHIFT:["Смена","warn"],ERROR:["Ошибка","err"]})[cat] || ["Система",""];
-  const error = cat==="ERROR" || /^(ERR|ERROR|NOT_FOUND|NOT_RUN|EGAIS_ERR)$/.test(level);
+  const missing = cat==="SYSTEM" && level==="NOT_FOUND";
+  const error = cat==="ERROR" || (!missing && /^(ERR|ERROR|NOT_FOUND|NOT_RUN|EGAIS_ERR)$/.test(level));
   const success = /^(OK|CACHED)$/.test(level);
   const head = details.match(/^dev=(.*?) cmd=(\S+)\s*(.*)$/);
   const ms = head && head[3].match(/\bms=(\d+)\b/);
@@ -2566,7 +2567,7 @@ function logEvent(line) {
   }).join(" · ") : details;
   const title = head ? (commands[head[2]] || head[2])+" · "+head[1] : "";
   return '<div class="log-row"><time>'+esc(time)+'</time><span class="badge '+esc(color)+'">'+esc(name)+'</span>'+
-    '<span class="badge '+(error?"err":success?"ok":"info")+'">'+(error?"ERR":success?"OK":"INFO")+'</span>'+
+    '<span class="badge '+(error?"err":success?"ok":"info")+'">'+(missing?"Не найдена":error?"ERR":success?"OK":"INFO")+'</span>'+
     '<div class="log-body"><b>'+esc(title)+'</b>'+esc(desc)+'</div><small>'+esc(ms ? ms[1]+" мс":"")+'</small></div>';
 }
 function renderLogs(reset=false) {

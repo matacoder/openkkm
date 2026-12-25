@@ -64,3 +64,12 @@ test("Лента и исходный журнал экранируют данн�
   assert.equal(box.innerHTML,"&lt;svg&gt;уникальная");
   assert.equal(elements["log-more"].hidden,true);
 });
+
+test("Отсутствие результата опроса отображается нейтрально",()=>{
+  const row = level => ui.logEvent("2026-12-25 12:00:00 "+level+" dev=#1 (Сервер) cmd=GetRezult ms=0");
+  const missing = row("[SYSTEM ] NOT_FOUND");
+  assert.match(missing,/Не найдена/);
+  assert.doesNotMatch(missing,/badge err|>ERR</);
+  assert.match(row("[ERROR  ] ERR"),/badge err/);
+  assert.match(row("[ERROR  ] NOT_FOUND"),/badge err/);
+});
