@@ -526,7 +526,13 @@ async fn chaos_atol5_recovers_from_disconnect_and_garbage() {
             // First attempt: simulate sudden USB cable glitch (timeout)
             return vec![MockAction::Timeout];
         }
-        if cmd == CMD_ADD || cmd == CMD_REQ {
+        if cmd == CMD_REQ {
+            // Проверка TID перед ADD: задание не найдено.
+            return vec![MockAction::Bytes(
+                encode_frame(tid, &[0xA4, 0xEE]).unwrap_or_default(),
+            )];
+        }
+        if cmd == CMD_ADD {
             let mut body = vec![STATE_RESULT];
             body.extend_from_slice(
                 br#"{"serialNumber":"0010610999","fnNumber":"9999078900012345","firmwareVersion":"5.12.0","paperPresent":true,"shiftState":"opened"}"#,

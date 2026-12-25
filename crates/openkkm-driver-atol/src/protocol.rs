@@ -32,6 +32,9 @@ pub const MAX_PAYLOAD_LEN: usize = 16_383; // 14-bit length limit
 /// Внутренний код ошибки «TID занят чужим заданием» (не пересекается с кодами ККТ).
 pub const TID_BUSY_CODE: i32 = -0xFD;
 
+/// Внутренний код ошибки «не удалось убедиться, что TID свободен» (ADD не отправлялся).
+pub const TID_CHECK_FAILED_CODE: i32 = -0xEE;
+
 /// Верхняя граница тайм-аута команды, секунды (1 час): `Timeout` запроса больше не принимается.
 pub const MAX_TIMEOUT_SECS: u64 = 3600;
 
@@ -293,7 +296,11 @@ pub async fn execute_task_buffer(
 
         // Потеря ответа не означает, что касса не приняла задание.
         let req_frame = encode_frame(task_id, &[CMD_REQ])?;
-        let add_timeout = io_timeout.min(total_timeout / 2);
+        let add_timeout = io_timeout.min(total_timeout / 3);
+        // До ADD убеждаемся, что TID свободен (REQ → «задание не найдено»). Иначе при потере
+        // ответа на ADD результат REQ мог бы принадлежать заданию прошлого сеанса с тем же
+        // TID, и наш чек получил бы реквизиты чужого документа.
+        ensure_tid_free(transport, task_id, &req_frame, add_timeout, io_timeout).await?;
         let first = tokio::time::timeout(add_timeout, async {
             transport.write_all(&add_frame, add_timeout).await?;
             read_frame(transport, add_timeout).await
@@ -357,6 +364,63 @@ pub async fn execute_task_buffer(
         timeout_ms: total_timeout.as_millis() as u64,
         context: format!("Исход задания АТОЛ TID={task_id} не определён, требуется сверка"),
     })?
+}
+
+/// Убеждается, что в буфере ККТ нет задания с `task_id`: REQ должен вернуть «не найдено».
+/// Ответ со статусом задания — TID занят чужим заданием (ABORT, [`TID_BUSY_CODE`]);
+/// нет внятного ответа — [`TID_CHECK_FAILED_CODE`]. В обоих случаях ADD не отправлялся,
+/// поэтому исход операции определён: документ не формировался.
+async fn ensure_tid_free(
+    transport: &mut dyn ByteTransport,
+    task_id: u8,
+    req_frame: &[u8],
+    timeout: Duration,
+    io_timeout: Duration,
+) -> Result<()> {
+    let probe = tokio::time::timeout(timeout, async {
+        transport.write_all(req_frame, timeout).await?;
+        loop {
+            let frame = read_frame(transport, timeout).await?;
+            // Запоздавший кадр другого задания пропускаем.
+            if frame.tid == task_id {
+                return Ok::<_, OpenKkmError>(frame.body);
+            }
+        }
+    })
+    .await;
+    let body = match probe {
+        Ok(Ok(body)) => body,
+        Ok(Err(e)) => {
+            return Err(OpenKkmError::FiscalDevice {
+                code: TID_CHECK_FAILED_CODE,
+                message: format!(
+                    "АТОЛ: не удалось проверить, что TID={task_id} свободен ({e}), задание не отправлено"
+                ),
+            })
+        }
+        Err(_) => {
+            return Err(OpenKkmError::FiscalDevice {
+                code: TID_CHECK_FAILED_CODE,
+                message: format!(
+                    "АТОЛ: ККТ не ответила на проверку TID={task_id}, задание не отправлено"
+                ),
+            })
+        }
+    };
+    if matches!(
+        body.as_slice(),
+        [ERR_NOT_FOUND, ..] | [STATE_ERROR, ERR_NOT_FOUND, ..]
+    ) {
+        return Ok(());
+    }
+    // Любой статус задания означает, что TID занят чужим заданием: его результат не наш.
+    send_abort(transport, task_id, io_timeout).await;
+    Err(OpenKkmError::FiscalDevice {
+        code: TID_BUSY_CODE,
+        message: format!(
+            "АТОЛ: TID={task_id} занят заданием предыдущего сеанса, задание не принято"
+        ),
+    })
 }
 
 async fn interpret_task_response(
@@ -428,7 +492,7 @@ async fn interpret_task_response(
 mod tests {
     use super::*;
     use openkkm_transport::mock::{MockAction, MockTransport};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
 
     #[test]
@@ -447,50 +511,108 @@ mod tests {
         assert_eq!(*unescaped.last().unwrap_or(&0), expected_crc);
     }
 
+    /// Сценарии буфера задач: `stale` — в ККТ лежит задание прошлого сеанса с тем же TID,
+    /// `dup_on_add` — ADD отвечает «уже существует», иначе ответ на ADD теряется.
+    async fn run_tid_scenario(stale: bool, dup_on_add: bool) -> (Result<Vec<u8>>, Vec<u8>) {
+        let added = Arc::new(AtomicBool::new(false));
+        let added_c = Arc::clone(&added);
+        let mut mock = MockTransport::with_responder("tid", move |bytes| {
+            let frame = unescape_bytes(&bytes[3..]).unwrap_or_default();
+            assert_eq!(frame[0], 7);
+            let body = match frame[1] {
+                CMD_ADD if dup_on_add => vec![STATE_ERROR, ERR_ALREADY_EXISTS],
+                CMD_ADD => {
+                    added_c.store(true, Ordering::SeqCst);
+                    return vec![MockAction::Timeout];
+                }
+                // Результат «старого» задания прошлого сеанса с тем же TID.
+                CMD_REQ if stale => vec![STATE_RESULT, 13],
+                CMD_REQ if added_c.load(Ordering::SeqCst) => vec![STATE_RESULT, 42],
+                CMD_REQ => vec![STATE_ERROR, ERR_NOT_FOUND],
+                _ => return vec![],
+            };
+            vec![MockAction::Bytes(
+                encode_frame(7, &body).unwrap_or_default(),
+            )]
+        });
+        let _ = mock.connect().await;
+        let result = execute_task_buffer(
+            &mut mock,
+            7,
+            b"{}",
+            Duration::from_secs(1),
+            Duration::from_secs(3),
+        )
+        .await;
+        let state = mock.state.lock().unwrap_or_else(|e| e.into_inner());
+        let commands = state.sent_frames.iter().map(|bytes| bytes[4]).collect();
+        (result, commands)
+    }
+
+    /// Потерян ответ на ADD, TID был свободен → результат REQ — наш.
     #[tokio::test]
-    async fn lost_add_polls_same_tid_but_foreign_tid_is_aborted() -> Result<()> {
-        for duplicate in [false, true] {
-            let mut mock = MockTransport::with_responder("tid", move |bytes| {
-                let frame = unescape_bytes(&bytes[3..]).unwrap_or_default();
-                assert_eq!(frame[0], 7);
-                let body = match frame[1] {
-                    CMD_ADD if duplicate => vec![STATE_ERROR, ERR_ALREADY_EXISTS],
-                    CMD_ADD => return vec![MockAction::Timeout],
-                    // Результат «старого» задания с тем же TID.
-                    CMD_REQ => vec![STATE_RESULT, 42],
-                    _ => return vec![],
-                };
-                vec![MockAction::Bytes(
-                    encode_frame(7, &body).unwrap_or_default(),
-                )]
-            });
-            mock.connect().await?;
-            let result = execute_task_buffer(
-                &mut mock,
-                7,
-                b"{}",
-                Duration::from_secs(1),
-                Duration::from_secs(2),
-            )
-            .await;
-            let state = mock.state.lock().unwrap_or_else(|e| e.into_inner());
-            let commands: Vec<_> = state.sent_frames.iter().map(|bytes| bytes[4]).collect();
-            if duplicate {
-                // Чужой результат не выдаётся за наш, задание прерывается.
-                assert!(matches!(
-                    result,
-                    Err(OpenKkmError::FiscalDevice {
-                        code: TID_BUSY_CODE,
-                        ..
-                    })
-                ));
-                assert_eq!(commands, [CMD_ADD, CMD_ABORT]);
-            } else {
-                assert_eq!(result?, [42]);
-                assert_eq!(commands, [CMD_ADD, CMD_REQ, CMD_ACK]);
-            }
-        }
+    async fn lost_add_on_free_tid_polls_and_returns_own_result() -> Result<()> {
+        let (result, commands) = run_tid_scenario(false, false).await;
+        assert_eq!(result?, [42]);
+        assert_eq!(commands, [CMD_REQ, CMD_ADD, CMD_REQ, CMD_ACK]);
         Ok(())
+    }
+
+    /// Регрессия: потерян ответ на ADD, а в ККТ лежит результат задания прошлого сеанса
+    /// с тем же TID — чужой результат не выдаётся за наш, ADD не отправляется.
+    #[tokio::test]
+    async fn lost_add_with_stale_result_on_same_tid_is_not_success() {
+        let (result, commands) = run_tid_scenario(true, false).await;
+        assert!(
+            matches!(
+                result,
+                Err(OpenKkmError::FiscalDevice {
+                    code: TID_BUSY_CODE,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(commands, [CMD_REQ, CMD_ABORT]);
+    }
+
+    /// ADD отвечает «уже существует» → чужое задание прерывается.
+    #[tokio::test]
+    async fn duplicate_tid_on_add_is_aborted() {
+        let (result, commands) = run_tid_scenario(false, true).await;
+        assert!(matches!(
+            result,
+            Err(OpenKkmError::FiscalDevice {
+                code: TID_BUSY_CODE,
+                ..
+            })
+        ));
+        assert_eq!(commands, [CMD_REQ, CMD_ADD, CMD_ABORT]);
+    }
+
+    /// ККТ не ответила на проверку TID → ADD не отправляется, исход определён.
+    #[tokio::test]
+    async fn unanswered_tid_check_does_not_send_add() {
+        let mut mock = MockTransport::with_responder("silent", |_| vec![MockAction::Timeout]);
+        let _ = mock.connect().await;
+        let result = execute_task_buffer(
+            &mut mock,
+            7,
+            b"{}",
+            Duration::from_millis(200),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(OpenKkmError::FiscalDevice {
+                code: TID_CHECK_FAILED_CODE,
+                ..
+            })
+        ));
+        let state = mock.state.lock().unwrap_or_else(|e| e.into_inner());
+        let commands: Vec<u8> = state.sent_frames.iter().map(|bytes| bytes[4]).collect();
+        assert_eq!(commands, [CMD_REQ]);
     }
 
     #[tokio::test]
@@ -513,7 +635,12 @@ mod tests {
                     vec![MockAction::Bytes(resp)]
                 }
                 CMD_REQ => {
-                    if n == 1 {
+                    if n == 0 {
+                        // Проверка TID перед ADD: задание не найдено.
+                        let f =
+                            encode_frame(tid, &[STATE_ERROR, ERR_NOT_FOUND]).unwrap_or_default();
+                        vec![MockAction::Bytes(f)]
+                    } else if n == 2 {
                         let f = encode_frame(tid, &[STATE_IN_PROGRESS]).unwrap_or_default();
                         vec![MockAction::Bytes(f)]
                     } else {

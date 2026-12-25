@@ -299,7 +299,9 @@ pub async fn probe_lan_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openkkm_driver_atol::protocol::{encode_frame, unescape_bytes, CMD_ACK, STATE_RESULT};
+    use openkkm_driver_atol::protocol::{
+        encode_frame, unescape_bytes, CMD_ACK, CMD_REQ, ERR_NOT_FOUND, STATE_ERROR, STATE_RESULT,
+    };
     use openkkm_driver_inpas::protocol::ACK;
     use openkkm_transport::mock::{MockAction, MockTransport};
 
@@ -310,6 +312,12 @@ mod tests {
             let tid = unesc[0];
             if unesc[1] == CMD_ACK {
                 return vec![];
+            }
+            if unesc[1] == CMD_REQ {
+                // Проверка TID перед ADD: задание не найдено.
+                return vec![MockAction::Bytes(
+                    encode_frame(tid, &[STATE_ERROR, ERR_NOT_FOUND]).unwrap_or_default(),
+                )];
             }
             let mut body = vec![STATE_RESULT];
             body.extend_from_slice(

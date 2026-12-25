@@ -575,6 +575,19 @@ impl Atol5Driver {
                             );
                             continue;
                         }
+                        // Проверка TID не прошла — ADD не отправлялся, повтор безопасен.
+                        Err(OpenKkmError::FiscalDevice {
+                            code: protocol::TID_CHECK_FAILED_CODE,
+                            ..
+                        }) if attempt < 2 => {
+                            tracing::warn!(
+                                tid,
+                                "АТОЛ: ККТ не подтвердила, что TID свободен, переподключение и повтор"
+                            );
+                            transport.disconnect().await;
+                            transport.ensure_connected(3).await?;
+                            continue;
+                        }
                         Err(e) => {
                             if e.is_retryable_transport() {
                                 transport.disconnect().await;
@@ -2234,14 +2247,31 @@ mod tests {
     fn scripted_kkt(
         handler: impl Fn(&str, &Value) -> Option<Value> + Send + Sync + 'static,
     ) -> (MockTransport, Arc<std::sync::Mutex<Vec<String>>>) {
-        use crate::protocol::{encode_frame, unescape_bytes, CMD_ADD, STATE_RESULT};
+        use crate::protocol::{
+            encode_frame, unescape_bytes, CMD_ADD, CMD_REQ, ERR_NOT_FOUND, STATE_ERROR,
+            STATE_RESULT,
+        };
         use openkkm_transport::mock::MockAction;
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
+        let added = std::sync::Mutex::new(std::collections::HashSet::new());
         let mock = MockTransport::with_responder("scripted-atol", move |written| {
             let frame = unescape_bytes(&written[3..]).unwrap_or_default();
+            if frame.len() >= 2 && frame[1] == CMD_REQ {
+                // Проверка TID перед ADD: задание не найдено; после ADD ответ не приходит.
+                let known = added.lock().map(|g| g.contains(&frame[0])).unwrap_or(false);
+                if known {
+                    return vec![];
+                }
+                return vec![MockAction::Bytes(
+                    encode_frame(frame[0], &[STATE_ERROR, ERR_NOT_FOUND]).unwrap_or_default(),
+                )];
+            }
             if frame.len() < 2 || frame[1] != CMD_ADD {
                 return vec![];
+            }
+            if let Ok(mut g) = added.lock() {
+                g.insert(frame[0]);
             }
             let task: Value =
                 serde_json::from_slice(&frame[3..frame.len() - 1]).unwrap_or(Value::Null);
@@ -2808,7 +2838,7 @@ mod tests {
     async fn busy_tid_is_aborted_and_retried_with_new_tid() -> Result<()> {
         use crate::protocol::{
             encode_frame, unescape_bytes, CMD_ABORT, CMD_ADD, CMD_REQ, ERR_ALREADY_EXISTS,
-            STATE_ERROR, STATE_RESULT,
+            ERR_NOT_FOUND, STATE_ERROR, STATE_RESULT,
         };
         use openkkm_transport::mock::MockAction;
         let mock = MockTransport::with_responder("busy-tid", move |written| {
@@ -2821,11 +2851,13 @@ mod tests {
                     b.extend_from_slice(br#"{"mine":true}"#);
                     b
                 }
-                CMD_REQ => {
+                // В буфере ККТ лежит результат задания прошлого сеанса с TID=50.
+                CMD_REQ if tid == 50 => {
                     let mut b = vec![STATE_RESULT];
                     b.extend_from_slice(br#"{"foreign":true}"#);
                     b
                 }
+                CMD_REQ => vec![STATE_ERROR, ERR_NOT_FOUND],
                 CMD_ABORT => vec![0],
                 _ => return vec![],
             };
@@ -3052,6 +3084,12 @@ mod tests {
             let cmd = unesc[1];
             if cmd == CMD_ACK {
                 return vec![];
+            }
+            if cmd == CMD_REQ {
+                // Проверка TID перед ADD: задание не найдено.
+                return vec![MockAction::Bytes(
+                    encode_frame(tid, &[0xA4, 0xEE]).unwrap_or_default(),
+                )];
             }
             if cmd == CMD_ADD || cmd == CMD_REQ {
                 let payload_json = if cmd == CMD_ADD && unesc.len() > 4 {
