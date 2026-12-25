@@ -598,6 +598,37 @@ struct DeviceHandle {
     tx: mpsc::Sender<ActorMsg>,
     shift_closed: Arc<std::sync::atomic::AtomicBool>,
     status_rx: watch::Receiver<DeviceStatusSnapshot>,
+    /// На устройстве идёт операция, которую сервер уже не ждёт
+    /// ([`DeviceDriver::operation_in_flight`]), например оплата на PIN-pad после тайм-аута.
+    in_flight: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Период опроса драйвера, пока на устройстве идёт фоновая операция.
+const IN_FLIGHT_POLL: Duration = Duration::from_secs(1);
+
+/// Сколько остановка сервера ждёт завершения фоновых банковских операций.
+const IN_FLIGHT_SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+
+/// Переносит поздние результаты драйвера в хранилище актора (с записью в журнал).
+fn stash_late_results(
+    num: u32,
+    driver: &mut dyn DeviceDriver,
+    late_stash: &mut Vec<CommandResponse>,
+) {
+    while let Some(late) = driver.take_late_result() {
+        tracing::warn!(
+            num_device = num,
+            cmd = %late.command,
+            id_command = %late.id_command,
+            status = ?late.status,
+            "Поздний результат операции после тайм-аута"
+        );
+        late_stash.push(late);
+    }
+    if late_stash.len() > LATE_RESULT_STASH_LIMIT {
+        let extra = late_stash.len() - LATE_RESULT_STASH_LIMIT;
+        late_stash.drain(..extra);
+    }
 }
 
 /// Central supervisor coordinating per-device actors, idempotency journal,
@@ -769,6 +800,8 @@ impl DeviceManager {
 
         let (tx, mut rx) = mpsc::channel::<ActorMsg>(256);
         let (status_tx, status_rx) = watch::channel(initial_snap);
+        let in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let busy_flag = Arc::clone(&in_flight);
 
         let num = cfg.num_device;
         let kind_label = format!("{:?}", cfg.kind);
@@ -783,10 +816,13 @@ impl DeviceManager {
             let mut last_ok_at: Option<DateTime<Utc>> = None;
             let mut health = initial_health;
             let mut late_stash: Vec<CommandResponse> = Vec::new();
+            let mut in_flight_tick = tokio::time::interval(IN_FLIGHT_POLL);
+            in_flight_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
             // Открытие COM выполняется в блокирующей задаче. Дожидаемся его до Shutdown.
             if enabled {
                 let init_res = driver.init().await;
+                busy_flag.store(driver.operation_in_flight(), Ordering::SeqCst);
                 match init_res {
                     Ok(()) => {
                         health = DeviceHealth::Online;
@@ -823,7 +859,24 @@ impl DeviceManager {
             }
 
             loop {
-                let maybe_msg = if idle_close_secs > 0 {
+                let maybe_msg = if busy_flag.load(Ordering::SeqCst) {
+                    // Фоновая операция: актор сам следит за её завершением, не дожидаясь
+                    // GetRezult, и в это время не закрывает соединение по простою.
+                    tokio::select! {
+                        m = rx.recv() => m,
+                        _ = in_flight_tick.tick() => {
+                            if !driver.operation_in_flight() {
+                                busy_flag.store(false, Ordering::SeqCst);
+                                tracing::info!(
+                                    num_device = num,
+                                    "Фоновая операция на устройстве завершилась"
+                                );
+                                stash_late_results(num, driver.as_mut(), &mut late_stash);
+                            }
+                            continue;
+                        }
+                    }
+                } else if idle_close_secs > 0 {
                     match tokio::time::timeout(Duration::from_secs(idle_close_secs), rx.recv())
                         .await
                     {
@@ -844,20 +897,7 @@ impl DeviceManager {
                         let _ = reply.send(driver.validate_check(&request));
                     }
                     ActorMsg::TakeLateResult { key, reply } => {
-                        while let Some(late) = driver.take_late_result() {
-                            tracing::warn!(
-                                num_device = num,
-                                cmd = %late.command,
-                                id_command = %late.id_command,
-                                status = ?late.status,
-                                "Поздний результат операции после тайм-аута"
-                            );
-                            late_stash.push(late);
-                        }
-                        if late_stash.len() > LATE_RESULT_STASH_LIMIT {
-                            let extra = late_stash.len() - LATE_RESULT_STASH_LIMIT;
-                            late_stash.drain(..extra);
-                        }
+                        stash_late_results(num, driver.as_mut(), &mut late_stash);
                         let found = late_stash
                             .iter()
                             .position(|r| key.matches(r))
@@ -881,8 +921,16 @@ impl DeviceManager {
                             ))));
                             continue;
                         }
+                        if driver.operation_in_flight() {
+                            busy_flag.store(true, Ordering::SeqCst);
+                            let _ = reply.send(Err(OpenKkmError::DeviceInactive(format!(
+                                "На устройстве №{num} ещё идёт банковская операция — переподключение отложено"
+                            ))));
+                            continue;
+                        }
                         driver.reset_connection().await;
                         let init_res = driver.init().await;
+                        busy_flag.store(driver.operation_in_flight(), Ordering::SeqCst);
                         match &init_res {
                             Ok(()) => {
                                 health = DeviceHealth::Online;
@@ -914,10 +962,19 @@ impl DeviceManager {
                         closed.store(false, Ordering::Release);
                         enabled = flag;
                         if !enabled {
-                            driver.reset_connection().await;
+                            if driver.operation_in_flight() {
+                                tracing::warn!(
+                                    num_device = num,
+                                    "Устройство отключено во время фоновой банковской операции — соединение не закрывается до её завершения"
+                                );
+                            } else {
+                                driver.reset_connection().await;
+                            }
                             health = DeviceHealth::Disabled;
                         } else {
-                            health = match driver.init().await {
+                            let init_res = driver.init().await;
+                            busy_flag.store(driver.operation_in_flight(), Ordering::SeqCst);
+                            health = match init_res {
                                 Ok(()) => {
                                     last_ok_at = Some(Utc::now());
                                     last_error = None;
@@ -987,6 +1044,11 @@ impl DeviceManager {
                                 res = driver.execute(&request).await;
                             }
                         }
+                        let busy_now = driver.operation_in_flight();
+                        busy_flag.store(busy_now, Ordering::SeqCst);
+                        if busy_now {
+                            in_flight_tick.reset();
+                        }
 
                         match &res {
                             Ok(resp) if resp.status == ExecuteStatus::Ok => {
@@ -1009,7 +1071,7 @@ impl DeviceManager {
                             Err(e) => {
                                 failed_commands += 1;
                                 last_error = Some(e.to_string());
-                                if e.is_retryable_transport() {
+                                if e.is_retryable_transport() && !busy_now {
                                     driver.reset_connection().await;
                                     health = DeviceHealth::Offline;
                                 } else {
@@ -1046,16 +1108,52 @@ impl DeviceManager {
                 tx,
                 status_rx,
                 shift_closed,
+                in_flight,
             },
         );
         Ok(())
     }
 
     pub async fn shutdown_all(&self) {
-        let txs: Vec<mpsc::Sender<ActorMsg>> = self.actors.iter().map(|e| e.tx.clone()).collect();
-        for tx in txs {
+        self.shutdown_all_within(IN_FLIGHT_SHUTDOWN_WAIT).await;
+    }
+
+    /// Остановка акторов. Устройство с фоновой банковской операцией ждём не дольше `wait`;
+    /// если операция так и не завершилась, соединение с ним не закрывается (закрытие
+    /// прервало бы оплату на PIN-pad), а в журнал пишется предупреждение.
+    async fn shutdown_all_within(&self, wait: Duration) {
+        let deadline = tokio::time::Instant::now() + wait;
+        while self.any_in_flight() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let targets: Vec<(u32, mpsc::Sender<ActorMsg>, bool)> = self
+            .actors
+            .iter()
+            .map(|e| (*e.key(), e.tx.clone(), e.in_flight.load(Ordering::SeqCst)))
+            .collect();
+        for (num, tx, busy) in targets {
+            if busy {
+                tracing::warn!(
+                    num_device = num,
+                    "Остановка сервера: на устройстве ещё идёт банковская операция, соединение не закрывается. Проверьте результат операции на терминале"
+                );
+                continue;
+            }
             let _ = stop_actor_and_wait(&tx).await;
         }
+    }
+
+    /// Хотя бы на одном устройстве идёт фоновая операция.
+    fn any_in_flight(&self) -> bool {
+        self.actors
+            .iter()
+            .any(|e| e.in_flight.load(Ordering::SeqCst))
+    }
+
+    fn slot_in_flight(&self, num: u32) -> bool {
+        self.actors
+            .get(&num)
+            .is_some_and(|h| h.in_flight.load(Ordering::SeqCst))
     }
 
     pub fn telemetry(&self) -> &TelemetryReporter {
@@ -1433,6 +1531,11 @@ impl DeviceManager {
         let Some(tx) = self.actors.get(&num).map(|h| h.tx.clone()) else {
             return Ok(false);
         };
+        if self.slot_in_flight(num) {
+            return Err(OpenKkmError::DeviceInactive(format!(
+                "На устройстве №{num} ещё идёт банковская операция — дождитесь её завершения"
+            )));
+        }
         stop_actor_and_wait(&tx).await?;
         self.actors.remove(&num);
         Ok(true)
@@ -1582,6 +1685,7 @@ impl DeviceManager {
             .iter()
             .filter(|e| {
                 e.config.enabled
+                    && !e.in_flight.load(Ordering::SeqCst)
                     && (!only_offline || e.status_rx.borrow().health == DeviceHealth::Offline)
             })
             .map(|e| e.tx.clone())
@@ -2058,13 +2162,16 @@ impl DeviceManager {
                     .actors
                     .get(e.key())
                     .is_some_and(|h| h.config.kind.is_acquiring())
-        })
+        }) || self
+            .actors
+            .iter()
+            .any(|h| h.config.kind.is_acquiring() && h.in_flight.load(Ordering::SeqCst))
     }
 
     /// Выполняется фискальная, банковская или иная меняющая состояние команда: штатная
     /// остановка сервера в этот момент оставила бы операцию с неизвестным исходом.
     pub fn has_active_command(&self) -> bool {
-        self.active_commands.load(Ordering::SeqCst) > 0
+        self.active_commands.load(Ordering::SeqCst) > 0 || self.any_in_flight()
     }
 
     async fn run_discovery(&self, manual: bool) -> Vec<DiscoveredDevice> {
@@ -2307,19 +2414,7 @@ impl DeviceManager {
         // Сбербанка — 180 с); ожидание ответа HTTP-клиенту — не меньше этого тайм-аута.
         let client_timeout = req.timeout.filter(|v| *v > 0);
         req.timeout = client_timeout;
-        let mut wait_secs = client_timeout.unwrap_or(default_timeout);
-        if client_timeout.is_none() {
-            let acq_slot = req
-                .pay_by_processing
-                .unwrap_or(false)
-                .then(|| self.resolve_acquiring_slot(req.num_device_by_processing))
-                .flatten();
-            for num in std::iter::once(target_num).chain(acq_slot) {
-                if let Some(secs) = self.acquiring_timeout_secs(num) {
-                    wait_secs = wait_secs.max(secs);
-                }
-            }
-        }
+        let wait_secs = self.response_wait_secs(&req, target_num, default_timeout);
         let mgr = Arc::clone(self);
         let req_clone = req.clone();
         let id_for_task = id_cmd.clone();
@@ -2940,20 +3035,50 @@ impl DeviceManager {
         resp
     }
 
-    /// Тайм-аут операции эквайрингового терминала из его настроек, с (`None` — не терминал).
-    fn acquiring_timeout_secs(&self, num_device: u32) -> Option<u64> {
+    /// Сколько ждать ответа драйвера перед ответом HTTP-клиенту: `Timeout` клиента (или
+    /// тайм-аут сервера по умолчанию), но не меньше фактического тайм-аута эквайрингового
+    /// драйвера — и для самого терминала, и для оплаты в составе чека (`PayByProcessing`).
+    /// Иначе клиент получил бы «исход неизвестен», пока драйвер ещё законно ждёт PIN-pad.
+    fn response_wait_secs(&self, req: &CommandRequest, target_num: u32, default: u64) -> u64 {
+        let mut wait_secs = req.timeout.filter(|v| *v > 0).unwrap_or(default);
+        if let Some(secs) = self.acquiring_timeout_secs(target_num, req) {
+            wait_secs = wait_secs.max(secs);
+        }
+        let acq_slot = req
+            .pay_by_processing
+            .unwrap_or(false)
+            .then(|| self.resolve_acquiring_slot(req.num_device_by_processing))
+            .flatten();
+        if let Some(acq_num) = acq_slot {
+            // Терминалу уходит команда оплаты с тем же Timeout, что у чека.
+            let pay = CommandRequest {
+                command: "PayByPaymentCard".to_string(),
+                num_device: acq_num,
+                timeout: req.timeout,
+                ..Default::default()
+            };
+            if let Some(secs) = self.acquiring_timeout_secs(acq_num, &pay) {
+                wait_secs = wait_secs.max(secs);
+            }
+        }
+        wait_secs.min(MAX_COMMAND_TIMEOUT_SECS)
+    }
+
+    /// Фактический тайм-аут, который эквайринговый драйвер применит к `req` (по настройкам
+    /// устройства и минимумам драйвера), в секундах с округлением вверх. `None` — устройство
+    /// не терминал или команда выполняется без обращения к нему.
+    fn acquiring_timeout_secs(&self, num_device: u32, req: &CommandRequest) -> Option<u64> {
         let h = self.actors.get(&num_device)?;
         let cfg = &h.config;
-        if !cfg.kind.is_acquiring() {
-            return None;
-        }
-        let ms = match cfg.kind {
-            DeviceKind::SberbankPilot => {
-                cfg.sberbank.clone().unwrap_or_default().command_timeout_ms
-            }
-            DeviceKind::InpasSmartSale => cfg.inpas.clone().unwrap_or_default().command_timeout_ms,
-            _ => 0,
-        };
+        let effective = match cfg.kind {
+            DeviceKind::SberbankPilot => openkkm_driver_sberbank::effective_command_timeout(
+                &cfg.sberbank.clone().unwrap_or_default(),
+                req,
+            ),
+            DeviceKind::InpasSmartSale => openkkm_driver_inpas::effective_command_timeout(cfg, req),
+            _ => None,
+        }?;
+        let ms = u64::try_from(effective.as_millis()).unwrap_or(u64::MAX);
         Some(ms.div_ceil(1000).min(MAX_COMMAND_TIMEOUT_SECS))
     }
 
@@ -3646,7 +3771,19 @@ impl DeviceManager {
             );
         };
         let tx = handle.tx.clone();
+        let busy = handle.in_flight.load(Ordering::SeqCst);
         drop(handle);
+        if busy && !enabled {
+            return CommandResponse::error(
+                "OnOffUnut",
+                id_cmd,
+                num,
+                ExecuteStatus::Error,
+                format!(
+                    "На устройстве №{num} ещё идёт банковская операция — дождитесь её завершения"
+                ),
+            );
+        }
 
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = tx
@@ -3955,6 +4092,8 @@ mod late_result_tests {
         gate: Option<Arc<tokio::sync::Notify>>,
         seen: Arc<Mutex<Vec<CommandRequest>>>,
         validator: Validator,
+        /// Значение `operation_in_flight`, задаётся тестом.
+        busy: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[async_trait::async_trait]
@@ -3994,6 +4133,9 @@ mod late_result_tests {
         fn take_late_result(&mut self) -> Option<CommandResponse> {
             self.late.lock().ok().and_then(|mut q| q.pop_front())
         }
+        fn operation_in_flight(&self) -> bool {
+            self.busy.load(Ordering::SeqCst)
+        }
     }
 
     struct Harness {
@@ -4003,6 +4145,8 @@ mod late_result_tests {
         /// Запросы, дошедшие до драйвера.
         seen: Arc<Mutex<Vec<CommandRequest>>>,
         validator: Validator,
+        /// Фоновая операция на устройстве (`operation_in_flight` заглушки).
+        busy: Arc<std::sync::atomic::AtomicBool>,
     }
 
     fn mock_cfg(num: u32, kind: DeviceKind) -> DeviceConfig {
@@ -4048,6 +4192,7 @@ mod late_result_tests {
         let late: Arc<Mutex<VecDeque<CommandResponse>>> = Arc::default();
         let seen: Arc<Mutex<Vec<CommandRequest>>> = Arc::default();
         let validator: Validator = Arc::default();
+        let busy: Arc<std::sync::atomic::AtomicBool> = Arc::default();
         let mut dcfg = mock_cfg(num, kind);
         tune_dev(&mut dcfg);
         mgr.spawn_actor_with_driver(
@@ -4059,6 +4204,7 @@ mod late_result_tests {
                 gate,
                 seen: Arc::clone(&seen),
                 validator: Arc::clone(&validator),
+                busy: Arc::clone(&busy),
             }),
         )?;
         Ok(Harness {
@@ -4067,6 +4213,7 @@ mod late_result_tests {
             late,
             seen,
             validator,
+            busy,
         })
     }
 
@@ -4631,7 +4778,11 @@ mod late_result_tests {
             "{seen:?}"
         );
         assert_eq!(by_id("to-3").map(|r| r.timeout), Some(Some(25)));
-        assert_eq!(h.mgr.acquiring_timeout_secs(7), Some(180));
+        let pay = CommandRequest {
+            command: "PayByPaymentCard".into(),
+            ..Default::default()
+        };
+        assert_eq!(h.mgr.acquiring_timeout_secs(7, &pay), Some(180));
         h.mgr.shutdown_all().await;
         Ok(())
     }
@@ -4973,6 +5124,208 @@ mod late_result_tests {
         mgr.shutdown_all().await;
         drop(mgr);
         let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+    async fn wait_until(mut cond: impl FnMut() -> bool, secs: u64) -> bool {
+        for _ in 0..secs * 20 {
+            if cond() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        cond()
+    }
+
+    async fn shutdown_status(app: &axum::Router) -> Result<axum::http::StatusCode> {
+        use tower::ServiceExt;
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/shutdown")
+            .body(axum::body::Body::empty())
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        match app.clone().oneshot(req).await {
+            Ok(resp) => Ok(resp.status()),
+            Err(never) => match never {},
+        }
+    }
+
+    // Фоновая операция на терминале (operation_in_flight): остановка сервера — 409,
+    // терминал занят, слот нельзя остановить; после завершения поздний результат забирается
+    // актором сам (без GetRezult), остановка разрешена, GetRezult возвращает результат.
+    #[tokio::test]
+    async fn in_flight_operation_blocks_shutdown_and_late_result_is_collected() -> Result<()> {
+        let h = harness(7, DeviceKind::SberbankPilot, None)?;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let app = crate::http::build_router(crate::http::AppState {
+            manager: Arc::clone(&h.mgr),
+            updater: crate::updater::AutoUpdater::new(Default::default()),
+            auth_user: String::new(),
+            auth_password: String::new(),
+            shutdown_tx: Some(shutdown_tx),
+        });
+
+        h.busy.store(true, Ordering::SeqCst);
+        push(
+            &h.script,
+            Err(OpenKkmError::Indeterminate("тайм-аут PIN-pad".into())),
+        );
+        let first = h
+            .mgr
+            .execute_command(request(serde_json::json!({
+                "Command":"PayByPaymentCard","NumDevice":7,"Amount":10.0,"IdCommand":"bg-1"
+            }))?)
+            .await;
+        assert!(first.indeterminate, "{first:?}");
+        assert!(h.mgr.has_active_command() && h.mgr.acquiring_busy());
+        assert_eq!(
+            shutdown_status(&app).await?,
+            axum::http::StatusCode::CONFLICT
+        );
+        assert!(!*shutdown_rx.borrow());
+        // Слот с фоновой операцией не останавливается и не переподключается.
+        assert!(h.mgr.remove_device(7).await.is_err());
+        let others = h.mgr.actors.len() - 1;
+        assert_eq!(h.mgr.reconnect_all_devices().await.1, others);
+        // Остановка сервера ждёт ограниченное время и не закрывает соединение с терминалом.
+        h.mgr.shutdown_all_within(Duration::from_millis(200)).await;
+        let tx = h.mgr.actors.get(&7).map(|a| a.tx.clone());
+        assert!(tx.is_some_and(|tx| !tx.is_closed()));
+
+        // Операция завершилась на терминале: актор сам забирает поздний результат.
+        push_late(&h.late, approved("bg-1", 7));
+        h.busy.store(false, Ordering::SeqCst);
+        let late = Arc::clone(&h.late);
+        let collected = wait_until(|| late.lock().map(|q| q.is_empty()).unwrap_or(false), 5).await;
+        assert!(collected, "поздний результат не забран актором");
+        assert!(wait_until(|| !h.mgr.has_active_command(), 5).await);
+        assert!(!h.mgr.acquiring_busy());
+        assert_eq!(shutdown_status(&app).await?, axum::http::StatusCode::OK);
+
+        let done = get_rezult(&h.mgr, "bg-1").await?;
+        assert_eq!(done.status, ExecuteStatus::Ok, "{done:?}");
+        assert_eq!(done.rrn_code.as_deref(), Some("RRN-777"));
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // Ожидание ответа клиенту — не меньше фактического тайм-аута эквайрингового драйвера:
+    // без Timeout, с Timeout клиента и для оплаты в составе чека.
+    #[tokio::test]
+    async fn response_wait_covers_driver_effective_timeout() -> Result<()> {
+        let h = harness_with(
+            7,
+            DeviceKind::SberbankPilot,
+            None,
+            |_| {},
+            |d| {
+                d.sberbank = Some(openkkm_core::config::SberbankDeviceSettings {
+                    command_timeout_ms: 60_000,
+                    ..Default::default()
+                })
+            },
+        )?;
+        let pay = |timeout: Option<u64>| CommandRequest {
+            command: "PayByPaymentCard".into(),
+            num_device: 7,
+            timeout,
+            ..Default::default()
+        };
+        // Финансовая операция Сбербанка без Timeout: минимум драйвера 180 с.
+        assert_eq!(h.mgr.acquiring_timeout_secs(7, &pay(None)), Some(180));
+        assert_eq!(h.mgr.response_wait_secs(&pay(None), 7, 60), 180);
+        // Timeout клиента не уменьшает ожидание ниже тайм-аута драйвера.
+        assert_eq!(h.mgr.response_wait_secs(&pay(Some(5)), 7, 60), 10);
+        assert_eq!(h.mgr.response_wait_secs(&pay(Some(300)), 7, 60), 300);
+        // Чек с PayByProcessing: учитывается тайм-аут команды оплаты на терминале.
+        let check = sale("w-1")?;
+        assert_eq!(h.mgr.response_wait_secs(&check, 1, 60), 180);
+        // Не терминал / команда без PIN-pad — тайм-аут сервера.
+        let slip = CommandRequest {
+            command: "PrintSlipOnTerminal".into(),
+            ..Default::default()
+        };
+        assert_eq!(h.mgr.acquiring_timeout_secs(7, &slip), None);
+        assert_eq!(h.mgr.response_wait_secs(&slip, 7, 60), 60);
+        h.mgr.shutdown_all().await;
+
+        // INPAS через DualConnector HTTP: к тайм-ауту добавляется запас транспорта.
+        let h = harness_with(
+            8,
+            DeviceKind::InpasSmartSale,
+            None,
+            |_| {},
+            |d| {
+                d.transport = TransportConfig::Http {
+                    url: "http://127.0.0.1:9015".into(),
+                    timeout_ms: 0,
+                }
+            },
+        )?;
+        let cfg = h
+            .mgr
+            .actors
+            .get(&8)
+            .map(|a| a.config.clone())
+            .ok_or_else(|| OpenKkmError::Internal("нет слота".into()))?;
+        let mut req = pay(Some(25));
+        req.num_device = 8;
+        let expected = openkkm_driver_inpas::effective_command_timeout(&cfg, &req)
+            .map(|d| d.as_millis().div_ceil(1000) as u64)
+            .ok_or_else(|| OpenKkmError::Internal("нет тайм-аута".into()))?;
+        assert!(expected > 25);
+        assert_eq!(h.mgr.response_wait_secs(&req, 8, 60), expected);
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // NOT_STARTED (операция на PIN-pad не начиналась) — определённая ошибка: Status=2, без
+    // «исход неизвестен» и сверки, повтор (в том числе без IdCommand) разрешён.
+    #[tokio::test]
+    async fn not_started_is_definite_error() -> Result<()> {
+        let h = harness(7, DeviceKind::SberbankPilot, None)?;
+        let not_started = || {
+            Err(OpenKkmError::AcquiringDevice {
+                code: "NOT_STARTED".into(),
+                message: "операция не начиналась".into(),
+            })
+        };
+        push(&h.script, not_started());
+        let r = h
+            .mgr
+            .execute_command(request(serde_json::json!({
+                "Command":"PayByPaymentCard","NumDevice":7,"Amount":10.0,"IdCommand":"ns-1"
+            }))?)
+            .await;
+        assert_eq!(r.status, ExecuteStatus::Error, "{r:?}");
+        assert!(!r.indeterminate && !r.requires_reconciliation, "{r:?}");
+        assert!(h
+            .mgr
+            .store
+            .get("ns-1")
+            .is_some_and(|rec| !is_unresolved(&rec)));
+
+        // Без IdCommand: повтор той же оплаты доходит до терминала.
+        push(&h.script, not_started());
+        let first = h
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({}))?)
+            .await;
+        assert_eq!(first.status, ExecuteStatus::Error, "{first:?}");
+        assert!(!first.indeterminate);
+        let before = seen_count(&h);
+        let again = h
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({}))?)
+            .await;
+        assert_eq!(again.status, ExecuteStatus::Ok, "{again:?}");
+        assert_eq!(seen_count(&h), before + 1);
+
+        // В составе чека: чек не пробит, но это не «исход неизвестен».
+        push(&h.script, not_started());
+        let check = h.mgr.execute_command(sale("ns-2")?).await;
+        assert_eq!(check.status, ExecuteStatus::Error, "{check:?}");
+        assert!(!check.indeterminate && !check.requires_reconciliation);
+        h.mgr.shutdown_all().await;
         Ok(())
     }
 }
