@@ -11,6 +11,16 @@ pub const ENQ: u8 = 0x05;
 pub const ACK: u8 = 0x06;
 pub const NAK: u8 = 0x15;
 
+/// Верхняя граница тайм-аута команды, секунды (1 час): `Timeout` запроса больше не принимается.
+pub const MAX_TIMEOUT_SECS: u64 = 3600;
+
+/// Крайний срок ожидания без переполнения `Instant + Duration` (тайм-аут ограничен сверху).
+pub fn deadline_after(timeout: Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(timeout.min(Duration::from_secs(MAX_TIMEOUT_SECS)))
+        .unwrap_or(now)
+}
+
 /// Compute Shtrih-M LRC (XOR over `[LEN, payload...]`).
 pub fn lrc_shtrih(len: u8, payload: &[u8]) -> u8 {
     let mut x = len;
@@ -59,7 +69,7 @@ pub async fn read_response_frame(
     transport: &mut dyn ByteTransport,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = deadline_after(timeout);
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline {

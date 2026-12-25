@@ -916,6 +916,11 @@ impl ShtrihDriver {
         Ok(())
     }
 
+    /// Фискальный ли это чек (`RegisterCheck` с `IsFiscalCheck` ≠ false).
+    fn is_fiscal_request(request: &CommandRequest) -> bool {
+        request.is_fiscal_check.unwrap_or(true) && request.command == "RegisterCheck"
+    }
+
     async fn execute_register_check(
         &mut self,
         request: &CommandRequest,
@@ -923,8 +928,7 @@ impl ShtrihDriver {
     ) -> Result<CommandResponse> {
         let id_cmd = request.id_command.clone().unwrap_or_default();
         let num = self.config.num_device;
-        let is_fiscal =
-            request.is_fiscal_check.unwrap_or(true) && request.command == "RegisterCheck";
+        let is_fiscal = Self::is_fiscal_request(request);
 
         if !is_fiscal {
             self.print_non_fiscal(request, timeout).await?;
@@ -980,6 +984,15 @@ impl DeviceDriver for ShtrihDriver {
         &self.config
     }
 
+    /// Вся сборка чека (типы операций, ставки, TLV, маркировка, суммы, СНО) выполняется
+    /// той же чистой функцией, что и при пробитии, но без обмена с ККТ — до эквайринга.
+    fn validate_check(&self, request: &CommandRequest) -> Result<()> {
+        if !Self::is_fiscal_request(request) {
+            return Ok(());
+        }
+        self.build_receipt_plan(request).map(|_| ())
+    }
+
     async fn init(&mut self) -> Result<()> {
         self.transport.ensure_connected(3).await?;
         let _ = self.refresh_short_status(Duration::from_secs(3)).await;
@@ -988,7 +1001,12 @@ impl DeviceDriver for ShtrihDriver {
     }
 
     async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
-        let timeout = Duration::from_secs(request.timeout.unwrap_or(30).max(5));
+        let timeout = Duration::from_secs(
+            request
+                .timeout
+                .unwrap_or(30)
+                .clamp(5, protocol::MAX_TIMEOUT_SECS),
+        );
         let id_cmd = request.id_command.clone().unwrap_or_default();
         let num = self.config.num_device;
 
@@ -1680,5 +1698,103 @@ mod tests {
             matches!(res, Err(OpenKkmError::FiscalDevice { code: 0x6B, .. })),
             "{res:?}"
         );
+    }
+
+    /// Находка ревью: validate_check (вызывается ДО эквайринга) отклоняет всё, что отклонит
+    /// пробитие, и не обращается к ККТ.
+    #[test]
+    fn validate_check_rejects_invalid_receipts_without_io() {
+        let (drv, log) = driver();
+        let good = || {
+            let mut r = receipt(0, vec![item("Товар", 1.0, 10.0, 10.0, 20)]);
+            r.cash = Some(10.0);
+            r
+        };
+        assert!(drv.validate_check(&good()).is_ok());
+
+        let mut cases: Vec<(&str, CommandRequest)> = Vec::new();
+        let mut marked = item("Обувь", 1.0, 10.0, 10.0, 20);
+        marked.package_quantity = Some(2);
+        marked.good_code_data = Some(GoodCodeData {
+            try_bar_code: Some(MARKING_CODE.to_string()),
+            ..Default::default()
+        });
+        cases.push(("PackageQuantity", receipt(0, vec![marked])));
+        let mut short_code = item("Обувь", 1.0, 10.0, 10.0, 20);
+        short_code.good_code_data = Some(GoodCodeData {
+            cis: Some("0104630106789996215Mfu".to_string()),
+            ..Default::default()
+        });
+        cases.push(("неполный КМ", receipt(0, vec![short_code])));
+        let mut tax_variant = good();
+        tax_variant.tax_variant = Some("7".to_string());
+        cases.push(("TaxVariant", tax_variant));
+        cases.push((
+            "TypeCheck",
+            receipt(5, vec![item("Товар", 1.0, 10.0, 10.0, 20)]),
+        ));
+        cases.push((
+            "ставка НДС",
+            receipt(0, vec![item("Товар", 1.0, 10.0, 10.0, 33)]),
+        ));
+        cases.push((
+            "цена",
+            receipt(0, vec![item("Товар", 1.0, -10.0, 10.0, 20)]),
+        ));
+        cases.push((
+            "количество",
+            receipt(0, vec![item("Товар", 0.0, 10.0, 10.0, 20)]),
+        ));
+        cases.push(("нет позиций", receipt(0, vec![])));
+        cases.push((
+            "коррекция без даты",
+            receipt(2, vec![item("Товар", 1.0, 10.0, 10.0, 20)]),
+        ));
+        let mut agent = item("Товар", 1.0, 10.0, 10.0, 20);
+        agent.agent_sign = Some(9);
+        cases.push(("признак агента", receipt(0, vec![agent])));
+        let mut tz = good();
+        tz.time_zone = Some(12);
+        cases.push(("TimeZone", tz));
+        let mut cash = good();
+        cash.cash = Some(f64::NAN);
+        cases.push(("Cash", cash));
+
+        for (what, req) in &cases {
+            let res = drv.validate_check(req);
+            assert!(res.is_err(), "{what}: {res:?}");
+            assert_eq!(
+                res.as_ref().err().map(ToString::to_string),
+                drv.build_receipt_plan(req).err().map(|e| e.to_string()),
+                "{what}: та же проверка, что и при пробитии"
+            );
+        }
+        // Нефискальная печать и прочие команды чеком не проверяются.
+        let mut non_fiscal = receipt(5, vec![]);
+        non_fiscal.is_fiscal_check = Some(false);
+        assert!(drv.validate_check(&non_fiscal).is_ok());
+        assert!(drv
+            .validate_check(&CommandRequest {
+                command: "PayByPaymentCard".into(),
+                tax_variant: Some("9".into()),
+                ..Default::default()
+            })
+            .is_ok());
+        assert!(sent(&log).is_empty(), "validate_check обращался к ККТ");
+    }
+
+    /// Timeout = u64::MAX не должен приводить к панике (переполнение Instant + Duration).
+    #[tokio::test]
+    async fn huge_timeout_does_not_panic() {
+        let (mut drv, _) = driver();
+        let req = CommandRequest {
+            command: "OpenShift".to_string(),
+            num_device: 1,
+            timeout: Some(u64::MAX),
+            ..Default::default()
+        };
+        let res = drv.execute(&req).await;
+        assert!(res.is_ok(), "{res:?}");
+        assert!(protocol::deadline_after(Duration::MAX) > tokio::time::Instant::now());
     }
 }
