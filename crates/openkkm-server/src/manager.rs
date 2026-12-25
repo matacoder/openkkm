@@ -112,7 +112,7 @@ fn restore_auto_ids(
     store: &CommandStore,
     window: Duration,
     dedup_completed: bool,
-) -> DashMap<String, (String, std::time::Instant)> {
+) -> DashMap<String, AutoIdSlot> {
     let now_utc = Utc::now();
     let now = std::time::Instant::now();
     let mut best: std::collections::HashMap<String, CommandRecord> = Default::default();
@@ -144,7 +144,14 @@ fn restore_auto_ids(
             .to_std()
             .unwrap_or_default();
         let at = now.checked_sub(age).unwrap_or(now);
-        map.insert(fingerprint, (rec.id_command, at));
+        map.insert(
+            fingerprint,
+            AutoIdSlot {
+                id: rec.id_command,
+                at,
+                registered: true,
+            },
+        );
     }
     if !map.is_empty() {
         tracing::info!(
@@ -153,6 +160,25 @@ fn restore_auto_ids(
         );
     }
     map
+}
+
+/// Резерв «отпечаток запроса без IdCommand → автоматический IdCommand».
+#[derive(Clone)]
+struct AutoIdSlot {
+    id: String,
+    /// Момент резервирования (для восстановленных из журнала — момент последнего изменения).
+    at: std::time::Instant,
+    /// Команда уже зарегистрирована в журнале. Пока `false`, записи журнала ещё нет
+    /// и резерв по окну не удаляется: иначе одновременный повтор запустил бы вторую операцию.
+    registered: bool,
+}
+
+/// Сколько прошло с момента завершения команды (по времени последнего изменения записи).
+fn completed_age(r: &CommandRecord) -> Duration {
+    Utc::now()
+        .signed_duration_since(r.updated_at)
+        .to_std()
+        .unwrap_or_default()
 }
 
 /// Счётчик выполняющихся команд; уменьшается при любом завершении (в том числе при отмене).
@@ -645,8 +671,8 @@ pub struct DeviceManager {
     audit: Arc<AuditLogger>,
     events_tx: broadcast::Sender<LiveServerEvent>,
     discovery_lock: tokio::sync::Mutex<()>,
-    /// Отпечаток запроса без IdCommand → (сгенерированный IdCommand, время приёма).
-    auto_ids: DashMap<String, (String, std::time::Instant)>,
+    /// Отпечаток запроса без IdCommand → резерв сгенерированного IdCommand.
+    auto_ids: DashMap<String, AutoIdSlot>,
     /// Окно распознавания повтора денежной команды без IdCommand (`server.auto_id_dedup_window_secs`).
     auto_id_dedup_window: Duration,
     /// Повтор завершённой денежной операции по карте без IdCommand в окне возвращает
@@ -2429,16 +2455,21 @@ impl DeviceManager {
         // Регистрация и выполнение идут в отдельной задаче: обрыв HTTP-соединения (отмена
         // future обработчика) не может оставить запись «выполняется» без выполнения.
         tokio::spawn(async move {
+            let reserved = auto_id && is_money_command(&cmd_for_task);
+            let reserved_fp = reserved.then(|| fingerprint.clone());
             let opts = BeginOptions {
                 fingerprint: Some(fingerprint),
                 // Защита от повтора без IdCommand действует только для денежных команд.
-                auto_id: auto_id && is_money_command(&cmd_for_task),
+                auto_id: reserved,
                 legacy,
             };
             let begin = mgr
                 .store
                 .try_begin_with(&id_for_task, &cmd_for_task, target_num, opts)
                 .await;
+            if let Some(fp) = reserved_fp {
+                mgr.finish_auto_id_registration(&fp, &id_for_task, matches!(begin, Ok(None)));
+            }
             match begin {
                 Ok(Some(record)) => {
                     let _ = begin_tx.send(Some(record.response));
@@ -2574,23 +2605,32 @@ impl DeviceManager {
             "Денежная команда без IdCommand: повтор после обрыва связи распознаётся только в окне {} с",
             self.auto_id_dedup_window.as_secs()
         );
-        let window = self.auto_id_dedup_window;
-        // По возрасту удаляются только записи с определённым исходом. Выполняющиеся и
-        // требующие сверки держатся до разрешения (не дольше суток), иначе операция дольше
-        // окна или «исход неизвестен» перестали бы защищать от повторного списания.
-        self.auto_ids.retain(|_, (prev_id, at)| {
-            let age = at.elapsed();
-            age < window
-                || (age < AUTO_ID_UNRESOLVED_RETENTION
-                    && self.store.get(prev_id).as_ref().is_some_and(is_unresolved))
-        });
+        // По окну удаляются только записи с определённым исходом, и окно отсчитывается от
+        // момента завершения. Регистрирующиеся, выполняющиеся и требующие сверки держатся до
+        // разрешения (не дольше суток), иначе долгая операция, «исход неизвестен» или
+        // одновременный повтор (в том числе при окне 0) привели бы к повторному списанию.
+        self.auto_ids
+            .retain(|fp, slot| fp == fingerprint || self.auto_id_retained(slot).is_some());
         let now = std::time::Instant::now();
         let mut warning = String::new();
+        let fresh = AutoIdSlot {
+            id: id_cmd.to_owned(),
+            at: now,
+            registered: false,
+        };
         match self.auto_ids.entry(fingerprint.to_owned()) {
             dashmap::mapref::entry::Entry::Occupied(mut e) => {
-                let (prev_id, at) = e.get().clone();
-                let secs = at.elapsed().as_secs();
-                let prev = self.store.get(&prev_id);
+                // Решение принимается под блокировкой записи этого отпечатка.
+                let Some(prev) = self.auto_id_retained(e.get()) else {
+                    e.insert(fresh);
+                    return Ok(warning);
+                };
+                let prev_id = e.get().id.clone();
+                let secs = prev
+                    .as_ref()
+                    .filter(|r| !is_unresolved(r))
+                    .map_or_else(|| e.get().at.elapsed(), completed_age)
+                    .as_secs();
                 let in_flight = prev.as_ref().is_none_or(is_unresolved);
                 if in_flight {
                     let mut resp = prev.map(|r| r.response).unwrap_or_else(|| {
@@ -2624,13 +2664,44 @@ impl DeviceManager {
                      Если это повтор после обрыва связи — возможен дубль, выполните сверку. \
                      Передавайте IdCommand, чтобы повторы распознавались надёжно"
                 );
-                e.insert((id_cmd.to_owned(), now));
+                e.insert(fresh);
             }
             dashmap::mapref::entry::Entry::Vacant(e) => {
-                e.insert((id_cmd.to_owned(), now));
+                e.insert(fresh);
             }
         }
         Ok(warning)
+    }
+
+    /// Действует ли ещё резерв: `Some(запись журнала)` — держать, `None` — снять.
+    ///
+    /// Резерв, ещё не зарегистрированный в журнале, и незавершённая команда держатся до
+    /// суток независимо от окна. Завершённая — пока с момента её завершения прошло меньше
+    /// `auto_id_dedup_window` (окно 0 — только защита от одновременных и незавершённых).
+    fn auto_id_retained(&self, slot: &AutoIdSlot) -> Option<Option<CommandRecord>> {
+        let rec = self.store.get(&slot.id);
+        let keep = match &rec {
+            // Запись журнала ещё создаётся (или вытеснена из журнала после регистрации).
+            None => !slot.registered && slot.at.elapsed() < AUTO_ID_UNRESOLVED_RETENTION,
+            Some(r) if is_unresolved(r) => slot.at.elapsed() < AUTO_ID_UNRESOLVED_RETENTION,
+            Some(r) => completed_age(r) < self.auto_id_dedup_window,
+        };
+        keep.then_some(rec)
+    }
+
+    /// Итог регистрации зарезервированного IdCommand: при успехе резерв помечается
+    /// зарегистрированным, при ошибке снимается (операция не запускалась).
+    fn finish_auto_id_registration(&self, fingerprint: &str, id_cmd: &str, ok: bool) {
+        if ok {
+            if let Some(mut slot) = self.auto_ids.get_mut(fingerprint) {
+                if slot.id == id_cmd {
+                    slot.registered = true;
+                }
+            }
+        } else {
+            self.auto_ids
+                .remove_if(fingerprint, |_, slot| slot.id == id_cmd);
+        }
     }
 
     async fn execute_on_device(&self, target_num: u32, mut req: CommandRequest) -> CommandResponse {
@@ -5325,6 +5396,131 @@ mod late_result_tests {
         let check = h.mgr.execute_command(sale("ns-2")?).await;
         assert_eq!(check.status, ExecuteStatus::Error, "{check:?}");
         assert!(!check.indeterminate && !check.requires_reconciliation);
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    async fn wait_completed(mgr: &Arc<DeviceManager>, id: &str) -> bool {
+        wait_until(|| mgr.store.get(id).is_some_and(|r| !is_unresolved(&r)), 10).await
+    }
+
+    // Ревью 4 п.1: окно дедупликации без IdCommand отсчитывается от завершения операции,
+    // а не от её начала: оплата дольше окна, ответ потерян, немедленный повтор не списывает
+    // второй раз.
+    #[tokio::test]
+    async fn auto_id_window_counts_from_completion() -> Result<()> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let h = harness_with(
+            7,
+            DeviceKind::SberbankPilot,
+            Some(Arc::clone(&gate)),
+            |cfg| {
+                window_1s(cfg);
+                dedup_completed(cfg);
+            },
+            |_| {},
+        )?;
+        let first = h
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({"WaitTimeout":0}))?)
+            .await;
+        assert_eq!(first.status, ExecuteStatus::Run, "{first:?}");
+        // Операция длится дольше окна.
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        gate.notify_one();
+        assert!(wait_completed(&h.mgr, &first.id_command).await);
+        let again = h
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({"WaitTimeout":0}))?)
+            .await;
+        assert_eq!(again.id_command, first.id_command, "{again:?}");
+        assert_eq!(again.status, ExecuteStatus::Ok, "{again:?}");
+        assert_eq!(seen_count(&h), 1);
+        // По истечении окна от момента завершения защита снимается.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        gate.notify_one();
+        let later = h
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({}))?)
+            .await;
+        assert_ne!(later.id_command, first.id_command, "{later:?}");
+        assert_eq!(seen_count(&h), 2);
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // Ревью 4 п.2: резерв, ещё не зарегистрированный в журнале, не снимается по окну —
+    // даже при окне 0 одновременный повтор не запускает вторую операцию.
+    #[tokio::test]
+    async fn auto_id_reservation_survives_zero_window_before_registration() -> Result<()> {
+        let h = harness_with(
+            7,
+            DeviceKind::SberbankPilot,
+            None,
+            |cfg| cfg.server.auto_id_dedup_window_secs = 0,
+            |_| {},
+        )?;
+        let first = h
+            .mgr
+            .dedup_without_id("PayByPaymentCard", "res-1", 7, "fp-1", false);
+        assert!(matches!(first, Ok(ref w) if w.is_empty()), "{first:?}");
+        // Запись журнала для res-1 ещё не создана (регистрация идёт в фоне).
+        let second = h
+            .mgr
+            .dedup_without_id("PayByPaymentCard", "res-2", 7, "fp-1", false);
+        let resp = second.err().map(|r| *r);
+        assert!(
+            resp.as_ref().is_some_and(
+                |r| r.id_command == "res-1" && r.warning.contains("новая операция не запущена")
+            ),
+            "{resp:?}"
+        );
+        // Ошибка регистрации снимает резерв.
+        h.mgr.finish_auto_id_registration("fp-1", "res-1", false);
+        let third = h
+            .mgr
+            .dedup_without_id("PayByPaymentCard", "res-3", 7, "fp-1", false);
+        assert!(third.is_ok(), "{third:?}");
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // Ревью 4 п.2: параллельные одинаковые оплаты без IdCommand при окне 0 — до терминала
+    // доходит одна, остальные получают её IdCommand; завершённая снимает защиту сразу.
+    #[tokio::test]
+    async fn concurrent_repeats_without_id_with_zero_window_run_once() -> Result<()> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let h = harness_with(
+            7,
+            DeviceKind::SberbankPilot,
+            Some(Arc::clone(&gate)),
+            |cfg| cfg.server.auto_id_dedup_window_secs = 0,
+            |_| {},
+        )?;
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let mgr = Arc::clone(&h.mgr);
+            let req = pay_without_id(serde_json::json!({"WaitTimeout":0}))?;
+            tasks.push(tokio::spawn(async move { mgr.execute_command(req).await }));
+        }
+        let mut ids = std::collections::HashSet::new();
+        for t in tasks {
+            let r = t.await.map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+            ids.insert(r.id_command);
+        }
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        gate.notify_one();
+        let id = ids.into_iter().next().unwrap_or_default();
+        assert!(wait_completed(&h.mgr, &id).await);
+        assert_eq!(seen_count(&h), 1);
+        // Окно 0: завершённая операция не защищает, повтор — новая продажа.
+        gate.notify_one();
+        let next = h
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({}))?)
+            .await;
+        assert_ne!(next.id_command, id, "{next:?}");
+        assert_eq!(seen_count(&h), 2);
         h.mgr.shutdown_all().await;
         Ok(())
     }
