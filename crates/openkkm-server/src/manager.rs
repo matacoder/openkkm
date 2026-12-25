@@ -870,6 +870,9 @@ pub struct DeviceManager {
     /// конфигурации (в том числе пустая) действует вместо стартовой.
     security_updated: std::sync::atomic::AtomicBool,
     started_at: DateTime<Utc>,
+    /// Ссылка на себя: изменение набора устройств выполняется в отдельной задаче
+    /// (см. [`DeviceManager::run_detached`]).
+    self_ref: std::sync::Weak<DeviceManager>,
 }
 
 impl DeviceManager {
@@ -893,7 +896,8 @@ impl DeviceManager {
         let dedup_completed_without_id = config.server.dedup_completed_without_id;
         let auto_ids = restore_auto_ids(&store, auto_id_dedup_window, dedup_completed_without_id);
 
-        let mgr = Arc::new(Self {
+        let mgr = Arc::new_cyclic(|self_ref| Self {
+            self_ref: self_ref.clone(),
             config_path,
             config: RwLock::new(config.clone()),
             lifecycle: Arc::new(RwLock::new(())),
@@ -1551,7 +1555,6 @@ impl DeviceManager {
             new_configs.push(cfg);
         }
 
-        let _guard = self.lock_devices().await?;
         let mut slots = std::collections::HashSet::new();
         for cfg in &new_configs {
             if !slots.insert(cfg.num_device) {
@@ -1561,7 +1564,11 @@ impl DeviceManager {
             }
         }
         let count = new_configs.len();
-        self.replace_slots(new_configs, None).await?;
+        self.run_detached(move |mgr| async move {
+            let _guard = mgr.lock_devices().await?;
+            mgr.replace_slots(new_configs, None).await
+        })
+        .await?;
         Ok(count)
     }
 
@@ -1828,19 +1835,59 @@ impl DeviceManager {
         Ok(true)
     }
 
+    /// Выполняет изменение набора устройств в отдельной задаче: отмена вызывающего future
+    /// (тайм-аут или обрыв HTTP-запроса) не прерывает замену посередине — после остановки
+    /// прежних акторов новые запускаются или выполняется откат.
+    async fn run_detached<T, F, Fut>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(Arc<Self>) -> Fut,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let mgr = self
+            .self_ref
+            .upgrade()
+            .ok_or_else(|| OpenKkmError::Internal("Менеджер устройств остановлен".into()))?;
+        tokio::spawn(f(mgr)).await.map_err(|e| {
+            OpenKkmError::Internal(format!("Задача изменения устройств прервана: {e}"))
+        })?
+    }
+
     pub async fn upsert_device(&self, cfg: DeviceConfig) -> Result<()> {
-        let _guard = self.lock_devices().await?;
-        self.upsert_locked(cfg).await
+        self.run_detached(move |mgr| async move {
+            let _guard = mgr.lock_devices().await?;
+            mgr.upsert_locked(cfg).await
+        })
+        .await
     }
 
     async fn upsert_locked(&self, cfg: DeviceConfig) -> Result<()> {
         let num = cfg.num_device;
-        self.replace_slots(vec![cfg], Some(num)).await
+        self.replace_slots(vec![cfg], Some(&[num])).await
     }
 
-    async fn replace_slots(&self, mut devices: Vec<DeviceConfig>, slot: Option<u32>) -> Result<()> {
+    /// Перенос устройства в другой слот одной операцией [`Self::replace_slots`]: при ошибке
+    /// запуска на новом номере прежнее устройство возвращается на старый.
+    async fn move_slot_locked(
+        &self,
+        old_num: u32,
+        mut cfg: DeviceConfig,
+        new_num: u32,
+    ) -> Result<()> {
+        cfg.num_device = new_num;
+        self.replace_slots(vec![cfg], Some(&[old_num, new_num]))
+            .await
+    }
+
+    /// Заменяет устройства слотов `slots` (все слоты — `None`) на `devices` с откатом
+    /// при ошибке.
+    async fn replace_slots(
+        &self,
+        mut devices: Vec<DeviceConfig>,
+        slots: Option<&[u32]>,
+    ) -> Result<()> {
         let previous = self.config.read().await.devices.clone();
-        let affected = |num: u32| slot.is_none_or(|n| n == num);
+        let affected = |num: u32| slots.is_none_or(|s| s.contains(&num));
         for cfg in &mut devices {
             // Пути к нативным библиотекам (ДТО 10 АТОЛ, pilot_nt Сбербанка) принимаются только из
             // доверенных системных каталогов: иначе через API можно загрузить чужую DLL.
@@ -1951,19 +1998,28 @@ impl DeviceManager {
         }
         .await;
         if result.is_err() {
+            // Откат выполняется полностью: ошибка на одном слоте не прерывает остальные.
             for d in devices {
-                self.stop_slot(d.num_device).await?;
+                if let Err(err) = self.stop_slot(d.num_device).await {
+                    tracing::error!(num_device = d.num_device, %err, "Откат замены: не удалось остановить новое устройство");
+                }
             }
             for old in previous.into_iter().filter(|d| affected(d.num_device)) {
-                self.spawn_device_actor(old)?;
+                let num = old.num_device;
+                if let Err(err) = self.spawn_device_actor(old) {
+                    tracing::error!(num_device = num, %err, "Откат замены: не удалось вернуть устройство");
+                }
             }
         }
         result
     }
 
     pub async fn remove_device(&self, num_device: u32) -> Result<bool> {
-        let _guard = self.lock_devices().await?;
-        self.remove_locked(num_device).await
+        self.run_detached(move |mgr| async move {
+            let _guard = mgr.lock_devices().await?;
+            mgr.remove_locked(num_device).await
+        })
+        .await
     }
 
     async fn remove_locked(&self, num_device: u32) -> Result<bool> {
@@ -2070,6 +2126,11 @@ impl DeviceManager {
 
     pub async fn switch_inpas_to_dualconnector_http(&self, url: String) -> Result<u32> {
         let tid = Self::confirm_dc(&url).await?;
+        self.run_detached(move |mgr| async move { mgr.switch_inpas_http_locked(url, tid).await })
+            .await
+    }
+
+    async fn switch_inpas_http_locked(&self, url: String, tid: Option<String>) -> Result<u32> {
         let _guard = self.lock_devices().await?;
         let mut dev = Self::unique_terminal(&self.config.read().await.devices, tid.as_deref())
             .filter(|d| {
@@ -2095,6 +2156,11 @@ impl DeviceManager {
     /// Switch an existing Serial INPAS slot to the installed official `DualConnector.dll`
     /// (releases COM port immediately and uses the bank-configured PC Host-Proxy automatically).
     pub async fn switch_inpas_to_dualconnector_dll(&self, num_device: u32) -> Result<u32> {
+        self.run_detached(move |mgr| async move { mgr.switch_inpas_dll_locked(num_device).await })
+            .await
+    }
+
+    async fn switch_inpas_dll_locked(&self, num_device: u32) -> Result<u32> {
         let _guard = self.lock_devices().await?;
         let mut dev = self
             .config
@@ -2127,6 +2193,12 @@ impl DeviceManager {
     /// Normalize standard POS slot numbers when a sole real KKT drifted off slot 1
     /// or a sole real acquiring terminal drifted off slot 2 (e.g. onto slot 3).
     pub async fn normalize_standard_slots(&self) -> usize {
+        self.run_detached(|mgr| async move { Ok(mgr.normalize_standard_slots_inner().await) })
+            .await
+            .unwrap_or(0)
+    }
+
+    async fn normalize_standard_slots_inner(&self) -> usize {
         let Ok(_guard) = self.lock_devices().await else {
             return 0;
         };
@@ -2141,11 +2213,8 @@ impl DeviceManager {
             let slot_1_free = !snapshot.iter().any(|d| d.num_device == 1);
             if slot_1_free {
                 let old_num = real_fiscals[0].num_device;
-                let mut moved_cfg = real_fiscals[0].clone();
-                moved_cfg.num_device = 1;
-                if self.remove_locked(old_num).await.is_ok()
-                    && self.upsert_locked(moved_cfg).await.is_ok()
-                {
+                let moved_cfg = real_fiscals[0].clone();
+                if self.move_slot_locked(old_num, moved_cfg, 1).await.is_ok() {
                     moved += 1;
                 }
             }
@@ -2160,11 +2229,8 @@ impl DeviceManager {
             let slot_2_free = !snapshot2.iter().any(|d| d.num_device == 2);
             if slot_2_free {
                 let old_num = real_acqs[0].num_device;
-                let mut moved_cfg = real_acqs[0].clone();
-                moved_cfg.num_device = 2;
-                if self.remove_locked(old_num).await.is_ok()
-                    && self.upsert_locked(moved_cfg).await.is_ok()
-                {
+                let moved_cfg = real_acqs[0].clone();
+                if self.move_slot_locked(old_num, moved_cfg, 2).await.is_ok() {
                     moved += 1;
                 }
             }
@@ -6288,6 +6354,99 @@ mod late_result_tests {
             a.in_flight.store(false, Ordering::SeqCst);
         }
         h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // Ревью 5 п.4: отмена вызывающего future (тайм-аут или обрыв HTTP-запроса) после остановки
+    // прежнего актора не оставляет слот без устройства: замена доводится до конца.
+    #[tokio::test]
+    async fn cancelled_upsert_still_leaves_devices_consistent_with_config() -> Result<()> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let h = harness(7, DeviceKind::SberbankPilot, Some(Arc::clone(&gate)))?;
+        // Актор занят командой (драйвер ждёт сигнала): остановка встаёт в очередь за ней.
+        let tx = h
+            .mgr
+            .actors
+            .get(&7)
+            .map(|a| a.tx.clone())
+            .ok_or_else(|| OpenKkmError::Internal("нет актора".into()))?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let busy_cmd = request(serde_json::json!({"Command":"GetDataKKT","NumDevice":7}))?;
+        tx.send(ActorMsg::Execute {
+            request: Box::new(busy_cmd),
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| OpenKkmError::Internal("актор закрыт".into()))?;
+        let replacement = mock_cfg(7, DeviceKind::KktEmulator);
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(400), h.mgr.upsert_device(replacement))
+                .await;
+        assert!(
+            cancelled.is_err(),
+            "замена должна была ждать остановки актора: {cancelled:?}"
+        );
+        // Команда завершилась — актор берётся за остановку уже после отмены запроса.
+        gate.notify_one();
+        let _ = reply_rx.await;
+        let mgr = Arc::clone(&h.mgr);
+        let replaced = wait_until(
+            || {
+                mgr.actors
+                    .get(&7)
+                    .is_some_and(|a| a.config.kind == DeviceKind::KktEmulator && !a.tx.is_closed())
+            },
+            5,
+        )
+        .await;
+        assert!(
+            replaced,
+            "после отмены запроса слот 7 остался без устройства"
+        );
+        let cfg = h.mgr.config_snapshot().await;
+        assert!(
+            cfg.devices
+                .iter()
+                .any(|d| d.num_device == 7 && d.kind == DeviceKind::KktEmulator),
+            "конфигурация не соответствует запущенному устройству"
+        );
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // Ревью 5 п.6: перенос устройства в стандартный слот — одна операция с откатом:
+    // ошибка на втором шаге (здесь — сохранение конфигурации) не теряет исходное устройство.
+    #[tokio::test]
+    async fn failed_slot_normalization_keeps_original_device() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openkkm-norm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let mut cfg = AppConfig::default();
+        cfg.server.allow_emulator = true;
+        cfg.server.data_dir.clear();
+        cfg.telemetry.enabled = false;
+        let mut acq = mock_cfg(5, DeviceKind::SberbankPilot);
+        acq.id_device = "sber-5".into();
+        cfg.devices = vec![acq];
+        // Путь конфигурации — каталог: сохранение завершится ошибкой.
+        let mgr = DeviceManager::new(cfg, Some(dir.clone()))?;
+        assert!(mgr.actors.contains_key(&5));
+        let moved = mgr.normalize_standard_slots().await;
+        assert_eq!(moved, 0);
+        let snapshot = mgr.config_snapshot().await;
+        assert!(
+            snapshot.devices.iter().any(|d| d.num_device == 5),
+            "исходное устройство пропало из конфигурации: {:?}",
+            snapshot.devices
+        );
+        assert!(!snapshot.devices.iter().any(|d| d.num_device == 2));
+        assert!(
+            mgr.actors.get(&5).is_some_and(|a| !a.tx.is_closed()),
+            "исходное устройство не запущено"
+        );
+        assert!(!mgr.actors.contains_key(&2));
+        mgr.shutdown_all().await;
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }
 
