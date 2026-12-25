@@ -84,14 +84,20 @@ pub async fn read_response_frame(
     let got_lrc = transport.read_byte(rem).await?;
     let calc_lrc = lrc_shtrih(len, &payload);
     if got_lrc != calc_lrc {
-        let _ = transport.write_all(&[NAK], Duration::from_millis(200)).await;
+        let _ = transport
+            .write_all(&[NAK], Duration::from_millis(200))
+            .await;
         return Err(OpenKkmError::Protocol {
             protocol: "ShtrihM".to_string(),
-            message: format!("Ошибка LRC кадра Штрих-М: получено 0x{got_lrc:02X}, ожидалось 0x{calc_lrc:02X}"),
+            message: format!(
+                "Ошибка LRC кадра Штрих-М: получено 0x{got_lrc:02X}, ожидалось 0x{calc_lrc:02X}"
+            ),
         });
     }
 
-    let _ = transport.write_all(&[ACK], Duration::from_millis(200)).await;
+    let _ = transport
+        .write_all(&[ACK], Duration::from_millis(200))
+        .await;
     Ok(payload)
 }
 
@@ -269,7 +275,11 @@ pub async fn exchange_command(
                     continue;
                 }
                 Ok(other) => {
-                    tracing::warn!(attempt, byte = other, "Неожиданный байт подтверждения Штрих-М");
+                    tracing::warn!(
+                        attempt,
+                        byte = other,
+                        "Неожиданный байт подтверждения Штрих-М"
+                    );
                     false
                 }
                 Err(e) => {
@@ -431,7 +441,11 @@ mod tests {
         let _ = mock.connect().await;
         let res = exchange_command(&mut mock, &CMD, Duration::from_millis(200)).await;
         assert_eq!(res.ok(), Some(RESP.to_vec()));
-        assert_eq!(command_sends(&mock), 1, "команда не должна отправляться повторно");
+        assert_eq!(
+            command_sends(&mock),
+            1,
+            "команда не должна отправляться повторно"
+        );
     }
 
     #[tokio::test]
@@ -447,7 +461,10 @@ mod tests {
         });
         let _ = mock.connect().await;
         let res = exchange_command(&mut mock, &CMD, Duration::from_millis(200)).await;
-        assert!(matches!(res, Err(OpenKkmError::Indeterminate(_))), "{res:?}");
+        assert!(
+            matches!(res, Err(OpenKkmError::Indeterminate(_))),
+            "{res:?}"
+        );
         assert_eq!(command_sends(&mock), 1);
     }
 
@@ -552,7 +569,10 @@ mod tests {
         // Short error form of a 0xFF command: [0xFF, error].
         assert!(check_response_code(&[0xFF, 0x46, 1], &[0xFF, 0x33]).is_ok());
         assert_eq!(response_error_code(&[0xFF, 0x46, 1], &[0xFF, 0x33]), 0x33);
-        assert_eq!(response_error_code(&[0xFF, 0x46, 1], &[0xFF, 0x46, 0x00]), 0x00);
+        assert_eq!(
+            response_error_code(&[0xFF, 0x46, 1], &[0xFF, 0x46, 0x00]),
+            0x00
+        );
         assert_eq!(response_error_code(&[0x8D, 1], &[0x8D, 0x4A]), 0x4A);
     }
 }
