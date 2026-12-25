@@ -861,7 +861,13 @@ impl ShtrihDriver {
         if let Some(m) = pos.marking.as_ref() {
             self.run_cmd(&m.check, marking_timeout).await?;
             let accepted = self.run_cmd(&m.accept, timeout).await?;
-            let result_2106 = accepted.get(3).copied().unwrap_or(0);
+            // Отсутствующий байт результата (тег 2106) нулём не подменяется: 0 означал бы
+            // «проверка не проводилась» и позиция прошла бы без AcceptOnBad.
+            let Some(result_2106) = accepted.get(3).copied() else {
+                return Err(OpenKkmError::Marking(
+                    "ККТ Штрих-М не вернула результат проверки КМ (тег 2106) — позиция не зарегистрирована".into(),
+                ));
+            };
             if marking_result_is_bad(result_2106) && !m.accept_on_bad {
                 return Err(OpenKkmError::Marking(format!(
                     "Код маркировки не прошёл проверку (тег 2106 = 0x{result_2106:02X}); для продажи с отрицательным результатом передайте AcceptOnBad"
@@ -1198,6 +1204,8 @@ mod tests {
                 p
             }
             [0xFF, 0x69, ..] => vec![0xFF, 0x69, 0x00, 0x0F],
+            // Ошибка, 2004, причина, 2100, длина доп. данных, код ответа ФН, 2106.
+            [0xFF, 0x61, ..] => vec![0xFF, 0x61, 0x00, 0x0F, 0, 0, 0, 0, 0x0F],
             [0xFF, sub, ..] => vec![0xFF, *sub, 0x00, 30, 0, 0, 0],
             [0x11, ..] => vec![0x11, 0x00, 30, 0, 0x02, 0, 0x40, 0],
             [cmd, ..] => vec![*cmd, 0x00, 30],
@@ -1700,6 +1708,46 @@ mod tests {
         let log = sent(&log);
         assert_eq!(with_code(&log, &CMD_OPERATION_V2).count(), 0);
         assert!(log.iter().any(|p| p.first() == Some(&0x88)));
+    }
+
+    /// Ревью: кадр `FF 69 00` без байта тега 2106 не должен превращаться в «результат 0»
+    /// и регистрировать позицию при AcceptOnBad = false: чек аннулируется до закрытия.
+    #[tokio::test]
+    async fn missing_2106_in_accept_reply_cancels_receipt() {
+        for (code, short) in [
+            (CMD_ACCEPT_MARKING, vec![0xFF, 0x69, 0x00]),
+            (CMD_CHECK_MARKING, vec![0xFF, 0x61, 0x00, 0x0F, 0, 0, 0]),
+            (CMD_BIND_MARKING, vec![0xFF, 0x67, 0x00]),
+        ] {
+            let reply = short.clone();
+            let (mut drv, log) = driver_with(Box::new(move |p| {
+                p.starts_with(&code).then(|| reply.clone())
+            }));
+            let mut it = item("Молоко", 1.0, 89.9, 89.9, 10);
+            it.good_code_data = Some(GoodCodeData {
+                try_bar_code: Some(MARKING_CODE.to_string()),
+                ..Default::default()
+            });
+            let res = drv.execute(&receipt(0, vec![it])).await;
+            assert!(
+                matches!(&res, Err(OpenKkmError::Protocol { message, .. }) if message.contains("аннулирован")),
+                "{short:02X?}: {res:?}"
+            );
+            let log = sent(&log);
+            if code != CMD_BIND_MARKING {
+                assert_eq!(
+                    with_code(&log, &CMD_OPERATION_V2).count(),
+                    0,
+                    "{short:02X?}"
+                );
+            }
+            assert!(log.iter().any(|p| p.first() == Some(&0x88)), "{short:02X?}");
+            assert_eq!(
+                with_code(&log, &[0xFF, 0x45]).count(),
+                0,
+                "чек не закрывался"
+            );
+        }
     }
 
     #[tokio::test]
