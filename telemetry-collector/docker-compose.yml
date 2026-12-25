@@ -12,8 +12,18 @@ services:
     environment:
       PORT: "8080"
       DATA_DIR: "/data"
-      # Задайте секретный токен для просмотра веб-дашборда GET /?token=...
-      DASHBOARD_TOKEN: "${DASHBOARD_TOKEN:-change-me-secret}"
+      # Секретный токен веб-дашборда (не короче 16 символов, например `openssl rand -hex 32`).
+      # Без токена дашборд отключён (ответ 503), приём событий продолжает работать.
+      # Вход: https://openkkm.ru/dashboard?token=... — токен обменивается на cookie
+      # сессии и убирается из адреса; API принимает также Authorization: Bearer <токен>.
+      DASHBOARD_TOKEN: "${DASHBOARD_TOKEN:-}"
+      # Коллектор доступен только через обратный прокси Dokploy (порт не публикуется),
+      # поэтому адрес клиента берётся из X-Forwarded-For. При прямом доступе поставьте 0.
+      TRUST_PROXY: "${TRUST_PROXY:-1}"
+      # Лимит событий в минуту с одного IP (0 — без ограничения), ответ 429 при превышении.
+      RATE_LIMIT_PER_MIN: "${RATE_LIMIT_PER_MIN:-60}"
+      # Окно подавления повторных алертов Telegram, секунд (0 — без подавления).
+      ALERT_DEDUP_WINDOW_SECS: "${ALERT_DEDUP_WINDOW_SECS:-1800}"
       # Опционально: мгновенные алерты об ошибках касс в Telegram
       TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
       TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:-}"

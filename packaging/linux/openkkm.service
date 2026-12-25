@@ -1,0 +1,71 @@
+# Юнит systemd для кассового сервера OpenKKM.
+# Устанавливается скриптом install.sh в /etc/systemd/system/openkkm.service.
+# Подробности: docs/LINUX.md.
+
+[Unit]
+Description=OpenKKM — кассовый сервер (ККТ, эквайринг, периферия)
+Documentation=https://github.com/matacoder/openkkm/blob/main/docs/LINUX.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Сервер работает от непривилегированного системного пользователя.
+User=openkkm
+Group=openkkm
+# Группа dialout даёт доступ к /dev/ttyACM* и /dev/ttyUSB* (ККТ, терминалы, сканеры).
+SupplementaryGroups=dialout
+
+# Сервер знает, что им управляет systemd: после самообновления он завершается
+# с кодом 75, а не перезапускает себя сам.
+Environment=OPENKKM_SUPERVISED=systemd
+Environment=OPENKKM_CONFIG=/etc/openkkm/openkkm.toml
+ExecStart=/usr/local/bin/openkkm-server --config /etc/openkkm/openkkm.toml run --silent
+
+Restart=always
+RestartSec=3
+# Код 75: сервер завершился после установки обновления — это штатный выход,
+# systemd сразу поднимает новую версию.
+SuccessExitStatus=75
+RestartForceExitStatus=75
+
+# Корректная остановка: по SIGTERM акторы устройств завершают текущую операцию
+# и закрывают порты. Фискальная или банковская операция может длиться долго,
+# поэтому ждём до 90 секунд, прежде чем завершить процесс принудительно.
+KillSignal=SIGTERM
+TimeoutStopSec=90
+
+# Каталог данных /var/lib/openkkm: журналы, WAL команд, сертификаты TLS.
+StateDirectory=openkkm
+StateDirectoryMode=0750
+# Каталог конфигурации /etc/openkkm (владелец root, группа openkkm).
+ConfigurationDirectory=openkkm
+ConfigurationDirectoryMode=0770
+
+# Изоляция. Вся файловая система — только чтение, кроме каталога данных
+# и каталога конфигурации (веб-интерфейс сохраняет openkkm.toml).
+ProtectSystem=strict
+ReadWritePaths=/var/lib/openkkm /etc/openkkm
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+# RestrictSUIDSGID появилась в systemd 242; более старый systemd (например, 241
+# в Astra Linux SE 1.7) выведет предупреждение и проигнорирует строку.
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictNamespaces=true
+SystemCallArchitectures=native
+UMask=0077
+# Никаких привилегий ядра: порты 5893/5894 непривилегированные.
+CapabilityBoundingSet=
+AmbientCapabilities=
+# AF_NETLINK нужен для перечисления USB-устройств (udev) и таблицы ARP.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# PrivateDevices намеренно НЕ включён: серверу нужны /dev/ttyACM* и /dev/ttyUSB*.
+
+[Install]
+WantedBy=multi-user.target

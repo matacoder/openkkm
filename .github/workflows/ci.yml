@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Clippy и тесты (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Системные библиотеки (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace
+
+  packaging:
+    name: Проверка упаковки Linux
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Установка shellcheck
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: check-packaging.sh
+        run: sh packaging/linux/check-packaging.sh
+
+  linux-glibc228:
+    name: Сборка Linux (glibc 2.28, Astra Linux SE 1.7)
+    runs-on: ubuntu-22.04
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+      GLIBC_MAX: "2.28"
+      PKG_CONFIG_ALLOW_CROSS: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Системные библиотеки
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev pkg-config binutils
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Цель сборки
+        run: rustup target add "$TARGET"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: zigbuild-glibc228
+
+      - uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: cargo zigbuild
+        run: cargo zigbuild --release -p openkkm-server --target "$TARGET.$GLIBC_MAX"
+
+      - name: Проверка максимальной версии glibc
+        run: |
+          BIN="target/$TARGET/release/openkkm-server"
+          MAX=$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -1)
+          echo "Максимальная требуемая версия glibc: $MAX (допустимо не выше $GLIBC_MAX)"
+          if [ -z "$MAX" ]; then
+            echo "Не удалось определить версии glibc в $BIN" >&2
+            exit 1
+          fi
+          HIGHEST=$(printf '%s\n%s\n' "$MAX" "$GLIBC_MAX" | sort -V | tail -1)
+          if [ "$HIGHEST" != "$GLIBC_MAX" ]; then
+            echo "Бинарник требует glibc $MAX — выше $GLIBC_MAX, на Astra Linux SE 1.7 не запустится" >&2
+            exit 1
+          fi
+
+      - name: Переименование
+        run: cp "target/$TARGET/release/openkkm-server" openkkm-server-linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openkkm-server-linux-x86_64
+          path: openkkm-server-linux-x86_64
+          retention-days: 14

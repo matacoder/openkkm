@@ -1,0 +1,178 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Обязательные проверки перед релизом (AGENTS.md, п. 3): clippy и тесты.
+  verify:
+    name: Clippy и тесты (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Системные библиотеки (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  windows:
+    name: Сборка Windows
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo build
+        run: cargo build --release -p openkkm-server
+
+      - name: Переименование
+        shell: pwsh
+        run: Copy-Item target/release/openkkm-server.exe openkkm-server-windows-x86_64.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: openkkm-server-windows-x86_64.exe
+          if-no-files-found: error
+
+  linux:
+    name: Сборка Linux (glibc 2.28)
+    needs: verify
+    runs-on: ubuntu-22.04
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+      GLIBC_MAX: "2.28"
+      PKG_CONFIG_ALLOW_CROSS: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Системные библиотеки
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev pkg-config binutils shellcheck
+
+      - name: Проверка упаковки
+        run: sh packaging/linux/check-packaging.sh
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Цель сборки
+        run: rustup target add "$TARGET"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: zigbuild-glibc228
+
+      - uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: cargo zigbuild
+        run: cargo zigbuild --release -p openkkm-server --target "$TARGET.$GLIBC_MAX"
+
+      - name: Проверка максимальной версии glibc
+        run: |
+          BIN="target/$TARGET/release/openkkm-server"
+          MAX=$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -1)
+          echo "Максимальная требуемая версия glibc: $MAX (допустимо не выше $GLIBC_MAX)"
+          if [ -z "$MAX" ]; then
+            echo "Не удалось определить версии glibc в $BIN" >&2
+            exit 1
+          fi
+          HIGHEST=$(printf '%s\n%s\n' "$MAX" "$GLIBC_MAX" | sort -V | tail -1)
+          if [ "$HIGHEST" != "$GLIBC_MAX" ]; then
+            echo "Бинарник требует glibc $MAX — выше $GLIBC_MAX" >&2
+            exit 1
+          fi
+
+      - name: Бинарник и архив упаковки
+        run: |
+          cp "target/$TARGET/release/openkkm-server" openkkm-server-linux-x86_64
+          chmod 0755 openkkm-server-linux-x86_64
+          tar -czf openkkm-linux-x86_64-packaging.tar.gz -C packaging/linux .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            openkkm-server-linux-x86_64
+            openkkm-linux-x86_64-packaging.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Публикация релиза
+    needs: [windows, linux]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: SHA256SUMS.txt
+        run: |
+          cd dist
+          for f in openkkm-server-windows-x86_64.exe openkkm-server-linux-x86_64 openkkm-linux-x86_64-packaging.tar.gz; do
+            [ -f "$f" ] || { echo "Нет файла релиза: $f" >&2; exit 1; }
+          done
+          sha256sum openkkm-server-windows-x86_64.exe openkkm-server-linux-x86_64 openkkm-linux-x86_64-packaging.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Подпись Ed25519 (SHA256SUMS.txt.sig)
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -n "$UPDATE_SIGNING_KEY" ]; then
+            KEYDIR=$(mktemp -d)
+            trap 'rm -rf "$KEYDIR"' EXIT
+            (
+              umask 077
+              printf '%s\n' "$UPDATE_SIGNING_KEY" > "$KEYDIR/key.pem"
+            )
+            openssl pkey -in "$KEYDIR/key.pem" -pubout -out "$KEYDIR/pub.pem"
+            cd dist
+            openssl pkeyutl -sign -inkey "$KEYDIR/key.pem" -rawin -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
+            openssl pkeyutl -verify -pubin -inkey "$KEYDIR/pub.pem" -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+            SIZE=$(wc -c < SHA256SUMS.txt.sig)
+            if [ "$SIZE" -ne 64 ]; then
+              echo "Подпись должна быть 64 байта, получено $SIZE" >&2
+              exit 1
+            fi
+            rm -f "$KEYDIR/key.pem"
+            echo "SHA256SUMS.txt подписан."
+          else
+            echo "::warning::Секрет UPDATE_SIGNING_KEY не задан — SHA256SUMS.txt.sig не создан."
+          fi
+
+      - name: Публикация в GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true

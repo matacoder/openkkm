@@ -302,7 +302,8 @@ cargo build --release</code></pre>
           <li>Назначьте домен <code>openkkm.ru</code> с HTTPS (Let's Encrypt) на внутренний порт <code>8080</code>.</li>
           <li>Задайте переменные окружения:
             <ul>
-              <li><code>DASHBOARD_TOKEN</code> — ваш секретный пароль для входа в дашборд <code>https://openkkm.ru/?token=...</code></li>
+              <li><code>DASHBOARD_TOKEN</code> — секретный токен дашборда, не короче 16 символов (например, <code>openssl rand -hex 32</code>); без него дашборд отключён (ответ 503), приём событий работает. Вход: один раз откройте <code>https://openkkm.ru/dashboard?token=...</code> — токен обменивается на cookie сессии (<code>HttpOnly; Secure; SameSite=Strict</code>) и убирается из адреса, дальше достаточно <code>/dashboard</code>. Для API — заголовок <code>Authorization: Bearer &lt;токен&gt;</code>.</li>
+              <li><code>TRUST_PROXY=1</code> — брать IP клиента из <code>X-Forwarded-For</code> (за обратным прокси Dokploy); <code>RATE_LIMIT_PER_MIN</code> (60, <code>0</code> — без лимита); <code>ALERT_DEDUP_WINDOW_SECS</code> (1800, <code>0</code> — без подавления). Тело события ограничено 16 КБ (ответ 413).</li>
               <li><code>TELEGRAM_BOT_TOKEN</code> и <code>TELEGRAM_CHAT_ID</code> (опционально) — мгновенные уведомления в Telegram о каждой ошибке на кассе!</li>
             </ul>
           </li>

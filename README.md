@@ -26,7 +26,7 @@
 | Двойное пробитие чека при повторном запросе | **Идемпотентность `IdCommand` + WAL на диске**: дубли возвращают кэшированный результат (`Status = 5` / `AlreadyDone`) даже после перезапуска сервера. |
 | Падения процесса и утечки памяти | Запрет `unwrap()`, `expect()` и `panic!()` на уровне компилятора (`clippy = "deny"`), RAII-закрытие портов, отсутствие тяжёлого GUI. |
 | Долгая диагностика сбоев на точках | **Анонимная наблюдаемость (opt-out)** с автоматической вырезкой ПДн (ИНН, карт, email, IP) + готовый Docker-коллектор для Dokploy с алертами в Telegram. |
-| Ручное обновление парка касс | **Встроенное автообновление** через GitHub Releases с проверкой контрольной суммы **SHA-256** и атомарной заменой бинарника с откатом. |
+| Ручное обновление парка касс | **Встроенное автообновление** через GitHub Releases: обязательная проверка **SHA-256** (fail-closed), подпись **Ed25519** файла `SHA256SUMS.txt`, атомарная замена бинарника с откатом ([`docs/RELEASE.md`](docs/RELEASE.md)). |
 | Сложная первичная настройка для кассира | **Нежный 5-шаговый Мастер установки** + нативная иконка в трее Windows + проверка версий драйверов АТОЛ/INPAS со ссылками + установка расширения Chrome/Яндекс/Edge в 1 клик + встроенный **Swagger API** (`/swagger`). |
 
 ---
@@ -67,7 +67,17 @@ sc.exe failure OpenKKM reset= 60 actions= restart/5000/restart/5000/restart/1000
 sc.exe start OpenKKM
 ```
 
+### Linux: служба systemd (Ubuntu, Debian, Astra Linux SE)
+Скачайте `openkkm-server-linux-x86_64`, `openkkm-linux-x86_64-packaging.tar.gz` и `SHA256SUMS.txt` из [Releases](https://github.com/matacoder/openkkm/releases/latest), затем:
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+tar -xzf openkkm-linux-x86_64-packaging.tar.gz
+sudo sh install.sh ./openkkm-server-linux-x86_64
+```
+Скрипт создаёт пользователя `openkkm` (группа `dialout`), конфигурацию `/etc/openkkm/openkkm.toml`, каталог данных `/var/lib/openkkm`, правила udev для АТОЛ и PAX и включает службу `openkkm`. Бинарник собран под glibc 2.28 и запускается на Astra Linux SE 1.7. Подробности, пользовательский запуск без root и режим ЗПС Astra Linux — в [`docs/LINUX.md`](docs/LINUX.md).
+
 ### Сборка из исходников (Windows / Linux)
+На Linux для сборки нужны пакеты `libudev-dev` и `pkg-config` (`sudo apt-get install -y libudev-dev pkg-config`).
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -92,11 +102,21 @@ curl -X POST http://127.0.0.1:5893/Execute \
 
 ---
 
+## Обновления и релизы
+
+- Релиз выпускается тегом `vX.Y.Z`: GitHub Actions собирает `openkkm-server-windows-x86_64.exe` и `openkkm-server-linux-x86_64`, публикует `SHA256SUMS.txt` и подпись `SHA256SUMS.txt.sig`.
+- Программа устанавливает обновление только после проверки SHA-256: без `SHA256SUMS.txt`, при ошибке загрузки или несовпадении суммы обновление отклоняется.
+- `[updater] self_install = false` — только уведомлять о новой версии. При установке службой systemd на Linux и в режиме ЗПС Astra Linux программа только уведомляет, а обновление выполняется повторным запуском `install.sh`.
+- Порядок выпуска, ключ подписи и его ротация — [`docs/RELEASE.md`](docs/RELEASE.md).
+
+---
+
 ## Анонимная наблюдаемость (Opt-Out)
 
-OpenKKM отправляет обезличенные отчёты об ошибках на `https://openkkm.ru/api/v1/events`, чтобы команда могла мгновенно находить и чинить проблемы с прошивками и протоколами.
+OpenKKM отправляет обезличенные технические события на `https://openkkm.ru/api/v1/events`, чтобы команда могла мгновенно находить и чинить проблемы с прошивками и протоколами. Телеметрия включена по умолчанию.
 
-- **Что НИКОГДА не отправляется:** ИНН, названия организаций, ФИО кассиров, email/телефоны клиентов, номера карт, суммы, товары, коды маркировки, локальные IP-адреса. Встроенный фильтр (`sanitize_error_message`) принудительно заменяет их на `[NUM]`, `[EMAIL]`, `[IP]`, `[PATH]`.
+- **Что отправляется:** только поля белого списка — случайный идентификатор установки, версия, ОС, тип события (`startup`, `heartbeat`, `error`, `init_error`, `discovery`), тип устройства, имя команды из белого списка, код ошибки, время выполнения и текст ошибки после очистки. Полный список — [`docs/TELEMETRY.md`](docs/TELEMETRY.md).
+- **Что НИКОГДА не отправляется:** состав чеков, товары, суммы, номера карт, ФИО, ИНН и названия организаций, коды маркировки. Фильтр (`sanitize_error_message`) удаляет из текста ошибки длинные числа, коды маркировки, ФИО, e-mail, телефоны, IP-адреса, пути профилей и всё в кавычках. Сервер приёма видит IP-адрес отправителя.
 - **Как отключить (любой способ):**
   1. Снять галочку «Отправлять анонимные отчёты об ошибках» в веб-панели `http://127.0.0.1:5893/`.
   2. Указать в `openkkm.toml`:
@@ -104,7 +124,8 @@ OpenKKM отправляет обезличенные отчёты об ошиб
      [telemetry]
      enabled = false
      ```
-  3. Запустить с переменной окружения `OPENKKM_TELEMETRY=0`.
+  3. Запустить с переменной окружения `OPENKKM_TELEMETRY=0` — она имеет приоритет над веб-интерфейсом.
+- `send_heartbeat = false` в `[telemetry]` — без регулярных heartbeat.
 
 ---
 
@@ -114,7 +135,8 @@ OpenKKM отправляет обезличенные отчёты об ошиб
 - `POST /api/v1/events` — приём анонимных событий и мгновенная пересылка ошибок в Telegram (`TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`).
 - `GET /` — публичная посадочная страница [openkkm.ru](https://openkkm.ru): скачивание последнего релиза, установка, ссылка на Swagger, блок о команде МТКВ (`crates/openkkm-telemetry-collector/assets/landing.html`; иконка-исходник в `docs/brand/`).
 - Деплой: Dokploy application `openkkm-collector` (Docker Swarm, обновление start-first с healthcheck — без простоя; пересборка только при изменениях коллектора). На сайте переключатель светлой/тёмной темы (по умолчанию — системная).
-- `GET /?token=<DASHBOARD_TOKEN>` — веб-дашборд ошибок в реальном времени.
+- `GET /dashboard` — веб-дашборд ошибок в реальном времени. Вход: один раз открыть `/dashboard?token=<DASHBOARD_TOKEN>` (токен не короче 16 символов, без него дашборд отключён — 503); токен обменивается на cookie `HttpOnly; Secure; SameSite=Strict` и убирается из адреса. API дашборда — с заголовком `Authorization: Bearer <DASHBOARD_TOKEN>`.
+- Защита приёма: тело не больше 16 КБ (413), `RATE_LIMIT_PER_MIN` (по умолчанию 60 событий в минуту с IP), `TRUST_PROXY=1` за обратным прокси, `ALERT_DEDUP_WINDOW_SECS` (подавление повторных алертов, 1800 с). Подробнее — [`docs/TELEMETRY.md`](docs/TELEMETRY.md).
 - `GET /health` — проверка состояния для Dokploy.
 - Касса шлёт `startup` при запуске и `heartbeat` (только версия и ОС) каждые 15 минут: касса без heartbeat дольше 20 минут — не работает или выключена. Отключается вместе со всей телеметрией (`OPENKKM_TELEMETRY=0`, Web UI) или `send_heartbeat = false`.
 

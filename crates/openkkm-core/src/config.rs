@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -56,18 +56,27 @@ impl Default for AppConfig {
     }
 }
 
-/// Anonymous opt-out error reporting & observability configuration.
-/// Never collects PII (INN, card numbers, emails, phones, receipt items, or amounts).
+/// Анонимная техническая телеметрия (включена по умолчанию, отключается здесь,
+/// в веб-интерфейсе или переменной окружения `OPENKKM_TELEMETRY=0`).
+///
+/// Отправляются только поля из белого списка: случайный `instance_id`, версия OpenKKM,
+/// ОС и архитектура, тип события (`startup`, `heartbeat`, `error`, `init_error`,
+/// `discovery`), тип устройства (например, `Atol5`), имя команды из белого списка,
+/// категория/код ошибки (латинский идентификатор), время выполнения и текст ошибки
+/// после агрессивной очистки: удаляются числа из 6 и более цифр, коды маркировки,
+/// идущие подряд слова с заглавной буквы (ФИО), e-mail, телефоны, ИНН, IP-адреса,
+/// пути профилей пользователей и всё в кавычках. Состав чеков, суммы, номера карт
+/// не отправляются. Сервер приёма видит IP-адрес отправителя.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TelemetryConfig {
-    /// Enabled by default; users can opt out here, in Web UI, or via `OPENKKM_TELEMETRY=0`.
+    /// Включена по умолчанию; отключение — `false`, веб-интерфейс или `OPENKKM_TELEMETRY=0`.
     pub enabled: bool,
     /// Адрес приёма телеметрии (например, `https://openkkm.ru/api/v1/events`).
     pub endpoint: String,
-    /// Random anonymous installation UUID (not tied to hardware or user identity).
+    /// Случайный UUID установки (не связан с оборудованием и пользователем).
     pub instance_id: Option<String>,
-    /// Send an anonymous "alive" heartbeat (version + OS) every 15 minutes. On by default.
+    /// Раз в 15 минут отправлять событие «на связи» (версия, ОС, архитектура).
     pub send_heartbeat: bool,
 }
 
@@ -97,6 +106,10 @@ pub struct UpdateConfig {
     pub github_repo: String,
     /// Interval between update checks in hours.
     pub check_interval_hours: u64,
+    /// Разрешить OpenKKM самостоятельно устанавливать обновления. `false` — только
+    /// уведомлять. В режиме ЗПС Astra Linux (`DIGSIG_ELF_MODE=1`) и при установке в
+    /// каталог без прав на запись установка отключается автоматически.
+    pub self_install: bool,
 }
 
 impl Default for UpdateConfig {
@@ -107,6 +120,7 @@ impl Default for UpdateConfig {
             auto_apply_only_when_shift_closed: true,
             github_repo: "matacoder/openkkm".to_string(),
             check_interval_hours: 6,
+            self_install: true,
         }
     }
 }
@@ -518,12 +532,355 @@ impl AppConfig {
             crate::OpenKkmError::Storage(format!("Ошибка сериализации конфига: {e}"))
         })?;
         let tmp_path = path.with_extension("toml.tmp");
-        std::fs::write(&tmp_path, body).map_err(|e| {
+        write_private_file(&tmp_path, body.as_bytes()).map_err(|e| {
             crate::OpenKkmError::Storage(format!("Ошибка записи временного конфига: {e}"))
         })?;
         std::fs::rename(&tmp_path, path)
             .map_err(|e| crate::OpenKkmError::Storage(format!("Ошибка сохранения конфига: {e}")))?;
         Ok(())
+    }
+}
+
+/// Записать файл с правами только для владельца (`0600` на Unix): конфигурация содержит
+/// пароли (Basic Auth, ЛМ ЧЗ, ключи API).
+pub fn write_private_file(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(0o600);
+        let mut file = opts.open(path)?;
+        // Файл мог существовать с более широкими правами — сужаем явно.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(body)?;
+        file.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = opts.open(path)?;
+        file.write_all(body)?;
+        file.sync_all()
+    }
+}
+
+/// Системный каталог конфигурации на Linux (используется юнитом systemd).
+pub const LINUX_SYSTEM_CONFIG_DIR: &str = "/etc/openkkm";
+/// Системный каталог данных на Linux (журналы, WAL, TLS).
+pub const LINUX_SYSTEM_DATA_DIR: &str = "/var/lib/openkkm";
+/// Имя файла конфигурации.
+pub const CONFIG_FILE_NAME: &str = "openkkm.toml";
+
+/// Окружение, от которого зависит путь конфигурации по умолчанию.
+#[derive(Debug, Clone, Default)]
+pub struct DefaultPathEnv {
+    /// Раскладка Unix (Linux): системные каталоги и XDG.
+    pub unix_layout: bool,
+    /// Каталог исполняемого файла.
+    pub exe_dir: Option<PathBuf>,
+    /// Есть ли у процесса право записи в каталог исполняемого файла.
+    pub exe_dir_writable: bool,
+    /// Существует ли `openkkm.toml` рядом с исполняемым файлом.
+    pub adjacent_config_exists: bool,
+    /// Существует ли `openkkm.toml` в текущем каталоге.
+    pub cwd_config_exists: bool,
+    /// Процесс запущен от root (эффективный UID 0).
+    pub is_root: bool,
+    /// Существует ли `/etc/openkkm/openkkm.toml`.
+    pub system_config_exists: bool,
+    /// `$XDG_CONFIG_HOME`.
+    pub xdg_config_home: Option<PathBuf>,
+    /// `$XDG_DATA_HOME`.
+    pub xdg_data_home: Option<PathBuf>,
+    /// `$HOME`.
+    pub home: Option<PathBuf>,
+}
+
+impl DefaultPathEnv {
+    /// Снять окружение текущего процесса.
+    pub fn detect() -> Self {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let env_path = |k: &str| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+        };
+        Self {
+            unix_layout: cfg!(unix),
+            exe_dir_writable: exe_dir.as_deref().is_some_and(dir_is_writable),
+            adjacent_config_exists: exe_dir
+                .as_deref()
+                .is_some_and(|d| d.join(CONFIG_FILE_NAME).is_file()),
+            exe_dir,
+            cwd_config_exists: Path::new(CONFIG_FILE_NAME).is_file(),
+            is_root: is_effective_root(),
+            system_config_exists: Path::new(LINUX_SYSTEM_CONFIG_DIR)
+                .join(CONFIG_FILE_NAME)
+                .is_file(),
+            xdg_config_home: env_path("XDG_CONFIG_HOME"),
+            xdg_data_home: env_path("XDG_DATA_HOME"),
+            home: env_path("HOME"),
+        }
+    }
+
+    fn xdg_config_dir(&self) -> Option<PathBuf> {
+        self.xdg_config_home
+            .clone()
+            .or_else(|| self.home.as_ref().map(|h| h.join(".config")))
+            .map(|d| d.join("openkkm"))
+    }
+
+    fn xdg_data_dir(&self) -> Option<PathBuf> {
+        self.xdg_data_home
+            .clone()
+            .or_else(|| self.home.as_ref().map(|h| h.join(".local").join("share")))
+            .map(|d| d.join("openkkm"))
+    }
+}
+
+/// Путь конфигурации, если он не задан явно (`--config` / `OPENKKM_CONFIG`).
+///
+/// Windows и переносной режим: `openkkm.toml` рядом с исполняемым файлом (или в текущем
+/// каталоге, если он там есть). Linux: существующий файл рядом с бинарником или в текущем
+/// каталоге; иначе `/etc/openkkm/openkkm.toml` для root и системной установки; иначе файл
+/// рядом с бинарником, если каталог доступен для записи; иначе XDG
+/// (`~/.config/openkkm/openkkm.toml`).
+pub fn choose_default_config_path(env: &DefaultPathEnv) -> PathBuf {
+    let cwd = PathBuf::from(CONFIG_FILE_NAME);
+    let adjacent = env.exe_dir.as_ref().map(|d| d.join(CONFIG_FILE_NAME));
+    if !env.unix_layout {
+        return match adjacent {
+            Some(a) if env.adjacent_config_exists || !env.cwd_config_exists => a,
+            _ => cwd,
+        };
+    }
+    if env.adjacent_config_exists {
+        if let Some(a) = adjacent {
+            return a;
+        }
+    }
+    if env.cwd_config_exists {
+        return cwd;
+    }
+    if env.system_config_exists || env.is_root {
+        return Path::new(LINUX_SYSTEM_CONFIG_DIR).join(CONFIG_FILE_NAME);
+    }
+    if env.exe_dir_writable {
+        if let Some(a) = adjacent {
+            return a;
+        }
+    }
+    env.xdg_config_dir()
+        .map(|d| d.join(CONFIG_FILE_NAME))
+        .unwrap_or(cwd)
+}
+
+/// Базовый каталог для относительного `server.data_dir`.
+///
+/// Для `/etc/openkkm/...` — `/var/lib/openkkm` (под `ProtectSystem=strict` `/etc`
+/// недоступен для данных), для XDG-конфига — `~/.local/share/openkkm`, иначе — каталог
+/// конфигурации (переносной режим и Windows).
+pub fn data_base_dir_for_config(config_path: &Path, env: &DefaultPathEnv) -> Option<PathBuf> {
+    if env.unix_layout {
+        if config_path.starts_with(LINUX_SYSTEM_CONFIG_DIR) {
+            return Some(PathBuf::from(LINUX_SYSTEM_DATA_DIR));
+        }
+        if let (Some(cfg_dir), Some(data_dir)) = (env.xdg_config_dir(), env.xdg_data_dir()) {
+            if config_path.starts_with(&cfg_dir) {
+                return Some(data_dir);
+            }
+        }
+    }
+    config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+/// Можно ли создать файл в каталоге.
+pub fn dir_is_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".openkkm-write-test-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Эффективный UID из содержимого `/proc/self/status` (строка `Uid:`).
+pub fn parse_effective_uid(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|rest| rest.split_whitespace().nth(1))
+        .and_then(|v| v.parse().ok())
+}
+
+/// `true`, если процесс работает с эффективным UID 0 (Linux).
+pub fn is_effective_root() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| parse_effective_uid(&s))
+            == Some(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    fn linux_env() -> DefaultPathEnv {
+        DefaultPathEnv {
+            unix_layout: true,
+            exe_dir: Some(PathBuf::from("/usr/local/bin")),
+            home: Some(PathBuf::from("/home/kassa")),
+            ..DefaultPathEnv::default()
+        }
+    }
+
+    #[test]
+    fn linux_system_binary_without_write_uses_xdg_for_user() {
+        let env = linux_env();
+        assert_eq!(
+            choose_default_config_path(&env),
+            PathBuf::from("/home/kassa/.config/openkkm/openkkm.toml")
+        );
+        let cfg = choose_default_config_path(&env);
+        assert_eq!(
+            data_base_dir_for_config(&cfg, &env),
+            Some(PathBuf::from("/home/kassa/.local/share/openkkm"))
+        );
+    }
+
+    #[test]
+    fn linux_root_or_system_install_uses_etc_and_var_lib() {
+        for env in [
+            DefaultPathEnv {
+                is_root: true,
+                ..linux_env()
+            },
+            DefaultPathEnv {
+                system_config_exists: true,
+                ..linux_env()
+            },
+        ] {
+            let cfg = choose_default_config_path(&env);
+            assert_eq!(cfg, PathBuf::from("/etc/openkkm/openkkm.toml"));
+            assert_eq!(
+                data_base_dir_for_config(&cfg, &env),
+                Some(PathBuf::from("/var/lib/openkkm"))
+            );
+        }
+    }
+
+    #[test]
+    fn linux_portable_and_existing_configs_win() {
+        let portable = DefaultPathEnv {
+            exe_dir: Some(PathBuf::from("/opt/kassa")),
+            exe_dir_writable: true,
+            ..linux_env()
+        };
+        assert_eq!(
+            choose_default_config_path(&portable),
+            PathBuf::from("/opt/kassa/openkkm.toml")
+        );
+        let existing = DefaultPathEnv {
+            adjacent_config_exists: true,
+            is_root: true,
+            ..linux_env()
+        };
+        assert_eq!(
+            choose_default_config_path(&existing),
+            PathBuf::from("/usr/local/bin/openkkm.toml")
+        );
+        let xdg = DefaultPathEnv {
+            xdg_config_home: Some(PathBuf::from("/srv/cfg")),
+            ..linux_env()
+        };
+        assert_eq!(
+            choose_default_config_path(&xdg),
+            PathBuf::from("/srv/cfg/openkkm/openkkm.toml")
+        );
+    }
+
+    #[test]
+    fn windows_layout_keeps_adjacent_config() {
+        let env = DefaultPathEnv {
+            unix_layout: false,
+            exe_dir: Some(PathBuf::from(r"C:\OpenKKM")),
+            ..DefaultPathEnv::default()
+        };
+        assert_eq!(
+            choose_default_config_path(&env),
+            PathBuf::from(r"C:\OpenKKM").join(CONFIG_FILE_NAME)
+        );
+        let cwd = DefaultPathEnv {
+            cwd_config_exists: true,
+            ..env
+        };
+        assert_eq!(choose_default_config_path(&cwd), PathBuf::from(CONFIG_FILE_NAME));
+    }
+
+    #[test]
+    fn parses_effective_uid() {
+        let status = "Name:\topenkkm\nUid:\t1000\t0\t0\t0\nGid:\t1000\n";
+        assert_eq!(parse_effective_uid(status), Some(0));
+        assert_eq!(parse_effective_uid("Uid:\t1000\t1000\t1000\t1000"), Some(1000));
+        assert_eq!(parse_effective_uid("Name: x"), None);
+    }
+
+    #[test]
+    fn self_install_defaults_to_enabled_and_parses() -> Result<(), toml::de::Error> {
+        assert!(UpdateConfig::default().self_install);
+        let cfg: AppConfig = toml::from_str("[updater]\nself_install = false")?;
+        assert!(!cfg.updater.self_install);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_config_is_private_0600() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("openkkm-cfg-{}", uuid_like()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("openkkm.toml");
+        std::fs::write(&path, "")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+        let mut cfg = AppConfig::default();
+        cfg.server.auth_password = "секрет".into();
+        cfg.save(&path)?;
+        let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+        std::fs::remove_dir_all(&dir)?;
+        assert_eq!(mode, 0o600);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn uuid_like() -> String {
+        format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        )
     }
 }
 

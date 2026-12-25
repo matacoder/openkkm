@@ -44,7 +44,9 @@ pub async fn run_server_with_desktop(
 
     // Take over HTTP port and stop any previous OpenKKM instance BEFORE initializing hardware actors,
     // so the new instance never races with the outgoing process over ATOL USB or INPAS COM handles!
-    let (listener, replaced_prev) = bind_or_replace_previous_instance(http_addr).await?;
+    let takeover_auth = TakeoverAuth::from_config(&config);
+    let (listener, replaced_prev) =
+        bind_or_replace_previous_instance(http_addr, takeover_auth.as_ref()).await?;
     if replaced_prev {
         // Brief grace window so Windows finishes releasing USB/COM handles from the terminated instance
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
@@ -210,8 +212,38 @@ fn desktop_addr(mut addr: SocketAddr) -> SocketAddr {
     addr
 }
 
+/// Учётные данные Basic Auth, с которыми новый экземпляр просит старый остановиться.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakeoverAuth {
+    pub user: String,
+    pub password: String,
+}
+
+impl TakeoverAuth {
+    /// Учётные данные из конфигурации; `None`, если авторизация не настроена.
+    pub fn from_config(config: &AppConfig) -> Option<Self> {
+        (!config.server.auth_user.is_empty() || !config.server.auth_password.is_empty()).then(
+            || Self {
+                user: config.server.auth_user.clone(),
+                password: config.server.auth_password.clone(),
+            },
+        )
+    }
+}
+
+/// Сколько ждать освобождения порта после того, как предыдущий экземпляр принял команду
+/// остановки: он дожидается завершения текущих запросов (фискальная или банковская
+/// операция может идти долго) и только потом закрывает устройства.
+const TAKEOVER_ACCEPTED_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+/// Сколько ждать, если предыдущий экземпляр не ответил на команду остановки.
+const TAKEOVER_UNANSWERED_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Привязаться к порту; если он занят предыдущим экземпляром OpenKKM — штатно попросить его
+/// остановиться (`POST /api/shutdown` с Basic Auth из конфигурации) и дождаться освобождения.
+/// Процесс-владелец порта никогда не завершается принудительно.
 pub(crate) async fn graceful_bind(
     addr: SocketAddr,
+    auth: Option<&TakeoverAuth>,
 ) -> std::io::Result<(tokio::net::TcpListener, bool)> {
     use std::time::Duration;
     use tokio::net::TcpListener;
@@ -225,84 +257,118 @@ pub(crate) async fn graceful_bind(
     } else {
         desktop_addr(addr)
     };
+    let mut wait = TAKEOVER_UNANSWERED_WAIT;
     if let Ok(client) = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(1200))
         .build()
     {
-        let _ = client
+        let mut req = client
             .post(format!("http://{endpoint}/api/shutdown"))
-            .header("X-OpenKKM-Takeover", "1")
-            .send()
-            .await;
+            .header("X-OpenKKM-Takeover", "1");
+        if let Some(a) = auth {
+            req = req.basic_auth(&a.user, Some(&a.password));
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => wait = TAKEOVER_ACCEPTED_WAIT,
+            Ok(resp) => {
+                tracing::warn!(status = %resp.status(), %addr, "Предыдущий экземпляр отказался останавливаться");
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!("предыдущий экземпляр отклонил остановку (HTTP {})", resp.status()),
+                ));
+            }
+            Err(e) => tracing::debug!(error = %e, "Владелец порта не ответил на /api/shutdown"),
+        }
     }
-    for _ in 0..20 {
+    let started = std::time::Instant::now();
+    loop {
         tokio::time::sleep(Duration::from_millis(250)).await;
         match TcpListener::bind(addr).await {
             Ok(l) => return Ok((l, true)),
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && started.elapsed() < wait => {}
             Err(e) => return Err(e),
         }
     }
-    TcpListener::bind(addr).await.map(|l| (l, true))
+}
+
+/// Сообщение для оператора, когда порт удержан другим процессом.
+pub(crate) fn port_busy_message(addr: SocketAddr, detail: &str) -> String {
+    format!(
+        "Порт {addr} занят: уже запущен другой экземпляр OpenKKM (или другая программа), \
+         и он не остановился штатно ({detail}). Возможно, выполняется фискальная или банковская \
+         операция. Дождитесь её завершения и закройте прежний экземпляр (значок в трее → «Выход» \
+         или systemctl stop openkkm), затем запустите OpenKKM снова."
+    )
 }
 
 async fn bind_or_replace_previous_instance(
     addr: SocketAddr,
+    auth: Option<&TakeoverAuth>,
 ) -> Result<(tokio::net::TcpListener, bool)> {
-    let result = graceful_bind(addr).await;
-    #[cfg(windows)]
-    if result
-        .as_ref()
-        .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
-        && tokio::task::spawn_blocking(move || terminate_port_owner(addr))
-            .await
-            .unwrap_or(false)
-    {
-        return graceful_bind(addr)
-            .await
-            .map(|(l, _)| (l, true))
-            .map_err(|e| OpenKkmError::Internal(format!("Порт {addr} не освобождён: {e}")));
-    }
-    result.map_err(|e| OpenKkmError::Internal(format!("Не удалось открыть HTTP-порт {addr}: {e}")))
+    graceful_bind(addr, auth).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            OpenKkmError::Internal(port_busy_message(addr, &e.to_string()))
+        } else {
+            OpenKkmError::Internal(format!("Не удалось открыть HTTP-порт {addr}: {e}"))
+        }
+    })
 }
 
-#[cfg(windows)]
-fn terminate_port_owner(addr: SocketAddr) -> bool {
-    use std::os::windows::process::CommandExt;
-    // Повторно проверяем владельца после открытия дескриптора процесса.
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-function Get-ListenerOwner {
-    Get-NetTCPConnection -State Listen -LocalPort $env:OPENKKM_PORT |
-        Where-Object { $_.LocalAddress -eq $env:OPENKKM_IP -or
-            ($env:OPENKKM_IP -eq '127.0.0.1' -and $_.LocalAddress -eq '0.0.0.0') } |
-        Select-Object -ExpandProperty OwningProcess -Unique
+/// Подписка на сигналы остановки: Ctrl+C и SIGTERM (Unix), Ctrl+C / Ctrl+Break /
+/// закрытие консоли / завершение сеанса (Windows). Получение любого из них приводит к
+/// штатной остановке с `shutdown_all()` — акторы устройств закрывают порты.
+pub struct ShutdownSignals {
+    #[cfg(unix)]
+    term: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    ctrl_break: tokio::signal::windows::CtrlBreak,
+    #[cfg(windows)]
+    ctrl_close: tokio::signal::windows::CtrlClose,
+    #[cfg(windows)]
+    ctrl_shutdown: tokio::signal::windows::CtrlShutdown,
 }
-$owners = @(Get-ListenerOwner)
-if ($owners.Count -ne 1 -or $owners[0] -eq [int]$env:OPENKKM_SELF) { exit 1 }
-$p = Get-Process -Id $owners[0]
-$null = $p.Handle
-$name = [IO.Path]::GetFileName($p.Path)
-if ($name -notlike 'openkkm*.exe' -or $name -like '*addin*') { exit 1 }
-if ($p.Id -notin @(Get-ListenerOwner) -or $p.HasExited) { exit 1 }
-$p.Kill()
-if (-not $p.WaitForExit(3000)) { exit 1 }
-exit 0
-"#;
-    let ok = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("OPENKKM_PORT", addr.port().to_string())
-        .env("OPENKKM_IP", addr.ip().to_string())
-        .env("OPENKKM_SELF", std::process::id().to_string())
-        .creation_flags(0x0800_0000)
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !ok {
-        tracing::warn!(%addr,"Не удалось подтвердить или завершить процесс OpenKKM на занятом порту");
+
+impl ShutdownSignals {
+    /// Зарегистрировать обработчики (до этого момента сигналы обрабатываются по умолчанию).
+    pub fn register() -> std::io::Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            term: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
+            #[cfg(windows)]
+            ctrl_break: tokio::signal::windows::ctrl_break()?,
+            #[cfg(windows)]
+            ctrl_close: tokio::signal::windows::ctrl_close()?,
+            #[cfg(windows)]
+            ctrl_shutdown: tokio::signal::windows::ctrl_shutdown()?,
+        })
     }
-    ok
+
+    /// Дождаться первого сигнала остановки и вернуть его имя.
+    pub async fn wait(mut self) -> &'static str {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => "SIGINT",
+                _ = self.term.recv() => "SIGTERM",
+            }
+        }
+        #[cfg(windows)]
+        {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => "CTRL_C",
+                _ = self.ctrl_break.recv() => "CTRL_BREAK",
+                _ = self.ctrl_close.recv() => "CTRL_CLOSE",
+                _ = self.ctrl_shutdown.recv() => "CTRL_SHUTDOWN",
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            "CTRL_C"
+        }
+    }
 }
 
 fn resolve_existing_tls_pair(
@@ -469,7 +535,7 @@ mod tests {
     async fn graceful_takeover_targets_only_the_bound_socket(
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let (previous, replaced) = graceful_bind("127.0.0.1:0".parse()?).await?;
+        let (previous, replaced) = graceful_bind("127.0.0.1:0".parse()?, None).await?;
         assert!(!replaced);
         let addr = previous.local_addr()?;
         let neighbour = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -488,13 +554,104 @@ mod tests {
                 .await?;
             Ok::<_, std::io::Error>(headers)
         });
-        let (listener, replaced) = graceful_bind(addr).await?;
+        let auth = TakeoverAuth {
+            user: "admin".into(),
+            password: "пароль".into(),
+        };
+        let (listener, replaced) = graceful_bind(addr, Some(&auth)).await?;
         let headers = server.await??.to_ascii_lowercase();
         assert!(headers.starts_with("post /api/shutdown "));
         assert!(headers.contains("\r\nx-openkkm-takeover: 1\r\n"));
+        let expected = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode("admin:пароль".as_bytes())
+        };
+        assert!(
+            headers.contains(&format!("\r\nauthorization: basic {}\r\n", expected.to_ascii_lowercase())),
+            "Basic Auth не передан: {headers}"
+        );
         assert!(replaced);
         assert_eq!(listener.local_addr()?, addr);
         assert_ne!(neighbour.local_addr()?, addr);
         Ok(())
+    }
+
+    #[test]
+    fn takeover_auth_comes_from_config() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(TakeoverAuth::from_config(&cfg), None);
+        cfg.server.auth_user = "kassa".into();
+        cfg.server.auth_password = "секрет".into();
+        assert_eq!(
+            TakeoverAuth::from_config(&cfg),
+            Some(TakeoverAuth {
+                user: "kassa".into(),
+                password: "секрет".into()
+            })
+        );
+    }
+
+    /// Владелец порта отказал в остановке (например, 401 или идёт операция) — новый экземпляр
+    /// не трогает его процесс и выходит с понятной ошибкой, а старый продолжает работать.
+    #[tokio::test]
+    async fn refused_takeover_reports_running_instance_and_keeps_owner(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let owner = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = owner.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = owner.accept().await?;
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await?;
+            socket
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await?;
+            Ok::<_, std::io::Error>(owner)
+        });
+        let err = match bind_or_replace_previous_instance(addr, None).await {
+            Ok(_) => return Err("порт не должен был освободиться".into()),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("уже запущен другой экземпляр"), "{err}");
+        let owner = server.await??;
+        assert_eq!(owner.local_addr()?, addr, "владелец порта должен остаться жив");
+        Ok(())
+    }
+
+    /// Порт занят процессом, который не отвечает по HTTP: принудительного завершения нет,
+    /// после короткого ожидания — ошибка «уже запущен другой экземпляр».
+    #[tokio::test]
+    async fn silent_port_owner_is_never_killed() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let owner = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = owner.local_addr()?;
+        let started = std::time::Instant::now();
+        let res = bind_or_replace_previous_instance(addr, None).await;
+        assert!(res.is_err());
+        assert!(started.elapsed() < TAKEOVER_ACCEPTED_WAIT);
+        assert!(owner.local_addr().is_ok());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_triggers_graceful_shutdown() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let signals = ShutdownSignals::register()?;
+        let waiter = tokio::spawn(signals.wait());
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()?;
+        assert!(status.success());
+        let name = tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await??;
+        assert_eq!(name, "SIGTERM");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_signals_register() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
+        assert!(rt.is_ok_and(|rt| rt.block_on(async { ShutdownSignals::register().is_ok() })));
     }
 }

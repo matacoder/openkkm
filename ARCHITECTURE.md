@@ -1,40 +1,112 @@
-# OpenKKM — Architecture & Reliability Engineering
+# OpenKKM — архитектура и надёжность
 
-## 1. Design Philosophy
+## 1. Принципы
 
-OpenKKM is a clean-room, high-stability **Fiscal & Acquiring Bridge** written in **Rust** for retail POS environments on Windows and Linux. It eliminates the classic failure modes of legacy retail middleware:
+OpenKKM — независимо разработанный высокостабильный **мост фискализации и эквайринга** на
+**Rust** для кассовых мест под Windows и Linux. Он устраняет типичные причины сбоев
+кассового промежуточного ПО:
 
-| Failure Mode | OpenKKM Engineering Solution |
+| Причина сбоя | Решение в OpenKKM |
 |---|---|
-| Concurrent port corruption / deadlocks | **Per-Device Tokio Actor**: each physical device owns a single bounded `mpsc` command queue and exclusive I/O ownership — zero shared mutexes across hardware ports. |
-| Double fiscalization on client retries | **Crash-Safe WAL Idempotency Store**: every `IdCommand` is persisted to an append-only JSONL write-ahead log (`commands_wal.jsonl`); duplicate submissions return the cached result (`Status = 5` / `AlreadyDone`) even after server restarts. |
-| USB/COM port renumbering & DHCP IP drift | **Plug-and-Play Auto-Discovery & Self-Healing Watcher**: scans USB/COM ports (ATOL VID `0x2912`, PAX VID `0x2FB8`, Verifone, Ingenico, FTDI/CP210x/CH340) and LAN ARP tables (PAX OUI `C8:40:52`), tracks devices by stable hardware ID (`serialNumber` / `TerminalID` / MAC), and automatically rebinds slots in place when Windows changes `COM3 -> COM7` or DHCP changes a terminal's IP. |
-| Serial / TCP hangs & leaked handles | **Resilient Async Transport**: strict per-operation `tokio::time::timeout`, explicit RX buffer purge before every frame, exponential backoff reconnect, and RAII handle release on error. |
-| Unhandled exceptions & panics | **`#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]`** enforced across all runtime crates. |
-| Heavy GPU/GUI crashes killing fiscal I/O | **Headless Daemon / Windows Service** + zero-dependency embedded **Web UI** + standalone Native Messaging host (`openkkm-addin`). |
+| Одновременный доступ к порту, взаимные блокировки | **Актор Tokio на каждое устройство**: у каждого физического устройства своя ограниченная очередь команд `mpsc` и монопольное владение вводом-выводом — без общих мьютексов на аппаратные порты. |
+| Двойная фискализация при повторе запроса клиентом | **Журнал идемпотентности WAL, устойчивый к сбоям**: каждый `IdCommand` записывается в журнал только на дозапись в формате JSONL (`commands_wal.jsonl` в `data_dir`); повторная отправка возвращает сохранённый результат (`Status = 5` / `AlreadyDone`) даже после перезапуска сервера. |
+| Смена номера USB/COM-порта и IP-адреса по DHCP | **Plug & Play и самовосстановление**: сканирование USB/COM (АТОЛ VID `0x2912`, PAX VID `0x2FB8`, Verifone, Ingenico, FTDI/CP210x/CH340/Prolific) и таблицы ARP в локальной сети (OUI PAX `C8:40:52`), отслеживание устройств по стабильному аппаратному идентификатору (`serialNumber` / `TerminalID` / MAC) и автоматическая перепривязка слота, когда Windows меняет `COM3 -> COM7` или DHCP меняет IP терминала. |
+| Зависания последовательного порта и TCP, утечка дескрипторов | **Надёжный асинхронный транспорт**: строгий `tokio::time::timeout` на каждую операцию, очистка приёмного буфера перед каждым кадром, переподключение с экспоненциальной задержкой, освобождение дескрипторов по RAII при ошибке. |
+| Необработанные исключения и паники | Запрет `unwrap_used`, `expect_used` и `panic` на уровне workspace: секция `[workspace.lints.clippy]` в корневом `Cargo.toml` (значение `"deny"`), все крейты подключают её через `[lints] workspace = true`; CI запускает `cargo clippy --workspace --all-targets -- -D warnings`. |
+| Падение тяжёлого GUI роняет фискальный ввод-вывод | **Фоновый режим без окна / служба Windows / служба systemd** + встроенный веб-интерфейс без внешних зависимостей + отдельный хост Native Messaging (`openkkm-addin`). |
 
-## 2. Supported Hardware & Protocols
+## 2. Поддерживаемое оборудование и протоколы
 
-- **ATOL Platform 5.0 (АТОЛ 11Ф, 22Ф, 25Ф, 30Ф, 50Ф, 55Ф, 77Ф, 91Ф, Sigma)**:
-  - **Dynamic ATOL Driver v10 (`fptr10.dll` / `libfptr10.so`)** loaded dynamically at runtime when installed on the host OS, isolated inside a timeout-guarded blocking worker with automatic handle close/reopen on failure and **USB Auto-Connect (`TransportConfig::UsbAuto`)**.
-  - **Pure-Rust Atol Protocol v5** binary framing (`0xFE` STX, `0xFD` byte-stuffing, CRC-8 Dallas/Maxim `0x31`, Task Buffer `ADD 0xC1` / `ACK 0xC2` / `REQ 0xC3` / `ABORT 0xC4`) for direct transports and fault-injection testing.
-  - Full **FFD 1.05 / 1.2** support, binary TLV codec (CP866, VLN, FVLN, nested STLV), GS1 DataMatrix marking validation, **Честный ЗНАК Permit Mode** (CDN v4 API + Local Module ТС ПИоТ).
-- **INPAS SmartSale / DualConnector SA (PAX S300, PAX Q25, Verifone, Ingenico)**:
-  - Pure-Rust binary wire protocol over TCP and COM/USB-Serial: `STX (0x02)` + 2-byte LE length + 3-byte TLV tags (`[tag: u8, len_lo, len_hi, value...]`) + CRC-16 (`0x8005`), `ACK`/`NAK` retry loop, automatic slip retrieval (`Op 63 Mode2=16`), CP1251 receipt decoding.
-  - Full acquiring command set: sale, return, cancel/void, pre-auth, auth confirmation, cancel auth, emergency reversal, settlement, terminal reports, transaction details.
-- **Built-in Stateful Emulators**:
-  - `KktEmulator` (FFD 1.2 shift lifecycle, receipts, QR generation, counters, cash balance, archive lookup) and `GateEmulator` (acquiring terminal with slips and reversal).
+- **АТОЛ, Платформа 5.0 (АТОЛ 11Ф, 22Ф, 25Ф, 30Ф, 50Ф, 55Ф, 77Ф, 91Ф, Sigma)**:
+  - **Драйвер АТОЛ v10 (`fptr10.dll` / `libfptr10.so`)** загружается динамически во время
+    работы, если он установлен в системе; выполняется в изолированном блокирующем потоке
+    с тайм-аутом, при сбое дескриптор автоматически закрывается и открывается заново;
+    поддерживается автоподключение по USB (`TransportConfig::UsbAuto`).
+  - **Протокол АТОЛ v5 на чистом Rust**: кадрирование (`0xFE` STX, байт-стаффинг `0xFD`,
+    CRC-8 Dallas/Maxim `0x31`, буфер заданий `ADD 0xC1` / `ACK 0xC2` / `REQ 0xC3` /
+    `ABORT 0xC4`) для прямых транспортов и тестов с внедрением сбоев.
+  - Поддержка **ФФД 1.05 / 1.2**, двоичный кодек TLV (CP866, VLN, FVLN, вложенные STLV),
+    проверка кодов маркировки GS1 DataMatrix, **разрешительный режим Честного ЗНАКа**
+    (CDN API v4 и локальный модуль ТС ПИоТ).
+- **Штрих-М / Ритейл-01Ф / Элвес-МФ / Ярус** — фискальный драйвер на чистом Rust
+  (последовательный порт и TCP, без внешних библиотек).
+- **INPAS SmartSale / DualConnector (PAX S300, PAX Q25, Verifone, Ingenico)**:
+  - Двоичный протокол на чистом Rust поверх TCP и COM/USB-Serial: `STX (0x02)` +
+    2-байтная длина (LE) + 3-байтные теги TLV (`[tag: u8, len_lo, len_hi, value...]`) +
+    CRC-16 (`0x8005`), повтор по `ACK`/`NAK`, автоматическое получение слипа, декодирование
+    чеков в CP1251.
+  - Клиент HTTP XML локального шлюза DualConnector.
+  - Полный набор операций эквайринга: оплата, возврат, отмена, предавторизация,
+    подтверждение и отмена авторизации, аварийная отмена, сверка итогов, отчёты
+    терминала, сведения о транзакции.
+- **Сбербанк (`pilot_nt.dll` / `libpilot_nt.so`)** — динамическая загрузка официальной
+  библиотеки, операции с PIN-падом в изолированном потоке с жёстким тайм-аутом.
+- **Периферия**: весы (Масса-К, протокол 100; Штрих-Принт) и сканеры штрихкодов на
+  COM-порту с трансляцией событий в браузер (SSE).
+- **Встроенные эмуляторы с состоянием**: `KktEmulator` (жизненный цикл смены по ФФД 1.2,
+  чеки, QR-коды, счётчики, остаток наличных, поиск в архиве) и `GateEmulator`
+  (терминал эквайринга со слипами и аварийной отменой).
 
-## 3. Workspace Structure
+## 3. Структура workspace
 
 ```text
 crates/
-├── openkkm-core             # HTTP JSON API schema, FFD 1.2 TLV codec, GS1 marking + Permit Mode, WAL store, config, traits
-├── openkkm-transport        # Async Serial + TCP transport with strict timeouts, RX purge, auto-reconnect, MockTransport
-├── openkkm-driver-atol      # ATOL 5.x driver: dynamic isolated fptr10 backend + pure-Rust Protocol v5 framing
-├── openkkm-driver-inpas     # Pure-Rust INPAS SmartSale (SA) driver over TCP and COM
-├── openkkm-driver-emulator  # Stateful FFD 1.2 KKT and acquiring terminal emulators
-├── openkkm-discovery        # Plug-and-Play USB/COM + LAN ARP discovery and active protocol probers
-├── openkkm-server           # Axum HTTP/HTTPS server, per-device actor manager, hot-plug watcher, Web UI, Windows Service
-└── openkkm-addin            # Standalone Chrome/Firefox Native Messaging stdio-to-HTTP bridge
+├── openkkm-core                 # схема HTTP JSON API, кодек TLV ФФД 1.2, маркировка GS1 и разрешительный режим, WAL, конфигурация, трейты драйверов
+├── openkkm-transport            # асинхронный последовательный порт и TCP: тайм-ауты, очистка буфера, переподключение, MockTransport
+├── openkkm-driver-atol          # драйвер АТОЛ 5.x: изолированный fptr10 и протокол v5 на чистом Rust
+├── openkkm-driver-shtrih        # драйвер Штрих-М на чистом Rust
+├── openkkm-driver-inpas         # драйвер INPAS SmartSale (SA) по TCP и COM, клиент DualConnector
+├── openkkm-driver-sberbank      # драйвер эквайринга Сбербанка (pilot_nt)
+├── openkkm-driver-emulator      # эмуляторы ККТ ФФД 1.2 и терминала эквайринга
+├── openkkm-discovery            # Plug & Play: поиск по USB/COM и ARP, активные пробники протоколов
+├── openkkm-server               # сервер Axum HTTP/HTTPS, менеджер акторов, отслеживание подключений, веб-интерфейс, службы
+├── openkkm-addin                # отдельный мост Native Messaging (Chrome/Firefox) stdio → HTTP
+└── openkkm-telemetry-collector  # сервер приёма обезличенной телеметрии, дашборд, сайт openkkm.ru
 ```
+
+Модули `crates/openkkm-server/src`:
+
+| Модуль | Назначение |
+|---|---|
+| `main.rs` | разбор командной строки (`run`, `service`, `init-config`, `autostart`), выбор путей, запуск |
+| `service.rs` | жизненный цикл сервера, корректная остановка (Ctrl+C, SIGTERM), служба Windows |
+| `http.rs` | маршруты HTTP: `POST /Execute`, API веб-интерфейса, обновления |
+| `manager.rs` | менеджер устройств: акторы, WAL, Plug & Play, перепривязка слотов |
+| `drivers.rs` | диагностика установленных драйверов АТОЛ (ДТО 10) и INPAS |
+| `peripherals.rs` | весы, сканеры штрихкодов, события SSE |
+| `ui.rs`, `swagger.rs` | встроенный веб-интерфейс и Swagger |
+| `tls.rs` | HTTPS и самоподписанный сертификат для localhost |
+| `updater.rs` | автообновление из GitHub Releases |
+| `telemetry.rs` | обезличенная телеметрия |
+| `autostart.rs`, `tray.rs`, `browsers.rs` | автозапуск пользователя, значок в трее, расширения браузеров |
+| `diagnostics.rs`, `audit_log.rs` | диагностика окружения и журнал операций |
+
+## 4. Эксплуатация на Linux
+
+- Служба systemd `openkkm` (`packaging/linux/openkkm.service`) работает от системного
+  пользователя `openkkm` с дополнительной группой `dialout`, с изоляцией
+  `ProtectSystem=strict` и без привилегий ядра. Устанавливается скриптом
+  `packaging/linux/install.sh`.
+- Пути: конфигурация `/etc/openkkm/openkkm.toml` (права 0600), данные — журналы, WAL,
+  TLS — в `/var/lib/openkkm`, бинарник `/usr/local/bin/openkkm-server`. При
+  пользовательском запуске — `~/.config/openkkm` и `~/.local/share/openkkm` или каталог
+  рядом с бинарником (переносной режим).
+- Остановка по SIGTERM корректна: акторы завершают операцию и закрывают порты
+  (`TimeoutStopSec=90`).
+- Релизный бинарник собирается под glibc 2.28 (Astra Linux SE 1.7 и новее).
+
+Подробно — [`docs/LINUX.md`](docs/LINUX.md).
+
+## 5. Обновления
+
+- Источник — GitHub Releases. Перед установкой бинарник сверяется с `SHA256SUMS.txt`
+  по принципу fail-closed: нет файла сумм, ошибка загрузки или нет строки для файла —
+  обновление отклоняется. Параметр `force` пропускает только проверку открытой смены.
+- `SHA256SUMS.txt` подписывается ключом Ed25519 (`SHA256SUMS.txt.sig`); после вшивания
+  публичного ключа в программу подпись обязательна.
+- На Linux под systemd после самообновления сервер завершается с кодом 75 и systemd
+  поднимает новую версию; при пользовательском запуске процесс перезапускается через
+  `exec`. В режиме ЗПС Astra Linux, при каталоге без прав записи и при
+  `[updater] self_install = false` программа только уведомляет о новой версии.
+
+Подробно — [`docs/RELEASE.md`](docs/RELEASE.md).
