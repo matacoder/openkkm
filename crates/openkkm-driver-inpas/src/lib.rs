@@ -21,6 +21,75 @@ enum InpasBackend {
     DualConnectorDll(dualconnector_dll::DualConnectorDllClient),
 }
 
+/// Вариант подключения терминала — для расчёта фактического тайм-аута.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendKind {
+    DirectSa,
+    Http,
+    Dll,
+}
+
+/// Запас HTTP-клиента DualConnector сверх тайм-аута команды (см. `dualconnector::exchange_raw`).
+const HTTP_EXTRA: Duration = Duration::from_secs(5);
+/// Запас моста DualConnector.dll сверх тайм-аута команды (см. `dualconnector_dll::exchange`).
+const DLL_EXTRA: Duration = Duration::from_secs(12);
+/// Запас прямого SA-канала: запрос слипа после одобрения (Op 63, Mode2 = 16).
+const SA_EXTRA: Duration = Duration::from_secs(10);
+
+/// Тайм-аут команды: `Timeout` запроса (с) приоритетнее настройки устройства.
+fn command_timeout(settings_ms: u64, req: &CommandRequest) -> Duration {
+    Duration::from_millis(
+        req.timeout
+            .filter(|&s| s > 0)
+            .map(|s| s.saturating_mul(1000))
+            .unwrap_or(settings_ms)
+            .clamp(5_000, protocol::MAX_TIMEOUT_SECS * 1000),
+    )
+}
+
+/// Сколько драйвер может выполнять команду до ответа: тайм-аут обмена плюс запас транспорта
+/// и, для DualConnector.dll без проверенного терминала, предварительная проверка связи.
+fn effective_timeout_for(
+    kind: BackendKind,
+    settings_ms: u64,
+    dll_unverified: bool,
+    req: &CommandRequest,
+) -> Option<Duration> {
+    let probe = (kind == BackendKind::Dll && dll_unverified)
+        .then(|| Duration::from_millis(settings_ms.clamp(5_000, 45_000)) + DLL_EXTRA);
+    let exchange = match req.command.as_str() {
+        "GetDataKKT" | "PrintSlipOnTerminal" => None,
+        "DeviceTest" => Some(command_timeout(settings_ms, req).min(Duration::from_secs(45))),
+        _ => Some(command_timeout(settings_ms, req)),
+    }
+    .map(|t| match kind {
+        BackendKind::Dll => t.clamp(Duration::from_secs(5), Duration::from_secs(300)) + DLL_EXTRA,
+        BackendKind::Http => t.max(Duration::from_secs(5)) + HTTP_EXTRA,
+        BackendKind::DirectSa => t + SA_EXTRA,
+    });
+    match (probe, exchange) {
+        (None, None) => None,
+        (p, e) => Some(p.unwrap_or_default() + e.unwrap_or_default()),
+    }
+}
+
+/// Фактический тайм-аут, который драйвер INPAS применит к команде, по конфигурации устройства
+/// (с учётом тайм-аута транспорта DualConnector.dll). Для сервера: столько ждать ответа драйвера.
+pub fn effective_command_timeout(config: &DeviceConfig, req: &CommandRequest) -> Option<Duration> {
+    let mut settings_ms = config.inpas.clone().unwrap_or_default().command_timeout_ms;
+    let kind = match &config.transport {
+        openkkm_core::TransportConfig::Http { .. } => BackendKind::Http,
+        openkkm_core::TransportConfig::DualConnectorDll { timeout_ms, .. } => {
+            if *timeout_ms > 0 {
+                settings_ms = *timeout_ms;
+            }
+            BackendKind::Dll
+        }
+        _ => BackendKind::DirectSa,
+    };
+    effective_timeout_for(kind, settings_ms, true, req)
+}
+
 /// INPAS SmartSale acquiring terminal driver supporting both:
 /// - pure-Rust direct SmartSale SA over COM/USB-serial & TCP/LAN (no external DLLs);
 /// - INPAS DualConnector 2.0 HTTP XML proxy (`http://127.0.0.1:9015`) for USB-only terminals
@@ -871,6 +940,20 @@ impl DeviceDriver for InpasDriver {
         }
     }
 
+    fn effective_command_timeout(&self, req: &CommandRequest) -> Option<Duration> {
+        let kind = match self.backend {
+            InpasBackend::DirectSa(_) => BackendKind::DirectSa,
+            InpasBackend::DualConnectorHttp(_) => BackendKind::Http,
+            InpasBackend::DualConnectorDll(_) => BackendKind::Dll,
+        };
+        effective_timeout_for(
+            kind,
+            self.settings.command_timeout_ms,
+            !self.dll_verified,
+            req,
+        )
+    }
+
     async fn reset_connection(&mut self) {
         self.dll_verified = false;
         if let InpasBackend::DirectSa(transport) = &mut self.backend {
@@ -884,13 +967,7 @@ impl InpasDriver {
         if matches!(self.backend, InpasBackend::DualConnectorDll(_)) && !self.dll_verified {
             self.init().await?;
         }
-        let timeout_ms = request
-            .timeout
-            .filter(|&s| s > 0)
-            .map(|s| s.saturating_mul(1000))
-            .unwrap_or(self.settings.command_timeout_ms)
-            .clamp(5_000, protocol::MAX_TIMEOUT_SECS * 1000);
-        let cmd_timeout = Duration::from_millis(timeout_ms);
+        let cmd_timeout = command_timeout(self.settings.command_timeout_ms, request);
         let id_cmd = request.id_command.clone().unwrap_or_default();
         let num = self.config.num_device;
 
@@ -1861,6 +1938,53 @@ mod tests {
             };
             assert_eq!(protocol::classify_financial_reply(&reply), expected);
         }
+    }
+
+    /// Фактический тайм-аут учитывает тайм-аут транспорта DualConnector.dll (а не только
+    /// command_timeout_ms настроек) и запас моста; для локальных команд — без тайм-аута.
+    #[test]
+    fn effective_command_timeout_accounts_for_transport() -> Result<()> {
+        let mut cfg = test_inpas_cfg("95039854");
+        cfg.transport = openkkm_core::TransportConfig::DualConnectorDll {
+            dll_path: None,
+            timeout_ms: 120_000,
+        };
+        let pay = CommandRequest {
+            command: "PayByPaymentCard".into(),
+            amount: Some(10.0),
+            ..Default::default()
+        };
+        let probe = Duration::from_secs(45) + DLL_EXTRA;
+        let expected = Duration::from_secs(120) + DLL_EXTRA + probe;
+        assert_eq!(effective_command_timeout(&cfg, &pay), Some(expected));
+        // После успешной проверки терминала (dll_verified) запас на проверку связи не нужен.
+        assert_eq!(
+            effective_timeout_for(BackendKind::Dll, 120_000, false, &pay),
+            Some(Duration::from_secs(120) + DLL_EXTRA)
+        );
+        let mut short = pay.clone();
+        short.timeout = Some(30);
+        assert_eq!(
+            effective_command_timeout(&cfg, &short),
+            Some(Duration::from_secs(30) + DLL_EXTRA + probe)
+        );
+
+        let sa = test_inpas_cfg("95039854");
+        let drv = InpasDriver::new(sa.clone(), Box::new(MockTransport::new("t")));
+        let local = CommandRequest {
+            command: "PrintSlipOnTerminal".into(),
+            ..Default::default()
+        };
+        assert_eq!(drv.effective_command_timeout(&local), None);
+        assert_eq!(
+            drv.effective_command_timeout(&short),
+            Some(Duration::from_secs(30) + SA_EXTRA)
+        );
+        assert_eq!(
+            effective_command_timeout(&sa, &short),
+            drv.effective_command_timeout(&short)
+        );
+        Ok(())
     }
 
     #[tokio::test]
