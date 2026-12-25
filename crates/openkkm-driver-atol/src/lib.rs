@@ -41,6 +41,12 @@ enum Reconciled {
     },
 }
 
+/// Состояние ФН для сверки: номер последнего ФД и заводской номер ФН (если известен).
+struct FnState {
+    fd: u64,
+    serial: Option<String>,
+}
+
 /// Неподтверждённая фискальная операция: тип задания и ожидаемая сумма документа.
 #[derive(Debug, Clone)]
 struct PendingOp {
@@ -65,6 +71,8 @@ pub struct Atol5Driver {
     indeterminate_fiscal_op: AtomicBool,
     /// Номер последнего ФД перед неподтверждённой фискальной операцией.
     fd_before_pending: Option<u64>,
+    /// Заводской номер ФН перед неподтверждённой операцией (если ККТ его сообщила).
+    fn_serial_before_pending: Option<String>,
     /// Тип и сумма неподтверждённой операции — для сверки реквизитов последнего документа.
     pending_op: Option<PendingOp>,
     /// Номер ФД, пробитого неподтверждённой операцией (по результату сверки).
@@ -84,6 +92,7 @@ impl Atol5Driver {
             backend: AtolBackend::Native(transport),
             indeterminate_fiscal_op: AtomicBool::new(false),
             fd_before_pending: None,
+            fn_serial_before_pending: None,
             pending_op: None,
             last_reconciled: None,
             next_tid: Self::next_initial_tid(),
@@ -106,6 +115,7 @@ impl Atol5Driver {
                 backend: AtolBackend::Dto10(Arc::new(Mutex::new(session))),
                 indeterminate_fiscal_op: AtomicBool::new(false),
                 fd_before_pending: None,
+                fn_serial_before_pending: None,
                 pending_op: None,
                 last_reconciled: None,
                 next_tid: Self::next_initial_tid(),
@@ -140,10 +150,13 @@ impl Atol5Driver {
         // в этой же операции: ранее известный номер мог устареть (другой клиент пробил
         // документ), и рост номера ложно «подтвердил» бы чужой ФД. Не прочитан — сверка
         // невозможна, при потере ответа операция блокируется до ручного подтверждения.
-        let fd_before = self.query_last_fd().await;
+        let state_before = self.query_fn_state().await;
         // Флаг остаётся установленным и при внешней отмене будущего во время вызова DLL.
         self.indeterminate_fiscal_op.store(true, Ordering::SeqCst);
-        self.fd_before_pending = fd_before;
+        self.fd_before_pending = state_before.as_ref().map(|s| s.fd);
+        // Заводской номер ФН читается в той же операции (кэш сведений о ФН мог устареть).
+        // Смена ФН между операцией и сверкой — не доказательство исхода.
+        self.fn_serial_before_pending = state_before.and_then(|s| s.serial);
         self.pending_op = Some(PendingOp {
             kind: kind.to_string(),
             total_kopecks: if receipt {
@@ -199,6 +212,7 @@ impl Atol5Driver {
     fn clear_pending(&mut self) {
         self.indeterminate_fiscal_op.store(false, Ordering::SeqCst);
         self.fd_before_pending = None;
+        self.fn_serial_before_pending = None;
         self.pending_op = None;
     }
 
@@ -334,14 +348,39 @@ impl Atol5Driver {
     /// Сверка по номеру последнего ФД. Документ считается пробитым только если номер вырос
     /// ровно на 1 и реквизиты последнего документа совпали с операцией; рост больше чем на 1
     /// или несовпадение реквизитов — неподтверждённый исход, блокировка сохраняется.
+    /// «Не пробит» — только если номер ФД не изменился и ФН тот же: уменьшение номера или
+    /// смена заводского номера ФН (замена ФН) ничего не доказывает — блокировка сохраняется.
     async fn reconcile_pending(&mut self) -> Result<Reconciled> {
-        let Some(now) = self.query_last_fd().await else {
+        let Some(state) = self.query_fn_state().await else {
             return Err(Self::blocked("не удалось прочитать номер последнего ФД"));
         };
+        let now = state.fd;
         let Some(before) = self.fd_before_pending else {
             return Err(Self::blocked("номер ФД до операции неизвестен"));
         };
-        if now <= before {
+        let serial_before = self.fn_serial_before_pending.clone();
+        let serial_now = match (state.serial, &serial_before) {
+            (Some(s), _) => Some(s),
+            (None, Some(_)) => self.query_fn_serial().await,
+            (None, None) => None,
+        };
+        if let (Some(was), Some(is)) = (&serial_before, &serial_now) {
+            if was != is {
+                let reason = format!(
+                    "заводской номер ФН изменился ({was} → {is}): вероятно, заменён ФН, сверьте вручную"
+                );
+                tracing::warn!(fd = now, before, "АТОЛ: сверка не подтверждена — {reason}");
+                return Ok(Reconciled::Unverified { fd: now, reason });
+            }
+        }
+        if now < before {
+            let reason = format!(
+                "номер ФД уменьшился с {before} до {now}: вероятно, заменён ФН, сверьте вручную"
+            );
+            tracing::warn!(fd = now, before, "АТОЛ: сверка не подтверждена — {reason}");
+            return Ok(Reconciled::Unverified { fd: now, reason });
+        }
+        if now == before {
             self.clear_pending();
             tracing::info!(
                 fd = now,
@@ -374,12 +413,34 @@ impl Atol5Driver {
         }
     }
 
-    async fn query_last_fd(&mut self) -> Option<u64> {
+    /// Номер последнего ФД и (если ККТ его сообщила) заводской номер ФН из `getFnStatus`.
+    async fn query_fn_state(&mut self) -> Option<FnState> {
         let out = self
             .dispatch_json(&json!({ "type": "getFnStatus" }), Duration::from_secs(5))
             .await
             .ok()?;
-        Self::last_fd_number(&out)
+        Some(FnState {
+            fd: Self::last_fd_number(&out)?,
+            serial: Self::fn_serial(out.get("fnStatus").unwrap_or(&out)),
+        })
+    }
+
+    /// Заводской номер ФН из `getFnInfo` — когда `getFnStatus` его не содержит.
+    async fn query_fn_serial(&mut self) -> Option<String> {
+        let out = self
+            .dispatch_json(&json!({ "type": "getFnInfo" }), Duration::from_secs(5))
+            .await
+            .ok()?;
+        Self::fn_serial(out.get("fnInfo").unwrap_or(&out))
+    }
+
+    fn fn_serial(v: &Value) -> Option<String> {
+        ["serial", "fnSerial", "fnNumber", "serialNumber"]
+            .iter()
+            .find_map(|key| v.get(*key).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     }
 
     fn as_number(v: &Value) -> Option<u64> {
@@ -2602,6 +2663,76 @@ mod tests {
         assert_eq!(Atol5Driver::fiscal_document_number(&first), Some(51));
         assert_eq!(first["fiscalParams"]["fiscalDocumentSign"], "123456");
         Ok(())
+    }
+
+    /// Ревью: номер ФД уменьшился (например, после замены ФН) — это не доказательство,
+    /// что чек не пробит. Блокировка сохраняется, повтор продажи не отправляется.
+    #[tokio::test]
+    async fn fd_decrease_is_not_proof_of_not_printed() {
+        let (first, second, sells, drv) = reconcile_case(10, None).await;
+        assert_unverified(&first, &second, 10);
+        assert!(
+            matches!(&first, Err(OpenKkmError::Indeterminate(m)) if m.contains("уменьшился")),
+            "{first:?}"
+        );
+        assert_eq!(sells, 1, "повтор не отправлялся");
+        assert!(drv.indeterminate_fiscal_op.load(Ordering::SeqCst));
+    }
+
+    /// Ревью: номер ФД не изменился, но заводской номер ФН другой — ФН заменён,
+    /// «не пробит» не подтверждён, блокировка сохраняется.
+    #[tokio::test]
+    async fn fn_serial_change_is_not_proof_of_not_printed() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        let replaced = Arc::new(AtomicBool::new(false));
+        let sells = Arc::new(AtomicUsize::new(0));
+        let (replaced_c, sells_c) = (Arc::clone(&replaced), Arc::clone(&sells));
+        let (mock, _) = scripted_kkt(move |kind, _| match kind {
+            "getFnStatus" => {
+                let serial = if replaced_c.load(Ordering::SeqCst) {
+                    "9999000000000002"
+                } else {
+                    "9999000000000001"
+                };
+                Some(json!({"fnStatus":{"fiscalDocumentNumber": 50, "serial": serial}}))
+            }
+            "sell" => {
+                sells_c.fetch_add(1, Ordering::SeqCst);
+                replaced_c.store(true, Ordering::SeqCst);
+                Some(json!({}))
+            }
+            _ => Some(json!({})),
+        });
+        let mut drv = Atol5Driver::new(test_driver().config, Box::new(mock));
+        let short = Duration::from_millis(300);
+        let first = drv.run_json_task(&sell_task(10.0), short).await;
+        let second = drv.run_json_task(&sell_task(10.0), short).await;
+        assert_unverified(&first, &second, 50);
+        assert!(
+            matches!(&first, Err(OpenKkmError::Indeterminate(m)) if m.contains("заменён ФН")),
+            "{first:?}"
+        );
+        assert_eq!(sells.load(Ordering::SeqCst), 1);
+        assert!(drv.indeterminate_fiscal_op.load(Ordering::SeqCst));
+    }
+
+    /// Номер ФД и ФН те же — чек не пробит, блокировка снимается.
+    #[tokio::test]
+    async fn same_fd_and_fn_is_not_printed() {
+        let (first, second, sells, drv) = reconcile_case(50, None).await;
+        assert!(
+            matches!(
+                first,
+                Err(OpenKkmError::FiscalDevice {
+                    code: NOT_PRINTED_CODE,
+                    ..
+                })
+            ),
+            "{first:?}"
+        );
+        assert!(second.is_err(), "второй ответ тоже без реквизитов");
+        assert_eq!(sells, 2, "после сверки «не пробит» продажа выполняется");
+        assert!(!drv.indeterminate_fiscal_op.load(Ordering::SeqCst));
     }
 
     /// п.7: validate_check выполняет все проверки сборки чека без обмена с ККТ.
