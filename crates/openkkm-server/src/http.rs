@@ -924,11 +924,11 @@ fn parse_execute_request(
         .unwrap_or("Execute")
         .to_string();
     let cmd_hint = crate::telemetry::sanitize_command_name(&cmd_hint);
-    let id = val
-        .get("IdCommand")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_owned();
+    let id = match val.get("IdCommand") {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
     normalize_execute_json(&mut val);
     if let Some(flag) = val.get("IsInternet").cloned() {
         if flag != false || val.get("InternetMode").is_none() {
@@ -942,8 +942,15 @@ fn parse_execute_request(
 async fn execute_handler(
     State(state): State<AppState>,
     uri: axum::http::Uri,
+    headers: HeaderMap,
     body: String,
 ) -> Response {
+    // IdCommand сгенерирован Native Messaging хостом, а не учётной системой: повтор после
+    // потери ответа распознаётся по отпечатку тела, как запрос без IdCommand.
+    let client_auto_id = headers
+        .get(openkkm_core::api::AUTO_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "1");
     let mut req: CommandRequest = match parse_execute_request(&body) {
         Ok(r) => r,
         Err((cmd_hint, id, err_msg)) => {
@@ -980,9 +987,12 @@ async fn execute_handler(
         req.num_device,
     );
     let limit = state.manager.execute_deadline() + EXECUTE_HANDLER_MARGIN;
-    let resp = tokio::time::timeout(limit, state.manager.execute_command(req))
-        .await
-        .unwrap_or(fallback);
+    let resp = tokio::time::timeout(
+        limit,
+        state.manager.execute_command_with(req, client_auto_id),
+    )
+    .await
+    .unwrap_or(fallback);
     (StatusCode::OK, Json(resp)).into_response()
 }
 

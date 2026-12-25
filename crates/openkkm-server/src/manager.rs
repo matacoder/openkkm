@@ -10,8 +10,8 @@ use openkkm_core::api::{
 use openkkm_core::config::{AppConfig, DeviceConfig, DeviceKind, TransportConfig, UpdateConfig};
 use openkkm_core::driver::{DeviceDriver, DeviceHealth, DeviceStatusSnapshot};
 use openkkm_core::idempotency::{
-    command_fingerprint, command_fingerprint_v1, BeginOptions, CommandRecord, CommandStage,
-    CommandStore, LegacyKey,
+    command_fingerprint, command_fingerprint_v1, command_fingerprint_v2, BeginOptions,
+    CommandRecord, CommandStage, CommandStore, LegacyKey,
 };
 use openkkm_core::marking::{extract_unified_marking_code, parse_marking_code, PermitRegimClient};
 use openkkm_core::{OpenKkmError, Result};
@@ -112,7 +112,15 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 
 /// Реквизиты запроса для сверки с записью журнала прежней версии отпечатка.
 fn legacy_key(req: &CommandRequest, body: &serde_json::Value, device: u32) -> LegacyKey {
-    LegacyKey::from_request(req, command_fingerprint_v1(body, device, sha256).ok())
+    let mut key = LegacyKey::from_request(req, command_fingerprint_v1(body, device, sha256).ok());
+    key.fingerprint_v2 = command_fingerprint_v2(body, device, sha256).ok();
+    key
+}
+
+/// Ключ резерва команды без IdCommand для записи журнала версии 2 (отпечаток с номером
+/// слота): не пересекается с отпечатками текущей версии.
+fn compat_auto_id_key(fingerprint_v2: &str) -> String {
+    format!("v2:{fingerprint_v2}")
 }
 
 /// Восстанавливает после перезапуска связь «отпечаток запроса без IdCommand → IdCommand»:
@@ -143,8 +151,13 @@ fn restore_auto_ids(
         let better = |old: &CommandRecord| {
             (is_unresolved(&rec), rec.updated_at) > (is_unresolved(old), old.updated_at)
         };
-        if best.get(&item.fingerprint).is_none_or(better) {
-            best.insert(item.fingerprint, rec);
+        let key = if item.fingerprint_version == openkkm_core::idempotency::FINGERPRINT_VERSION {
+            item.fingerprint
+        } else {
+            compat_auto_id_key(&item.fingerprint)
+        };
+        if best.get(&key).is_none_or(better) {
+            best.insert(key, rec);
         }
     }
     let map = DashMap::new();
@@ -677,6 +690,50 @@ async fn stop_actor_within(tx: &mpsc::Sender<ActorMsg>, limit: Duration) -> Resu
             Err(OpenKkmError::DeviceInactive(format!(
                 "Устройство не подтвердило закрытие соединения за {} с",
                 limit.as_secs()
+            )))
+        }
+    }
+}
+
+/// Останавливает актор при завершении сервера: отправка `Shutdown`, ожидание `started`
+/// (актор дорабатывает текущую команду) и `done` ограничены общим крайним сроком.
+/// Зависшая или долгая команда не блокирует остановку сервера: по истечении срока —
+/// запись в журнал и остановка продолжается без этого устройства (незавершённая команда
+/// после перезапуска восстановится из журнала как «исход неизвестен»).
+async fn stop_actor_until(
+    tx: &mpsc::Sender<ActorMsg>,
+    num: u32,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    let stop = async {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        let msg = ActorMsg::Shutdown {
+            started: started_tx,
+            done: done_tx,
+        };
+        if tx.send(msg).await.is_err() {
+            return Ok(());
+        }
+        if started_rx.await.is_err() {
+            tx.closed().await;
+            return Ok(());
+        }
+        done_rx
+            .await
+            .map_err(|_| OpenKkmError::DeviceInactive("Не подтверждено закрытие порта".into()))?;
+        tx.closed().await;
+        Ok(())
+    };
+    match tokio::time::timeout_at(deadline, stop).await {
+        Ok(res) => res,
+        Err(_) => {
+            tracing::error!(
+                num_device = num,
+                "Устройство не остановилось в срок остановки сервера (команда выполняется или драйвер завис) — остановка продолжается без него"
+            );
+            Err(OpenKkmError::DeviceInactive(format!(
+                "Устройство №{num} не остановилось в срок остановки сервера"
             )))
         }
     }
@@ -1409,9 +1466,15 @@ impl DeviceManager {
     /// Остановка акторов. Устройство с фоновой банковской операцией ждём не дольше `wait`;
     /// если операция так и не завершилась, соединение с ним не закрывается (закрытие
     /// прервало бы оплату на PIN-pad), а в журнал пишется предупреждение.
+    ///
+    /// Общий срок остановки — `wait` + [`SHUTDOWN_ACK_TIMEOUT`] от начала: устройства
+    /// останавливаются одновременно, и долгая или зависшая команда на одном из них не
+    /// задерживает остановку сервера сверх этого срока.
     async fn shutdown_all_within(&self, wait: Duration) {
-        let deadline = tokio::time::Instant::now() + wait;
-        while self.any_in_flight() && tokio::time::Instant::now() < deadline {
+        let start = tokio::time::Instant::now();
+        let in_flight_deadline = start + wait;
+        let deadline = in_flight_deadline + SHUTDOWN_ACK_TIMEOUT;
+        while self.any_in_flight() && tokio::time::Instant::now() < in_flight_deadline {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let targets: Vec<(u32, mpsc::Sender<ActorMsg>, bool)> = self
@@ -1419,6 +1482,7 @@ impl DeviceManager {
             .iter()
             .map(|e| (*e.key(), e.tx.clone(), e.in_flight.load(Ordering::SeqCst)))
             .collect();
+        let mut stops = tokio::task::JoinSet::new();
         for (num, tx, busy) in targets {
             if busy {
                 tracing::warn!(
@@ -1427,7 +1491,18 @@ impl DeviceManager {
                 );
                 continue;
             }
-            let _ = stop_actor_and_wait(&tx).await;
+            stops.spawn(async move {
+                let _ = stop_actor_until(&tx, num, deadline).await;
+            });
+        }
+        // Каждая остановка ограничена `deadline`; запас — на завершение самих задач.
+        if tokio::time::timeout_at(deadline + Duration::from_millis(100), stops.join_all())
+            .await
+            .is_err()
+        {
+            tracing::error!(
+                "Остановка устройств не завершилась в срок — сервер завершает работу без них"
+            );
         }
     }
 
@@ -2696,8 +2771,21 @@ impl DeviceManager {
     /// Ответ возвращается не позже `EXECUTE_RESPONSE_DEADLINE_SECS`: если к этому времени
     /// команда не завершилась, клиент получает Status=1 с IdCommand («выполняется — опросите
     /// GetRezult»), а выполнение продолжается в фоновой задаче.
-    pub async fn execute_command(self: &Arc<Self>, mut req: CommandRequest) -> CommandResponse {
-        let auto_id = Self::assign_auto_id(&mut req);
+    pub async fn execute_command(self: &Arc<Self>, req: CommandRequest) -> CommandResponse {
+        self.execute_command_with(req, false).await
+    }
+
+    /// Как [`Self::execute_command`]; `client_auto_id` — IdCommand запроса сгенерирован
+    /// посредником (Native Messaging хостом OpenKKM, заголовок [`openkkm_core::api::AUTO_ID_HEADER`]), а не
+    /// учётной системой. К такому запросу применяется та же защита от повтора по отпечатку
+    /// тела, что и к запросу без IdCommand: повтор из учётной системы после потери ответа
+    /// получает новый сгенерированный IdCommand, но не запускает вторую операцию.
+    pub async fn execute_command_with(
+        self: &Arc<Self>,
+        mut req: CommandRequest,
+        client_auto_id: bool,
+    ) -> CommandResponse {
+        let auto_id = Self::assign_auto_id(&mut req, client_auto_id);
         let (cmd, id, num) = (
             req.command.clone(),
             req.id_command.clone().unwrap_or_default(),
@@ -2732,24 +2820,24 @@ impl DeviceManager {
         self.execute_deadline_ms.store(ms, Ordering::Relaxed);
     }
 
-    /// Присваивает IdCommand запросу без него (кроме серверных команд). `true` — присвоен.
-    fn assign_auto_id(req: &mut CommandRequest) -> bool {
-        let auto = req
+    /// Присваивает IdCommand запросу без него (кроме серверных команд). `true` — IdCommand
+    /// автоматический: присвоен сервером или (`client_auto_id`) сгенерирован посредником.
+    fn assign_auto_id(req: &mut CommandRequest, client_auto_id: bool) -> bool {
+        let server_command = matches!(
+            req.command.as_str(),
+            "List" | "GetServerData" | "GetRezult" | "GetGoodCodeData" | "ValidationMarkingCode"
+        );
+        if server_command {
+            return false;
+        }
+        let missing = req
             .id_command
             .as_deref()
-            .is_none_or(|s| s.trim().is_empty())
-            && !matches!(
-                req.command.as_str(),
-                "List"
-                    | "GetServerData"
-                    | "GetRezult"
-                    | "GetGoodCodeData"
-                    | "ValidationMarkingCode"
-            );
-        if auto {
+            .is_none_or(|s| s.trim().is_empty());
+        if missing {
             req.id_command = Some(uuid::Uuid::new_v4().to_string());
         }
-        auto
+        missing || client_auto_id
     }
 
     async fn execute_command_inner(
@@ -2832,7 +2920,9 @@ impl DeviceManager {
         let fingerprinted = serde_json::to_value(&req)
             .map_err(|e| OpenKkmError::InvalidRequest(e.to_string()))
             .and_then(|body| {
-                let hash = command_fingerprint(&body, target_num, sha256)?;
+                // Адрес устройства в отпечатке — как в запросе (NumDevice/IdDevice), а не
+                // разрешённый слот: перенос устройства между слотами не меняет отпечаток.
+                let hash = command_fingerprint(&body, sha256)?;
                 Ok((hash, legacy_key(&req, &body, target_num)))
             });
         let (fingerprint, legacy) = match fingerprinted {
@@ -2843,6 +2933,13 @@ impl DeviceManager {
         let mut auto_warning = String::new();
         if auto_id && is_money_command(&cmd_name) {
             let repeat_completed = self.dedup_completed_without_id && is_card_money_request(&req);
+            // Резерв, восстановленный из записи журнала версии 2 (отпечаток с номером слота),
+            // переносится под отпечаток текущей версии: повтор после обновления распознаётся.
+            if let Some(v2) = legacy.fingerprint_v2.as_deref() {
+                if let Some((_, slot)) = self.auto_ids.remove(&compat_auto_id_key(v2)) {
+                    self.auto_ids.entry(fingerprint.clone()).or_insert(slot);
+                }
+            }
             match self.dedup_without_id(
                 &cmd_name,
                 &id_cmd,
@@ -5137,6 +5234,95 @@ mod late_result_tests {
         Ok(())
     }
 
+    // Ревью: отпечаток включал номер слота, разрешённый из NumDevice=0. После переноса
+    // терминала в другой слот идентичный повтор получал другой отпечаток и выполнялся
+    // второй раз (без IdCommand) или получал конфликт вместо результата (с IdCommand).
+    #[tokio::test]
+    async fn repeat_after_slot_move_is_recognized() -> Result<()> {
+        let h = harness_with(
+            7,
+            DeviceKind::SberbankPilot,
+            None,
+            |cfg| cfg.devices.clear(),
+            |_| {},
+        )?;
+        push(
+            &h.script,
+            Err(OpenKkmError::Indeterminate("тайм-аут PIN-pad".into())),
+        );
+        let auto = || request(serde_json::json!({"Command":"PayByPaymentCard","Amount":10.0}));
+        let with_id = || {
+            request(serde_json::json!({
+                "Command":"PayByPaymentCard","Amount":30.0,"IdCommand":"mv-1"
+            }))
+        };
+        let first = h.mgr.execute_command(auto()?).await;
+        assert!(first.indeterminate, "{first:?}");
+        assert_eq!(first.num_device, 7);
+        let paid = h.mgr.execute_command(with_id()?).await;
+        assert_eq!(paid.status, ExecuteStatus::Ok, "{paid:?}");
+
+        // Терминал перенесён из слота 7 в слот 8.
+        assert!(h.mgr.stop_slot(7).await?);
+        let seen8: Arc<Mutex<Vec<CommandRequest>>> = Arc::default();
+        let cfg8 = mock_cfg(8, DeviceKind::SberbankPilot);
+        h.mgr.spawn_actor_with_driver(
+            cfg8.clone(),
+            Box::new(MockDriver {
+                cfg: cfg8,
+                script: Arc::default(),
+                late: Arc::default(),
+                gate: None,
+                seen: Arc::clone(&seen8),
+                validator: Arc::default(),
+                busy: Arc::default(),
+            }),
+        )?;
+
+        let repeat = h.mgr.execute_command(auto()?).await;
+        assert_eq!(repeat.id_command, first.id_command, "{repeat:?}");
+        assert!(
+            repeat.warning.contains("новая операция не запущена"),
+            "{}",
+            repeat.warning
+        );
+        let replay = h.mgr.execute_command(with_id()?).await;
+        assert_eq!(replay.status, ExecuteStatus::Ok, "{replay:?}");
+        assert_eq!(replay.id_command, "mv-1");
+        assert_eq!(
+            seen8.lock().map(|s| s.len()).unwrap_or_default(),
+            0,
+            "повтор выполнен на терминале второй раз"
+        );
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // Ревью: IdCommand, сгенерированный Native Messaging хостом (заголовок
+    // X-OpenKKM-Auto-Id), — автоматический: повтор с другим сгенерированным IdCommand
+    // распознаётся по отпечатку тела и не выполняется второй раз.
+    #[tokio::test]
+    async fn addin_generated_id_gets_body_dedup() -> Result<()> {
+        let h = harness(7, DeviceKind::SberbankPilot, None)?;
+        push(
+            &h.script,
+            Err(OpenKkmError::Indeterminate("тайм-аут PIN-pad".into())),
+        );
+        let pay = |id: &str| pay_without_id(serde_json::json!({ "IdCommand": id }));
+        let first = h.mgr.execute_command_with(pay("addin-1")?, true).await;
+        assert!(first.indeterminate, "{first:?}");
+        assert_eq!(first.id_command, "addin-1");
+        let repeat = h.mgr.execute_command_with(pay("addin-2")?, true).await;
+        assert_eq!(repeat.id_command, "addin-1", "{repeat:?}");
+        assert_eq!(h.seen.lock().map(|s| s.len()).unwrap_or_default(), 1);
+        // IdCommand учётной системы (без заголовка) — по-прежнему отдельная операция.
+        let client = h.mgr.execute_command(pay("client-1")?).await;
+        assert_eq!(client.id_command, "client-1", "{client:?}");
+        assert_eq!(h.seen.lock().map(|s| s.len()).unwrap_or_default(), 2);
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
     // Ревью п.3: самостоятельная оплата с IdCommand `X-acq` не смешивается с оплатой
     // в составе чека `X`, поздний результат одной не применяется к другой.
     #[tokio::test]
@@ -5428,6 +5614,44 @@ mod late_result_tests {
         assert_eq!(seen_count(&restarted), 0);
         restarted.mgr.shutdown_all().await;
         drop(restarted);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    // Обновление сервера: операция без IdCommand с неизвестным исходом записана прежней
+    // версией (отпечаток версии 2 с номером слота). Повтор после обновления распознаётся.
+    #[tokio::test]
+    async fn auto_id_from_v2_journal_is_recognized_after_upgrade() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openkkm-autoid-v2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let req = pay_without_id(serde_json::json!({}))?;
+        let body = serde_json::to_value(&req).map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let mut response = CommandResponse::ok("PayByPaymentCard", "old-auto", 7);
+        response.mark_indeterminate("тайм-аут PIN-pad".to_string());
+        let line = serde_json::json!({
+            "id_command": "old-auto",
+            "status": response.status,
+            "updated_at": Utc::now(),
+            "response": response,
+            "fingerprint": command_fingerprint_v2(&body, 7, sha256)?,
+            "fingerprint_version": 2,
+            "target": ["PayByPaymentCard", 7],
+            "auto_id": true,
+        });
+        std::fs::write(dir.join("commands_wal.jsonl"), format!("{line}\n"))
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let h = harness_with(
+            7,
+            DeviceKind::SberbankPilot,
+            None,
+            temp_data_dir(&dir),
+            |_| {},
+        )?;
+        let repeat = h.mgr.execute_command(req).await;
+        assert_eq!(repeat.id_command, "old-auto", "{repeat:?}");
+        assert_eq!(seen_count(&h), 0);
+        h.mgr.shutdown_all().await;
+        drop(h);
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }
@@ -6170,6 +6394,43 @@ mod late_result_tests {
             .ok_or_else(|| OpenKkmError::Internal("нет записи".into()))?;
         assert_eq!(rec.response.status, ExecuteStatus::Ok, "{rec:?}");
         assert_eq!(rec.response.rrn_code.as_deref(), Some("RRN-777"));
+        Ok(())
+    }
+
+    // Ревью: тайм-аут остановки начинался только после `started` — команда, зависшая
+    // в драйвере, блокировала shutdown_all навсегда (Shutdown стоял в очереди актора).
+    // Теперь общий срок остановки ограничен, а остальные устройства останавливаются.
+    #[tokio::test]
+    async fn shutdown_is_bounded_when_driver_hangs_in_execute() -> Result<()> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let h = harness(7, DeviceKind::SberbankPilot, Some(Arc::clone(&gate)))?;
+        let first = h
+            .mgr
+            .execute_command(request(serde_json::json!({
+                "Command":"PayByPaymentCard","NumDevice":7,"Amount":10.0,
+                "IdCommand":"hang-1","WaitTimeout":0
+            }))?)
+            .await;
+        assert_eq!(first.status, ExecuteStatus::Run, "{first:?}");
+        assert!(wait_until(|| seen_count(&h) == 1, 5).await);
+        let other = h
+            .mgr
+            .actors
+            .iter()
+            .find(|e| *e.key() != 7)
+            .map(|e| e.tx.clone())
+            .ok_or_else(|| OpenKkmError::Internal("нет второго устройства".into()))?;
+        let t0 = std::time::Instant::now();
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(10),
+            h.mgr.shutdown_all_within(Duration::from_millis(200)),
+        )
+        .await;
+        assert!(stopped.is_ok(), "остановка зависла на команде драйвера");
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        // Свободное устройство остановлено, несмотря на зависшее.
+        assert!(other.is_closed());
+        gate.notify_one();
         Ok(())
     }
 
