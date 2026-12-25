@@ -126,13 +126,25 @@ fn is_short_ff_error(request: &[u8], response: &[u8]) -> bool {
     matches!((command_code(request), response), ([0xFF, sub], [0xFF, err]) if err != sub && *err != 0)
 }
 
-/// Error code byte of a response that already passed [`check_response_code`].
-pub fn response_error_code(request: &[u8], response: &[u8]) -> u8 {
+/// Байт кода ошибки ответа, уже прошедшего [`check_response_code`].
+/// `None` — кадр обрывается сразу после кода команды: байта ошибки нет, и исход команды
+/// по такому ответу не определить (подставлять «ошибку» нельзя — команда могла выполниться).
+pub fn response_error_code(request: &[u8], response: &[u8]) -> Option<u8> {
     if is_short_ff_error(request, response) {
-        return response.get(1).copied().unwrap_or(0xFF);
+        return response.get(1).copied();
     }
-    let offset = command_code(request).len();
-    response.get(offset).copied().unwrap_or(0xFF)
+    response.get(command_code(request).len()).copied()
+}
+
+/// Минимальная длина успешного ответа (код ошибки 0) на команду.
+///
+/// `0xFF 0x45` (закрытие чека расширенное V2): код команды (2), код ошибки (1), сдача (5),
+/// номер ФД (4). Для остальных команд — код команды и байт ошибки.
+pub fn min_success_len(request: &[u8]) -> usize {
+    match command_code(request) {
+        [0xFF, 0x45] => 12,
+        code => code.len() + 1,
+    }
 }
 
 /// Verify that a response payload answers the given request (same command code).
@@ -578,11 +590,19 @@ mod tests {
         assert!(check_response_code(&[0x8D, 1], &[]).is_err());
         // Short error form of a 0xFF command: [0xFF, error].
         assert!(check_response_code(&[0xFF, 0x46, 1], &[0xFF, 0x33]).is_ok());
-        assert_eq!(response_error_code(&[0xFF, 0x46, 1], &[0xFF, 0x33]), 0x33);
+        assert_eq!(
+            response_error_code(&[0xFF, 0x46, 1], &[0xFF, 0x33]),
+            Some(0x33)
+        );
         assert_eq!(
             response_error_code(&[0xFF, 0x46, 1], &[0xFF, 0x46, 0x00]),
-            0x00
+            Some(0x00)
         );
-        assert_eq!(response_error_code(&[0x8D, 1], &[0x8D, 0x4A]), 0x4A);
+        assert_eq!(response_error_code(&[0x8D, 1], &[0x8D, 0x4A]), Some(0x4A));
+        // Кадр только с кодом команды — байта ошибки нет, ошибку не выдумываем.
+        assert_eq!(response_error_code(&[0xFF, 0x45, 1], &[0xFF, 0x45]), None);
+        assert_eq!(response_error_code(&[0x8D, 1], &[0x8D]), None);
+        assert_eq!(min_success_len(&[0xFF, 0x45, 1]), 12);
+        assert_eq!(min_success_len(&[0x8D, 1]), 2);
     }
 }
