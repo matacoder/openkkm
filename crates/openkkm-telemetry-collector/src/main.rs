@@ -1,8 +1,10 @@
 //! Легковесный сервер приёма анонимной телеметрии и ошибок OpenKKM (для деплоя в Dokploy на openkkm.ru).
 
-use axum::extract::{Query, Request, State};
+mod security;
+
+use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
-use axum::middleware::{from_fn, Next};
+use axum::middleware::{from_fn, from_fn_with_state, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -95,7 +97,11 @@ struct CollectorState {
     disk: Arc<AsyncMutex<()>>,
     storage_errors: AtomicU64,
     alerts: mpsc::Sender<String>,
+    /// Токен дашборда; `None` — дашборд отключён (токен не задан или слишком короткий).
     dashboard_token: Option<String>,
+    rate_limiter: security::RateLimiter,
+    /// Брать адрес клиента из `X-Forwarded-For` (только за доверенным обратным прокси).
+    trust_proxy: bool,
     telegram_bot_token: Option<String>,
     telegram_chat_id: Option<String>,
     github_repo: String,
@@ -130,6 +136,23 @@ impl IncomingEvent {
         clean(&mut self.os, 32);
         clean(&mut self.arch, 32);
         clean(&mut self.event_type, 48);
+        // Повторная очистка ПДн на сервере: клиент мог быть старой версии или с ошибкой.
+        // Выполняется до удаления управляющих символов, чтобы распознать разделитель GS
+        // в кодах маркировки.
+        for value in [
+            &mut self.device_kind,
+            &mut self.command,
+            &mut self.error_category,
+            &mut self.error_code,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *value = security::scrub_pii(value, false);
+        }
+        if let Some(msg) = &mut self.sanitized_message {
+            *msg = security::scrub_pii(msg, true);
+        }
         for value in [
             &mut self.device_kind,
             &mut self.command,
@@ -268,20 +291,19 @@ async fn telegram_worker(
     http: reqwest::Client,
     bot: String,
     chat: String,
+    dedup_window: Duration,
 ) {
     let url = format!("https://api.telegram.org/bot{bot}/sendMessage");
-    let mut sent = HashMap::<String, Instant>::new();
+    let mut dedup = security::AlertDedup::new(dedup_window);
     while let Some(text) = rx.recv().await {
-        sent.retain(|_, t| t.elapsed() < Duration::from_secs(60));
-        if sent.contains_key(&text) {
+        let Some(text) = dedup.admit(&text, Instant::now()) else {
             continue;
-        }
+        };
         let _ = http
             .post(&url)
             .json(&json!({"chat_id":chat,"text":text}))
             .send()
             .await;
-        sent.insert(text, Instant::now());
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
@@ -305,6 +327,29 @@ async fn main() {
         return;
     };
     let (alerts, rx) = mpsc::channel(64);
+    let dashboard_token = security::dashboard_token_from(std::env::var("DASHBOARD_TOKEN").ok());
+    if dashboard_token.is_none() {
+        tracing::warn!(
+            "Дашборд отключён: DASHBOARD_TOKEN не задан, слишком короткий (меньше {} символов) или является заглушкой из примера. Приём событий работает.",
+            security::MIN_DASHBOARD_TOKEN_LEN
+        );
+    }
+    let rate_limit = env_u64("RATE_LIMIT_PER_MIN")
+        .map_or(security::DEFAULT_RATE_LIMIT_PER_MIN, |v| {
+            u32::try_from(v).unwrap_or(u32::MAX)
+        });
+    let trust_proxy = matches!(
+        std::env::var("TRUST_PROXY").ok().as_deref().map(str::trim),
+        Some("1" | "true" | "yes")
+    );
+    let dedup_window = env_u64("ALERT_DEDUP_WINDOW_SECS")
+        .map_or(security::DEFAULT_ALERT_DEDUP_WINDOW, Duration::from_secs);
+    tracing::info!(
+        rate_limit_per_min = rate_limit,
+        trust_proxy,
+        alert_dedup_window_secs = dedup_window.as_secs(),
+        "Параметры защиты коллектора"
+    );
     let state = Arc::new(CollectorState {
         data_file,
         audit_marker_file,
@@ -312,9 +357,9 @@ async fn main() {
         disk: Arc::new(AsyncMutex::new(())),
         storage_errors: AtomicU64::new(0),
         alerts,
-        dashboard_token: std::env::var("DASHBOARD_TOKEN")
-            .ok()
-            .filter(|s| !s.is_empty()),
+        dashboard_token,
+        rate_limiter: security::RateLimiter::new(rate_limit),
+        trust_proxy,
         telegram_bot_token: std::env::var("TELEGRAM_BOT_TOKEN")
             .ok()
             .filter(|s| !s.is_empty()),
@@ -340,6 +385,7 @@ async fn main() {
             state.http.clone(),
             bot.clone(),
             chat.clone(),
+            dedup_window,
         ));
     } else {
         drop(rx);
@@ -350,10 +396,17 @@ async fn main() {
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     tracing::info!("OpenKKM Telemetry Collector listening on http://{addr}");
     if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
-            .await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
     }
+}
+
+fn env_u64(name: &str) -> Option<u64> {
+    std::env::var(name).ok()?.trim().parse().ok()
 }
 
 fn collector_router(state: Arc<CollectorState>) -> Router {
@@ -362,7 +415,9 @@ fn collector_router(state: Arc<CollectorState>) -> Router {
         .route("/healthz", get(health))
         .route(
             "/api/v1/events",
-            post(ingest_event).layer(axum::extract::DefaultBodyLimit::max(MAX_BODY)),
+            post(ingest_event)
+                .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
+                .layer(from_fn_with_state(state.clone(), ingest_rate_limit)),
         )
         .route("/api/v1/stats", get(get_stats))
         .route("/api/v1/export", get(export_jsonl))
@@ -450,24 +505,63 @@ async fn shutdown_signal() {
     tracing::info!("Shutdown signal received, draining connections");
 }
 
-fn check_token(expected: Option<&str>, q: &DashQuery, headers: &HeaderMap) -> bool {
-    let Some(token) = expected.filter(|v| !v.trim().is_empty()) else {
-        return false;
+const DASHBOARD_DISABLED: &str = "Панель мониторинга отключена: задайте переменную окружения DASHBOARD_TOKEN длиной не менее 16 символов и перезапустите коллектор.";
+const DASHBOARD_UNAUTHORIZED: &str = "Требуется авторизация: откройте /dashboard?token=<DASHBOARD_TOKEN> или передайте заголовок Authorization: Bearer <DASHBOARD_TOKEN>.";
+
+fn dashboard_disabled() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::CACHE_CONTROL, "no-store")],
+        DASHBOARD_DISABLED,
+    )
+        .into_response()
+}
+
+fn dashboard_unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [
+            (header::WWW_AUTHENTICATE, "Bearer"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        DASHBOARD_UNAUTHORIZED,
+    )
+        .into_response()
+}
+
+/// Доступ к API дашборда: только `Authorization: Bearer` или cookie сессии.
+/// Параметр `?token=` здесь не принимается (он попадает в логи прокси и историю браузера).
+fn authorize(st: &CollectorState, headers: &HeaderMap) -> Result<(), Response> {
+    let Some(token) = st.dashboard_token.as_deref() else {
+        return Err(dashboard_disabled());
     };
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map(|(_, v)| v);
-    bearer
-        .or_else(|| {
-            headers
-                .get("x-dashboard-token")
-                .and_then(|v| v.to_str().ok())
-        })
-        .or(q.token.as_deref())
-        == Some(token)
+    if security::is_authorized(token, headers) {
+        Ok(())
+    } else {
+        Err(dashboard_unauthorized())
+    }
+}
+
+/// Ограничение частоты приёма событий по IP клиента (ответ 429).
+async fn ingest_rate_limit(
+    State(st): State<Arc<CollectorState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let socket = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    let ip = security::client_ip(req.headers(), socket, st.trust_proxy);
+    if !st.rate_limiter.allow(ip, Instant::now()) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "60")],
+            Json(json!({"ok": false, "error": "Слишком много запросов, повторите позже"})),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 async fn health(State(st): State<Arc<CollectorState>>) -> impl IntoResponse {
@@ -520,13 +614,9 @@ async fn ingest_event(
     (StatusCode::ACCEPTED, Json(json!({"ok":true}))).into_response()
 }
 
-async fn get_stats(
-    State(st): State<Arc<CollectorState>>,
-    Query(q): Query<DashQuery>,
-    headers: HeaderMap,
-) -> Response {
-    if !check_token(st.dashboard_token.as_deref(), &q, &headers) {
-        return StatusCode::FORBIDDEN.into_response();
+async fn get_stats(State(st): State<Arc<CollectorState>>, headers: HeaderMap) -> Response {
+    if let Err(denied) = authorize(&st, &headers) {
+        return denied;
     }
     let (list, total, active) = {
         let mut h = st.history.lock().unwrap_or_else(|e| e.into_inner());
@@ -557,13 +647,9 @@ async fn get_stats(
         .into_response()
 }
 
-async fn export_jsonl(
-    State(st): State<Arc<CollectorState>>,
-    Query(q): Query<DashQuery>,
-    headers: HeaderMap,
-) -> Response {
-    if !check_token(st.dashboard_token.as_deref(), &q, &headers) {
-        return StatusCode::FORBIDDEN.into_response();
+async fn export_jsonl(State(st): State<Arc<CollectorState>>, headers: HeaderMap) -> Response {
+    if let Err(denied) = authorize(&st, &headers) {
+        return denied;
     }
     let guard = st.disk.clone().lock_owned().await;
     let result = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
@@ -907,25 +993,39 @@ async fn openapi_json() -> impl IntoResponse {
     }))
 }
 
-/// Public landing page; `/?token=<DASHBOARD_TOKEN>` keeps opening the dashboard.
-async fn home(
-    state: State<Arc<CollectorState>>,
-    query: Query<DashQuery>,
-    headers: HeaderMap,
-) -> Response {
+/// Публичная главная; `/?token=<DASHBOARD_TOKEN>` (старые закладки) ведёт на вход в дашборд.
+async fn home(state: State<Arc<CollectorState>>, query: Query<DashQuery>) -> Response {
     if query.token.is_none() {
         return Html(LANDING_HTML).into_response();
     }
-    dashboard_page(state, query, headers).await
+    dashboard_page(state, query).await
 }
 
+/// Страница дашборда. `?token=` используется только для первичного входа: при совпадении
+/// выставляется cookie сессии (HttpOnly; Secure; SameSite=Strict) и выполняется редирект
+/// на адрес без токена. Сама страница данных не содержит — данные отдаёт API с проверкой
+/// cookie или заголовка Authorization.
 async fn dashboard_page(
     State(st): State<Arc<CollectorState>>,
     Query(q): Query<DashQuery>,
-    headers: HeaderMap,
 ) -> Response {
-    if !check_token(st.dashboard_token.as_deref(), &q, &headers) {
-        return (StatusCode::FORBIDDEN, "Доступ запрещён").into_response();
+    let Some(expected) = st.dashboard_token.as_deref() else {
+        return dashboard_disabled();
+    };
+    if let Some(given) = q.token.as_deref() {
+        if !security::constant_time_eq(given.trim().as_bytes(), expected.as_bytes()) {
+            return dashboard_unauthorized();
+        }
+        return (
+            StatusCode::SEE_OTHER,
+            [
+                (header::SET_COOKIE, security::session_cookie(expected)),
+                (header::LOCATION, "/dashboard".to_string()),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+                (header::REFERRER_POLICY, "no-referrer".to_string()),
+            ],
+        )
+            .into_response();
     }
     ([
         (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"),
@@ -953,19 +1053,11 @@ th,td{padding:9px 12px;border-bottom:1px solid var(--line);text-align:left}th{co
 const DASHBOARD_JS: &str = r##"
 const sp = new URLSearchParams(location.search);
 if (sp.get('theme') === 'light') document.documentElement.setAttribute('data-theme', 'light');
-const tok = sp.get('token');
-if (tok) {
-  sp.delete('token');
-  history.replaceState(null, '', location.pathname + (sp.size ? '?' + sp : ''));
-}
-let token = tok;
+// Авторизация — cookie сессии (HttpOnly), выданная при входе через /dashboard?token=...
 async function request(path) {
-  const send = () => fetch(path, {headers: token ? {'X-Dashboard-Token': token} : {}, cache:'no-store'});
-  let response = await send();
-  if (response.status === 403 && !token) {
-    token = prompt('Введите токен панели мониторинга');
-    if (token) response = await send();
-  }
+  const response = await fetch(path, {credentials: 'same-origin', cache: 'no-store'});
+  if (response.status === 401) throw new Error('Сессия не найдена или истекла: откройте /dashboard?token=<DASHBOARD_TOKEN>');
+  if (response.status === 503) throw new Error(await response.text());
   if (!response.ok) throw new Error('Ошибка запроса (' + response.status + ')');
   return response;
 }
@@ -997,7 +1089,7 @@ async function load(){
 }
 async function refresh() {
   try { await load(); setTimeout(refresh, 5000); }
-  catch { document.getElementById('sum').textContent = 'Не удалось загрузить статистику'; }
+  catch (e) { document.getElementById('sum').textContent = 'Не удалось загрузить статистику. ' + (e && e.message ? e.message : ''); }
 }
 refresh();
 "##;
@@ -1025,12 +1117,10 @@ mod tests {
         Ok(())
     }
 
-    async fn test_server(
-        data_file: PathBuf,
-    ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let app = collector_router(Arc::new(CollectorState {
+    const TEST_TOKEN: &str = "test-dashboard-token-0123456789";
+
+    fn test_state(data_file: PathBuf) -> CollectorState {
+        CollectorState {
             data_file,
             audit_marker_file: PathBuf::new(),
             history: Mutex::default(),
@@ -1038,17 +1128,271 @@ mod tests {
             storage_errors: AtomicU64::default(),
             alerts: mpsc::channel(1).0,
             dashboard_token: None,
+            rate_limiter: security::RateLimiter::new(0),
+            trust_proxy: false,
             telegram_bot_token: None,
             telegram_chat_id: None,
             github_repo: String::new(),
             github_token: None,
             latest_release_cache: AsyncMutex::default(),
             http: reqwest::Client::new(),
-        }));
+        }
+    }
+
+    async fn serve_state(
+        state: CollectorState,
+    ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let app = collector_router(Arc::new(state));
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
         Ok((addr, server))
+    }
+
+    async fn test_server(
+        data_file: PathBuf,
+    ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+        serve_state(test_state(data_file)).await
+    }
+
+    fn temp_file(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("openkkm_{name}_{}.jsonl", std::process::id()))
+    }
+
+    #[tokio::test]
+    async fn dashboard_disabled_without_token_but_ingest_works(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let file = temp_file("no_token");
+        let (addr, server) = test_server(file.clone()).await?;
+        let client = test_client()?;
+        for path in [
+            "/dashboard",
+            "/dashboard?token=change-me-secret",
+            "/?token=change-me-secret",
+            "/api/v1/stats",
+            "/api/v1/export",
+        ] {
+            let response = client
+                .get(format!("http://{addr}{path}"))
+                .bearer_auth("change-me-secret")
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert!(response.text().await?.contains("DASHBOARD_TOKEN"), "{path}");
+        }
+        let response = client
+            .post(format!("http://{addr}/api/v1/events"))
+            .json(&sample()?)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let _ = std::fs::remove_file(file);
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dashboard_auth_header_cookie_and_query_exchange(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut state = test_state(temp_file("auth"));
+        state.dashboard_token = Some(TEST_TOKEN.into());
+        let (addr, server) = serve_state(state).await?;
+        let client = test_client()?;
+        let url = |path: &str| format!("http://{addr}{path}");
+
+        // Без авторизации и с неверным токеном — 401.
+        for path in ["/api/v1/stats", "/api/v1/export"] {
+            assert_eq!(
+                client.get(url(path)).send().await?.status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                client
+                    .get(url(path))
+                    .bearer_auth("wrong-token-wrong-token-00000")
+                    .send()
+                    .await?
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            // ?token= не даёт доступа к API (раньше давал).
+            let with_query = client
+                .get(url(&format!("{path}?token={TEST_TOKEN}")))
+                .send()
+                .await?;
+            assert_eq!(with_query.status(), StatusCode::UNAUTHORIZED, "{path}");
+            // Старый заголовок X-Dashboard-Token больше не принимается.
+            let legacy = client
+                .get(url(path))
+                .header("x-dashboard-token", TEST_TOKEN)
+                .send()
+                .await?;
+            assert_eq!(legacy.status(), StatusCode::UNAUTHORIZED, "{path}");
+            let ok = client.get(url(path)).bearer_auth(TEST_TOKEN).send().await?;
+            assert_eq!(ok.status(), StatusCode::OK, "{path}");
+        }
+
+        // Неверный токен при входе — 401 без cookie.
+        let wrong = client.get(url("/dashboard?token=wrong")).send().await?;
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+        assert!(!wrong.headers().contains_key(header::SET_COOKIE));
+
+        // Верный токен — cookie и редирект на адрес без токена.
+        for entry in ["/dashboard", "/"] {
+            let login = client
+                .get(url(&format!("{entry}?token={TEST_TOKEN}")))
+                .send()
+                .await?;
+            assert_eq!(login.status(), StatusCode::SEE_OTHER, "{entry}");
+            assert_eq!(login.headers()[header::LOCATION], "/dashboard");
+            let cookie = login.headers()[header::SET_COOKIE].to_str()?.to_string();
+            for attr in ["HttpOnly", "Secure", "SameSite=Strict"] {
+                assert!(cookie.contains(attr), "{attr}");
+            }
+            assert!(!cookie.contains(TEST_TOKEN));
+            let pair = cookie.split(';').next().unwrap_or_default().to_string();
+            let stats = client
+                .get(url("/api/v1/stats"))
+                .header(header::COOKIE, pair)
+                .send()
+                .await?;
+            assert_eq!(stats.status(), StatusCode::OK);
+        }
+
+        // Оболочка страницы данных не содержит и открывается без токена в адресе.
+        let page = client.get(url("/dashboard")).send().await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let js = client
+            .get(url("/dashboard.js"))
+            .send()
+            .await?
+            .text()
+            .await?;
+        assert!(!js.contains("X-Dashboard-Token"));
+        assert!(!js.contains("sp.get('token')"));
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ingest_rate_limited_per_ip() -> Result<(), Box<dyn std::error::Error>> {
+        let file = temp_file("rate");
+        let mut state = test_state(file.clone());
+        state.rate_limiter = security::RateLimiter::new(3);
+        let (addr, server) = serve_state(state).await?;
+        let client = test_client()?;
+        let post = || {
+            client
+                .post(format!("http://{addr}/api/v1/events"))
+                .json(&json!({"instance_id":"one","app_version":"1","os":"win","arch":"x64","event_type":"ping"}))
+        };
+        for _ in 0..3 {
+            assert_eq!(post().send().await?.status(), StatusCode::ACCEPTED);
+        }
+        let limited = post().send().await?;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(limited.headers().contains_key(header::RETRY_AFTER));
+        let _ = std::fs::remove_file(file);
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rate_limit_uses_forwarded_for_only_behind_proxy(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for trust_proxy in [false, true] {
+            let file = temp_file(&format!("proxy_{trust_proxy}"));
+            let mut state = test_state(file.clone());
+            state.rate_limiter = security::RateLimiter::new(1);
+            state.trust_proxy = trust_proxy;
+            let (addr, server) = serve_state(state).await?;
+            let client = test_client()?;
+            let mut statuses = Vec::new();
+            for ip in ["203.0.113.1", "203.0.113.2"] {
+                let response = client
+                    .post(format!("http://{addr}/api/v1/events"))
+                    .header("x-forwarded-for", ip)
+                    .json(&sample()?)
+                    .send()
+                    .await?;
+                statuses.push(response.status());
+            }
+            let expected = if trust_proxy {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            };
+            assert_eq!(statuses, [StatusCode::ACCEPTED, expected]);
+            let _ = std::fs::remove_file(file);
+            server.abort();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ingest_rejects_oversized_body() -> Result<(), Box<dyn std::error::Error>> {
+        let (addr, server) = test_server(temp_file("body")).await?;
+        let mut ev = sample()?;
+        ev.sanitized_message = Some("я".repeat(MAX_BODY));
+        let response = test_client()?
+            .post(format!("http://{addr}/api/v1/events"))
+            .json(&ev)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ingest_scrubs_pii_before_storage_and_alert() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let file = temp_file("pii");
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut state = test_state(file.clone());
+        state.alerts = tx;
+        let (addr, server) = serve_state(state).await?;
+        let mut ev = sample()?;
+        ev.sanitized_message = Some(
+            "Ошибка ККТ: кассир Иванов Иван, тел +7 912 000-11-22, ИНН 7707083893, \
+             КМ 0104600439931256215abc\u{1d}93xyz, почта ivan@example.ru"
+                .into(),
+        );
+        ev.command = Some("RegisterCheck 4276123456789012".into());
+        let response = test_client()?
+            .post(format!("http://{addr}/api/v1/events"))
+            .json(&ev)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let stored = std::fs::read_to_string(&file)?;
+        let alert = rx.recv().await.unwrap_or_default();
+        let _ = std::fs::remove_file(&file);
+        server.abort();
+        for text in [&stored, &alert] {
+            for leaked in [
+                "Иванов",
+                "912",
+                "7707083893",
+                "0104600439931256215",
+                "ivan@example.ru",
+                "4276123456789012",
+            ] {
+                assert!(!text.contains(leaked), "{leaked} в {text}");
+            }
+            assert!(
+                text.contains("Ошибка ККТ: кассир <ФИО>, тел <телефон>"),
+                "{text}"
+            );
+            assert!(text.contains("RegisterCheck <ИНН>") || text.contains("RegisterCheck <число>"));
+        }
+        Ok(())
     }
 
     fn test_client() -> reqwest::Result<reqwest::Client> {
@@ -1164,9 +1508,9 @@ mod tests {
         }
         for (path, status) in [
             ("/healthz", StatusCode::OK),
-            ("/api/v1/stats", StatusCode::FORBIDDEN),
+            ("/api/v1/stats", StatusCode::SERVICE_UNAVAILABLE),
             ("/api/v1/standards-audit", StatusCode::OK),
-            ("/dashboard", StatusCode::FORBIDDEN),
+            ("/dashboard", StatusCode::SERVICE_UNAVAILABLE),
             ("/dashboard.js", StatusCode::OK),
             ("//evil.com", StatusCode::NOT_FOUND),
         ] {
@@ -1192,27 +1536,22 @@ mod tests {
 
     #[test]
     fn token_required_even_when_unconfigured() {
-        let q = DashQuery {
-            token: Some("secret".into()),
-        };
+        let mut st = test_state(PathBuf::new());
         let mut h = HeaderMap::new();
-        for token in [None, Some(""), Some("  ")] {
-            assert!(!check_token(token, &q, &h));
-        }
-        assert!(check_token(Some("secret"), &q, &h));
-        let q = DashQuery { token: None };
-        assert!(!check_token(Some("secret"), &q, &h));
-        h.insert(
-            "x-dashboard-token",
-            header::HeaderValue::from_static("secret"),
-        );
-        assert!(check_token(Some("secret"), &q, &h));
-        h.clear();
         h.insert(
             header::AUTHORIZATION,
             header::HeaderValue::from_static("Bearer secret"),
         );
-        assert!(check_token(Some("secret"), &q, &h));
+        let disabled = authorize(&st, &h).err().map(|r| r.status());
+        assert_eq!(disabled, Some(StatusCode::SERVICE_UNAVAILABLE));
+        st.dashboard_token = Some(TEST_TOKEN.into());
+        let denied = authorize(&st, &h).err().map(|r| r.status());
+        assert_eq!(denied, Some(StatusCode::UNAUTHORIZED));
+        h.insert(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_static("Bearer test-dashboard-token-0123456789"),
+        );
+        assert!(authorize(&st, &h).is_ok());
     }
 
     fn sample() -> serde_json::Result<IncomingEvent> {
