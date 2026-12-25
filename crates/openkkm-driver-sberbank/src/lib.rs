@@ -14,7 +14,8 @@ use openkkm_core::driver::DeviceDriver;
 use openkkm_core::{OpenKkmError, Result};
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 /// Official Sberbank `pilot_nt` operation type codes (`TType`).
@@ -22,6 +23,8 @@ pub mod ops {
     use std::ffi::c_int;
     pub const SALE: c_int = 1;
     pub const RETURN: c_int = 3;
+    /// Отмена (void) пока проводится тем же `TType`, что и возврат: отдельный код отмены
+    /// не зафиксирован в источниках `docs/STANDARDS.md` (требует сверки с `pilot_nt.h`).
     pub const CANCEL: c_int = 3;
     pub const SETTLEMENT: c_int = 7;
     pub const REPORT: c_int = 9;
@@ -30,7 +33,11 @@ pub mod ops {
     pub const SBP_PAY: c_int = 1;
 }
 
-/// Official Sberbank `pilot_nt.h` `struct auth_answer` (packed C ABI).
+/// Структура `auth_answer` из `pilot_nt.h`.
+///
+/// Раскладка задана как `#[repr(C)]` с естественным выравниванием (без `packed`).
+/// Официальный заголовок `pilot_nt.h` в источниках `docs/STANDARDS.md` не зафиксирован,
+/// поэтому выравнивание полей требует сверки с заголовком из дистрибутива UPOS.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct AuthAnswer {
@@ -153,8 +160,83 @@ pub fn candidate_pilot_paths(custom: Option<&str>) -> Vec<PathBuf> {
     out
 }
 
+/// Единственный на процесс экземпляр загруженной `pilot_nt`.
+///
+/// Все обращения к библиотеке (загрузка, вызовы, `Done()` + выгрузка) выполняются только под этим
+/// мьютексом: `pilot_nt` хранит глобальное состояние, и выгрузка модуля посреди оплаты
+/// (например, из диагностики) недопустима.
+static PILOT: Mutex<Option<PilotLibrary>> = Mutex::new(None);
+
+/// Последний результат диагностики — отдаётся, пока `pilot_nt` занята операцией.
+static PROBE_CACHE: Mutex<Option<SberbankDriverInfo>> = Mutex::new(None);
+
+fn lock_ignore_poison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Выполняет `f` с загруженной `pilot_nt` под глобальной блокировкой (блокирующий вызов).
+fn with_pilot<T>(
+    custom_path: Option<&str>,
+    f: impl FnOnce(&PilotLibrary) -> Result<T>,
+) -> Result<T> {
+    let mut guard = lock_ignore_poison(&PILOT);
+    let wanted = custom_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if let (Some(lib), Some(want)) = (guard.as_ref(), wanted.as_ref()) {
+        if &lib.path != want {
+            *guard = None;
+        }
+    }
+    if guard.is_none() {
+        *guard = Some(PilotLibrary::load(custom_path)?);
+    }
+    let lib = guard
+        .as_ref()
+        .ok_or_else(|| OpenKkmError::Internal("pilot_nt handle missing".into()))?;
+    f(lib)
+}
+
 /// Non-blocking diagnostics check for `pilot_nt.dll` / `libpilot_nt.so`.
+///
+/// Никогда не выгружает библиотеку, которой пользуется идущая операция: если `pilot_nt` занята,
+/// возвращается последний кэшированный результат диагностики.
 pub fn probe_driver_info(custom_path: Option<&str>) -> SberbankDriverInfo {
+    let guard = match PILOT.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            return lock_ignore_poison(&PROBE_CACHE)
+                .clone()
+                .unwrap_or_else(|| SberbankDriverInfo {
+                    installed: true,
+                    wrong_arch_detected: false,
+                    path: None,
+                    note: "Библиотека Сбербанк pilot_nt занята текущей операцией на PIN-pad, диагностика отложена.".to_string(),
+                });
+        }
+    };
+    let info = probe_driver_info_locked(&guard, custom_path);
+    drop(guard);
+    *lock_ignore_poison(&PROBE_CACHE) = Some(info.clone());
+    info
+}
+
+/// Диагностика при удерживаемой глобальной блокировке `PILOT`: временно загруженный экземпляр
+/// выгружается здесь же, до освобождения блокировки.
+fn probe_driver_info_locked(
+    guard: &MutexGuard<'_, Option<PilotLibrary>>,
+    custom_path: Option<&str>,
+) -> SberbankDriverInfo {
+    if let Some(lib) = guard.as_ref() {
+        return SberbankDriverInfo {
+            installed: true,
+            wrong_arch_detected: false,
+            path: Some(lib.path.display().to_string()),
+            note: "Библиотека Сбербанк pilot_nt загружена и готова к работе с PIN-pad.".to_string(),
+        };
+    }
     let candidates = candidate_pilot_paths(custom_path);
     let mut found_existing: Option<PathBuf> = None;
 
@@ -208,6 +290,69 @@ pub fn rubles_to_kopecks(amount: f64) -> c_uint {
     (amount.max(0.0) * 100.0).round() as c_uint
 }
 
+/// Проверяет сумму операции и переводит её в копейки.
+///
+/// Отрицательная, нулевая, `NaN`/бесконечная или не помещающаяся в `u32` сумма — ошибка запроса
+/// (никаких молчаливых `abs()`/обнулений).
+pub fn checked_kopecks(amount: Option<f64>, what: &str) -> Result<c_uint> {
+    let amt = amount
+        .ok_or_else(|| OpenKkmError::InvalidRequest(format!("Не указана сумма Amount {what}")))?;
+    if !amt.is_finite() || amt <= 0.0 {
+        return Err(OpenKkmError::InvalidRequest(format!(
+            "Некорректная сумма Amount {what}: {amt} (должна быть положительным числом)"
+        )));
+    }
+    let kop = (amt * 100.0).round();
+    if kop < 1.0 || kop > f64::from(c_uint::MAX) {
+        return Err(OpenKkmError::InvalidRequest(format!(
+            "Сумма Amount {what} вне допустимого диапазона: {amt}"
+        )));
+    }
+    Ok(kop as c_uint)
+}
+
+/// Значение поля из `UniversalID`: канонический формат `KEY:VALUE;...` (`RRN:...;AC:...`)
+/// или позиционный `RRN;AUTH;TRX`, который формирует этот драйвер.
+fn universal_id_field(uid: &str, key: &str, position: usize) -> Option<String> {
+    if uid.contains(':') {
+        uid.split(';').find_map(|chunk| {
+            let (k, v) = chunk.split_once(':')?;
+            let v = v.trim();
+            (k.trim().eq_ignore_ascii_case(key) && !v.is_empty()).then(|| v.to_string())
+        })
+    } else {
+        uid.split(';')
+            .nth(position)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+}
+
+fn non_empty(v: Option<&str>) -> Option<String> {
+    v.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// RRN исходной операции: `RRNCode` либо поле `RRN` из `UniversalID`.
+pub fn request_rrn(req: &CommandRequest) -> Option<String> {
+    non_empty(req.rrn_code.as_deref()).or_else(|| {
+        req.universal_id
+            .as_deref()
+            .and_then(|u| universal_id_field(u, "RRN", 0))
+    })
+}
+
+/// Код авторизации исходной операции: `AuthorizationCode` либо поле `AC` из `UniversalID`.
+pub fn request_auth_code(req: &CommandRequest) -> Option<String> {
+    non_empty(req.authorization_code.as_deref()).or_else(|| {
+        req.universal_id
+            .as_deref()
+            .and_then(|u| universal_id_field(u, "AC", 1))
+    })
+}
+
 /// Parsed response from a Sberbank `pilot_nt` call.
 #[derive(Debug, Clone)]
 pub struct PilotCallOutcome {
@@ -234,7 +379,7 @@ type FnCardAuthorize8 = unsafe extern "C" fn(track2: *const c_char, auth_answer:
 type FnCloseDay = unsafe extern "C" fn(auth_answer: *mut AuthAnswer) -> c_int;
 type FnGetStatistics = unsafe extern "C" fn(auth_answer: *mut AuthAnswer) -> c_int;
 type FnTestPinpad = unsafe extern "C" fn() -> c_int;
-type FnRollbackTrx = unsafe extern "C" fn(amount: c_uint, track2: *const c_char) -> c_int;
+type FnRollbackTrx = unsafe extern "C" fn(amount: c_uint, auth_code: *const c_char) -> c_int;
 type FnDone = unsafe extern "C" fn();
 
 #[allow(unsafe_code)]
@@ -410,6 +555,9 @@ impl PilotLibrary {
         unsafe {
             windows_sys::Win32::Foundation::GlobalFree(ptr.cast());
         }
+        // На Unix функция освобождения буфера слипа в источниках `docs/STANDARDS.md` не описана,
+        // а вызывать `free()` для памяти неизвестного аллокатора `libpilot_nt.so` нельзя.
+        // Требует сверки с документацией `libpilot_nt.so` (до сверки возможна утечка буфера слипа).
         slip
     }
 
@@ -522,13 +670,219 @@ impl PilotLibrary {
         Ok(unsafe { f() })
     }
 
-    fn execute_rollback(&self, amount_kopecks: c_uint) -> Result<i32> {
+    fn execute_rollback(&self, amount_kopecks: c_uint, auth_code: Option<&str>) -> Result<i32> {
         let Some(f) = self.rollback_trx else {
             return Err(OpenKkmError::UnsupportedCommand(
                 "В pilot_nt отсутствует rollback_trx".into(),
             ));
         };
-        Ok(unsafe { f(amount_kopecks, std::ptr::null()) })
+        let c_auth = match auth_code {
+            Some(a) => Some(std::ffi::CString::new(a).map_err(|_| {
+                OpenKkmError::InvalidRequest("Некорректный код авторизации".into())
+            })?),
+            None => None,
+        };
+        let p_auth = c_auth.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+        Ok(unsafe { f(amount_kopecks, p_auth) })
+    }
+}
+
+/// Команды, меняющие деньги на карте клиента (исход которых нельзя «угадывать»).
+pub fn is_financial_command(command: &str) -> bool {
+    matches!(
+        command,
+        "PayByPaymentCard"
+            | "ReturnPaymentByPaymentCard"
+            | "CancelPaymentByPaymentCard"
+            | "AuthorisationByPaymentCard"
+            | "AuthConfirmationByPaymentCard"
+            | "EmergencyReversal"
+    )
+}
+
+/// Минимальный тайм-аут финансовой операции: покупатель должен успеть приложить карту и ввести PIN.
+pub const MIN_FINANCIAL_TIMEOUT_MS: u64 = 180_000;
+/// Минимальный тайм-аут сервисной операции.
+pub const MIN_SERVICE_TIMEOUT_MS: u64 = 10_000;
+
+/// Итоговый тайм-аут: `Timeout` запроса (секунды) имеет приоритет над настройкой устройства.
+pub fn effective_timeout_ms(request_timeout_s: Option<u64>, settings_ms: u64, financial: bool) -> u64 {
+    match request_timeout_s {
+        Some(s) => s.saturating_mul(1000).max(MIN_SERVICE_TIMEOUT_MS),
+        None if financial => settings_ms.max(MIN_FINANCIAL_TIMEOUT_MS),
+        None => settings_ms.max(MIN_SERVICE_TIMEOUT_MS),
+    }
+}
+
+/// Разобранная (и проверенная) операция `pilot_nt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PilotOp {
+    TestPinpad,
+    Auth {
+        t_type: c_int,
+        kopecks: c_uint,
+        flags: c_uint,
+        rrn: Option<String>,
+    },
+    Rollback {
+        kopecks: c_uint,
+        auth_code: Option<String>,
+    },
+    CloseDay,
+    Report,
+}
+
+/// Проверяет запрос и строит операцию `pilot_nt` до каких-либо обращений к PIN-pad.
+pub fn plan_operation(req: &CommandRequest) -> Result<PilotOp> {
+    match req.command.as_str() {
+        "DeviceTest" | "GetDataKKT" => Ok(PilotOp::TestPinpad),
+        "PayByPaymentCard" => Ok(PilotOp::Auth {
+            t_type: ops::SALE,
+            kopecks: checked_kopecks(req.amount, "для оплаты")?,
+            flags: if req.on_sbp == Some(true) { 0x10 } else { 0 },
+            rrn: None,
+        }),
+        "ReturnPaymentByPaymentCard" => Ok(PilotOp::Auth {
+            t_type: ops::RETURN,
+            kopecks: checked_kopecks(req.amount, "для возврата")?,
+            flags: 0,
+            rrn: request_rrn(req),
+        }),
+        "CancelPaymentByPaymentCard" => Ok(PilotOp::Auth {
+            t_type: ops::CANCEL,
+            kopecks: checked_kopecks(req.amount, "для отмены")?,
+            flags: 0,
+            rrn: request_rrn(req),
+        }),
+        "AuthorisationByPaymentCard" => Ok(PilotOp::Auth {
+            t_type: ops::PRE_AUTH,
+            kopecks: checked_kopecks(req.amount, "для преавторизации")?,
+            flags: 0,
+            rrn: None,
+        }),
+        "AuthConfirmationByPaymentCard" => Ok(PilotOp::Auth {
+            t_type: ops::AUTH_CONFIRM,
+            kopecks: checked_kopecks(req.amount, "для подтверждения")?,
+            flags: 0,
+            rrn: request_rrn(req),
+        }),
+        "EmergencyReversal" => Ok(PilotOp::Rollback {
+            kopecks: checked_kopecks(req.amount, "исходной операции для аварийной отмены")?,
+            auth_code: request_auth_code(req),
+        }),
+        "Settlement" => Ok(PilotOp::CloseDay),
+        "TerminalReport" => Ok(PilotOp::Report),
+        other => Err(OpenKkmError::UnsupportedCommand(format!(
+            "Терминал Сбербанк (pilot_nt) не поддерживает команду {other}"
+        ))),
+    }
+}
+
+fn simple_outcome(code: i32, ok_msg: &str, err_msg: String) -> PilotCallOutcome {
+    PilotCallOutcome {
+        exit_code: code,
+        r_code: if code == 0 { "00".to_string() } else { code.to_string() },
+        message: if code == 0 { ok_msg.to_string() } else { err_msg },
+        auth_code: String::new(),
+        card_number: String::new(),
+        rrn: String::new(),
+        trans_date: Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+        trans_number: 0,
+        slip: String::new(),
+        full_error: String::new(),
+    }
+}
+
+fn run_op(lib: &PilotLibrary, op: &PilotOp) -> Result<PilotCallOutcome> {
+    match op {
+        PilotOp::TestPinpad => {
+            let code = lib.execute_test_pinpad()?;
+            Ok(simple_outcome(
+                code,
+                "PIN-pad Сбербанка на связи",
+                format!("PIN-pad не отвечает (код {code})"),
+            ))
+        }
+        PilotOp::Auth {
+            t_type,
+            kopecks,
+            flags,
+            rrn,
+        } => lib.execute_auth(*t_type, *kopecks, *flags, rrn.as_deref()),
+        PilotOp::Rollback { kopecks, auth_code } => {
+            let code = lib.execute_rollback(*kopecks, auth_code.as_deref())?;
+            Ok(simple_outcome(
+                code,
+                "Аварийная отмена выполнена",
+                format!("Ошибка rollback_trx (код {code})"),
+            ))
+        }
+        PilotOp::CloseDay => lib.execute_close_day(),
+        PilotOp::Report => lib.execute_report(),
+    }
+}
+
+/// Итог разбора ответа `pilot_nt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PilotVerdict {
+    /// Оба признака успеха: код библиотеки `0` и код ответа `00`.
+    Approved,
+    /// Явный отказ: библиотека вернула ошибку и хост прислал код ответа отказа.
+    Declined,
+    /// Противоречивый или неизвестный результат финансовой операции — требуется сверка.
+    Indeterminate,
+}
+
+/// Классифицирует ответ `pilot_nt`.
+///
+/// Финансовая операция одобрена только при `exit_code == 0` **и** `r_code == "00"`.
+/// Противоречие (`0` + код отказа, ошибка + `00`) и ошибка без кода ответа хоста (обрыв связи,
+/// неизвестный код после начала авторизации) — `Indeterminate`.
+pub fn classify_outcome(financial: bool, out: &PilotCallOutcome) -> PilotVerdict {
+    let r_code = out.r_code.trim();
+    let lib_ok = out.exit_code == 0;
+    if !financial {
+        return if lib_ok && (r_code.is_empty() || r_code == "00") {
+            PilotVerdict::Approved
+        } else {
+            PilotVerdict::Declined
+        };
+    }
+    match (lib_ok, r_code) {
+        (true, "00") => PilotVerdict::Approved,
+        (false, code) if !code.is_empty() && code != "00" => PilotVerdict::Declined,
+        _ => PilotVerdict::Indeterminate,
+    }
+}
+
+/// Результат операции, завершившейся на PIN-pad уже после тайм-аута ответа кассе.
+#[derive(Debug, Clone)]
+pub struct LateOperationResult {
+    pub command: String,
+    pub id_command: String,
+    pub finished_at: String,
+    pub outcome: std::result::Result<PilotCallOutcome, String>,
+}
+
+#[derive(Default)]
+struct OpState {
+    busy: AtomicBool,
+    late: Mutex<Option<LateOperationResult>>,
+}
+
+/// Снимает флаг «занято» при любом завершении фоновой операции (в том числе при панике потока).
+struct BusyGuard(Arc<OpState>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.busy.store(false, Ordering::SeqCst);
+    }
+}
+
+fn busy_error() -> OpenKkmError {
+    OpenKkmError::AcquiringDevice {
+        code: "BUSY".to_string(),
+        message: "PIN-pad Сбербанка занят предыдущей операцией (возможно, прерванной по тайм-ауту). Дождитесь её завершения и выполните сверку итогов.".to_string(),
     }
 }
 
@@ -536,7 +890,7 @@ impl PilotLibrary {
 pub struct SberbankDriver {
     config: DeviceConfig,
     settings: SberbankDeviceSettings,
-    lib: Arc<Mutex<Option<PilotLibrary>>>,
+    state: Arc<OpState>,
 }
 
 impl SberbankDriver {
@@ -545,26 +899,116 @@ impl SberbankDriver {
         Self {
             config,
             settings,
-            lib: Arc::new(Mutex::new(None)),
+            state: Arc::new(OpState::default()),
         }
     }
 
-    fn ensure_loaded_sync<'a>(
-        guard: &'a mut Option<PilotLibrary>,
-        custom_path: Option<&str>,
-    ) -> Result<&'a PilotLibrary> {
-        if guard.is_none() {
-            *guard = Some(PilotLibrary::load(custom_path)?);
-        }
-        guard
-            .as_ref()
-            .ok_or_else(|| OpenKkmError::Internal("pilot_nt handle missing".into()))
+    /// Забирает результат операции, которая завершилась на PIN-pad после тайм-аута.
+    pub fn take_late_result(&self) -> Option<LateOperationResult> {
+        lock_ignore_poison(&self.state.late).take()
     }
 
-    fn map_outcome(&self, req: &CommandRequest, out: PilotCallOutcome) -> CommandResponse {
+    /// Идёт ли сейчас операция на PIN-pad (в том числе продолжающаяся после тайм-аута).
+    pub fn is_busy(&self) -> bool {
+        self.state.busy.load(Ordering::SeqCst)
+    }
+
+    /// Выполняет блокирующую операцию `pilot_nt` в отдельном потоке.
+    ///
+    /// По тайм-ауту поток не прерывается (это невозможно для вызова в DLL): финансовая операция
+    /// возвращает `Indeterminate`, а её фактический результат сохраняется в
+    /// [`Self::take_late_result`] и пишется в журнал. Пока операция не завершилась, новые
+    /// команды получают ошибку «занято».
+    async fn run_blocking<F>(
+        &self,
+        command: &str,
+        id_command: &str,
+        financial: bool,
+        timeout_ms: u64,
+        job: F,
+    ) -> Result<PilotCallOutcome>
+    where
+        F: FnOnce() -> Result<PilotCallOutcome> + Send + 'static,
+    {
+        if self
+            .state
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(busy_error());
+        }
+        let guard = BusyGuard(Arc::clone(&self.state));
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<PilotCallOutcome>>();
+        let state = Arc::clone(&self.state);
+        let cmd = command.to_string();
+        let idc = id_command.to_string();
+
+        drop(tokio::task::spawn_blocking(move || {
+            let res = job();
+            if let Err(unsent) = tx.send(res) {
+                match &unsent {
+                    Ok(out) => tracing::warn!(
+                        command = %cmd,
+                        id_command = %idc,
+                        exit_code = out.exit_code,
+                        r_code = %out.r_code,
+                        rrn = %out.rrn,
+                        "Сбербанк: операция завершилась на PIN-pad после тайм-аута, требуется сверка"
+                    ),
+                    Err(e) => tracing::warn!(
+                        command = %cmd,
+                        id_command = %idc,
+                        error = %e,
+                        "Сбербанк: операция завершилась ошибкой после тайм-аута"
+                    ),
+                }
+                *lock_ignore_poison(&state.late) = Some(LateOperationResult {
+                    command: cmd,
+                    id_command: idc,
+                    finished_at: Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+                    outcome: unsent.map_err(|e| e.to_string()),
+                });
+            }
+            drop(guard);
+        }));
+
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) if financial => Err(OpenKkmError::Indeterminate(format!(
+                "Сбербанк: поток операции {command} завершился аварийно, исход неизвестен — требуется сверка"
+            ))),
+            Ok(Err(_)) => Err(OpenKkmError::Internal(format!(
+                "Sberbank worker error: поток операции {command} завершился аварийно"
+            ))),
+            Err(_) if financial => Err(OpenKkmError::Indeterminate(format!(
+                "Сбербанк: операция {command} не завершилась за {} с; операция на PIN-pad ещё может завершиться, требуется сверка",
+                timeout_ms / 1000
+            ))),
+            Err(_) => Err(OpenKkmError::Timeout {
+                timeout_ms,
+                context: format!("Тайм-аут операции Сбербанк ({command})"),
+            }),
+        }
+    }
+
+    fn map_outcome(&self, req: &CommandRequest, out: PilotCallOutcome) -> Result<CommandResponse> {
         let id_cmd = req.id_command.clone().unwrap_or_default();
         let num = self.config.num_device;
-        let ok = out.exit_code == 0 || out.r_code == "00";
+        let verdict = classify_outcome(is_financial_command(&req.command), &out);
+
+        if verdict == PilotVerdict::Indeterminate {
+            let rrn = if out.rrn.is_empty() {
+                String::new()
+            } else {
+                format!(", RRN {}", out.rrn)
+            };
+            return Err(OpenKkmError::Indeterminate(format!(
+                "Сбербанк: противоречивый или неполный результат операции {} (код библиотеки {}, код ответа «{}»{rrn}); операция могла пройти — требуется сверка итогов",
+                req.command, out.exit_code, out.r_code
+            )));
+        }
+        let ok = verdict == PilotVerdict::Approved;
 
         let mut resp = if ok {
             CommandResponse::ok(&req.command, id_cmd, num)
@@ -607,7 +1051,7 @@ impl SberbankDriver {
         } else {
             out.message
         };
-        resp
+        Ok(resp)
     }
 }
 
@@ -618,32 +1062,25 @@ impl DeviceDriver for SberbankDriver {
     }
 
     async fn init(&mut self) -> Result<()> {
-        let lib = Arc::clone(&self.lib);
         let custom = self.settings.pilot_library_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut guard = lib
-                .lock()
-                .map_err(|_| OpenKkmError::Internal("Mutex poisoned (sberbank)".into()))?;
-            let loaded = Self::ensure_loaded_sync(&mut guard, custom.as_deref())?;
-            let code = loaded.execute_test_pinpad()?;
-            if code != 0 {
-                return Err(OpenKkmError::Transport {
-                    endpoint: "pilot_nt".to_string(),
-                    message: format!("PIN-pad Сбербанка не отвечает (TestPinpad код {code})"),
-                });
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| OpenKkmError::Internal(format!("Sberbank init join error: {e}")))?
+        let out = self
+            .run_blocking("Init", "", false, MIN_SERVICE_TIMEOUT_MS * 3, move || {
+                with_pilot(custom.as_deref(), |lib| run_op(lib, &PilotOp::TestPinpad))
+            })
+            .await?;
+        if out.exit_code != 0 {
+            return Err(OpenKkmError::Transport {
+                endpoint: "pilot_nt".to_string(),
+                message: format!(
+                    "PIN-pad Сбербанка не отвечает (TestPinpad код {})",
+                    out.exit_code
+                ),
+            });
+        }
+        Ok(())
     }
 
     async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
-        let timeout_ms = request
-            .timeout
-            .map(|s| s * 1000)
-            .unwrap_or(self.settings.command_timeout_ms)
-            .max(10_000);
         let id_cmd = request.id_command.clone().unwrap_or_default();
         let num = self.config.num_device;
 
@@ -653,112 +1090,19 @@ impl DeviceDriver for SberbankDriver {
             return Ok(resp);
         }
 
-        let lib = Arc::clone(&self.lib);
+        let financial = is_financial_command(&request.command);
+        // Проверка параметров (сумма, RRN) — до любых обращений к PIN-pad.
+        let op = plan_operation(request)?;
+        let timeout_ms =
+            effective_timeout_ms(request.timeout, self.settings.command_timeout_ms, financial);
         let custom = self.settings.pilot_library_path.clone();
-        let req_clone = request.clone();
 
-        let fut = tokio::task::spawn_blocking(move || -> Result<Result<PilotCallOutcome>> {
-            let mut guard = lib
-                .lock()
-                .map_err(|_| OpenKkmError::Internal("Mutex poisoned (sberbank)".into()))?;
-            let loaded = Self::ensure_loaded_sync(&mut guard, custom.as_deref())?;
-
-            let res = match req_clone.command.as_str() {
-                "DeviceTest" | "GetDataKKT" => {
-                    let code = loaded.execute_test_pinpad()?;
-                    Ok(PilotCallOutcome {
-                        exit_code: code,
-                        r_code: if code == 0 { "00".to_string() } else { code.to_string() },
-                        message: if code == 0 {
-                            "PIN-pad Сбербанка на связи".to_string()
-                        } else {
-                            format!("PIN-pad не отвечает (код {code})")
-                        },
-                        auth_code: String::new(),
-                        card_number: String::new(),
-                        rrn: String::new(),
-                        trans_date: Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
-                        trans_number: 0,
-                        slip: String::new(),
-                        full_error: String::new(),
-                    })
-                }
-                "PayByPaymentCard" => {
-                    let amt = req_clone.amount.ok_or_else(|| {
-                        OpenKkmError::InvalidRequest("Не указана сумма Amount".into())
-                    })?;
-                    let flags = if req_clone.on_sbp == Some(true) { 0x10 } else { 0 };
-                    loaded.execute_auth(ops::SALE, rubles_to_kopecks(amt), flags, None)
-                }
-                "ReturnPaymentByPaymentCard" | "CancelPaymentByPaymentCard" => {
-                    let amt = req_clone.amount.ok_or_else(|| {
-                        OpenKkmError::InvalidRequest("Не указана сумма Amount для возврата".into())
-                    })?;
-                    let rrn = req_clone.rrn_code.as_deref().or_else(|| {
-                        req_clone
-                            .universal_id
-                            .as_deref()
-                            .and_then(|u| u.split(';').next())
-                            .filter(|s| !s.is_empty())
-                    });
-                    loaded.execute_auth(ops::RETURN, rubles_to_kopecks(amt), 0, rrn)
-                }
-                "AuthorisationByPaymentCard" => {
-                    let amt = req_clone.amount.ok_or_else(|| {
-                        OpenKkmError::InvalidRequest("Не указана сумма Amount".into())
-                    })?;
-                    loaded.execute_auth(ops::PRE_AUTH, rubles_to_kopecks(amt), 0, None)
-                }
-                "AuthConfirmationByPaymentCard" => {
-                    let amt = req_clone.amount.ok_or_else(|| {
-                        OpenKkmError::InvalidRequest("Не указана сумма Amount".into())
-                    })?;
-                    loaded.execute_auth(
-                        ops::AUTH_CONFIRM,
-                        rubles_to_kopecks(amt),
-                        0,
-                        req_clone.rrn_code.as_deref(),
-                    )
-                }
-                "EmergencyReversal" => {
-                    let amt = req_clone.amount.unwrap_or(0.0);
-                    let code = loaded.execute_rollback(rubles_to_kopecks(amt))?;
-                    Ok(PilotCallOutcome {
-                        exit_code: code,
-                        r_code: if code == 0 { "00".to_string() } else { code.to_string() },
-                        message: if code == 0 {
-                            "Аварийная отмена выполнена".to_string()
-                        } else {
-                            format!("Ошибка rollback_trx (код {code})")
-                        },
-                        auth_code: String::new(),
-                        card_number: String::new(),
-                        rrn: String::new(),
-                        trans_date: Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
-                        trans_number: 0,
-                        slip: String::new(),
-                        full_error: String::new(),
-                    })
-                }
-                "Settlement" => loaded.execute_close_day(),
-                "TerminalReport" => loaded.execute_report(),
-                other => Err(OpenKkmError::UnsupportedCommand(format!(
-                    "Терминал Сбербанк (pilot_nt) не поддерживает команду {other}"
-                ))),
-            };
-            Ok(res)
-        });
-
-        let outer = tokio::time::timeout(Duration::from_millis(timeout_ms), fut)
-            .await
-            .map_err(|_| OpenKkmError::Timeout {
-                timeout_ms,
-                context: format!("Тайм-аут операции Сбербанк ({})", request.command),
-            })?
-            .map_err(|e| OpenKkmError::Internal(format!("Sberbank worker error: {e}")))??;
-
-        let outcome = outer?;
-        Ok(self.map_outcome(request, outcome))
+        let outcome = self
+            .run_blocking(&request.command, &id_cmd, financial, timeout_ms, move || {
+                with_pilot(custom.as_deref(), |lib| run_op(lib, &op))
+            })
+            .await?;
+        self.map_outcome(request, outcome)
     }
 
     fn list_item(&self, active: bool) -> UnitListItem {
@@ -784,8 +1128,28 @@ impl DeviceDriver for SberbankDriver {
     }
 
     async fn reset_connection(&mut self) {
-        if let Ok(mut guard) = self.lib.lock() {
-            *guard = None;
+        if self.is_busy() {
+            tracing::warn!(
+                "Сбербанк: сброс соединения пропущен — на PIN-pad ещё идёт операция, pilot_nt не выгружается"
+            );
+            return;
+        }
+        // `Done()` + выгрузка библиотеки — блокирующие вызовы: выполняем вне async-потока и
+        // только если `pilot_nt` никем не занята (try_lock, без ожидания).
+        let res = tokio::task::spawn_blocking(|| match PILOT.try_lock() {
+            Ok(mut g) => {
+                *g = None;
+                true
+            }
+            Err(TryLockError::Poisoned(p)) => {
+                *p.into_inner() = None;
+                true
+            }
+            Err(TryLockError::WouldBlock) => false,
+        })
+        .await;
+        if !matches!(res, Ok(true)) {
+            tracing::warn!("Сбербанк: сброс соединения пропущен — pilot_nt занята другой операцией");
         }
     }
 }
@@ -793,6 +1157,49 @@ impl DeviceDriver for SberbankDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openkkm_core::config::{DeviceKind, TransportConfig};
+
+    fn cfg() -> DeviceConfig {
+        DeviceConfig {
+            num_device: 5,
+            id_device: "sber-test".to_string(),
+            name: "Сбербанк".to_string(),
+            kind: DeviceKind::SberbankPilot,
+            enabled: true,
+            hardware_id: None,
+            auto_managed: false,
+            transport: TransportConfig::Virtual,
+            atol: None,
+            shtrih: None,
+            inpas: None,
+            sberbank: None,
+            scale: None,
+        }
+    }
+
+    fn outcome(exit_code: i32, r_code: &str) -> PilotCallOutcome {
+        PilotCallOutcome {
+            exit_code,
+            r_code: r_code.to_string(),
+            message: String::new(),
+            auth_code: "123456".to_string(),
+            card_number: String::new(),
+            rrn: "000011112222".to_string(),
+            trans_date: String::new(),
+            trans_number: 7,
+            slip: String::new(),
+            full_error: String::new(),
+        }
+    }
+
+    fn req(command: &str, amount: Option<f64>) -> CommandRequest {
+        CommandRequest {
+            command: command.to_string(),
+            num_device: 5,
+            amount,
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn converts_rubles_and_decodes_cp1251_c_strings() {
@@ -810,5 +1217,165 @@ mod tests {
         let paths = candidate_pilot_paths(Some(r"D:\custom\pilot_nt.dll"));
         assert!(!paths.is_empty());
         assert_eq!(paths[0], PathBuf::from(r"D:\custom\pilot_nt.dll"));
+    }
+
+    #[test]
+    fn contradictory_pilot_answer_is_never_approved() {
+        let d = SberbankDriver::new(cfg());
+        let pay = req("PayByPaymentCard", Some(100.0));
+        // Ошибка библиотеки, но код ответа «00».
+        assert!(matches!(
+            d.map_outcome(&pay, outcome(4, "00")),
+            Err(OpenKkmError::Indeterminate(_))
+        ));
+        // Успех библиотеки, но код ответа отказа.
+        assert!(matches!(
+            d.map_outcome(&pay, outcome(0, "05")),
+            Err(OpenKkmError::Indeterminate(_))
+        ));
+        // Успех библиотеки без кода ответа хоста.
+        assert!(matches!(
+            d.map_outcome(&pay, outcome(0, "")),
+            Err(OpenKkmError::Indeterminate(_))
+        ));
+        // Ошибка без кода ответа (обрыв связи после начала авторизации).
+        assert!(matches!(
+            d.map_outcome(&pay, outcome(2000, "")),
+            Err(OpenKkmError::Indeterminate(_))
+        ));
+    }
+
+    #[test]
+    fn approval_requires_both_success_signs_and_explicit_decline_is_error() -> Result<()> {
+        let d = SberbankDriver::new(cfg());
+        let pay = req("PayByPaymentCard", Some(100.0));
+        let ok = d.map_outcome(&pay, outcome(0, "00"))?;
+        assert_eq!(ok.status, ExecuteStatus::Ok);
+        let declined = d.map_outcome(&pay, outcome(4, "05"))?;
+        assert_eq!(declined.status, ExecuteStatus::Error);
+        // Сервисная операция (сверка) без кода ответа — успех.
+        let settle = d.map_outcome(&req("Settlement", None), outcome(0, ""))?;
+        assert_eq!(settle.status, ExecuteStatus::Ok);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_negative_nan_infinite_and_zero_amounts_before_touching_pinpad() {
+        let mut d = SberbankDriver::new(cfg());
+        for cmd in [
+            "PayByPaymentCard",
+            "ReturnPaymentByPaymentCard",
+            "CancelPaymentByPaymentCard",
+            "AuthorisationByPaymentCard",
+            "AuthConfirmationByPaymentCard",
+            "EmergencyReversal",
+        ] {
+            for amt in [-1500.0, f64::NAN, f64::INFINITY, 0.0] {
+                let res = d.execute(&req(cmd, Some(amt))).await;
+                assert!(
+                    matches!(res, Err(OpenKkmError::InvalidRequest(_))),
+                    "{cmd} {amt}: {res:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn emergency_reversal_requires_original_amount_and_passes_auth_code() -> Result<()> {
+        let mut d = SberbankDriver::new(cfg());
+        let res = d.execute(&req("EmergencyReversal", None)).await;
+        assert!(matches!(res, Err(OpenKkmError::InvalidRequest(_))));
+
+        let mut r = req("EmergencyReversal", Some(15.5));
+        r.universal_id = Some("000011112222;654321;7".to_string());
+        assert_eq!(
+            plan_operation(&r)?,
+            PilotOp::Rollback {
+                kopecks: 1550,
+                auth_code: Some("654321".to_string())
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rrn_is_parsed_from_canonical_and_positional_universal_id() -> Result<()> {
+        let mut r = req("CancelPaymentByPaymentCard", Some(10.0));
+        r.universal_id = Some("RN:5;RRN:12345678;AC:777".to_string());
+        assert_eq!(
+            plan_operation(&r)?,
+            PilotOp::Auth {
+                t_type: ops::CANCEL,
+                kopecks: 1000,
+                flags: 0,
+                rrn: Some("12345678".to_string())
+            }
+        );
+        let mut r = req("ReturnPaymentByPaymentCard", Some(10.0));
+        r.universal_id = Some("000011112222;777;3".to_string());
+        assert_eq!(request_rrn(&r).as_deref(), Some("000011112222"));
+        r.rrn_code = Some("999".to_string());
+        assert_eq!(request_rrn(&r).as_deref(), Some("999"));
+        Ok(())
+    }
+
+    #[test]
+    fn timeout_uses_saturating_math_and_long_default_for_payments() {
+        assert_eq!(effective_timeout_ms(Some(u64::MAX), 60_000, true), u64::MAX);
+        assert_eq!(effective_timeout_ms(None, 60_000, true), MIN_FINANCIAL_TIMEOUT_MS);
+        assert_eq!(effective_timeout_ms(None, 60_000, false), 60_000);
+        assert_eq!(effective_timeout_ms(Some(1), 60_000, true), MIN_SERVICE_TIMEOUT_MS);
+    }
+
+    #[tokio::test]
+    async fn timeout_of_payment_is_indeterminate_and_late_result_is_kept() {
+        let d = SberbankDriver::new(cfg());
+        let res = d
+            .run_blocking("PayByPaymentCard", "id-1", true, 30, || {
+                std::thread::sleep(Duration::from_millis(250));
+                Ok(outcome(0, "00"))
+            })
+            .await;
+        assert!(matches!(res, Err(OpenKkmError::Indeterminate(_))), "{res:?}");
+
+        // Пока операция на PIN-pad не завершилась — новые операции отклоняются как «занято».
+        let busy = d
+            .run_blocking("PayByPaymentCard", "id-2", true, 30, || Ok(outcome(0, "00")))
+            .await;
+        assert!(
+            matches!(busy, Err(OpenKkmError::AcquiringDevice { ref code, .. }) if code == "BUSY"),
+            "{busy:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!d.is_busy());
+        let late = d.take_late_result();
+        assert!(
+            matches!(late, Some(ref l) if l.id_command == "id-1" && matches!(l.outcome, Ok(ref o) if o.r_code == "00")),
+            "результат операции после тайм-аута потерян: {late:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_and_probe_never_block_or_unload_while_pilot_is_in_use() {
+        let mut d = SberbankDriver::new(cfg());
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _g = lock_ignore_poison(&PILOT);
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let _ = locked_rx.recv_timeout(Duration::from_secs(5));
+
+        let reset = tokio::time::timeout(Duration::from_millis(500), d.reset_connection()).await;
+        assert!(reset.is_ok(), "reset_connection заблокировался на занятой pilot_nt");
+
+        let started = std::time::Instant::now();
+        let _info = probe_driver_info(None);
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        let _ = release_tx.send(());
+        let _ = holder.join();
     }
 }
