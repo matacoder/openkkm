@@ -4,9 +4,270 @@ use openkkm_core::{OpenKkmError, Result};
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{watch, RwLock};
+
+/// Публичный ключ Ed25519 (32 байта), которым подписывается `SHA256SUMS.txt` релиза.
+///
+/// Пока ключ не задан (`None`), подпись не проверяется (в журнал пишется предупреждение),
+/// но сверка SHA-256 остаётся обязательной. Как только ключ задан, файл
+/// `SHA256SUMS.txt.sig` обязателен и обновление без валидной подписи отклоняется.
+/// Порядок генерации ключа и подписи релиза описан в `docs/RELEASE.md`.
+pub const UPDATE_SIGNING_PUBLIC_KEY: Option<[u8; 32]> = None;
+
+/// Имя файла контрольных сумм в релизе.
+pub const SHA256SUMS_ASSET: &str = "SHA256SUMS.txt";
+/// Имя файла отсоединённой подписи Ed25519 для `SHA256SUMS.txt`.
+pub const SHA256SUMS_SIG_ASSET: &str = "SHA256SUMS.txt.sig";
+
+/// Код завершения, с которым сервер выходит после самообновления под systemd
+/// (`EX_TEMPFAIL`). В юните `packaging/linux/openkkm.service` указано
+/// `RestartForceExitStatus=75` и `SuccessExitStatus=75`.
+pub const SYSTEMD_RESTART_EXIT_CODE: i32 = 75;
+
+/// Путь к конфигурации digsig Astra Linux (режим замкнутой программной среды).
+pub const ASTRA_DIGSIG_CONF: &str = "/etc/digsig/digsig_initramfs.conf";
+
+static RESTART_REQUEST: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Запомнить, что после остановки сервера нужно запустить обновлённый бинарник `exe`.
+#[cfg(not(windows))]
+fn request_restart(exe: PathBuf) {
+    if let Ok(mut slot) = RESTART_REQUEST.lock() {
+        *slot = Some(exe);
+    }
+}
+
+/// Забрать запрос на перезапуск после самообновления (вызывается из `main` после остановки).
+pub fn take_restart_request() -> Option<PathBuf> {
+    RESTART_REQUEST.lock().ok().and_then(|mut slot| slot.take())
+}
+
+/// Как перезапуститься после самообновления.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartPlan {
+    /// Завершиться с кодом — перезапуск выполнит супервизор (systemd-юнит OpenKKM).
+    ExitForSupervisor(i32),
+    /// Заменить текущий процесс новым бинарником (`exec`, PID сохраняется).
+    ReExec,
+}
+
+/// `true`, если процесс запущен systemd как служба (`INVOCATION_ID` или `NOTIFY_SOCKET`).
+pub fn running_under_systemd() -> bool {
+    ["INVOCATION_ID", "NOTIFY_SOCKET"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+}
+
+/// Выбор способа перезапуска.
+///
+/// Под нашим юнитом systemd (`OPENKKM_SUPERVISED=systemd`, `Restart=always`,
+/// `RestartForceExitStatus=75`) процесс завершается с кодом 75 и systemd поднимает новую
+/// версию. В остальных случаях — в том числе под чужим юнитом systemd или XDG-автозапуском,
+/// где перезапуск не гарантирован, — процесс заменяет себя через `exec`: PID сохраняется,
+/// поэтому это корректно и под любым супервизором.
+pub fn restart_plan(under_systemd: bool, supervised_env: Option<&str>) -> RestartPlan {
+    if under_systemd && supervised_env.is_some_and(|v| v.trim().eq_ignore_ascii_case("systemd")) {
+        RestartPlan::ExitForSupervisor(SYSTEMD_RESTART_EXIT_CODE)
+    } else {
+        RestartPlan::ReExec
+    }
+}
+
+/// Перезапуск после самообновления (Linux/Unix). На Windows перезапуск выполняет помощник
+/// `openkkm-update-*.cmd`, поэтому функция ничего не делает.
+pub fn restart_after_update(exe: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let supervised = std::env::var("OPENKKM_SUPERVISED").ok();
+        match restart_plan(running_under_systemd(), supervised.as_deref()) {
+            RestartPlan::ExitForSupervisor(code) => {
+                tracing::info!(code, "Обновление установлено, завершаемся для перезапуска systemd");
+                std::process::exit(code);
+            }
+            RestartPlan::ReExec => {
+                tracing::info!(exe = %exe.display(), "Обновление установлено, перезапускаем процесс");
+                let err = std::process::Command::new(exe)
+                    .args(std::env::args_os().skip(1))
+                    .exec();
+                tracing::error!(error = %err, "Не удалось перезапустить OpenKKM после обновления — запустите его вручную");
+                std::process::exit(1);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = exe;
+    }
+}
+
+/// Разбор `/etc/digsig/digsig_initramfs.conf`: `true`, если включён контроль подписи
+/// исполняемых файлов ELF (`DIGSIG_ELF_MODE=1`, режим ЗПС Astra Linux).
+pub fn digsig_elf_mode_enabled(conf: &str) -> bool {
+    conf.lines().any(|line| {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        line.split_once('=').is_some_and(|(k, v)| {
+            k.trim() == "DIGSIG_ELF_MODE" && v.trim().trim_matches(['"', '\'']) == "1"
+        })
+    })
+}
+
+/// `true`, если в системе включён режим замкнутой программной среды Astra Linux.
+pub fn astra_closed_environment_enabled() -> bool {
+    std::fs::read_to_string(ASTRA_DIGSIG_CONF).is_ok_and(|c| digsig_elf_mode_enabled(&c))
+}
+
+/// Можно ли создать файл в каталоге (переименование бинарника требует записи в каталог).
+fn dir_is_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".openkkm-write-test-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Причина, по которой самостоятельная установка обновления невозможна (только уведомление).
+pub fn self_install_block_reason(
+    self_install: bool,
+    closed_environment: bool,
+    exe_dir: Option<&Path>,
+    exe_dir_writable: bool,
+) -> Option<String> {
+    if !self_install {
+        return Some(
+            "Самостоятельная установка обновлений отключена (updater.self_install = false): \
+             установите новую версию вручную или пакетом."
+                .into(),
+        );
+    }
+    if closed_environment {
+        return Some(
+            "Включён режим замкнутой программной среды Astra Linux (DIGSIG_ELF_MODE=1): \
+             неподписанный бинарник не запустится. Подпишите новую версию ключом организации \
+             (bsign) и установите её вручную — см. docs/LINUX.md."
+                .into(),
+        );
+    }
+    if let Some(dir) = exe_dir {
+        if !exe_dir_writable {
+            return Some(format!(
+                "Каталог программы {} недоступен для записи пользователю сервера: \
+                 обновите OpenKKM пакетом или скриптом packaging/linux/install.sh.",
+                dir.display()
+            ));
+        }
+    }
+    None
+}
+
+/// Найти ожидаемую сумму SHA-256 для `asset_name` в тексте `SHA256SUMS.txt`
+/// (формат `sha256sum`: `<64 hex> [*]<имя>`).
+pub fn expected_sha256_for(sums_txt: &str, asset_name: &str) -> Option<String> {
+    sums_txt.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let fname = parts.next()?.trim_start_matches('*');
+        (fname.eq_ignore_ascii_case(asset_name)
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hash.to_ascii_lowercase())
+    })
+}
+
+fn decode_signature(raw: &[u8]) -> Option<Vec<u8>> {
+    use base64::Engine;
+    if raw.len() == 64 {
+        return Some(raw.to_vec());
+    }
+    let text = std::str::from_utf8(raw).ok()?.trim();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .ok()?;
+    (bytes.len() == 64).then_some(bytes)
+}
+
+fn integrity_error(message: impl Into<String>) -> OpenKkmError {
+    OpenKkmError::Protocol {
+        protocol: "Updater".to_string(),
+        message: message.into(),
+    }
+}
+
+/// Проверка подписи Ed25519 файла `SHA256SUMS.txt`.
+///
+/// `Ok(true)` — подпись проверена; `Ok(false)` — ключ не задан и проверка пропущена.
+pub fn verify_sums_signature(
+    sums: &[u8],
+    signature: Option<&[u8]>,
+    public_key: Option<&[u8; 32]>,
+) -> Result<bool> {
+    let Some(key) = public_key else {
+        return Ok(false);
+    };
+    let sig = signature.ok_or_else(|| {
+        integrity_error(format!(
+            "В релизе нет подписи {SHA256SUMS_SIG_ASSET} — обновление отклонено"
+        ))
+    })?;
+    let sig = decode_signature(sig).ok_or_else(|| {
+        integrity_error(format!(
+            "Подпись {SHA256SUMS_SIG_ASSET} повреждена — обновление отклонено"
+        ))
+    })?;
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+        .verify(sums, &sig)
+        .map_err(|_| {
+            integrity_error(format!(
+                "Подпись {SHA256SUMS_ASSET} не прошла проверку — обновление отклонено"
+            ))
+        })?;
+    Ok(true)
+}
+
+/// Полная проверка целостности загруженного бинарника (fail-closed):
+/// подпись `SHA256SUMS.txt` (если вшит ключ) и обязательное совпадение SHA-256.
+/// Возвращает фактическую сумму SHA-256.
+pub fn verify_release_integrity(
+    binary: &[u8],
+    asset_name: &str,
+    sums: Option<&[u8]>,
+    signature: Option<&[u8]>,
+    public_key: Option<&[u8; 32]>,
+) -> Result<String> {
+    let sums = sums.ok_or_else(|| {
+        integrity_error(format!(
+            "В релизе нет файла {SHA256SUMS_ASSET} — обновление без проверки целостности отклонено"
+        ))
+    })?;
+    if !verify_sums_signature(sums, signature, public_key)? {
+        tracing::warn!(
+            "Ключ подписи обновлений не задан: подпись {SHA256SUMS_ASSET} не проверяется, только SHA-256"
+        );
+    }
+    let text = std::str::from_utf8(sums)
+        .map_err(|_| integrity_error(format!("Файл {SHA256SUMS_ASSET} повреждён")))?;
+    let expected = expected_sha256_for(text, asset_name).ok_or_else(|| {
+        integrity_error(format!(
+            "В {SHA256SUMS_ASSET} нет суммы для {asset_name} — обновление отклонено"
+        ))
+    })?;
+    let actual = sha256_hex(binary);
+    if actual != expected {
+        return Err(integrity_error(format!(
+            "Несовпадение SHA-256 обновления: ожидалось {expected}, получено {actual}"
+        )));
+    }
+    Ok(actual)
+}
 
 fn is_update_artifact(name: &str) -> bool {
     let s = name.to_ascii_lowercase();
@@ -162,12 +423,17 @@ pub struct UpdateStatus {
     pub asset_name: Option<String>,
     pub asset_download_url: Option<String>,
     pub sha256_url: Option<String>,
+    #[serde(default)]
+    pub sha256_sig_url: Option<String>,
     pub checked_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub staged_restart_required: bool,
     pub auto_apply: bool,
     pub auto_apply_only_when_shift_closed: bool,
     pub deferred_until_shift_closed: bool,
+    /// Почему обновление нельзя установить автоматически (только уведомление).
+    #[serde(default)]
+    pub install_blocked_reason: Option<String>,
 }
 
 impl UpdateStatus {
@@ -194,12 +460,14 @@ impl Default for UpdateStatus {
             asset_name: None,
             asset_download_url: None,
             sha256_url: None,
+            sha256_sig_url: None,
             checked_at: None,
             last_error: None,
             staged_restart_required: false,
             auto_apply: false,
             auto_apply_only_when_shift_closed: true,
             deferred_until_shift_closed: false,
+            install_blocked_reason: None,
         }
     }
 }
@@ -263,6 +531,28 @@ fn sha256_hex(bytes: &[u8]) -> String {
         out.push_str(&format!("{b:02x}"));
     }
     out
+}
+
+/// Причина блокировки автоустановки для текущего процесса и конфигурации.
+fn install_block_reason_for(cfg: &UpdateConfig) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let writable = exe_dir.as_deref().is_some_and(dir_is_writable);
+        self_install_block_reason(
+            cfg.self_install,
+            astra_closed_environment_enabled(),
+            exe_dir.as_deref(),
+            writable,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir_is_writable;
+        self_install_block_reason(cfg.self_install, false, None, true)
+    }
 }
 
 pub struct AutoUpdater {
@@ -337,7 +627,11 @@ impl AutoUpdater {
                     let sha_asset = rel
                         .assets
                         .iter()
-                        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"));
+                        .find(|a| a.name.eq_ignore_ascii_case(SHA256SUMS_ASSET));
+                    let sig_asset = rel
+                        .assets
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(SHA256SUMS_SIG_ASSET));
 
                     st.latest_version = Some(rel.tag_name);
                     st.update_available = newer;
@@ -346,6 +640,7 @@ impl AutoUpdater {
                     st.asset_name = bin_asset.map(|a| a.name.clone());
                     st.asset_download_url = bin_asset.map(|a| a.browser_download_url.clone());
                     st.sha256_url = sha_asset.map(|a| a.browser_download_url.clone());
+                    st.sha256_sig_url = sig_asset.map(|a| a.browser_download_url.clone());
                     st.last_error = None;
                 }
                 Err(e) => {
@@ -363,8 +658,35 @@ impl AutoUpdater {
             }
         }
 
+        st.install_blocked_reason = install_block_reason_for(&cfg);
         *self.status.write().await = st.clone();
         st
+    }
+
+    async fn fetch(&self, url: &str, what: &str) -> Result<Vec<u8>> {
+        let resp = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| OpenKkmError::Transport {
+                endpoint: url.to_string(),
+                message: format!("Ошибка загрузки {what}: {e}"),
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(OpenKkmError::Transport {
+                endpoint: url.to_string(),
+                message: format!("Ошибка загрузки {what}: сервер вернул HTTP {status}"),
+            });
+        }
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| OpenKkmError::Transport {
+                endpoint: url.to_string(),
+                message: format!("Ошибка чтения {what}: {e}"),
+            })
     }
 
     /// Download latest binary, verify SHA-256 against `SHA256SUMS.txt` (when available),
@@ -378,26 +700,21 @@ impl AutoUpdater {
         if !st.update_available {
             return Ok(st);
         }
+        if let Some(reason) = st.install_blocked_reason.clone() {
+            return Err(OpenKkmError::InvalidRequest(reason));
+        }
         let download_url = st.asset_download_url.clone().ok_or_else(|| {
             OpenKkmError::Storage("В релизе не найден бинарный файл для текущей платформы".into())
         })?;
         let asset_name = st.asset_name.clone().unwrap_or_default();
+        // Без файла контрольных сумм обновление не скачиваем вовсе (fail-closed).
+        let sha_url = st.sha256_url.clone().ok_or_else(|| {
+            integrity_error(format!(
+                "В релизе нет файла {SHA256SUMS_ASSET} — обновление без проверки целостности отклонено"
+            ))
+        })?;
 
-        let bytes = self
-            .http
-            .get(&download_url)
-            .send()
-            .await
-            .map_err(|e| OpenKkmError::Transport {
-                endpoint: download_url.clone(),
-                message: format!("Ошибка загрузки обновления: {e}"),
-            })?
-            .bytes()
-            .await
-            .map_err(|e| OpenKkmError::Transport {
-                endpoint: download_url,
-                message: format!("Ошибка чтения тела обновления: {e}"),
-            })?;
+        let bytes = self.fetch(&download_url, "обновления").await?;
 
         if bytes.len() < 100_000 {
             return Err(OpenKkmError::Protocol {
@@ -406,35 +723,19 @@ impl AutoUpdater {
             });
         }
 
-        // Verify SHA-256 checksum if SHA256SUMS.txt is published in the release
-        if let Some(ref sha_url) = st.sha256_url {
-            if let Ok(resp) = self.http.get(sha_url).send().await {
-                if let Ok(sums_txt) = resp.text().await {
-                    let expected = sums_txt.lines().find_map(|line| {
-                        let mut parts = line.split_whitespace();
-                        let hash = parts.next()?;
-                        let fname = parts.next()?.trim_start_matches('*');
-                        if fname.eq_ignore_ascii_case(&asset_name) {
-                            Some(hash.to_ascii_lowercase())
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(exp_hash) = expected {
-                        let actual_hash = sha256_hex(&bytes);
-                        if actual_hash != exp_hash {
-                            return Err(OpenKkmError::Protocol {
-                                protocol: "Updater".to_string(),
-                                message: format!(
-                                    "Несовпадение SHA-256 обновления: ожидалось {exp_hash}, получено {actual_hash}"
-                                ),
-                            });
-                        }
-                        tracing::info!(sha256 = %actual_hash, "Update SHA-256 verified");
-                    }
-                }
-            }
-        }
+        let sums = self.fetch(&sha_url, SHA256SUMS_ASSET).await?;
+        let signature = match (&st.sha256_sig_url, UPDATE_SIGNING_PUBLIC_KEY) {
+            (Some(url), Some(_)) => Some(self.fetch(url, SHA256SUMS_SIG_ASSET).await?),
+            _ => None,
+        };
+        let actual_hash = verify_release_integrity(
+            &bytes,
+            &asset_name,
+            Some(&sums),
+            signature.as_deref(),
+            UPDATE_SIGNING_PUBLIC_KEY.as_ref(),
+        )?;
+        tracing::info!(sha256 = %actual_hash, "Целостность обновления подтверждена (SHA-256)");
 
         let current_exe: PathBuf = std::env::current_exe().map_err(|e| {
             OpenKkmError::Storage(format!(
@@ -478,6 +779,7 @@ impl AutoUpdater {
                     "Выполнен откат обновления: {e}"
                 )));
             }
+            request_restart(current_exe.clone());
         }
 
         let mut updated = self.status.write().await;
@@ -509,6 +811,13 @@ impl AutoUpdater {
                 if cfg.enabled {
                     let st = updater.check_now().await;
                     if st.update_available && cfg.auto_apply {
+                        if let Some(reason) = st.install_blocked_reason.as_deref() {
+                            tracing::warn!(
+                                latest = ?st.latest_version,
+                                reason,
+                                "Доступно обновление, автоустановка невозможна — только уведомление"
+                            );
+                        } else {
                         let shift_open = is_any_shift_open();
                         if cfg.auto_apply_only_when_shift_closed && shift_open {
                             updater.status.write().await.deferred_until_shift_closed = true;
@@ -534,6 +843,7 @@ impl AutoUpdater {
                                     tracing::warn!(error = %e, "Background auto-update failed");
                                 }
                             }
+                        }
                         }
                     }
                 }
@@ -600,6 +910,202 @@ mod tests {
         );
     }
 
+    const ASSET: &str = "openkkm-server-linux-x86_64";
+
+    fn sums_for(bin: &[u8]) -> String {
+        format!(
+            "{}  openkkm-server-windows-x86_64.exe\n{}  {ASSET}\n",
+            "0".repeat(64),
+            sha256_hex(bin)
+        )
+    }
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn integrity_fails_closed_without_sums_file() {
+        let res = verify_release_integrity(b"bin", ASSET, None, None, None);
+        assert!(res.is_err_and(|e| e.to_string().contains("SHA256SUMS.txt")));
+    }
+
+    #[test]
+    fn integrity_fails_closed_without_line_for_asset() {
+        let sums = format!("{}  other-file\n", sha256_hex(b"bin"));
+        let res = verify_release_integrity(b"bin", ASSET, Some(sums.as_bytes()), None, None);
+        assert!(res.is_err_and(|e| e.to_string().contains("нет суммы")));
+    }
+
+    #[test]
+    fn integrity_rejects_mismatch_and_malformed_hash() {
+        let sums = sums_for(b"other");
+        assert!(verify_release_integrity(b"bin", ASSET, Some(sums.as_bytes()), None, None).is_err());
+        // «Сумма» не из 64 hex-символов (например, HTML-страница ошибки) не принимается.
+        let html = format!("<html>  {ASSET}\n");
+        assert!(verify_release_integrity(b"bin", ASSET, Some(html.as_bytes()), None, None).is_err());
+        assert_eq!(expected_sha256_for(&html, ASSET), None);
+    }
+
+    #[test]
+    fn integrity_accepts_matching_hash_without_key() -> TestResult {
+        let sums = sums_for(b"bin");
+        let got = verify_release_integrity(b"bin", ASSET, Some(sums.as_bytes()), None, None)?;
+        assert_eq!(got, sha256_hex(b"bin"));
+        // Формат `sha256sum -b` со звёздочкой.
+        let star = format!("{} *{ASSET}\n", sha256_hex(b"bin"));
+        assert!(verify_release_integrity(b"bin", ASSET, Some(star.as_bytes()), None, None).is_ok());
+        Ok(())
+    }
+
+    fn test_key() -> std::result::Result<ring::signature::Ed25519KeyPair, Box<dyn std::error::Error>> {
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng)
+            .map_err(|_| "генерация ключа")?;
+        Ok(ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+            .map_err(|_| "разбор ключа")?)
+    }
+
+    fn public_key(kp: &ring::signature::Ed25519KeyPair) -> std::result::Result<[u8; 32], Box<dyn std::error::Error>> {
+        use ring::signature::KeyPair;
+        Ok(kp.public_key().as_ref().try_into()?)
+    }
+
+    #[test]
+    fn signature_required_when_key_is_embedded() -> TestResult {
+        let kp = test_key()?;
+        let pk = public_key(&kp)?;
+        let sums = sums_for(b"bin");
+        // Нет подписи — отказ, даже если хеш совпадает.
+        assert!(verify_release_integrity(b"bin", ASSET, Some(sums.as_bytes()), None, Some(&pk)).is_err());
+        // Подпись другого содержимого — отказ.
+        let wrong = kp.sign(b"tampered");
+        assert!(verify_release_integrity(
+            b"bin",
+            ASSET,
+            Some(sums.as_bytes()),
+            Some(wrong.as_ref()),
+            Some(&pk)
+        )
+        .is_err());
+        // Мусор вместо подписи — отказ.
+        assert!(verify_sums_signature(sums.as_bytes(), Some(b"garbage"), Some(&pk)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn valid_signature_raw_and_base64_is_accepted() -> TestResult {
+        use base64::Engine;
+        let kp = test_key()?;
+        let pk = public_key(&kp)?;
+        let sums = sums_for(b"bin");
+        let sig = kp.sign(sums.as_bytes());
+        assert!(verify_sums_signature(sums.as_bytes(), Some(sig.as_ref()), Some(&pk))?);
+        let b64 = format!(
+            "{}\n",
+            base64::engine::general_purpose::STANDARD.encode(sig.as_ref())
+        );
+        assert!(verify_sums_signature(sums.as_bytes(), Some(b64.as_bytes()), Some(&pk))?);
+        verify_release_integrity(b"bin", ASSET, Some(sums.as_bytes()), Some(sig.as_ref()), Some(&pk))?;
+        // Без вшитого ключа подпись пропускается, но хеш обязателен.
+        assert!(!verify_sums_signature(sums.as_bytes(), None, None)?);
+        Ok(())
+    }
+
+    #[test]
+    fn restart_plan_matches_systemd_unit() {
+        assert_eq!(
+            restart_plan(true, Some("systemd")),
+            RestartPlan::ExitForSupervisor(SYSTEMD_RESTART_EXIT_CODE)
+        );
+        assert_eq!(SYSTEMD_RESTART_EXIT_CODE, 75);
+        // Чужой юнит или XDG-автозапуск под systemd --user: перезапуск не гарантирован.
+        assert_eq!(restart_plan(true, None), RestartPlan::ReExec);
+        assert_eq!(restart_plan(false, None), RestartPlan::ReExec);
+        assert_eq!(restart_plan(false, Some("systemd")), RestartPlan::ReExec);
+    }
+
+    #[test]
+    fn restart_request_is_taken_once() {
+        RESTART_REQUEST
+            .lock()
+            .map(|mut s| *s = Some(PathBuf::from("/usr/local/bin/openkkm-server")))
+            .ok();
+        assert_eq!(
+            take_restart_request(),
+            Some(PathBuf::from("/usr/local/bin/openkkm-server"))
+        );
+        assert_eq!(take_restart_request(), None);
+    }
+
+    #[test]
+    fn detects_astra_closed_environment() {
+        assert!(digsig_elf_mode_enabled("# ЗПС\nDIGSIG_ELF_MODE=1\n"));
+        assert!(digsig_elf_mode_enabled("DIGSIG_ELF_MODE = \"1\"  # вкл"));
+        assert!(!digsig_elf_mode_enabled("DIGSIG_ELF_MODE=0\n"));
+        assert!(!digsig_elf_mode_enabled("#DIGSIG_ELF_MODE=1\n"));
+        assert!(!digsig_elf_mode_enabled("DIGSIG_XATTR_MODE=1"));
+    }
+
+    #[test]
+    fn self_install_is_blocked_with_clear_reason() {
+        assert_eq!(self_install_block_reason(true, false, Some(Path::new("/opt/kassa")), true), None);
+        let disabled = self_install_block_reason(false, false, None, true);
+        assert!(disabled.is_some_and(|r| r.contains("self_install")));
+        let zps = self_install_block_reason(true, true, None, true);
+        assert!(zps.is_some_and(|r| r.contains("bsign")));
+        let ro = self_install_block_reason(true, false, Some(Path::new("/usr/local/bin")), false);
+        assert!(ro.is_some_and(|r| r.contains("/usr/local/bin") && r.contains("пакетом")));
+    }
+
+    #[test]
+    fn writable_probe_detects_missing_dir() {
+        assert!(dir_is_writable(&std::env::temp_dir()));
+        assert!(!dir_is_writable(&std::env::temp_dir().join("openkkm-нет-такого-каталога")));
+    }
+
+    #[test]
+    fn signing_key_placeholder_is_unset() {
+        // Пока владелец не сгенерировал ключ, подпись не обязательна (см. docs/RELEASE.md).
+        // Тест напоминает обновить его вместе с константой.
+        assert!(UPDATE_SIGNING_PUBLIC_KEY.is_none());
+    }
+
+    /// Мини-HTTP-сервер для проверки fail-closed поведения `apply_update`.
+    async fn serve_release(
+        sums_status: &'static str,
+    ) -> std::result::Result<String, Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, body): (&str, Vec<u8>) = if req.starts_with("GET /bin ") {
+                    ("200 OK", vec![7u8; 200_000])
+                } else {
+                    (sums_status, b"<html>not found</html>".to_vec())
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            }
+        });
+        Ok(base)
+    }
+
+    #[tokio::test]
+    async fn fetch_checks_http_status() -> TestResult {
+        let base = serve_release("404 Not Found").await?;
+        let upd = AutoUpdater::new(UpdateConfig::default());
+        let res = upd.fetch(&format!("{base}/SHA256SUMS.txt"), SHA256SUMS_ASSET).await;
+        assert!(res.is_err_and(|e| e.to_string().contains("404")));
+        assert_eq!(upd.fetch(&format!("{base}/bin"), "обновления").await?.len(), 200_000);
+        Ok(())
+    }
     #[cfg(windows)]
     #[test]
     fn builds_windows_post_exit_update_script() {
