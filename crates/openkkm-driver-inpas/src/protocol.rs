@@ -96,6 +96,54 @@ pub fn is_financial_op(op: &str) -> bool {
     )
 }
 
+/// Исход финансовой операции по ответу терминала.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinancialOutcome {
+    /// Статус (39) = 1/17, код хоста (15) отсутствует или «одобрено», результат команды (67)
+    /// отсутствует или 0 — все признаки согласованно говорят «одобрено».
+    Approved,
+    /// Статус (39) = 16/34/53 (отказ, нет связи с хостом, прервано), код хоста отсутствует
+    /// или является кодом отказа — согласованный отказ, деньги не списаны.
+    Declined,
+    /// Нет статуса, неизвестный статус или противоречие статуса и кода хоста
+    /// (например, 39 = 1 и 15 = 51, или 39 = 16 и 15 = 00): исход неизвестен.
+    Ambiguous,
+}
+
+fn host_code_is_ok(h: &str) -> bool {
+    matches!(h, "00" | "000" | "R00" | "r00")
+}
+
+fn host_code_is_decline(h: &str) -> bool {
+    matches!(h.len(), 2 | 3) && h.bytes().all(|b| b.is_ascii_alphanumeric()) && !host_code_is_ok(h)
+}
+
+/// Единая классификация ответа на финансовую операцию для всех вариантов подключения
+/// (SA-протокол, DualConnector HTTP, DualConnector.dll).
+pub fn classify_financial_reply(reply: &SmartSaleMessage) -> FinancialOutcome {
+    let field = |tag| {
+        reply
+            .get_str(tag)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let status = field(tags::STATUS);
+    let host = field(tags::RESPONSE_CODE_HOST);
+    let cmd_res = field(tags::COMMAND_RESULT);
+    match status.as_deref() {
+        Some("1" | "17")
+            if host.as_deref().is_none_or(host_code_is_ok)
+                && cmd_res.as_deref().is_none_or(|c| c == "0") =>
+        {
+            FinancialOutcome::Approved
+        }
+        Some("16" | "34" | "53") if host.as_deref().is_none_or(host_code_is_decline) => {
+            FinancialOutcome::Declined
+        }
+        _ => FinancialOutcome::Ambiguous,
+    }
+}
+
 /// Exact INPAS SmartSale SA CRC-16 (poly 0x8005, init 0x0000, MSB-first, byte-swapped output).
 pub fn crc16_inpas(data: &[u8]) -> u16 {
     let mut crc: u16 = 0;

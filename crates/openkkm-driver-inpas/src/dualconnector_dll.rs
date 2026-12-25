@@ -455,24 +455,11 @@ impl DualConnectorDllClient {
         }
         validate_reply(req, &out).map_err(|e| if is_financial { failure() } else { e })?;
         if is_financial {
-            let field = |tag| out.get_str(tag).map(|v| v.trim().to_owned());
-            let status = field(tags::STATUS);
-            let host = field(tags::RESPONSE_CODE_HOST);
-            let cmd_res = field(tags::COMMAND_RESULT);
-            let host_is_ok = |h: &str| matches!(h, "00" | "000" | "R00" | "r00");
-            let host_is_valid_decline = |h: &str| {
-                matches!(h.len(), 2 | 3)
-                    && h.bytes().all(|b| b.is_ascii_alphanumeric())
-                    && !host_is_ok(h)
-            };
-            let approved = resp.ok
-                && resp.code == 0
-                && status.as_deref().is_some_and(|s| !s.is_empty())
-                && cmd_res.as_deref().is_none_or(|c| c == "0")
-                && crate::InpasDriver::is_reply_approved(&op, &out);
+            use crate::protocol::{classify_financial_reply, FinancialOutcome};
+            let outcome = classify_financial_reply(&out);
+            let approved = resp.ok && resp.code == 0 && outcome == FinancialOutcome::Approved;
             // При отмене и отказе терминал может заполнить SAPacket даже при ошибке Exchange.
-            let clear_decline = matches!(status.as_deref(), Some("16" | "34" | "53"))
-                && host.as_deref().is_none_or(host_is_valid_decline);
+            let clear_decline = outcome == FinancialOutcome::Declined;
             if !approved && !clear_decline {
                 return Err(failure());
             }

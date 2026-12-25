@@ -552,9 +552,11 @@ impl DualConnectorHttpClient {
     }
 }
 
-/// Для финансовой операции ответ без явного статуса (поле 39) и без кода ответа хоста
-/// (поле 15) не является ни одобрением, ни отказом: банк мог провести операцию,
-/// поэтому исход — `Indeterminate` (как и в варианте через DualConnector.dll).
+/// Для финансовой операции одобрением считается только ответ, в котором статус (поле 39),
+/// код ответа хоста (поле 15) и результат команды (поле 67) согласованно говорят
+/// «одобрено», отказом — согласованный отказ. Ответ без статуса или с противоречием
+/// (39 = 1 и 15 = 51, 39 = 16 и 15 = 00 и т. п.) — `Indeterminate`: банк мог провести
+/// операцию. Логика та же, что и в варианте через DualConnector.dll.
 pub(crate) fn require_explicit_outcome(
     req: &SmartSaleMessage,
     reply: &SmartSaleMessage,
@@ -564,12 +566,23 @@ pub(crate) fn require_explicit_outcome(
     if !crate::protocol::is_financial_op(&op) {
         return Ok(());
     }
-    let present = |tag| reply.get_str(tag).is_some_and(|v| !v.trim().is_empty());
-    if present(tags::STATUS) || present(tags::RESPONSE_CODE_HOST) {
+    if crate::protocol::classify_financial_reply(reply)
+        != crate::protocol::FinancialOutcome::Ambiguous
+    {
         return Ok(());
     }
+    let safe = |tag| {
+        reply
+            .get_str(tag)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| (1..=4).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .unwrap_or_else(|| "-".into())
+    };
     Err(OpenKkmError::Indeterminate(format!(
-        "INPAS DualConnector: в ответе на операцию {op} нет статуса (поле 39) и кода ответа хоста (поле 15); исход операции неизвестен, не повторяйте её до сверки с терминалом"
+        "INPAS: ответ на операцию {op} не подтверждает ни одобрение, ни отказ (статус 39={}, код хоста 15={}, результат 67={}); исход операции неизвестен, не повторяйте её до сверки с терминалом",
+        safe(tags::STATUS),
+        safe(tags::RESPONSE_CODE_HOST),
+        safe(tags::COMMAND_RESULT)
     )))
 }
 

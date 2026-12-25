@@ -548,6 +548,10 @@ impl InpasDriver {
             }
         })?;
 
+        if is_financial {
+            dualconnector::require_explicit_outcome(msg, &reply)?;
+        }
+
         if !accumulated_slip.is_empty() && reply.get_str(tags::RECEIPT_DATA_90).is_none() {
             reply.set_str(tags::RECEIPT_DATA_90, &accumulated_slip);
         }
@@ -1401,7 +1405,7 @@ mod tests {
             let mut reply = SmartSaleMessage::new();
             reply.set_str(tags::OPERATION_CODE, ops::SALE);
             reply.set_str(tags::AMOUNT, "15000");
-            reply.set_str(tags::STATUS, "0");
+            reply.set_str(tags::STATUS, "16");
             reply.set_str(tags::RESPONSE_CODE_HOST, "51");
             reply.set_str(tags::TEXT_RESPONSE, "НЕДОСТАТОЧНО СРЕДСТВ");
             reply.set_str(tags::PAN, "4276111122223333");
@@ -1431,7 +1435,7 @@ mod tests {
         );
         assert!(resp.error.contains("51"));
         assert!(resp.error.contains("НЕДОСТАТОЧНО СРЕДСТВ"));
-        assert!(resp.error.contains("39=0"));
+        assert!(resp.error.contains("39=16"));
         assert!(
             !resp.error.contains("4276111122223333"),
             "PAN must never leak into error text"
@@ -1786,6 +1790,77 @@ mod tests {
             matches!(&res, Ok(r) if r.status == ExecuteStatus::Error),
             "{res:?}"
         );
+    }
+
+    /// Противоречие статуса (39) и кода хоста (15) в ответе на оплату — не отказ и не
+    /// одобрение, а неизвестный исход: и через DualConnector HTTP, и через SA-протокол.
+    #[tokio::test]
+    async fn conflicting_status_and_host_code_are_indeterminate() {
+        for (status, host) in [("1", "51"), ("16", "00"), ("0", "51"), ("17", "05")] {
+            let body: &'static str = Box::leak(
+                format!(
+                    "<response><field id=\"00\">1000</field><field id=\"15\">{host}</field><field id=\"25\">1</field><field id=\"27\">95039854</field><field id=\"39\">{status}</field></response>"
+                )
+                .into_boxed_str(),
+            );
+            let mut drv = dc_driver(dc_http_server(body, 1).await);
+            let res = drv
+                .execute(&CommandRequest {
+                    command: "PayByPaymentCard".to_string(),
+                    num_device: 2,
+                    amount: Some(10.0),
+                    ..Default::default()
+                })
+                .await;
+            assert!(
+                matches!(&res, Err(OpenKkmError::Indeterminate(m)) if m.contains(&format!("39={status}")) && m.contains(&format!("15={host}"))),
+                "HTTP {status}/{host}: {res:?}"
+            );
+
+            let (st, hc) = (status.to_string(), host.to_string());
+            let mock = MockTransport::with_responder("inpas-conflict", move |written| {
+                if written.len() == 1 && written[0] == protocol::ACK {
+                    return vec![];
+                }
+                let mut reply = SmartSaleMessage::new();
+                reply.set_str(tags::OPERATION_CODE, ops::SALE);
+                reply.set_str(tags::AMOUNT, "1000");
+                reply.set_str(tags::STATUS, &st);
+                reply.set_str(tags::RESPONSE_CODE_HOST, &hc);
+                reply.set_str(tags::TERMINAL_ID, "95039854");
+                reply.set_str(tags::RECEIPT_DATA_90, "СЛИП");
+                let mut bytes = vec![protocol::ACK];
+                bytes.extend_from_slice(&reply.encode_frame().unwrap_or_default());
+                vec![MockAction::Bytes(bytes)]
+            });
+            let mut drv = InpasDriver::new(test_inpas_cfg("95039854"), Box::new(mock));
+            let res = drv
+                .execute(&CommandRequest {
+                    command: "PayByPaymentCard".to_string(),
+                    num_device: 2,
+                    amount: Some(10.0),
+                    ..Default::default()
+                })
+                .await;
+            assert!(
+                matches!(&res, Err(OpenKkmError::Indeterminate(_))),
+                "SA {status}/{host}: {res:?}"
+            );
+        }
+        // Согласованные признаки по-прежнему дают определённый исход.
+        for (status, host, ok) in [("1", "00", true), ("16", "51", false), ("53", "", false)] {
+            let mut reply = SmartSaleMessage::new();
+            reply.set_str(tags::STATUS, status);
+            if !host.is_empty() {
+                reply.set_str(tags::RESPONSE_CODE_HOST, host);
+            }
+            let expected = if ok {
+                protocol::FinancialOutcome::Approved
+            } else {
+                protocol::FinancialOutcome::Declined
+            };
+            assert_eq!(protocol::classify_financial_reply(&reply), expected);
+        }
     }
 
     #[tokio::test]
