@@ -189,19 +189,57 @@ fn has_client_id(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
     }
 }
 
+/// IdCommand задан, но не строкой и не целым числом (boolean, объект, массив, дробное
+/// число): сервер такой запрос отклоняет, хост — тоже, а не подменяет идентификатор.
+fn has_invalid_id(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    match obj.get("IdCommand") {
+        None | Some(serde_json::Value::Null | serde_json::Value::String(_)) => false,
+        Some(serde_json::Value::Number(n)) => !(n.is_i64() || n.is_u64()),
+        Some(_) => true,
+    }
+}
+
+/// Ответ на запрос с некорректным IdCommand: `Status=2`, запрос серверу не отправлялся.
+fn invalid_id_json(obj: &serde_json::Map<String, serde_json::Value>) -> Vec<u8> {
+    let command = obj
+        .get("Command")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let num = obj
+        .get("NumDevice")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    let mut resp = CommandResponse::error(
+        command,
+        "",
+        num,
+        ExecuteStatus::Error,
+        "Некорректный IdCommand: должен быть строкой или целым числом. Команда не выполнялась",
+    );
+    resp.error_kind = Some(openkkm_core::api::ERROR_KIND_INVALID.into());
+    serde_json::to_vec(&resp).unwrap_or_default()
+}
+
 /// Подготавливает запрос к отправке: денежной команде без `IdCommand` присваивается
 /// идентификатор ДО отправки, чтобы при обрыве связи вернуть его учётной системе для опроса
 /// `GetRezult` (а не допустить повтор операции с новым идентификатором). Существующий
-/// IdCommand (строка или число) не заменяется никогда.
-pub fn prepare_request(msg: Vec<u8>) -> PreparedRequest {
-    let keep = |body| PreparedRequest {
-        body,
-        auto_id: false,
+/// IdCommand (строка или число) не заменяется никогда; некорректный (boolean, объект,
+/// массив) — `Err` с готовым ответом `Status=2`, запрос не отправляется.
+pub fn prepare_request(msg: Vec<u8>) -> Result<PreparedRequest, Vec<u8>> {
+    let keep = |body| {
+        Ok(PreparedRequest {
+            body,
+            auto_id: false,
+        })
     };
     let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_slice::<serde_json::Value>(&msg)
     else {
         return keep(msg);
     };
+    if has_invalid_id(&obj) {
+        return Err(invalid_id_json(&obj));
+    }
     let is_money = obj
         .get("Command")
         .and_then(serde_json::Value::as_str)
@@ -214,10 +252,10 @@ pub fn prepare_request(msg: Vec<u8>) -> PreparedRequest {
         serde_json::Value::String(format!("addin-{}", uuid::Uuid::new_v4())),
     );
     match serde_json::to_vec(&serde_json::Value::Object(obj)) {
-        Ok(body) => PreparedRequest {
+        Ok(body) => Ok(PreparedRequest {
             body,
             auto_id: true,
-        },
+        }),
         Err(_) => keep(msg),
     }
 }
@@ -258,7 +296,10 @@ pub async fn forward(
     auth: Option<&str>,
     msg: Vec<u8>,
 ) -> Vec<u8> {
-    let PreparedRequest { body: msg, auto_id } = prepare_request(msg);
+    let PreparedRequest { body: msg, auto_id } = match prepare_request(msg) {
+        Ok(prepared) => prepared,
+        Err(rejected) => return rejected,
+    };
     let mut request = client
         .post(url)
         .header("Content-Type", "application/json; charset=UTF-8")
@@ -458,7 +499,107 @@ pub fn shrink_response(mut value: serde_json::Value, limit: usize) -> Vec<u8> {
             });
         }
     }
-    serde_json::to_vec(&value).unwrap_or_default()
+    let out = serde_json::to_vec(&value).unwrap_or_default();
+    if out.len() <= limit {
+        return out;
+    }
+    minimal_response(&value, limit)
+}
+
+/// Длина значения защищённого поля в минимальном ответе.
+const MINIMAL_FIELD_LEN: usize = 1024;
+/// IdCommand длиннее этого в минимальный ответ не включается.
+const MINIMAL_ID_LEN: usize = 1000;
+const TOO_BIG_NOTE: &str = "Ответ сервера OpenKKM слишком большой для браузерного расширения \
+                            (1 МиБ) — получите результат через GetRezult";
+const TRUNCATED_MARK: &str = " … [урезано: ответ слишком большой]";
+
+/// Урезает строку до `max` байт (по границе символа) с пометкой.
+fn truncate_marked(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{TRUNCATED_MARK}", &text[..end])
+}
+
+/// Последний шаг урезания: служебные поля сами превышают лимит. Возвращается минимальный
+/// ответ — Status, IdCommand, Command, Error, Warning, признаки неизвестного исхода и
+/// короткие реквизиты операции; длинные строки (кроме Status/IdCommand) урезаются с
+/// пометкой. IdCommand длиннее [`MINIMAL_ID_LEN`] не включается — тогда `Status=1` и
+/// `Indeterminate`: учётная система не должна принять ответ за отказ и повторить операцию.
+fn minimal_response(value: &serde_json::Value, limit: usize) -> Vec<u8> {
+    use serde_json::Value;
+    let empty = serde_json::Map::new();
+    let src = value.as_object().unwrap_or(&empty);
+    let mut out = serde_json::Map::new();
+    let status = src.get("Status").filter(|v| v.is_number()).cloned();
+    let id = src
+        .get("IdCommand")
+        .filter(|v| v.is_string() || v.is_number())
+        .filter(|v| encoded_len(v) <= MINIMAL_ID_LEN);
+    let id_dropped = src.get("IdCommand").is_some() && id.is_none();
+    let indeterminate = id_dropped
+        || status.is_none()
+        || src.get("Indeterminate").and_then(Value::as_bool) == Some(true);
+    out.insert(
+        "Status".into(),
+        if id_dropped || status.is_none() {
+            Value::from(1)
+        } else {
+            status.unwrap_or_else(|| Value::from(1))
+        },
+    );
+    if let Some(id) = id {
+        out.insert("IdCommand".into(), id.clone());
+    }
+    for (key, v) in src {
+        if matches!(key.as_str(), "Status" | "IdCommand" | "Warning")
+            || !PROTECTED_FIELDS.contains(&key.as_str())
+        {
+            continue;
+        }
+        let kept = match v {
+            Value::String(text) => Value::String(truncate_marked(text, MINIMAL_FIELD_LEN)),
+            Value::Number(_) | Value::Bool(_) | Value::Null => v.clone(),
+            _ => continue,
+        };
+        out.insert(key.clone(), kept);
+    }
+    if indeterminate {
+        out.insert("Indeterminate".into(), Value::Bool(true));
+        out.insert("RequiresReconciliation".into(), Value::Bool(true));
+        out.insert(
+            "ErrorKind".into(),
+            Value::String(openkkm_core::api::ERROR_KIND_INDETERMINATE.into()),
+        );
+    }
+    if id_dropped {
+        out.insert(
+            "Error".into(),
+            Value::String(
+                "Ответ сервера OpenKKM слишком большой, IdCommand слишком длинный для передачи \
+                 браузеру: исход операции неизвестен — не повторяйте операцию, выполните сверку \
+                 с ККТ/терминалом и запросите GetRezult"
+                    .into(),
+            ),
+        );
+    }
+    out.insert("Warning".into(), Value::String(TOO_BIG_NOTE.into()));
+    let bytes = serde_json::to_vec(&Value::Object(out)).unwrap_or_default();
+    if bytes.len() <= limit {
+        return bytes;
+    }
+    // Лимит меньше даже минимального ответа: только статус «исход неизвестен».
+    serde_json::to_vec(&serde_json::json!({
+        "Status": 1,
+        "Indeterminate": true,
+        "Error": "ответ слишком большой — получите результат через GetRezult",
+    }))
+    .unwrap_or_default()
 }
 
 /// Ответ сервера, пригодный для передачи браузеру. Больше 1 МиБ — урезается с сохранением
@@ -950,11 +1091,11 @@ mod tests {
 
         // Чтение без IdCommand не получает идентификатор, существующий IdCommand не меняется.
         let plain = br#"{"Command":"GetDataKKT"}"#.to_vec();
-        let prepared = prepare_request(plain.clone());
-        assert_eq!((prepared.body, prepared.auto_id), (plain, false));
+        let prepared = prepare_request(plain.clone()).map(|p| (p.body, p.auto_id));
+        assert_eq!(prepared, Ok((plain, false)));
         let with_id = br#"{"Command":"RegisterCheck","IdCommand":"x"}"#.to_vec();
-        let prepared = prepare_request(with_id.clone());
-        assert_eq!((prepared.body, prepared.auto_id), (with_id, false));
+        let prepared = prepare_request(with_id.clone()).map(|p| (p.body, p.auto_id));
+        assert_eq!(prepared, Ok((with_id, false)));
     }
 
     // Ревью: числовой IdCommand (12345) хост молча заменял сгенерированным UUID — учётная
@@ -962,8 +1103,8 @@ mod tests {
     #[tokio::test]
     async fn numeric_id_command_is_kept() {
         let numeric = br#"{"Command":"RegisterCheck","IdCommand":12345}"#.to_vec();
-        let prepared = prepare_request(numeric.clone());
-        assert_eq!((prepared.body, prepared.auto_id), (numeric.clone(), false));
+        let prepared = prepare_request(numeric.clone()).map(|p| (p.body, p.auto_id));
+        assert_eq!(prepared, Ok((numeric.clone(), false)));
         let Some((url, mut rx)) = mock_server(Vec::new()).await else {
             panic_free_fail();
             return;
@@ -1081,6 +1222,89 @@ mod tests {
         assert_eq!(
             parsed["RezultProcessing"]["Slip"],
             "s".repeat(1000).as_str()
+        );
+    }
+
+    // Ревью: защищённые поля сами превышают лимит (огромный Error, QRCode) — ответ
+    // по-прежнему был больше 1 МиБ. Теперь — минимальный ответ с урезанными строками.
+    #[test]
+    fn protected_fields_over_limit_give_minimal_response() {
+        let request = br#"{"Command":"PayByPaymentCard","IdCommand":"min-1"}"#;
+        let huge = "о".repeat(MAX_RESPONSE_LEN);
+        let big = serde_json::to_vec(&serde_json::json!({
+            "Status": 0, "IdCommand": "min-1", "Command": "PayByPaymentCard",
+            "Error": huge.clone(), "QRCode": huge.clone(), "RRNCode": "123456789012",
+            "Indeterminate": false,
+            "RezultProcessing": {"RRNCode": huge},
+        }))
+        .unwrap_or_default();
+        let out = limit_response(big, request);
+        assert!(out.len() <= MAX_RESPONSE_LEN, "{}", out.len());
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+        assert_eq!(parsed["Status"], 0, "{parsed}");
+        assert_eq!(parsed["IdCommand"], "min-1");
+        assert_eq!(parsed["Command"], "PayByPaymentCard");
+        assert_eq!(parsed["RRNCode"], "123456789012");
+        assert_eq!(parsed["Indeterminate"], false);
+        assert!(parsed["Error"]
+            .as_str()
+            .is_some_and(|e| e.contains("урезано") && e.len() < 4096));
+        assert!(parsed["Warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("GetRezult")));
+        // Неизвестный исход сохраняется.
+        let big = serde_json::to_vec(&serde_json::json!({
+            "Status": 1, "IdCommand": "min-2", "Indeterminate": true,
+            "Error": "е".repeat(2 * MAX_RESPONSE_LEN),
+        }))
+        .unwrap_or_default();
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&limit_response(big, request)).unwrap_or_default();
+        assert_eq!(parsed["Status"], 1, "{parsed}");
+        assert_eq!(parsed["Indeterminate"], true);
+        assert_eq!(parsed["IdCommand"], "min-2");
+        // IdCommand сам огромный — Status=1 и Indeterminate без него.
+        let big = serde_json::to_vec(&serde_json::json!({
+            "Status": 0, "IdCommand": "i".repeat(2 * MAX_RESPONSE_LEN),
+        }))
+        .unwrap_or_default();
+        let out = limit_response(big, request);
+        assert!(out.len() <= MAX_RESPONSE_LEN, "{}", out.len());
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+        assert_eq!(parsed["Status"], 1, "{parsed}");
+        assert_eq!(parsed["Indeterminate"], true);
+        assert!(parsed.get("IdCommand").is_none());
+        assert!(parsed["Error"]
+            .as_str()
+            .is_some_and(|e| e.contains("IdCommand слишком длинный")));
+    }
+
+    // Ревью: IdCommand boolean/объект/массив хост заменял сгенерированным и отправлял
+    // команду. Теперь, как прямой /Execute, — Status=2 без отправки.
+    #[tokio::test]
+    async fn invalid_id_command_is_rejected_without_sending() {
+        let Some((url, mut rx)) = mock_server(Vec::new()).await else {
+            panic_free_fail();
+            return;
+        };
+        for id in ["true", "{\"a\":1}", "[1]", "1.5"] {
+            let body = format!(r#"{{"Command":"RegisterCheck","IdCommand":{id},"NumDevice":1}}"#);
+            let out = forward(&reqwest::Client::new(), &url, None, body.into_bytes()).await;
+            let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+            assert_eq!(parsed["Status"], 2, "{id}: {parsed}");
+            assert!(
+                parsed["Error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("Некорректный IdCommand")),
+                "{parsed}"
+            );
+            assert_eq!(parsed["Command"], "RegisterCheck");
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv())
+                .await
+                .is_err(),
+            "запрос не должен уйти на сервер"
         );
     }
 
