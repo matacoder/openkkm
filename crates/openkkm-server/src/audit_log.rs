@@ -137,6 +137,7 @@ impl AuditLogger {
             classify_command(&req.command)
         };
         let status_label = match resp.status {
+            _ if resp.indeterminate => "INDETERMINATE",
             ExecuteStatus::Ok => "OK",
             ExecuteStatus::AlreadyDone => "CACHED",
             ExecuteStatus::Run => "RUN",
@@ -472,6 +473,28 @@ fn sanitize_line(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indeterminate_outcome_is_labelled_in_audit_log() {
+        let tmp = std::env::temp_dir().join(format!("openkkm_ind_{}", uuid::Uuid::new_v4()));
+        let logger = AuditLogger::open(&tmp.to_string_lossy());
+        let req = CommandRequest {
+            command: "RegisterCheck".to_string(),
+            num_device: 1,
+            id_command: Some("chk-ind".to_string()),
+            ..CommandRequest::default()
+        };
+        let mut resp = CommandResponse::ok("RegisterCheck", "chk-ind", 1);
+        resp.mark_indeterminate("связь с ККТ потеряна");
+        logger.log_command("АТОЛ 55Ф", &req, &resp, 10);
+        let all = logger.read_snapshot(None, "all", 10);
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(
+            all.lines.iter().any(|l| l.contains("INDETERMINATE")),
+            "{:?}",
+            all.lines
+        );
+    }
 
     #[cfg(unix)]
     #[test]

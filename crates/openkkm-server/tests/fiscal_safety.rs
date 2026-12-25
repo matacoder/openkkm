@@ -491,3 +491,30 @@ async fn second_manager_with_same_data_dir_fails() -> TestResult {
     let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }
+
+// Безопасность: путь к ДТО 10 / pilot_nt из API принимается только из доверенных каталогов.
+#[tokio::test]
+async fn untrusted_native_library_path_is_rejected_by_manager() -> TestResult {
+    let mut cfg = AppConfig::default();
+    cfg.server.allow_emulator = true;
+    cfg.server.data_dir = String::new();
+    let mgr = DeviceManager::new(cfg, None)?;
+
+    let mut atol = hung_atol(7, 1, 300);
+    atol.atol = Some(openkkm_core::config::AtolDeviceSettings {
+        dto10_library_path: Some(r"\\attacker\share\fptr10.dll".into()),
+        ..Default::default()
+    });
+    let err = mgr.upsert_device(atol).await;
+    assert!(err.is_err(), "UNC-путь к fptr10 должен отклоняться");
+
+    let mut sber = hung_atol(8, 1, 300);
+    sber.kind = DeviceKind::SberbankPilot;
+    sber.sberbank = Some(openkkm_core::config::SberbankDeviceSettings {
+        pilot_library_path: Some("C:/Users/Public/Downloads/pilot_nt.dll".into()),
+        ..Default::default()
+    });
+    let err = mgr.upsert_device(sber).await;
+    assert!(err.is_err(), "pilot_nt из Downloads должен отклоняться");
+    Ok(())
+}

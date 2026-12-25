@@ -1095,6 +1095,23 @@ impl DeviceManager {
         let previous = self.config.read().await.devices.clone();
         let affected = |num: u32| slot.is_none_or(|n| n == num);
         for cfg in &mut devices {
+            // Пути к нативным библиотекам (ДТО 10 АТОЛ, pilot_nt Сбербанка) принимаются только из
+            // доверенных системных каталогов: иначе через API можно загрузить чужую DLL.
+            {
+                use crate::library_paths::{validate_optional_native_library_path, NativeLibraryKind};
+                if let Some(atol) = cfg.atol.as_ref() {
+                    validate_optional_native_library_path(
+                        NativeLibraryKind::AtolFptr10,
+                        atol.dto10_library_path.as_deref(),
+                    )?;
+                }
+                if let Some(sb) = cfg.sberbank.as_ref() {
+                    validate_optional_native_library_path(
+                        NativeLibraryKind::SberbankPilotNt,
+                        sb.pilot_library_path.as_deref(),
+                    )?;
+                }
+            }
             if let TransportConfig::DualConnectorDll { dll_path, .. } = &cfg.transport {
                 use openkkm_driver_inpas::dualconnector_dll::DualConnectorDllClient;
                 if cfg.kind != DeviceKind::InpasSmartSale {

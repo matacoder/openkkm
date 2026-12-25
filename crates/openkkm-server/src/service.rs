@@ -412,6 +412,14 @@ async fn load_or_generate_tls_config(
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     if let Some((c, k)) = resolve_existing_tls_pair(cert_path, key_path, data_dir) {
+        if cert_path.is_none()
+            && crate::tls::localhost_cert_needs_upgrade(std::path::Path::new(data_dir))
+        {
+            tracing::warn!(
+                "Локальный HTTPS-сертификат старого формата или истекает: переустановите его \
+                 кнопкой «Установить HTTPS-сертификат» в веб-панели"
+            );
+        }
         return axum_server::tls_rustls::RustlsConfig::from_pem_file(&c, &k)
             .await
             .map_err(|e| OpenKkmError::Internal(format!("TLS cert load failed: {e}")));

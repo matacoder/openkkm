@@ -132,7 +132,9 @@ impl TlvField {
     /// Used for quantities (e.g., tag 1023) and excise amounts.
     pub fn fvln(tag: u16, value: f64, decimals: u8) -> Self {
         let factor = 10f64.powi(i32::from(decimals));
-        let scaled = (value.abs() * factor).round() as u64;
+        // Сначала до миллионных, чтобы двоичный «хвост» (0.285 = 0.28499999…) не терял единицу.
+        let stable = (value.abs() * 1_000_000.0).round() / 1_000_000.0;
+        let scaled = (stable * factor).round() as u64;
         let mut out = Vec::with_capacity(9);
         out.push(decimals);
         if scaled == 0 {
@@ -149,7 +151,9 @@ impl TlvField {
 
     /// Encode monetary amount in rubles as kopecks VLN (standard FFD representation).
     pub fn money_kopecks(tag: u16, rubles: f64) -> Self {
-        let kopecks = (rubles.abs() * 100.0).round() as u64;
+        let kopecks = crate::money::to_kopecks_signed(rubles)
+            .map(i64::unsigned_abs)
+            .unwrap_or(0);
         Self::vln(tag, kopecks)
     }
 
@@ -311,5 +315,21 @@ mod tests {
         assert_eq!(children[2].decode_fvln(), Some(1.5));
         assert_eq!(children[3].decode_u64_le(), Some(13425));
         assert_eq!(children[4].decode_u64_le(), Some(2));
+    }
+}
+
+#[cfg(test)]
+mod rounding_tests {
+    use super::TlvField;
+
+    #[test]
+    fn money_and_fvln_do_not_lose_unit_on_binary_tail() {
+        // 0.3 × 0.95 = 0.28499999… в f64: должно кодироваться как 29 копеек.
+        let f = TlvField::money_kopecks(1043, 0.3 * 0.95);
+        assert_eq!(f.value, vec![29]);
+        // 1.005 = 1.00499999… → 1.005 при трёх знаках.
+        let q = TlvField::fvln(1023, 1.005, 3);
+        assert_eq!(q.value, vec![3, 0xED, 0x03]); // 1005
+        assert_eq!(TlvField::money_kopecks(1043, f64::NAN).value, vec![0]);
     }
 }

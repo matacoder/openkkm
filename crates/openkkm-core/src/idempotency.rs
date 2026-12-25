@@ -515,9 +515,21 @@ impl Shared {
     }
 }
 
+/// Журнал команд содержит слипы и реквизиты покупателя: на Unix файлы создаются с правами 0600.
+fn private_options() -> OpenOptions {
+    #[allow(unused_mut)]
+    let mut opts = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts
+}
+
 fn append_line(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = OpenOptions::new()
+    let mut file = private_options()
         .create(true)
         .read(true)
         .write(true)
@@ -548,7 +560,13 @@ fn append_line(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Переписывает журнал только актуальными записями (вытесненные удаляются из файла).
 fn compact(path: &Path, lines: &[Vec<u8>]) -> std::io::Result<()> {
     let tmp = path.with_added_extension("compact");
-    let mut file = std::io::BufWriter::new(File::create(&tmp)?);
+    let mut file = std::io::BufWriter::new(
+        private_options()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?,
+    );
     for line in lines {
         file.write_all(line)?;
         file.write_all(b"\n")?;
@@ -574,6 +592,20 @@ mod tests {
         if let Some(dir) = path.parent() {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wal_file_is_private_0600() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        let path = path();
+        let store = CommandStore::open(Some(path.clone()), 10)?;
+        store.try_begin("perm-1", "RegisterCheck", 1).await?;
+        let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+        drop(store);
+        cleanup(&path);
+        assert_eq!(mode, 0o600);
+        Ok(())
     }
 
     #[tokio::test]
