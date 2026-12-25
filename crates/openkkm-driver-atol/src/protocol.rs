@@ -29,6 +29,36 @@ pub const ERR_ILLEGAL_VALUE: u8 = 0xED;
 
 pub const MAX_PAYLOAD_LEN: usize = 16_383; // 14-bit length limit
 
+/// Внутренний код ошибки «TID занят чужим заданием» (не пересекается с кодами ККТ).
+pub const TID_BUSY_CODE: i32 = -0xFD;
+
+/// Отправляет ACK; ошибка записи не прерывает операцию, но логируется:
+/// неосвобождённый слот буфера приведёт к переполнению (0xFE) на следующих заданиях.
+async fn send_ack(transport: &mut dyn ByteTransport, task_id: u8, io_timeout: Duration) {
+    let result = match encode_frame(task_id, &[CMD_ACK]) {
+        Ok(ack) => transport.write_all(&ack, io_timeout).await,
+        Err(e) => Err(e),
+    };
+    if let Err(err) = result {
+        tracing::warn!(task_id, %err, "АТОЛ: не удалось отправить ACK, слот буфера задач может остаться занят");
+    }
+}
+
+/// Прерывает задание в буфере ККТ (ABORT). Ответ не требуется, ошибки логируются.
+async fn send_abort(transport: &mut dyn ByteTransport, task_id: u8, io_timeout: Duration) {
+    let result = match encode_frame(task_id, &[CMD_ABORT]) {
+        Ok(frame) => transport.write_all(&frame, io_timeout).await,
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(()) => {
+            // Ответ на ABORT считываем, чтобы он не попал в следующий обмен.
+            let _ = read_frame(transport, io_timeout.min(Duration::from_millis(500))).await;
+        }
+        Err(err) => tracing::warn!(task_id, %err, "АТОЛ: не удалось отправить ABORT"),
+    }
+}
+
 /// CRC-8 Dallas/Maxim (polynomial 0x31, initial value 0xFF) used by Atol Protocol v5.
 pub fn crc8_atol(data: &[u8]) -> u8 {
     let mut crc: u8 = 0xFF;
@@ -242,7 +272,9 @@ pub async fn execute_task_buffer(
 ) -> Result<Vec<u8>> {
     tokio::time::timeout(total_timeout, async {
         transport.purge_rx().await;
-        // Build ADD frame body: [CMD_ADD, flags(0x00), payload...]
+        // Тело ADD: [CMD_ADD, flags, payload...]. Флаги 0x00 сохранены как есть: спецификация
+        // транспортного протокола АТОЛ v5 (значение бита NeedResult) не зафиксирована в
+        // docs/STANDARDS.md, а текущее значение подтверждено работой на реальных ККТ.
         let mut add_body = Vec::with_capacity(2 + payload.len());
         add_body.push(CMD_ADD);
         add_body.push(0x00);
@@ -258,6 +290,24 @@ pub async fn execute_task_buffer(
         })
         .await;
         if let Ok(Ok(frame)) = first {
+            if frame.tid == task_id
+                && matches!(
+                    frame.body.as_slice(),
+                    [ERR_ALREADY_EXISTS, ..] | [STATE_ERROR, ERR_ALREADY_EXISTS, ..]
+                )
+            {
+                // ADD в рамках одного вызова отправляется ровно один раз, значит задание
+                // с этим TID — чужое (предыдущий сеанс или переполнение счётчика TID).
+                // Его результат нельзя выдавать за наш: прерываем и сообщаем, что наше
+                // задание НЕ принято (исход определён — документ не формировался).
+                send_abort(transport, task_id, io_timeout).await;
+                return Err(OpenKkmError::FiscalDevice {
+                    code: TID_BUSY_CODE,
+                    message: format!(
+                        "АТОЛ: TID={task_id} занят заданием предыдущего сеанса, задание не принято"
+                    ),
+                });
+            }
             if frame.tid == task_id {
                 match interpret_task_response(transport, task_id, &frame.body, io_timeout).await {
                     Ok(Some(result)) => return Ok(result),
@@ -316,8 +366,7 @@ async fn interpret_task_response(
         STATE_PENDING | STATE_IN_PROGRESS => Ok(None),
         STATE_RESULT => {
             // Send ACK (0xC2) to release task slot in KKT
-            let ack = encode_frame(task_id, &[CMD_ACK])?;
-            let _ = transport.write_all(&ack, io_timeout).await;
+            send_ack(transport, task_id, io_timeout).await;
             Ok(Some(body[1..].to_vec()))
         }
         ERR_ALREADY_EXISTS => Ok(None),
@@ -327,8 +376,7 @@ async fn interpret_task_response(
             message: "Отсутствует код ошибки задания АТОЛ".into(),
         }),
         STATE_ERROR => {
-            let ack = encode_frame(task_id, &[CMD_ACK])?;
-            let _ = transport.write_all(&ack, io_timeout).await;
+            send_ack(transport, task_id, io_timeout).await;
             let code = body.get(1).copied().unwrap_or(0);
             let msg = match code {
                 ERR_OVERFLOW => "Переполнение буфера задач ККТ (0xFE)".to_string(),
@@ -349,8 +397,7 @@ async fn interpret_task_response(
             })
         }
         STATE_STOPPED => {
-            let ack = encode_frame(task_id, &[CMD_ACK])?;
-            let _ = transport.write_all(&ack, io_timeout).await;
+            send_ack(transport, task_id, io_timeout).await;
             Err(OpenKkmError::FiscalDevice {
                 code: i32::from(STATE_STOPPED),
                 message: "Выполнение задачи прервано на ККТ АТОЛ".to_string(),
@@ -391,7 +438,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lost_or_duplicate_add_polls_same_tid() -> Result<()> {
+    async fn lost_add_polls_same_tid_but_foreign_tid_is_aborted() -> Result<()> {
         for duplicate in [false, true] {
             let mut mock = MockTransport::with_responder("tid", move |bytes| {
                 let frame = unescape_bytes(&bytes[3..]).unwrap_or_default();
@@ -399,6 +446,7 @@ mod tests {
                 let body = match frame[1] {
                     CMD_ADD if duplicate => vec![STATE_ERROR, ERR_ALREADY_EXISTS],
                     CMD_ADD => return vec![MockAction::Timeout],
+                    // Результат «старого» задания с тем же TID.
                     CMD_REQ => vec![STATE_RESULT, 42],
                     _ => return vec![],
                 };
@@ -407,20 +455,30 @@ mod tests {
                 )]
             });
             mock.connect().await?;
-            assert_eq!(
-                execute_task_buffer(
-                    &mut mock,
-                    7,
-                    b"{}",
-                    Duration::from_secs(1),
-                    Duration::from_secs(2)
-                )
-                .await?,
-                [42]
-            );
+            let result = execute_task_buffer(
+                &mut mock,
+                7,
+                b"{}",
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            )
+            .await;
             let state = mock.state.lock().unwrap_or_else(|e| e.into_inner());
             let commands: Vec<_> = state.sent_frames.iter().map(|bytes| bytes[4]).collect();
-            assert_eq!(commands, [CMD_ADD, CMD_REQ, CMD_ACK]);
+            if duplicate {
+                // Чужой результат не выдаётся за наш, задание прерывается.
+                assert!(matches!(
+                    result,
+                    Err(OpenKkmError::FiscalDevice {
+                        code: TID_BUSY_CODE,
+                        ..
+                    })
+                ));
+                assert_eq!(commands, [CMD_ADD, CMD_ABORT]);
+            } else {
+                assert_eq!(result?, [42]);
+                assert_eq!(commands, [CMD_ADD, CMD_REQ, CMD_ACK]);
+            }
         }
         Ok(())
     }
