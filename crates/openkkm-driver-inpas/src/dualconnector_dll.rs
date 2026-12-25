@@ -48,6 +48,7 @@ pub fn find_installed_dualconnector_dll() -> Option<PathBuf> {
     INSTALLATIONS.into_iter().find_map(trusted_path)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Serialize)]
 struct BridgeRequest {
     dll_path: String,
@@ -55,6 +56,7 @@ struct BridgeRequest {
     fields: BTreeMap<String, String>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Deserialize)]
 struct BridgeResponse {
     ok: bool,
@@ -71,6 +73,7 @@ struct BridgeResponse {
 /// Receives `BridgeRequest` JSON on UTF-8 `stdin` and writes `BridgeResponse` JSON on UTF-8 `stdout`.
 /// Never interpolates untrusted values into script source!
 #[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 const DC_BRIDGE_PS_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
@@ -320,6 +323,8 @@ pub struct DualConnectorDllClient {
     dll_path: PathBuf,
 }
 
+// Мост PowerShell используется только на Windows; на других ОС часть методов нужна лишь тестам.
+#[cfg_attr(not(windows), allow(dead_code))]
 impl DualConnectorDllClient {
     pub fn new(dll_path: Option<String>) -> Result<Self> {
         let resolved = match dll_path.filter(|s| !s.trim().is_empty()) {
@@ -667,6 +672,7 @@ impl DualConnectorDllClient {
 }
 
 /// Предел размера JSON-ответа моста DualConnector.
+#[cfg_attr(not(windows), allow(dead_code))]
 const BRIDGE_STDOUT_LIMIT: usize = 4 * 1024 * 1024;
 
 /// Читает поток до EOF, сохраняя не более `cap` байт; остальное вычитывается и отбрасывается,

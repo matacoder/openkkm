@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use std::process::Command;
 
 /// Known Ethernet MAC OUI prefixes (uppercase `XX:XX:XX`) for POS acquiring terminals and KKT.

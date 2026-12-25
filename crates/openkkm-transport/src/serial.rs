@@ -11,6 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(not(windows))]
 use tokio_serial::{DataBits, FlowControl, Parity, SerialPortBuilderExt, SerialStream, StopBits};
 
+#[cfg(windows)]
 const OPEN_RETRY_DELAYS_MS: &[u64] = &[80, 200, 400];
 
 /// Normalize a serial port name into a canonical key (e.g. `"\\.\com6"` -> `"COM6"` on Windows).
