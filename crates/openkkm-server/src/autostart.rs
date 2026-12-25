@@ -624,6 +624,10 @@ pub fn ensure_desktop_shortcuts_for(exe_path: &Path) -> Result<ShortcutStatus> {
 
     #[cfg(not(windows))]
     {
+        if let Some(reason) = current_linux_service_reason() {
+            tracing::debug!(reason, "Ярлыки рабочего стола не создаются");
+            return Ok(check_shortcuts());
+        }
         let home = std::env::var("HOME")
             .map_err(|_| OpenKkmError::Storage("Переменная HOME не задана".to_string()))?;
         let app_path = PathBuf::from(&home)
@@ -793,8 +797,55 @@ fn linux_desktop_path() -> Result<PathBuf> {
         .join("openkkm.desktop"))
 }
 
+/// Пути, где может лежать системный юнит OpenKKM.
+pub const SYSTEMD_UNIT_PATHS: &[&str] = &[
+    "/etc/systemd/system/openkkm.service",
+    "/lib/systemd/system/openkkm.service",
+    "/usr/lib/systemd/system/openkkm.service",
+];
+
+/// Почему на Linux не нужно создавать пользовательский XDG-автозапуск и ярлыки:
+/// запуск от root, установлен системный юнит или процесс уже работает как служба systemd.
+pub fn linux_system_service_reason(
+    is_root: bool,
+    unit_installed: bool,
+    under_systemd: bool,
+) -> Option<&'static str> {
+    if is_root {
+        Some("запуск от root — используйте systemd-юнит openkkm.service")
+    } else if unit_installed {
+        Some("установлен systemd-юнит openkkm.service")
+    } else if under_systemd {
+        Some("OpenKKM запущен как служба systemd")
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn current_linux_service_reason() -> Option<&'static str> {
+    linux_system_service_reason(
+        openkkm_core::config::is_effective_root(),
+        SYSTEMD_UNIT_PATHS.iter().any(|p| Path::new(p).exists()),
+        crate::updater::running_under_systemd(),
+    )
+}
+
+#[cfg(not(windows))]
+fn systemd_status(reason: &str) -> AutostartStatus {
+    AutostartStatus {
+        enabled: SYSTEMD_UNIT_PATHS.iter().any(|p| Path::new(p).exists()),
+        method: format!("systemd (openkkm.service): {reason}"),
+        target: "systemctl enable --now openkkm".to_string(),
+    }
+}
+
 #[cfg(not(windows))]
 pub fn enable_autostart(config_path: Option<&Path>) -> Result<AutostartStatus> {
+    if let Some(reason) = current_linux_service_reason() {
+        tracing::info!(reason, "XDG-автозапуск не создаётся");
+        return Ok(systemd_status(reason));
+    }
     let (_, exe, cfg) = resolve_paths(config_path)?;
     let desktop_path = linux_desktop_path()?;
     if let Some(parent) = desktop_path.parent() {
@@ -844,6 +895,26 @@ pub fn check_autostart() -> AutostartStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xdg_autostart_skipped_for_root_and_systemd() {
+        assert!(linux_system_service_reason(true, false, false).is_some());
+        assert!(linux_system_service_reason(false, true, false).is_some());
+        assert!(linux_system_service_reason(false, false, true).is_some());
+        assert_eq!(linux_system_service_reason(false, false, false), None);
+    }
+
+    /// Под root (как в контейнере CI) XDG-файл не должен появляться в домашнем каталоге.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn enable_autostart_does_not_write_xdg_as_root() -> Result<()> {
+        if !openkkm_core::config::is_effective_root() {
+            return Ok(());
+        }
+        let st = enable_autostart(None)?;
+        assert!(st.method.starts_with("systemd"));
+        Ok(())
+    }
 
     #[test]
     fn migration_retries_and_respects_path_components(

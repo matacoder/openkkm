@@ -37,6 +37,30 @@ pub struct LogsSnapshot {
 }
 
 /// Thread-safe rotating text logger for operational audit and troubleshooting.
+/// Журнал может содержать ПДн (ФИО кассира, ИНН покупателя): на Unix файлы создаются
+/// с правами `0600`, каталог — `0700`.
+fn open_private_append(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
 pub struct AuditLogger {
     log_dir: Option<PathBuf>,
     lock: Mutex<()>,
@@ -63,7 +87,7 @@ impl AuditLogger {
             lock: Mutex::new(()),
         };
         if let Some(dir) = logger.log_dir() {
-            if fs::create_dir_all(dir)
+            if create_private_dir(dir)
                 .and_then(|_| sorted_logs(dir))
                 .and_then(prune_logs)
                 .is_err()
@@ -226,7 +250,7 @@ impl AuditLogger {
         };
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let result = (|| -> std::io::Result<()> {
-            fs::create_dir_all(dir)?;
+            create_private_dir(dir)?;
             let now = Local::now();
             let date = now.date_naive();
             let line = format!(
@@ -247,11 +271,7 @@ impl AuditLogger {
                 };
             }
             let created = !path.try_exists()?;
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)?
-                .write_all(line.as_bytes())?;
+            open_private_append(&path)?.write_all(line.as_bytes())?;
             if created || files.len() > MAX_LOG_FILES {
                 prune_logs(sorted_logs(dir)?)?;
             }
@@ -452,6 +472,25 @@ fn sanitize_line(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_files_are_private() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("openkkm-audit-perm-{}", uuid::Uuid::new_v4()));
+        let logger = AuditLogger::open(&root.display().to_string());
+        logger.log_system("INFO", "Кассир Иванов Иван");
+        let dir = root.join("logs");
+        let dir_mode = fs::metadata(&dir)?.permissions().mode() & 0o777;
+        let mut modes = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            modes.push(entry?.metadata()?.permissions().mode() & 0o777);
+        }
+        fs::remove_dir_all(&root)?;
+        assert_eq!(dir_mode, 0o700);
+        assert!(!modes.is_empty() && modes.iter().all(|m| *m == 0o600), "{modes:o?}");
+        Ok(())
+    }
 
     #[test]
     fn numeric_rotation_and_write_recovery() -> std::io::Result<()> {
