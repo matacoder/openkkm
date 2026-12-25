@@ -348,7 +348,8 @@ pub fn parse_xml_response(raw_bytes: &[u8]) -> Result<SmartSaleMessage> {
                 });
             }
             let decoded_val = xml_unescape(&xml[val_start..val_end]);
-            msg.set_str(tag_num, &decoded_val);
+            let (encoded, _, _) = WINDOWS_1251.encode(&decoded_val);
+            msg.push_reply_field(tag_num, encoded.into_owned());
         }
     }
 
@@ -643,6 +644,39 @@ mod tests {
             .get_str(tags::RECEIPT_DATA_90)
             .unwrap_or_default()
             .contains("RRN: 000123456789"));
+    }
+
+    /// Ревью: повтор поля результата с другим значением в XML-ответе DualConnector (HTTP)
+    /// — исход финансовой операции неизвестен, а не отказ по последнему значению.
+    #[test]
+    fn http_repeated_result_field_is_indeterminate() -> Result<()> {
+        let mut sale = SmartSaleMessage::new();
+        sale.set_str(tags::OPERATION_CODE, "1");
+        sale.set_str(tags::AMOUNT, "15050");
+        // Последние значения полей согласованно говорят «отказ», но первое значение поля
+        // результата было «одобрено» — молча выбирать последнее нельзя.
+        for (id, first, second, rest) in [
+            ("39", "1", "16", r#"<field id="15">51</field>"#),
+            ("15", "00", "51", r#"<field id="39">16</field>"#),
+            (
+                "67",
+                "0",
+                "1",
+                r#"<field id="39">16</field><field id="15">51</field>"#,
+            ),
+        ] {
+            let xml = format!(
+                r#"<response><field id="00">15050</field><field id="25">1</field>{rest}<field id="{id}">{first}</field><field id="{id}">{second}</field></response>"#
+            );
+            let reply = parse_xml_response(xml.as_bytes())?;
+            let res = crate::protocol::validate_reply(&sale, &reply)
+                .and_then(|()| require_explicit_outcome(&sale, &reply));
+            assert!(
+                matches!(res, Err(OpenKkmError::Indeterminate(_))),
+                "id={id}: {res:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

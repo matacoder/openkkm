@@ -1,7 +1,7 @@
 use encoding_rs::WINDOWS_1251;
 use openkkm_core::{OpenKkmError, Result};
 use openkkm_transport::ByteTransport;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// Верхняя граница тайм-аута команды, секунды (1 час): `Timeout` запроса больше не принимается.
@@ -181,11 +181,30 @@ pub fn crc16_inpas(data: &[u8]) -> u16 {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SmartSaleMessage {
     pub fields: BTreeMap<u8, Vec<u8>>,
+    /// Поля результата (39, 15, 67), встретившиеся в ответе несколько раз с разными
+    /// значениями. Такой ответ не классифицируется: исход финансовой операции неизвестен.
+    pub conflicting: BTreeSet<u8>,
 }
+
+/// Поля результата операции: повтор с другим значением делает исход неизвестным.
+pub const RESULT_TAGS: [u8; 3] = [tags::STATUS, tags::RESPONSE_CODE_HOST, tags::COMMAND_RESULT];
 
 impl SmartSaleMessage {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Добавляет поле разобранного ответа. Повтор поля результата с другим значением
+    /// отмечается как противоречие (первое значение не перезаписывается последним молча).
+    pub fn push_reply_field(&mut self, tag: u8, val: Vec<u8>) {
+        if RESULT_TAGS.contains(&tag) {
+            if let Some(prev) = self.fields.get(&tag) {
+                if prev.trim_ascii() != val.trim_ascii() {
+                    self.conflicting.insert(tag);
+                }
+            }
+        }
+        self.fields.insert(tag, val);
     }
 
     pub fn set_str(&mut self, tag: u8, val: &str) {
@@ -222,7 +241,7 @@ impl SmartSaleMessage {
 
     /// Decode TLV payload into `SmartSaleMessage`.
     pub fn decode_tlv(mut data: &[u8]) -> Result<Self> {
-        let mut fields = BTreeMap::new();
+        let mut msg = Self::new();
         while !data.is_empty() {
             if data.len() < 3 {
                 return Err(OpenKkmError::Protocol {
@@ -243,17 +262,17 @@ impl SmartSaleMessage {
                 });
             }
             if matches!(tag, tags::OPERATION_CODE | tags::TERMINAL_ID | tags::AMOUNT)
-                && fields.contains_key(&tag)
+                && msg.fields.contains_key(&tag)
             {
                 return Err(OpenKkmError::Protocol {
                     protocol: "INPAS-SA".into(),
                     message: format!("Повторный тег INPAS {tag}"),
                 });
             }
-            fields.insert(tag, data[..len].to_vec());
+            msg.push_reply_field(tag, data[..len].to_vec());
             data = &data[len..];
         }
-        Ok(Self { fields })
+        Ok(msg)
     }
 
     /// Wrap TLV payload in INPAS SA wire frame:
@@ -489,6 +508,27 @@ pub(crate) fn validate_reply(request: &SmartSaleMessage, reply: &SmartSaleMessag
     let op = request.get_str(tags::OPERATION_CODE).unwrap_or_default();
     let actual = reply.get_str(tags::OPERATION_CODE);
     let financial = !matches!(op.as_str(), ops::SERVICE | ops::TEST_LINK);
+    if !reply.conflicting.is_empty() {
+        let list = reply
+            .conflicting
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text = format!(
+            "в ответе INPAS поле результата ({list}) встречается несколько раз с разными значениями"
+        );
+        return Err(if financial {
+            OpenKkmError::Indeterminate(format!(
+                "{text} — исход операции неизвестен, сверьте операцию на терминале"
+            ))
+        } else {
+            OpenKkmError::Protocol {
+                protocol: "INPAS".into(),
+                message: text,
+            }
+        });
+    }
     if (financial || actual.is_some()) && actual.as_deref() != Some(op.as_str()) {
         return Err(mismatch("код операции"));
     }
@@ -597,6 +637,51 @@ mod tests {
         let mut wrong_tid = good.clone();
         wrong_tid.set_str(tags::TERMINAL_ID, "321");
         assert!(validate_reply(&sale, &wrong_tid).is_err());
+    }
+
+    /// Ревью: повтор поля результата с другим значением (39=1, затем 39=16) не должен молча
+    /// превращаться в отказ последним значением — исход финансовой операции неизвестен.
+    #[test]
+    fn sa_repeated_result_field_is_indeterminate() -> Result<()> {
+        let mut sale = SmartSaleMessage::new();
+        sale.set_str(tags::OPERATION_CODE, ops::SALE);
+        sale.set_str(tags::AMOUNT, "100");
+        let tlv = |tag: u8, v: &str| {
+            let mut out = vec![tag, v.len() as u8, 0];
+            out.extend_from_slice(v.as_bytes());
+            out
+        };
+        for (tag, first, second) in [
+            (tags::STATUS, "1", "16"),
+            (tags::RESPONSE_CODE_HOST, "00", "51"),
+            (tags::COMMAND_RESULT, "0", "1"),
+        ] {
+            let mut payload = Vec::new();
+            payload.extend(tlv(tags::OPERATION_CODE, ops::SALE));
+            payload.extend(tlv(tags::AMOUNT, "100"));
+            payload.extend(tlv(tags::STATUS, "1"));
+            payload.extend(tlv(tags::RESPONSE_CODE_HOST, "00"));
+            payload.extend(tlv(tag, first));
+            payload.extend(tlv(tag, second));
+            let reply = SmartSaleMessage::decode_tlv(&payload)?;
+            assert!(reply.conflicting.contains(&tag), "tag={tag}");
+            assert!(
+                matches!(
+                    validate_reply(&sale, &reply),
+                    Err(OpenKkmError::Indeterminate(_))
+                ),
+                "tag={tag}"
+            );
+        }
+        // Повтор с тем же значением — не противоречие.
+        let mut payload = Vec::new();
+        payload.extend(tlv(tags::OPERATION_CODE, ops::SALE));
+        payload.extend(tlv(tags::AMOUNT, "100"));
+        payload.extend(tlv(tags::STATUS, "1"));
+        payload.extend(tlv(tags::STATUS, "1"));
+        let reply = SmartSaleMessage::decode_tlv(&payload)?;
+        assert!(validate_reply(&sale, &reply).is_ok());
+        Ok(())
     }
 
     #[tokio::test]
