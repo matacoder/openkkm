@@ -315,7 +315,10 @@ impl DeviceDriver for GateEmulatorDriver {
                 let found = if uid.is_empty() {
                     self.transactions.back()
                 } else {
-                    self.transactions.iter().rev().find(|t| t.universal_id == uid)
+                    self.transactions
+                        .iter()
+                        .rev()
+                        .find(|t| t.universal_id == uid)
                 };
                 if let Some(tx) = found {
                     Ok(self.build_tx_response(request, tx))
@@ -404,7 +407,11 @@ mod tests {
             let resp = drv
                 .execute(&req(cmd, Some(100.0), Some("000000009999;A0;9")))
                 .await?;
-            assert_eq!(resp.status, ExecuteStatus::Error, "{cmd} с чужим UniversalID");
+            assert_eq!(
+                resp.status,
+                ExecuteStatus::Error,
+                "{cmd} с чужим UniversalID"
+            );
         }
         assert!(drv.transactions.is_empty());
         Ok(())
@@ -413,7 +420,9 @@ mod tests {
     #[tokio::test]
     async fn return_of_existing_sale_is_approved_and_limited_by_amount() -> Result<()> {
         let mut drv = driver();
-        let sale = drv.execute(&req("PayByPaymentCard", Some(150.0), None)).await?;
+        let sale = drv
+            .execute(&req("PayByPaymentCard", Some(150.0), None))
+            .await?;
         assert_eq!(sale.status, ExecuteStatus::Ok);
         let uid = sale.universal_id.clone().unwrap_or_default();
 
@@ -442,7 +451,9 @@ mod tests {
     #[tokio::test]
     async fn nan_amount_is_declined() -> Result<()> {
         let mut drv = driver();
-        let resp = drv.execute(&req("PayByPaymentCard", Some(f64::NAN), None)).await?;
+        let resp = drv
+            .execute(&req("PayByPaymentCard", Some(f64::NAN), None))
+            .await?;
         assert_eq!(resp.status, ExecuteStatus::Error);
         Ok(())
     }
@@ -451,7 +462,8 @@ mod tests {
     async fn transaction_history_is_bounded() -> Result<()> {
         let mut drv = driver();
         for _ in 0..(MAX_EMULATED_TRANSACTIONS + 25) {
-            drv.execute(&req("PayByPaymentCard", Some(1.0), None)).await?;
+            drv.execute(&req("PayByPaymentCard", Some(1.0), None))
+                .await?;
         }
         assert_eq!(drv.transactions.len(), MAX_EMULATED_TRANSACTIONS);
         Ok(())
