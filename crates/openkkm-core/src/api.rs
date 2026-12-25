@@ -489,7 +489,8 @@ pub struct CommandResponse {
     /// Требуется сверка с ККТ/терминалом (возможно — аварийная отмена оплаты).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requires_reconciliation: bool,
-    /// Машиночитаемый вид ошибки: `Indeterminate`, `IdCommandConflict`, `DeviceBusy`, `InvalidRequest`.
+    /// Машиночитаемый вид ошибки: `Indeterminate`, `IdCommandConflict`, `DeviceBusy`,
+    /// `InvalidRequest`, `ReconciliationRequired`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_kind: Option<String>,
 }
@@ -502,6 +503,14 @@ pub const ERROR_KIND_CONFLICT: &str = "IdCommandConflict";
 pub const ERROR_KIND_BUSY: &str = "DeviceBusy";
 /// Значение `ErrorKind` для отклонённого до выполнения запроса.
 pub const ERROR_KIND_INVALID: &str = "InvalidRequest";
+/// Значение `ErrorKind`: новая операция на терминале не начата, пока не сверен исход
+/// предыдущей (код терминала `RECONCILE`).
+pub const ERROR_KIND_RECONCILIATION_REQUIRED: &str = "ReconciliationRequired";
+
+/// Пояснение для кассира: терминал занят или требует сверки, новая операция не начиналась.
+pub const ACQUIRING_RECONCILE_HINT: &str =
+    "Новая операция на терминале не начата. Выполните сверку итогов (Settlement) и проверьте \
+предыдущую операцию; повторите оплату только если предыдущая не прошла";
 
 /// Пояснение к неизвестному исходу, одинаковое для всех путей.
 pub const INDETERMINATE_HINT: &str =
@@ -560,6 +569,14 @@ impl CommandResponse {
             E::Indeterminate(_) => resp.mark_indeterminate(err.to_string()),
             E::Conflict(_) => resp.error_kind = Some(ERROR_KIND_CONFLICT.into()),
             E::InvalidRequest(_) => resp.error_kind = Some(ERROR_KIND_INVALID.into()),
+            E::AcquiringDevice { code, .. } if code == "BUSY" => {
+                resp.error_kind = Some(ERROR_KIND_BUSY.into());
+                resp.message = ACQUIRING_RECONCILE_HINT.into();
+            }
+            E::AcquiringDevice { code, .. } if code == "RECONCILE" => {
+                resp.error_kind = Some(ERROR_KIND_RECONCILIATION_REQUIRED.into());
+                resp.message = ACQUIRING_RECONCILE_HINT.into();
+            }
             _ => {}
         }
         resp
@@ -879,4 +896,50 @@ fn tax_variant_accepts_integer_and_string() -> serde_json::Result<()> {
     }
     assert!(serde_json::from_str::<CommandRequest>(r#"{"TaxVariant":true}"#).is_err());
     Ok(())
+}
+
+#[test]
+fn acquiring_busy_and_reconcile_codes_have_error_kind_and_hint() {
+    use crate::error::OpenKkmError;
+    let busy = CommandResponse::from_error(
+        "PayByPaymentCard",
+        "id",
+        2,
+        &OpenKkmError::AcquiringDevice {
+            code: "BUSY".into(),
+            message: "занят".into(),
+        },
+    );
+    assert_eq!(busy.status, ExecuteStatus::Error);
+    assert_eq!(busy.error_kind.as_deref(), Some(ERROR_KIND_BUSY));
+    assert!(busy.message.contains("сверку итогов"));
+    assert!(!busy.indeterminate);
+
+    let rec = CommandResponse::from_error(
+        "PayByPaymentCard",
+        "id",
+        2,
+        &OpenKkmError::AcquiringDevice {
+            code: "RECONCILE".into(),
+            message: "сверка".into(),
+        },
+    );
+    assert_eq!(rec.status, ExecuteStatus::Error);
+    assert_eq!(
+        rec.error_kind.as_deref(),
+        Some(ERROR_KIND_RECONCILIATION_REQUIRED)
+    );
+    assert!(rec.message.contains("сверку итогов"));
+
+    // Прочие коды терминала не получают ErrorKind.
+    let other = CommandResponse::from_error(
+        "PayByPaymentCard",
+        "id",
+        2,
+        &OpenKkmError::AcquiringDevice {
+            code: "51".into(),
+            message: "отказ".into(),
+        },
+    );
+    assert!(other.error_kind.is_none());
 }

@@ -899,7 +899,7 @@ async fn delete_device(State(state): State<AppState>, Path(num): Path<u32>) -> R
 }
 
 async fn discover_now(State(state): State<AppState>) -> Response {
-    let found = state.manager.run_discovery_once().await;
+    let found = state.manager.run_discovery_manual().await;
     Json(json!({ "ok": true, "discovered": found })).into_response()
 }
 
@@ -1131,6 +1131,17 @@ async fn update_apply(State(state): State<AppState>, body: axum::body::Bytes) ->
 async fn graceful_shutdown_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if state.shutdown_tx.is_some() && state.manager.has_active_command() {
+        // Остановка во время оплаты или печати чека оставила бы операцию с неизвестным исходом.
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "Выполняется фискальная или банковская операция. Дождитесь её завершения и повторите остановку OpenKKM"
+            })),
+        )
+            .into_response();
     }
     if let Some(tx) = state.shutdown_tx.clone() {
         tokio::spawn(async move {

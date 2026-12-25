@@ -919,8 +919,41 @@ impl SberbankDriver {
     }
 
     /// Забирает результат операции, которая завершилась на PIN-pad после тайм-аута.
-    pub fn take_late_result(&self) -> Option<LateOperationResult> {
+    pub fn take_late_operation(&self) -> Option<LateOperationResult> {
         lock_ignore_poison(&self.state.late).take()
+    }
+
+    /// Ответ кассе по операции, завершившейся на PIN-pad после тайм-аута.
+    ///
+    /// Одобрение и явный отказ разбираются так же, как обычный ответ `pilot_nt`; ошибка потока
+    /// или противоречивый ответ остаются «исходом неизвестен» с пометкой о сверке.
+    fn late_to_response(&self, late: LateOperationResult) -> CommandResponse {
+        let num = self.config.num_device;
+        let req = CommandRequest {
+            command: late.command.clone(),
+            id_command: Some(late.id_command.clone()),
+            num_device: num,
+            ..Default::default()
+        };
+        let mut resp = match late.outcome {
+            Ok(out) => self.map_outcome(&req, out).unwrap_or_else(|e| {
+                CommandResponse::from_error(&late.command, &late.id_command, num, &e)
+            }),
+            Err(msg) => CommandResponse::from_error(
+                &late.command,
+                &late.id_command,
+                num,
+                &OpenKkmError::Indeterminate(format!(
+                    "Сбербанк: операция {} завершилась после тайм-аута ошибкой ({msg}); требуется сверка итогов",
+                    late.command
+                )),
+            ),
+        };
+        resp.warning = format!(
+            "Результат операции получен от PIN-pad Сбербанка в {} — после тайм-аута ответа кассе",
+            late.finished_at
+        );
+        resp
     }
 
     /// Идёт ли сейчас операция на PIN-pad (в том числе продолжающаяся после тайм-аута).
@@ -1097,6 +1130,11 @@ impl DeviceDriver for SberbankDriver {
             });
         }
         Ok(())
+    }
+
+    fn take_late_result(&mut self) -> Option<CommandResponse> {
+        let late = self.take_late_operation()?;
+        Some(self.late_to_response(late))
     }
 
     async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
@@ -1385,10 +1423,50 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(!d.is_busy());
-        let late = d.take_late_result();
+        let late = d.take_late_operation();
         assert!(
             matches!(late, Some(ref l) if l.id_command == "id-1" && matches!(l.outcome, Ok(ref o) if o.r_code == "00")),
             "результат операции после тайм-аута потерян: {late:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_result_is_exposed_through_device_driver_trait() {
+        let mut d = SberbankDriver::new(cfg());
+        let res = d
+            .run_blocking("PayByPaymentCard", "id-late", true, 30, || {
+                std::thread::sleep(Duration::from_millis(200));
+                Ok(outcome(0, "00"))
+            })
+            .await;
+        assert!(
+            matches!(res, Err(OpenKkmError::Indeterminate(_))),
+            "{res:?}"
+        );
+        assert!(DeviceDriver::take_late_result(&mut d).is_none());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let late = DeviceDriver::take_late_result(&mut d);
+        assert!(
+            matches!(late, Some(ref r) if r.id_command == "id-late"
+                && r.status == ExecuteStatus::Ok
+                && !r.indeterminate
+                && r.warning.contains("после тайм-аута")),
+            "{late:?}"
+        );
+        assert!(DeviceDriver::take_late_result(&mut d).is_none());
+
+        // Противоречивый поздний ответ (код 0 + отказ) остаётся «исходом неизвестен».
+        let _ = d
+            .run_blocking("PayByPaymentCard", "id-odd", true, 30, || {
+                std::thread::sleep(Duration::from_millis(200));
+                Ok(outcome(0, "05"))
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let odd = DeviceDriver::take_late_result(&mut d);
+        assert!(
+            matches!(odd, Some(ref r) if r.id_command == "id-odd" && r.indeterminate),
+            "{odd:?}"
         );
     }
 

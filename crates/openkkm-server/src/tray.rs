@@ -452,7 +452,7 @@ mod win_tray {
             CMD_DISCOVER => {
                 let mgr = ctx.manager.clone();
                 ctx.rt.spawn(async move {
-                    let found = mgr.run_discovery_once().await;
+                    let found = mgr.run_discovery_manual().await;
                     tracing::info!(count = found.len(), "Tray Plug & Play discovery completed");
                 });
             }

@@ -30,10 +30,129 @@ fn kopecks(value: f64) -> Result<i64> {
         .ok_or_else(|| OpenKkmError::InvalidRequest("Недопустимая денежная сумма".into()))
 }
 
-/// Окно, в котором повтор идентичного запроса БЕЗ IdCommand распознаётся как повтор.
-const AUTO_ID_DEDUP_WINDOW: Duration = Duration::from_secs(120);
-/// Сколько ждать завершения выполняющихся команд перед OnOffUnut.
-const LIFECYCLE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Сколько ждать ответа актора устройства на запрос позднего результата (GetRezult не должен
+/// зависать, пока устройство выполняет другую команду).
+const LATE_RESULT_POLL_TIMEOUT: Duration = Duration::from_millis(500);
+/// Сколько поздних результатов, не востребованных GetRezult, хранит актор устройства.
+const LATE_RESULT_STASH_LIMIT: usize = 32;
+
+/// Счётчик выполняющихся команд; уменьшается при любом завершении (в том числе при отмене).
+struct CounterGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl CounterGuard {
+    fn new(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for CounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Отметка «устройство выполняет команду» для конкретного слота.
+struct DeviceBusyGuard {
+    map: Arc<DashMap<u32, usize>>,
+    num: u32,
+}
+
+impl DeviceBusyGuard {
+    fn new(map: &Arc<DashMap<u32, usize>>, num: u32) -> Self {
+        *map.entry(num).or_insert(0) += 1;
+        Self {
+            map: Arc::clone(map),
+            num,
+        }
+    }
+}
+
+impl Drop for DeviceBusyGuard {
+    fn drop(&mut self) {
+        if let Some(mut n) = self.map.get_mut(&self.num) {
+            *n = n.saturating_sub(1);
+        }
+        self.map.remove_if(&self.num, |_, n| *n == 0);
+    }
+}
+
+/// Данные банковской операции из ответа терминала для `RezultProcessing`.
+fn processing_from_response(command: &str, r: &CommandResponse) -> ProcessingResult {
+    ProcessingResult {
+        command: command.to_string(),
+        status: r.status,
+        error: r.error.clone(),
+        universal_id: r.universal_id.clone().unwrap_or_default(),
+        amount: r.amount.unwrap_or_default(),
+        card_number: r.card_number.clone().unwrap_or_default(),
+        receipt_number: r.receipt_number.clone().unwrap_or_default(),
+        rrn_code: r.rrn_code.clone().unwrap_or_default(),
+        authorization_code: r.authorization_code.clone().unwrap_or_default(),
+        id_processing: r.id_processing.clone().unwrap_or_default(),
+        slip: r.slip.clone().unwrap_or_default(),
+        print_slip_on_terminal: r.print_slip_on_terminal.unwrap_or(false),
+        terminal_id: r.terminal_id.clone().unwrap_or_default(),
+        trans_date: r.trans_date.clone().unwrap_or_default(),
+    }
+}
+
+/// Идентификатор, с которым банковская часть `RegisterCheck` (`PayByProcessing`)
+/// передаётся терминалу.
+fn acquiring_id_for(id_cmd: &str) -> String {
+    format!("{id_cmd}-acq")
+}
+
+/// Объединяет запись «исход неизвестен» с поздним результатом терминала.
+///
+/// Прямая банковская команда (тот же IdCommand) получает фактический ответ терминала.
+/// Для `RegisterCheck` с оплатой (`IdCommand-acq`) чек не печатался: одобрение после
+/// тайм-аута оставляет «требуется сверка» (деньги списаны, чека нет), явный отказ банка
+/// делает исход известным (не списано и не пробито).
+fn merge_late_result(
+    id_cmd: &str,
+    current: &CommandResponse,
+    late: CommandResponse,
+) -> CommandResponse {
+    if late.id_command == id_cmd {
+        let mut resp = late;
+        resp.id_command = id_cmd.to_owned();
+        if resp.amount.is_none() {
+            resp.amount = current.amount;
+        }
+        return resp;
+    }
+    let mut resp = current.clone();
+    let proc_res = processing_from_response(&late.command, &late);
+    if late.status == ExecuteStatus::Ok {
+        resp.mark_indeterminate(format!(
+            "Оплата одобрена терминалом после тайм-аута (RRN: {}), чек не пробит — требуется \
+             сверка: пробейте чек на эту сумму или выполните отмену оплаты",
+            proc_res.rrn_code
+        ));
+        mirror_processing(&mut resp, &proc_res);
+        resp.warning = format!(
+            "ВНИМАНИЕ: оплата по карте прошла после тайм-аута (RRN: {}, UniversalID: {}), чек не пробит. \
+             Не повторяйте оплату до сверки с терминалом! {}",
+            proc_res.rrn_code, proc_res.universal_id, late.warning
+        );
+    } else if !late.indeterminate {
+        resp.status = ExecuteStatus::Error;
+        resp.indeterminate = false;
+        resp.requires_reconciliation = false;
+        resp.error_kind = None;
+        resp.error = format!(
+            "Эквайринг перед печатью чека: {}. Оплата не прошла, чек не пробит",
+            late.error
+        );
+        resp.message = String::new();
+        resp.warning = late.warning.clone();
+    } else {
+        resp.warning = format!("{} {}", late.warning, late.error).trim().to_owned();
+    }
+    resp.rezult_processing = Some(Box::new(proc_res));
+    resp
+}
 
 /// Команды, повтор которых без IdCommand может дать второй чек или второе списание.
 fn is_money_command(cmd: &str) -> bool {
@@ -298,6 +417,12 @@ enum ActorMsg {
     },
     /// Force-close stale connection and re-run `driver.init()`, returning the real result.
     Reconnect(oneshot::Sender<Result<()>>),
+    /// Поздний результат операции с одним из указанных IdCommand (см.
+    /// [`DeviceDriver::take_late_result`]); прочие поздние результаты остаются у актора.
+    TakeLateResult {
+        id_commands: Vec<String>,
+        reply: oneshot::Sender<Option<CommandResponse>>,
+    },
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -335,6 +460,14 @@ pub struct DeviceManager {
     discovery_lock: tokio::sync::Mutex<()>,
     /// Отпечаток запроса без IdCommand → (сгенерированный IdCommand, время приёма).
     auto_ids: DashMap<String, (String, std::time::Instant)>,
+    /// Окно распознавания повтора денежной команды без IdCommand (`server.auto_id_dedup_window_secs`).
+    auto_id_dedup_window: Duration,
+    /// Ожидание завершения команд перед OnOffUnut (`server.lifecycle_lock_timeout_ms`).
+    lifecycle_lock_timeout: Duration,
+    /// Число выполняющихся команд, меняющих состояние ККТ/терминала.
+    active_commands: Arc<std::sync::atomic::AtomicUsize>,
+    /// Слот → число команд, переданных актору и ещё не завершённых.
+    busy_devices: Arc<DashMap<u32, usize>>,
     started_at: DateTime<Utc>,
 }
 
@@ -345,9 +478,11 @@ impl DeviceManager {
         } else {
             Some(PathBuf::from(&config.server.data_dir).join("commands_wal.jsonl"))
         };
-        let store = Arc::new(CommandStore::open(
+        let history = config.server.max_command_history;
+        let store = Arc::new(CommandStore::open_with_retention(
             wal_path,
-            config.server.max_command_history,
+            history,
+            history.max(config.server.min_dedup_retention),
         )?);
         let permit_client = PermitRegimClient::new(config.permit_regim.clone());
         let telemetry = TelemetryReporter::start(&config.telemetry);
@@ -367,6 +502,10 @@ impl DeviceManager {
             events_tx,
             discovery_lock: tokio::sync::Mutex::new(()),
             auto_ids: DashMap::new(),
+            auto_id_dedup_window: Duration::from_secs(config.server.auto_id_dedup_window_secs),
+            lifecycle_lock_timeout: Duration::from_millis(config.server.lifecycle_lock_timeout_ms),
+            active_commands: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            busy_devices: Arc::new(DashMap::new()),
             started_at: Utc::now(),
         });
 
@@ -430,9 +569,20 @@ impl DeviceManager {
         if self.actors.contains_key(&cfg.num_device) {
             return Err(OpenKkmError::Conflict("Номер устройства уже занят".into()));
         }
+        let driver = self.build_driver(cfg.clone())?;
+        self.spawn_actor_with_driver(cfg, driver)
+    }
+
+    fn spawn_actor_with_driver(
+        &self,
+        cfg: DeviceConfig,
+        mut driver: Box<dyn DeviceDriver>,
+    ) -> Result<()> {
+        if self.actors.contains_key(&cfg.num_device) {
+            return Err(OpenKkmError::Conflict("Номер устройства уже занят".into()));
+        }
         let shift_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let closed = shift_closed.clone();
-        let mut driver = self.build_driver(cfg.clone())?;
         let initial_health = if cfg.enabled {
             DeviceHealth::Offline
         } else {
@@ -465,6 +615,7 @@ impl DeviceManager {
             let mut last_error: Option<String> = None;
             let mut last_ok_at: Option<DateTime<Utc>> = None;
             let mut health = initial_health;
+            let mut late_stash: Vec<CommandResponse> = Vec::new();
 
             // Открытие COM выполняется в блокирующей задаче. Дожидаемся его до Shutdown.
             if enabled {
@@ -524,6 +675,30 @@ impl DeviceManager {
                 match msg {
                     ActorMsg::Validate { request, reply } => {
                         let _ = reply.send(driver.validate_check(&request));
+                    }
+                    ActorMsg::TakeLateResult { id_commands, reply } => {
+                        while let Some(late) = driver.take_late_result() {
+                            tracing::warn!(
+                                num_device = num,
+                                cmd = %late.command,
+                                id_command = %late.id_command,
+                                status = ?late.status,
+                                "Поздний результат операции после тайм-аута"
+                            );
+                            late_stash.push(late);
+                        }
+                        if late_stash.len() > LATE_RESULT_STASH_LIMIT {
+                            let extra = late_stash.len() - LATE_RESULT_STASH_LIMIT;
+                            late_stash.drain(..extra);
+                        }
+                        let found = late_stash
+                            .iter()
+                            .position(|r| id_commands.contains(&r.id_command))
+                            .map(|i| late_stash.remove(i));
+                        // Запрос мог устареть (GetRezult не дождался ответа) — результат не теряем.
+                        if let Err(Some(unclaimed)) = reply.send(found) {
+                            late_stash.push(unclaimed);
+                        }
                     }
                     ActorMsg::Shutdown(done) => {
                         driver.reset_connection().await;
@@ -754,7 +929,8 @@ impl DeviceManager {
         let _guard = self.discovery_lock.lock().await;
         let app_cfg = self.config.read().await.clone();
         let busy = self.discovery_busy_endpoints();
-        let found = openkkm_discovery::scan_all(&app_cfg.discovery, &busy).await;
+        let opts = self.scan_options(&app_cfg.discovery, true);
+        let found = openkkm_discovery::scan_all_with(&app_cfg.discovery, &busy, &opts).await;
 
         let mut candidates = Vec::new();
         let mut seen_hw: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1098,7 +1274,9 @@ impl DeviceManager {
             // Пути к нативным библиотекам (ДТО 10 АТОЛ, pilot_nt Сбербанка) принимаются только из
             // доверенных системных каталогов: иначе через API можно загрузить чужую DLL.
             {
-                use crate::library_paths::{validate_optional_native_library_path, NativeLibraryKind};
+                use crate::library_paths::{
+                    validate_optional_native_library_path, NativeLibraryKind,
+                };
                 if let Some(atol) = cfg.atol.as_ref() {
                     validate_optional_native_library_path(
                         NativeLibraryKind::AtolFptr10,
@@ -1662,10 +1840,58 @@ impl DeviceManager {
     /// Run an on-demand Plug-and-Play hardware scan and auto-configure discovered devices.
     /// Serialized behind `discovery_lock` so watcher, UI and wizard never probe the same port simultaneously.
     pub async fn run_discovery_once(&self) -> Vec<DiscoveredDevice> {
+        self.run_discovery(false).await
+    }
+
+    /// Скан, запрошенный пользователем (кнопка в Web UI или меню трея): зонд DualConnector
+    /// выполняется сразу, без минимального интервала фонового скана.
+    pub async fn run_discovery_manual(&self) -> Vec<DiscoveredDevice> {
+        self.run_discovery(true).await
+    }
+
+    /// Параметры активного зондирования: флаги из `[discovery]`, запрет зонда DualConnector,
+    /// пока эквайринговое устройство выполняет операцию, и интервал зонда DLL
+    /// (для ручного скана — без ограничения).
+    fn scan_options(
+        &self,
+        disc: &openkkm_core::config::DiscoveryConfig,
+        manual: bool,
+    ) -> openkkm_discovery::ScanOptions {
+        let mut opts = openkkm_discovery::ScanOptions {
+            probe_unknown_serial: disc.probe_unknown_serial,
+            probe_unknown_lan: disc.probe_unknown_lan,
+            acquiring_busy: self.acquiring_busy(),
+            ..Default::default()
+        };
+        if manual {
+            opts.dll_probe_min_interval = Duration::ZERO;
+        }
+        opts
+    }
+
+    /// Эквайринговое устройство сейчас выполняет команду.
+    pub fn acquiring_busy(&self) -> bool {
+        self.busy_devices.iter().any(|e| {
+            *e.value() > 0
+                && self
+                    .actors
+                    .get(e.key())
+                    .is_some_and(|h| h.config.kind.is_acquiring())
+        })
+    }
+
+    /// Выполняется фискальная, банковская или иная меняющая состояние команда: штатная
+    /// остановка сервера в этот момент оставила бы операцию с неизвестным исходом.
+    pub fn has_active_command(&self) -> bool {
+        self.active_commands.load(Ordering::SeqCst) > 0
+    }
+
+    async fn run_discovery(&self, manual: bool) -> Vec<DiscoveredDevice> {
         let _guard = self.discovery_lock.lock().await;
         let disc_cfg = self.config.read().await.discovery.clone();
         let busy = self.discovery_busy_endpoints();
-        let found = openkkm_discovery::scan_all(&disc_cfg, &busy).await;
+        let opts = self.scan_options(&disc_cfg, manual);
+        let found = openkkm_discovery::scan_all_with(&disc_cfg, &busy, &opts).await;
         if !found.is_empty() {
             let _ = self.apply_discovered_devices(&found).await;
             let summary: Vec<String> = found.iter().map(|d| format!("{:?}", d.kind)).collect();
@@ -1702,7 +1928,7 @@ impl DeviceManager {
 
             // Initial startup scan (USB + LAN)
             let _ = mgr.run_discovery_once().await;
-            let mut last_sig = openkkm_discovery::serial_port_signature();
+            let mut last_sig = openkkm_discovery::serial_port_signature_async().await;
             let mut ticks_since_lan = 0u32;
 
             loop {
@@ -1714,7 +1940,7 @@ impl DeviceManager {
                         }
                     }
                     _ = tokio::time::sleep(interval) => {
-                        let cur_sig = openkkm_discovery::serial_port_signature();
+                        let cur_sig = openkkm_discovery::serial_port_signature_async().await;
                         let any_offline = mgr.snapshots().iter().any(|s| {
                             s.health == DeviceHealth::Offline
                         });
@@ -1807,7 +2033,7 @@ impl DeviceManager {
             "List" => return self.handle_list(&req),
             "GetServerData" => return self.handle_server_data(&id_cmd),
             "GetRezult" => {
-                let resp = self.handle_get_rezult(&id_cmd);
+                let resp = self.handle_get_rezult(&id_cmd).await;
                 self.audit.log_command("Сервер", &req, &resp, 0);
                 return resp;
             }
@@ -1817,12 +2043,15 @@ impl DeviceManager {
         }
 
         // Слот не может сменить владельца между списанием и фискализацией.
-        // OnOffUnut ждёт завершения выполняющихся команд не дольше LIFECYCLE_LOCK_TIMEOUT:
+        // OnOffUnut ждёт завершения выполняющихся команд не дольше `lifecycle_lock_timeout`:
         // честный RwLock иначе остановил бы все устройства на время оплаты.
         let exclusive = cmd_name == "OnOffUnut";
         let lease = if exclusive {
-            match tokio::time::timeout(LIFECYCLE_LOCK_TIMEOUT, self.lifecycle.clone().write_owned())
-                .await
+            match tokio::time::timeout(
+                self.lifecycle_lock_timeout,
+                self.lifecycle.clone().write_owned(),
+            )
+            .await
             {
                 Ok(guard) => (Some(guard), None),
                 Err(_) => {
@@ -1893,6 +2122,9 @@ impl DeviceManager {
 
         let (begin_tx, begin_rx) = oneshot::channel::<Option<CommandResponse>>();
         let (done_tx, done_rx) = oneshot::channel::<CommandResponse>();
+        // Отметка держится до завершения задачи выполнения, даже если HTTP-клиент отключился.
+        let active =
+            (!is_read_only_command(&cmd_name)).then(|| CounterGuard::new(&self.active_commands));
 
         // Регистрация и выполнение идут в отдельной задаче: обрыв HTTP-соединения (отмена
         // future обработчика) не может оставить запись «выполняется» без выполнения.
@@ -1965,6 +2197,7 @@ impl DeviceManager {
                 }
             }
             drop(lease);
+            drop(active);
             let _ = done_tx.send(resp);
         });
 
@@ -2014,7 +2247,7 @@ impl DeviceManager {
     /// Решение: ответ из прошлого НЕ подставляется для завершённой команды, потому что два
     /// одинаковых чека подряд — нормальная продажа (два одинаковых кофе), и подмена ответа
     /// оставила бы покупку без чека. Но если идентичная команда без IdCommand пришла в
-    /// течение [`AUTO_ID_DEDUP_WINDOW`] и предыдущая ещё выполняется (или её исход неизвестен),
+    /// течение `server.auto_id_dedup_window_secs` и предыдущая ещё выполняется (или её исход неизвестен),
     /// новая операция не запускается: возвращается статус предыдущей с её IdCommand —
     /// это типичный повтор после обрыва связи, а параллельная одинаковая продажа на одной ККТ
     /// невозможна. Для завершённой предыдущей команды операция выполняется, а в `Warning`
@@ -2032,10 +2265,10 @@ impl DeviceManager {
             command = %cmd_name,
             num_device = target_num,
             "Денежная команда без IdCommand: повтор после обрыва связи распознаётся только в окне {} с",
-            AUTO_ID_DEDUP_WINDOW.as_secs()
+            self.auto_id_dedup_window.as_secs()
         );
-        self.auto_ids
-            .retain(|_, (_, at)| at.elapsed() < AUTO_ID_DEDUP_WINDOW);
+        let window = self.auto_id_dedup_window;
+        self.auto_ids.retain(|_, (_, at)| at.elapsed() < window);
         let now = std::time::Instant::now();
         let mut warning = String::new();
         match self.auto_ids.entry(fingerprint.to_owned()) {
@@ -2212,7 +2445,7 @@ impl DeviceManager {
                 universal_id: req.universal_id.clone(),
                 rrn_code: req.rrn_code.clone(),
                 authorization_code: req.authorization_code.clone(),
-                id_command: Some(format!("{id_cmd}-acq")),
+                id_command: Some(acquiring_id_for(&id_cmd)),
                 timeout: req.timeout,
                 ..Default::default()
             };
@@ -2237,6 +2470,10 @@ impl DeviceManager {
                 if acq_unknown {
                     // Исход оплаты неизвестен — деньги могли списаться, чек не печатался.
                     err.mark_indeterminate(format!("{err_msg}. Чек не пробит"));
+                } else if acq_resp.error_kind.is_some() {
+                    // «Терминал занят» / «требуется сверка»: понятная подсказка кассиру.
+                    err.error_kind.clone_from(&acq_resp.error_kind);
+                    err.message.clone_from(&acq_resp.message);
                 }
                 err.rezult_processing = Some(Box::new(ProcessingResult {
                     command: acq_cmd.to_string(),
@@ -2478,6 +2715,7 @@ impl DeviceManager {
         };
         let tx = handle.tx.clone();
         drop(handle);
+        let _busy = DeviceBusyGuard::new(&self.busy_devices, num_device);
 
         let (reply_tx, reply_rx) = oneshot::channel();
         if tx
@@ -2500,10 +2738,17 @@ impl DeviceManager {
         match reply_rx.await {
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) => {
-                // Для команд только чтения обрыв связи — обычная ошибка (повтор безопасен);
-                // для меняющих состояние — неизвестный исход.
+                // Драйверы сами возвращают Indeterminate, когда запрос мог дойти до устройства:
+                // АТОЛ — для фискальных заданий, Штрих-М — после отправки кадра, INPAS и
+                // Сбербанк — для финансовых операций. `Transport` означает, что соединение
+                // не установлено или закрыто ДО отправки: команда не выполнялась, это обычная
+                // ошибка (Status=2), иначе касса не сможет повторить заведомо не начатую
+                // операцию. Тайм-аут остаётся неоднозначным для любой меняющей состояние
+                // команды (не финансовые команды терминала, нефискальная печать), поэтому
+                // для неё по-прежнему «исход неизвестен». Для команд только чтения тайм-аут —
+                // обычная ошибка (повтор безопасен).
                 let e = if matches!(e, OpenKkmError::Indeterminate(_))
-                    || (e.is_retryable_transport() && !is_read_only_command(&cmd))
+                    || (matches!(e, OpenKkmError::Timeout { .. }) && !is_read_only_command(&cmd))
                 {
                     OpenKkmError::Indeterminate(format!("требуется сверка перед повтором. {e}"))
                 } else {
@@ -2932,7 +3177,63 @@ impl DeviceManager {
         resp
     }
 
-    fn handle_get_rezult(&self, id_cmd: &str) -> CommandResponse {
+    /// Поздний результат операции с одним из `ids` от эквайринговых устройств.
+    async fn collect_late_result(&self, ids: &[String]) -> Option<CommandResponse> {
+        let txs: Vec<mpsc::Sender<ActorMsg>> = self
+            .actors
+            .iter()
+            .filter(|h| h.config.kind.is_acquiring())
+            .map(|h| h.tx.clone())
+            .collect();
+        for tx in txs {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let msg = ActorMsg::TakeLateResult {
+                id_commands: ids.to_vec(),
+                reply: reply_tx,
+            };
+            if tx.try_send(msg).is_err() {
+                continue;
+            }
+            if let Ok(Ok(Some(late))) =
+                tokio::time::timeout(LATE_RESULT_POLL_TIMEOUT, reply_rx).await
+            {
+                return Some(late);
+            }
+        }
+        None
+    }
+
+    /// Для записи «исход неизвестен» запрашивает у терминала поздний результат этой операции
+    /// и, если он есть, обновляет журнал команд.
+    async fn reconcile_with_late_result(
+        &self,
+        id_cmd: &str,
+        current: &CommandResponse,
+    ) -> Option<CommandResponse> {
+        let ids = vec![id_cmd.to_owned(), acquiring_id_for(id_cmd)];
+        let late = self.collect_late_result(&ids).await?;
+        let mut merged = merge_late_result(id_cmd, current, late);
+        self.audit.log_system(
+            "WARN",
+            &format!(
+                "Получен поздний результат операции IdCommand={id_cmd} (статус {:?})",
+                merged.status
+            ),
+        );
+        if let Err(e) = self.store.update(id_cmd, merged.clone()).await {
+            merged.requires_reconciliation = true;
+            merged.warning = format!(
+                "Не удалось сохранить поздний результат в журнале. Требуется сверка: {e}. {}",
+                merged.warning
+            );
+            if let Err(e) = self.store.publish_unpersisted(id_cmd, merged.clone()).await {
+                tracing::error!(%e, "Не удалось опубликовать поздний результат в памяти");
+            }
+        }
+        Some(merged)
+    }
+
+    async fn handle_get_rezult(&self, id_cmd: &str) -> CommandResponse {
         if id_cmd.is_empty() {
             return CommandResponse::error(
                 "GetRezult",
@@ -2943,7 +3244,14 @@ impl DeviceManager {
             );
         }
         match self.store.get(id_cmd) {
-            Some(rec) => {
+            Some(mut rec) => {
+                if rec.response.indeterminate {
+                    if let Some(updated) =
+                        self.reconcile_with_late_result(id_cmd, &rec.response).await
+                    {
+                        rec.response = updated;
+                    }
+                }
                 // Canonical GetRezult envelope: outer Status=0 / Command="GetRezult",
                 // inner Rezult carries the actual command's Command, Status (0/1/2/4), and payload.
                 let mut env = CommandResponse::ok("GetRezult", id_cmd, rec.response.num_device);
@@ -3334,6 +3642,463 @@ mod connector_tests {
             .iter()
             .any(|d| d.num_device == 2 && d.kind == DeviceKind::GateEmulator));
         manager.shutdown_all().await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod late_result_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    type Script = Arc<Mutex<VecDeque<Result<CommandResponse>>>>;
+
+    /// Драйвер-заглушка: ответы по очереди из `script`, поздние результаты из `late`,
+    /// необязательная задержка выполнения до сигнала `gate`.
+    struct MockDriver {
+        cfg: DeviceConfig,
+        script: Script,
+        late: Arc<Mutex<VecDeque<CommandResponse>>>,
+        gate: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DeviceDriver for MockDriver {
+        fn config(&self) -> &DeviceConfig {
+            &self.cfg
+        }
+        async fn init(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
+            if let Some(gate) = &self.gate {
+                gate.notified().await;
+            }
+            let next = self.script.lock().ok().and_then(|mut q| q.pop_front());
+            next.unwrap_or_else(|| {
+                Ok(CommandResponse::ok(
+                    &request.command,
+                    request.id_command.clone().unwrap_or_default(),
+                    self.cfg.num_device,
+                ))
+            })
+        }
+        fn list_item(&self, _active: bool) -> UnitListItem {
+            UnitListItem::default()
+        }
+        async fn reset_connection(&mut self) {}
+        fn take_late_result(&mut self) -> Option<CommandResponse> {
+            self.late.lock().ok().and_then(|mut q| q.pop_front())
+        }
+    }
+
+    struct Harness {
+        mgr: Arc<DeviceManager>,
+        script: Script,
+        late: Arc<Mutex<VecDeque<CommandResponse>>>,
+    }
+
+    fn mock_cfg(num: u32, kind: DeviceKind) -> DeviceConfig {
+        DeviceConfig {
+            num_device: num,
+            id_device: format!("mock-{num}"),
+            name: "Заглушка".into(),
+            kind,
+            enabled: true,
+            hardware_id: None,
+            auto_managed: false,
+            transport: TransportConfig::Virtual,
+            atol: None,
+            shtrih: None,
+            inpas: None,
+            sberbank: None,
+            scale: None,
+        }
+    }
+
+    fn harness(
+        num: u32,
+        kind: DeviceKind,
+        gate: Option<Arc<tokio::sync::Notify>>,
+    ) -> Result<Harness> {
+        let mut cfg = AppConfig::default();
+        cfg.server.allow_emulator = true;
+        cfg.server.data_dir.clear();
+        cfg.telemetry.enabled = false;
+        let mgr = DeviceManager::new(cfg, None)?;
+        let script: Script = Arc::default();
+        let late: Arc<Mutex<VecDeque<CommandResponse>>> = Arc::default();
+        let dcfg = mock_cfg(num, kind);
+        mgr.spawn_actor_with_driver(
+            dcfg.clone(),
+            Box::new(MockDriver {
+                cfg: dcfg,
+                script: Arc::clone(&script),
+                late: Arc::clone(&late),
+                gate,
+            }),
+        )?;
+        Ok(Harness { mgr, script, late })
+    }
+
+    fn push(q: &Script, r: Result<CommandResponse>) {
+        if let Ok(mut q) = q.lock() {
+            q.push_back(r);
+        }
+    }
+
+    fn push_late(q: &Arc<Mutex<VecDeque<CommandResponse>>>, r: CommandResponse) {
+        if let Ok(mut q) = q.lock() {
+            q.push_back(r);
+        }
+    }
+
+    fn request(v: serde_json::Value) -> Result<CommandRequest> {
+        serde_json::from_value(v).map_err(|e| OpenKkmError::InvalidRequest(e.to_string()))
+    }
+
+    fn approved(id: &str, num: u32) -> CommandResponse {
+        let mut r = CommandResponse::ok("PayByPaymentCard", id, num);
+        r.rrn_code = Some("RRN-777".into());
+        r.authorization_code = Some("AUTH1".into());
+        r.amount = Some(10.0);
+        r.warning = "Результат операции получен после тайм-аута ответа кассе".into();
+        r
+    }
+
+    async fn get_rezult(mgr: &Arc<DeviceManager>, id: &str) -> Result<CommandResponse> {
+        let env = mgr
+            .execute_command(request(
+                serde_json::json!({"Command":"GetRezult","IdCommand":id}),
+            )?)
+            .await;
+        env.rezult
+            .map(|b| *b)
+            .ok_or_else(|| OpenKkmError::Internal(format!("нет Rezult: {}", env.error)))
+    }
+
+    // П.2: Transport (соединение закрыто до отправки) — обычная ошибка, тайм-аут — неизвестный исход.
+    #[tokio::test]
+    async fn transport_error_is_not_indeterminate_but_timeout_is() -> Result<()> {
+        let h = harness(7, DeviceKind::KktEmulator, None)?;
+        push(
+            &h.script,
+            Err(OpenKkmError::Transport {
+                endpoint: "tcp://127.0.0.1:1".into(),
+                message: "соединение не установлено".into(),
+            }),
+        );
+        let cmd = |id: &str| CommandRequest {
+            command: "OpenShift".into(),
+            id_command: Some(id.into()),
+            ..Default::default()
+        };
+        let r = h.mgr.send_to_actor(7, cmd("t-1")).await;
+        assert_eq!(r.status, ExecuteStatus::Error, "{r:?}");
+        assert!(!r.indeterminate && !r.requires_reconciliation);
+
+        push(
+            &h.script,
+            Err(OpenKkmError::Timeout {
+                timeout_ms: 10,
+                context: "нет ответа".into(),
+            }),
+        );
+        let r = h.mgr.send_to_actor(7, cmd("t-2")).await;
+        assert_eq!(r.status, ExecuteStatus::Run, "{r:?}");
+        assert!(r.indeterminate);
+
+        // Indeterminate от драйвера передаётся как есть.
+        push(
+            &h.script,
+            Err(OpenKkmError::Indeterminate("кадр отправлен".into())),
+        );
+        let r = h.mgr.send_to_actor(7, cmd("t-3")).await;
+        assert!(r.indeterminate && r.status == ExecuteStatus::Run);
+
+        // Команда только чтения: тайм-аут — обычная ошибка (повтор безопасен).
+        for _ in 0..2 {
+            push(
+                &h.script,
+                Err(OpenKkmError::Timeout {
+                    timeout_ms: 10,
+                    context: "нет ответа".into(),
+                }),
+            );
+        }
+        let ro = CommandRequest {
+            command: "GetDataKKT".into(),
+            id_command: Some("t-4".into()),
+            ..Default::default()
+        };
+        let r = h.mgr.send_to_actor(7, ro).await;
+        assert_eq!(r.status, ExecuteStatus::Error);
+        assert!(!r.indeterminate);
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // П.3: GetRezult по операции с неизвестным исходом забирает поздний результат терминала.
+    #[tokio::test]
+    async fn get_rezult_picks_up_late_terminal_result() -> Result<()> {
+        let h = harness(7, DeviceKind::SberbankPilot, None)?;
+        push(
+            &h.script,
+            Err(OpenKkmError::Indeterminate("тайм-аут PIN-pad".into())),
+        );
+        let first = h
+            .mgr
+            .execute_command(request(serde_json::json!({
+                "Command":"PayByPaymentCard","NumDevice":7,"Amount":10.0,"IdCommand":"late-1"
+            }))?)
+            .await;
+        assert!(
+            first.indeterminate && first.status == ExecuteStatus::Run,
+            "{first:?}"
+        );
+
+        // Позднего результата ещё нет — запись остаётся «исход неизвестен».
+        let still = get_rezult(&h.mgr, "late-1").await?;
+        assert!(still.indeterminate);
+
+        // Чужой поздний результат не применяется к этой команде и не теряется.
+        push_late(&h.late, approved("other-op", 7));
+        let still = get_rezult(&h.mgr, "late-1").await?;
+        assert!(still.indeterminate, "{still:?}");
+        let other = h.mgr.collect_late_result(&["other-op".to_owned()]).await;
+        assert!(other.is_some_and(|r| r.id_command == "other-op"));
+
+        push_late(&h.late, approved("late-1", 7));
+        let done = get_rezult(&h.mgr, "late-1").await?;
+        assert_eq!(done.status, ExecuteStatus::Ok, "{done:?}");
+        assert!(!done.indeterminate);
+        assert_eq!(done.rrn_code.as_deref(), Some("RRN-777"));
+        assert!(done.warning.contains("после тайм-аута"));
+        // Результат сохранён в журнале: повторный GetRezult возвращает его же.
+        let again = get_rezult(&h.mgr, "late-1").await?;
+        assert_eq!(again.status, ExecuteStatus::Ok);
+        assert_eq!(
+            h.mgr.store.get("late-1").map(|r| r.status),
+            Some(ExecuteStatus::Ok)
+        );
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    fn sale(id: &str) -> Result<CommandRequest> {
+        request(serde_json::json!({
+            "Command":"RegisterCheck","NumDevice":1,"IdCommand":id,
+            "PayByProcessing":true,"NumDeviceByProcessing":7,"TaxVariant":0,
+            "ElectronicPayment":10.0,"PrintSlipAfterCheck":false,
+            "CheckStrings":[{"Register":{"Name":"Товар","Quantity":2,"Price":5,"Tax":22}}]
+        }))
+    }
+
+    // П.3: оплата в составе чека одобрена после тайм-аута — чек не пробит, остаётся «сверка».
+    #[tokio::test]
+    async fn late_approval_of_check_payment_keeps_reconciliation() -> Result<()> {
+        let h = harness(7, DeviceKind::SberbankPilot, None)?;
+        push(
+            &h.script,
+            Err(OpenKkmError::Indeterminate("тайм-аут PIN-pad".into())),
+        );
+        let first = h.mgr.execute_command(sale("sale-1")?).await;
+        assert!(first.indeterminate, "{first:?}");
+        push_late(&h.late, approved(&acquiring_id_for("sale-1"), 7));
+        let r = get_rezult(&h.mgr, "sale-1").await?;
+        assert_eq!(r.command, "RegisterCheck");
+        assert!(r.indeterminate && r.requires_reconciliation, "{r:?}");
+        assert_eq!(r.rrn_code.as_deref(), Some("RRN-777"));
+        assert!(r.warning.contains("после тайм-аута"), "{}", r.warning);
+        assert!(r
+            .rezult_processing
+            .as_ref()
+            .is_some_and(|p| p.rrn_code == "RRN-777" && p.status == ExecuteStatus::Ok));
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // П.3: явный поздний отказ банка — исход известен: не списано, чек не пробит.
+    #[tokio::test]
+    async fn late_decline_of_check_payment_resolves_outcome() -> Result<()> {
+        let h = harness(7, DeviceKind::SberbankPilot, None)?;
+        push(
+            &h.script,
+            Err(OpenKkmError::Indeterminate("тайм-аут PIN-pad".into())),
+        );
+        let first = h.mgr.execute_command(sale("sale-2")?).await;
+        assert!(first.indeterminate);
+        let declined = CommandResponse::error(
+            "PayByPaymentCard",
+            acquiring_id_for("sale-2"),
+            7,
+            ExecuteStatus::Error,
+            "Отказ банка",
+        );
+        push_late(&h.late, declined);
+        let r = get_rezult(&h.mgr, "sale-2").await?;
+        assert_eq!(r.status, ExecuteStatus::Error, "{r:?}");
+        assert!(!r.indeterminate && !r.requires_reconciliation);
+        assert!(r.error.contains("Отказ банка") && r.error.contains("чек не пробит"));
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // П.6: BUSY/RECONCILE терминала — ErrorKind и подсказка о сверке итогов, в т.ч. внутри чека.
+    #[tokio::test]
+    async fn terminal_busy_and_reconcile_codes_reach_client() -> Result<()> {
+        let h = harness(7, DeviceKind::SberbankPilot, None)?;
+        push(
+            &h.script,
+            Err(OpenKkmError::AcquiringDevice {
+                code: "BUSY".into(),
+                message: "PIN-pad занят".into(),
+            }),
+        );
+        let r = h
+            .mgr
+            .execute_command(request(serde_json::json!({
+                "Command":"PayByPaymentCard","NumDevice":7,"Amount":5.0,"IdCommand":"busy-1"
+            }))?)
+            .await;
+        assert_eq!(r.status, ExecuteStatus::Error);
+        assert_eq!(
+            r.error_kind.as_deref(),
+            Some(openkkm_core::api::ERROR_KIND_BUSY)
+        );
+        assert!(r.message.contains("сверку итогов"), "{}", r.message);
+
+        push(
+            &h.script,
+            Err(OpenKkmError::AcquiringDevice {
+                code: "RECONCILE".into(),
+                message: "нужна сверка".into(),
+            }),
+        );
+        let r = h.mgr.execute_command(sale("busy-2")?).await;
+        assert_eq!(r.status, ExecuteStatus::Error, "{r:?}");
+        assert!(!r.indeterminate);
+        assert_eq!(
+            r.error_kind.as_deref(),
+            Some(openkkm_core::api::ERROR_KIND_RECONCILIATION_REQUIRED)
+        );
+        assert!(r.message.contains("сверку итогов"), "{}", r.message);
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // П.7 и п.4: флаги «выполняется команда» и «эквайринг занят» на время операции.
+    #[tokio::test]
+    async fn active_command_and_acquiring_busy_flags_follow_execution() -> Result<()> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let h = harness(7, DeviceKind::SberbankPilot, Some(Arc::clone(&gate)))?;
+        assert!(!h.mgr.has_active_command() && !h.mgr.acquiring_busy());
+        let disc = openkkm_core::config::DiscoveryConfig {
+            probe_unknown_serial: true,
+            ..Default::default()
+        };
+        let idle = h.mgr.scan_options(&disc, true);
+        assert!(!idle.acquiring_busy && idle.probe_unknown_serial && !idle.probe_unknown_lan);
+        assert_eq!(idle.dll_probe_min_interval, Duration::ZERO);
+        let background = h.mgr.scan_options(&disc, false);
+        assert!(background.dll_probe_min_interval > Duration::ZERO);
+
+        let mgr = Arc::clone(&h.mgr);
+        let pay = request(serde_json::json!({
+            "Command":"PayByPaymentCard","NumDevice":7,"Amount":5.0,"IdCommand":"hold-1"
+        }))?;
+        let task = tokio::spawn(async move { mgr.execute_command(pay).await });
+        let mut seen = false;
+        for _ in 0..100 {
+            if h.mgr.has_active_command() && h.mgr.acquiring_busy() {
+                seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(seen, "флаги активной команды не выставлены");
+        assert!(h.mgr.scan_options(&disc, false).acquiring_busy);
+
+        gate.notify_one();
+        let r = task
+            .await
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        assert_eq!(r.status, ExecuteStatus::Ok);
+        assert!(!h.mgr.has_active_command() && !h.mgr.acquiring_busy());
+
+        // Команда только чтения занимает терминал, но не считается активной операцией.
+        let mgr = Arc::clone(&h.mgr);
+        let read = request(serde_json::json!({
+            "Command":"TransactionDetails","NumDevice":7,"IdCommand":"hold-2"
+        }))?;
+        let task = tokio::spawn(async move { mgr.execute_command(read).await });
+        let mut busy = false;
+        for _ in 0..100 {
+            if h.mgr.acquiring_busy() {
+                busy = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(busy && !h.mgr.has_active_command());
+        gate.notify_one();
+        let _ = task.await;
+        assert!(!h.mgr.acquiring_busy());
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // П.10: окна безопасности берутся из [server].
+    #[tokio::test]
+    async fn safety_windows_come_from_server_config() -> Result<()> {
+        let mut cfg = AppConfig::default();
+        cfg.server.allow_emulator = true;
+        cfg.server.data_dir.clear();
+        cfg.telemetry.enabled = false;
+        cfg.server.auto_id_dedup_window_secs = 7;
+        cfg.server.lifecycle_lock_timeout_ms = 250;
+        let mgr = DeviceManager::new(cfg, None)?;
+        assert_eq!(mgr.auto_id_dedup_window, Duration::from_secs(7));
+        assert_eq!(mgr.lifecycle_lock_timeout, Duration::from_millis(250));
+        let defaults = DeviceManager::new(
+            {
+                let mut c = AppConfig::default();
+                c.server.data_dir.clear();
+                c.telemetry.enabled = false;
+                c
+            },
+            None,
+        )?;
+        assert_eq!(defaults.auto_id_dedup_window, Duration::from_secs(120));
+        assert_eq!(defaults.lifecycle_lock_timeout, Duration::from_secs(2));
+        mgr.shutdown_all().await;
+        defaults.shutdown_all().await;
+        Ok(())
+    }
+
+    // П.10: min_dedup_retention ограничивает вытеснение записей дедупликации.
+    #[tokio::test]
+    async fn min_dedup_retention_is_configurable() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openkkm-ret-{}", uuid::Uuid::new_v4()));
+        let mut cfg = AppConfig::default();
+        cfg.server.allow_emulator = true;
+        cfg.server.data_dir = dir.to_string_lossy().into_owned();
+        cfg.telemetry.enabled = false;
+        cfg.server.max_command_history = 1;
+        cfg.server.min_dedup_retention = 2;
+        let mgr = DeviceManager::new(cfg, None)?;
+        for id in ["r-1", "r-2", "r-3"] {
+            mgr.store.try_begin(id, "OpenShift", 1).await?;
+            mgr.store
+                .update(id, CommandResponse::ok("OpenShift", id, 1))
+                .await?;
+        }
+        assert_eq!(mgr.store.len(), 2);
+        assert!(mgr.store.get("r-1").is_none() && mgr.store.get("r-3").is_some());
+        mgr.shutdown_all().await;
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }
 }

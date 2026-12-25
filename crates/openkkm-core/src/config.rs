@@ -143,6 +143,14 @@ pub struct DiscoveryConfig {
     pub atol_tcp_ports: Vec<u16>,
     /// Candidate serial baud rates to try during probing.
     pub serial_baud_rates: Vec<u32>,
+    /// Отправлять пробные кадры АТОЛ/INPAS в COM-порты без известного VID производителя
+    /// (универсальные USB-COM адаптеры). По умолчанию выключено: чужое устройство на порту
+    /// может отреагировать на пробный кадр.
+    #[serde(default)]
+    pub probe_unknown_serial: bool,
+    /// Зондировать LAN-соседей без OUI известных производителей ККТ/терминалов.
+    #[serde(default)]
+    pub probe_unknown_lan: bool,
 }
 
 impl Default for DiscoveryConfig {
@@ -155,6 +163,8 @@ impl Default for DiscoveryConfig {
             inpas_tcp_ports: vec![5555, 8888, 2000, 8000, 27015],
             atol_tcp_ports: vec![5555, 16732],
             serial_baud_rates: vec![115_200, 9_600, 57_600],
+            probe_unknown_serial: false,
+            probe_unknown_lan: false,
         }
     }
 }
@@ -180,8 +190,37 @@ pub struct ServerConfig {
     pub onboarding_completed: bool,
     /// Automatically open the Settings / Setup UI window on interactive launch.
     pub open_ui_on_start: bool,
-    /// Optional CORS origin allowlist (empty = allow any origin for local ease of use).
+    /// Дополнительные разрешённые источники (Origin) браузерных запросов. Пустой список —
+    /// только этот компьютер (localhost, 127.0.0.1, [::1]) и страницы самого сервера.
     pub allowed_origins: Vec<String>,
+    /// Окно (с), в котором повтор идентичной денежной команды БЕЗ IdCommand распознаётся
+    /// как повтор после обрыва связи.
+    #[serde(default = "default_auto_id_dedup_window_secs")]
+    pub auto_id_dedup_window_secs: u64,
+    /// Сколько ждать (мс) завершения выполняющихся команд перед OnOffUnut.
+    #[serde(default = "default_lifecycle_lock_timeout_ms")]
+    pub lifecycle_lock_timeout_ms: u64,
+    /// Минимальное число записей журнала команд, по которым гарантируется дедупликация
+    /// IdCommand (даже если `max_command_history` меньше).
+    #[serde(default = "default_min_dedup_retention")]
+    pub min_dedup_retention: usize,
+}
+
+/// Окно распознавания повтора денежной команды без IdCommand по умолчанию, с.
+pub const DEFAULT_AUTO_ID_DEDUP_WINDOW_SECS: u64 = 120;
+/// Ожидание завершения команд перед OnOffUnut по умолчанию, мс.
+pub const DEFAULT_LIFECYCLE_LOCK_TIMEOUT_MS: u64 = 2_000;
+
+fn default_auto_id_dedup_window_secs() -> u64 {
+    DEFAULT_AUTO_ID_DEDUP_WINDOW_SECS
+}
+
+fn default_lifecycle_lock_timeout_ms() -> u64 {
+    DEFAULT_LIFECYCLE_LOCK_TIMEOUT_MS
+}
+
+fn default_min_dedup_retention() -> usize {
+    crate::idempotency::MIN_DEDUP_RETENTION
 }
 
 impl Default for ServerConfig {
@@ -202,6 +241,9 @@ impl Default for ServerConfig {
             onboarding_completed: false,
             open_ui_on_start: true,
             allowed_origins: Vec::new(),
+            auto_id_dedup_window_secs: DEFAULT_AUTO_ID_DEDUP_WINDOW_SECS,
+            lifecycle_lock_timeout_ms: DEFAULT_LIFECYCLE_LOCK_TIMEOUT_MS,
+            min_dedup_retention: crate::idempotency::MIN_DEDUP_RETENTION,
         }
     }
 }
@@ -480,7 +522,9 @@ impl Default for SberbankDeviceSettings {
     fn default() -> Self {
         Self {
             pilot_library_path: None,
-            command_timeout_ms: 60_000,
+            // Операция на PIN-pad Сбербанка (ввод PIN, связь с хостом, печать слипа) нередко
+            // длится дольше минуты: короткий тайм-аут даёт ложный «исход неизвестен».
+            command_timeout_ms: 180_000,
             print_slip_on_terminal: false,
             auto_print_slip_on_kkt: true,
         }
@@ -834,14 +878,20 @@ mod path_tests {
             cwd_config_exists: true,
             ..env
         };
-        assert_eq!(choose_default_config_path(&cwd), PathBuf::from(CONFIG_FILE_NAME));
+        assert_eq!(
+            choose_default_config_path(&cwd),
+            PathBuf::from(CONFIG_FILE_NAME)
+        );
     }
 
     #[test]
     fn parses_effective_uid() {
         let status = "Name:\topenkkm\nUid:\t1000\t0\t0\t0\nGid:\t1000\n";
         assert_eq!(parse_effective_uid(status), Some(0));
-        assert_eq!(parse_effective_uid("Uid:\t1000\t1000\t1000\t1000"), Some(1000));
+        assert_eq!(
+            parse_effective_uid("Uid:\t1000\t1000\t1000\t1000"),
+            Some(1000)
+        );
         assert_eq!(parse_effective_uid("Name: x"), None);
     }
 
@@ -897,5 +947,65 @@ fn emulator_requires_explicit_permission() -> Result<(), toml::de::Error> {
             .server
             .allow_emulator
     );
+    Ok(())
+}
+
+#[test]
+fn sberbank_default_timeout_covers_long_pinpad_operation() {
+    assert_eq!(
+        SberbankDeviceSettings::default().command_timeout_ms,
+        180_000
+    );
+}
+
+#[test]
+fn unknown_probe_flags_default_off() -> Result<(), toml::de::Error> {
+    let d = DiscoveryConfig::default();
+    assert!(!d.probe_unknown_serial && !d.probe_unknown_lan);
+    let parsed = toml::from_str::<AppConfig>("[discovery]\nscan_lan = false")?;
+    assert!(!parsed.discovery.probe_unknown_serial && !parsed.discovery.probe_unknown_lan);
+    let on = toml::from_str::<AppConfig>(
+        "[discovery]\nprobe_unknown_serial = true\nprobe_unknown_lan = true",
+    )?;
+    assert!(on.discovery.probe_unknown_serial && on.discovery.probe_unknown_lan);
+    Ok(())
+}
+
+#[test]
+fn server_safety_windows_have_defaults_and_are_configurable() -> Result<(), toml::de::Error> {
+    let d = ServerConfig::default();
+    assert_eq!(d.auto_id_dedup_window_secs, 120);
+    assert_eq!(d.lifecycle_lock_timeout_ms, 2_000);
+    assert_eq!(d.min_dedup_retention, 10_000);
+    let parsed = toml::from_str::<AppConfig>("[server]\nport = 1")?;
+    assert_eq!(parsed.server.auto_id_dedup_window_secs, 120);
+    assert_eq!(parsed.server.lifecycle_lock_timeout_ms, 2_000);
+    assert_eq!(parsed.server.min_dedup_retention, 10_000);
+    let custom = toml::from_str::<AppConfig>(
+        "[server]\nauto_id_dedup_window_secs = 30\nlifecycle_lock_timeout_ms = 500\nmin_dedup_retention = 50",
+    )?;
+    assert_eq!(custom.server.auto_id_dedup_window_secs, 30);
+    assert_eq!(custom.server.lifecycle_lock_timeout_ms, 500);
+    assert_eq!(custom.server.min_dedup_retention, 50);
+    Ok(())
+}
+
+#[test]
+fn example_config_documents_new_settings() -> Result<(), toml::de::Error> {
+    let text = include_str!("../../../openkkm.example.toml");
+    let cfg = toml::from_str::<AppConfig>(text)?;
+    assert!(!cfg.discovery.probe_unknown_serial && !cfg.discovery.probe_unknown_lan);
+    assert_eq!(cfg.server.auto_id_dedup_window_secs, 120);
+    assert_eq!(cfg.server.lifecycle_lock_timeout_ms, 2_000);
+    assert_eq!(cfg.server.min_dedup_retention, 10_000);
+    for key in [
+        "probe_unknown_serial",
+        "probe_unknown_lan",
+        "auto_id_dedup_window_secs",
+        "lifecycle_lock_timeout_ms",
+        "min_dedup_retention",
+    ] {
+        assert!(text.contains(key), "{key} не описан в openkkm.example.toml");
+    }
     Ok(())
 }

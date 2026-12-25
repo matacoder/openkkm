@@ -518,3 +518,57 @@ async fn untrusted_native_library_path_is_rejected_by_manager() -> TestResult {
     assert!(err.is_err(), "pilot_nt из Downloads должен отклоняться");
     Ok(())
 }
+
+// Остановка через /api/shutdown отклоняется (409), пока выполняется меняющая состояние команда.
+#[tokio::test]
+async fn shutdown_is_refused_while_command_is_running() -> TestResult {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let mgr = DeviceManager::new(base_config(""), None)?;
+    mgr.upsert_device(hung_atol(3, port, 600)).await?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let app = build_router(AppState {
+        manager: mgr.clone(),
+        updater: openkkm_server::updater::AutoUpdater::new(Default::default()),
+        auth_user: String::new(),
+        auth_password: String::new(),
+        shutdown_tx: Some(shutdown_tx),
+    });
+    let shutdown = || {
+        Request::builder()
+            .method("POST")
+            .uri("/api/shutdown")
+            .body(Body::empty())
+    };
+    let long = post_at(
+        &app,
+        "/Execute/async",
+        json!({"Command":"OpenShift","NumDevice":3,"IdCommand":"shutdown-op"}),
+    )
+    .await?;
+    assert_eq!(long.status, ExecuteStatus::Run);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(mgr.has_active_command());
+    let resp = app.clone().oneshot(shutdown()?).await?;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await?;
+    let body: Value = serde_json::from_slice(&bytes)?;
+    assert!(body["error"]
+        .as_str()
+        .is_some_and(|s| s.contains("фискальная или банковская")));
+    assert!(!*shutdown_rx.borrow());
+
+    // После завершения команды остановка разрешена (зависшая ККТ отпускает её по тайм-аутам).
+    drop(listener);
+    for _ in 0..600 {
+        if !mgr.has_active_command() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!mgr.has_active_command());
+    let resp = app.clone().oneshot(shutdown()?).await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    mgr.shutdown_all().await;
+    Ok(())
+}

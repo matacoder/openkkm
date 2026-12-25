@@ -53,4 +53,12 @@ pub trait DeviceDriver: Send + Sync {
 
     /// Close/reset underlying port handles cleanly (e.g., on fatal transport error or shutdown).
     async fn reset_connection(&mut self);
+
+    /// Забирает результат операции, которая завершилась на устройстве уже после того, как
+    /// кассе был возвращён «исход неизвестен» (тайм-аут ответа). `IdCommand` в ответе —
+    /// идентификатор, с которым операция была передана драйверу. Повторный вызов возвращает
+    /// следующий результат или `None`. По умолчанию драйвер поздних результатов не хранит.
+    fn take_late_result(&mut self) -> Option<CommandResponse> {
+        None
+    }
 }
