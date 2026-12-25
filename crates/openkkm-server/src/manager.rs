@@ -1226,12 +1226,16 @@ impl DeviceManager {
         &self,
         next: openkkm_core::config::PermitRegimConfig,
     ) -> Result<()> {
-        self.permit_client.update_config(next.clone()).await;
+        // Сначала на диск, потом в память: при ошибке записи настройки не меняются.
         let mut app_cfg = self.config.write().await;
-        app_cfg.permit_regim = next;
+        let mut candidate = app_cfg.clone();
+        candidate.permit_regim = next.clone();
         if let Some(ref path) = self.config_path {
-            app_cfg.save(path)?;
+            candidate.save(path)?;
         }
+        *app_cfg = candidate;
+        drop(app_cfg);
+        self.permit_client.update_config(next).await;
         Ok(())
     }
 
@@ -4945,6 +4949,27 @@ mod late_result_tests {
         assert_eq!(snap.server.auth_user, "admin");
         assert_eq!(snap.server.auth_password, "secret");
         assert!(!mgr.security_updated_at_runtime());
+        mgr.shutdown_all().await;
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn permit_settings_are_not_applied_when_save_fails() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openkkm-permit-{}", uuid::Uuid::new_v4()));
+        let cfg_path = dir.join("openkkm.toml");
+        std::fs::create_dir_all(&cfg_path).map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir.clear();
+        cfg.telemetry.enabled = false;
+        let before = cfg.permit_regim.enabled;
+        let mgr = DeviceManager::new(cfg, Some(cfg_path))?;
+        let mut next = mgr.config_snapshot().await.permit_regim;
+        next.enabled = !before;
+        let res = mgr.update_permit_regim(next).await;
+        assert!(res.is_err(), "запись в каталог должна завершиться ошибкой");
+        assert_eq!(mgr.config_snapshot().await.permit_regim.enabled, before);
         mgr.shutdown_all().await;
         drop(mgr);
         let _ = std::fs::remove_dir_all(dir);
