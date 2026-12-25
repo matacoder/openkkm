@@ -4,6 +4,16 @@ use openkkm_transport::ByteTransport;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+/// Верхняя граница тайм-аута команды, секунды (1 час): `Timeout` запроса больше не принимается.
+pub const MAX_TIMEOUT_SECS: u64 = 3600;
+
+/// Крайний срок ожидания без переполнения `Instant + Duration` (тайм-аут ограничен сверху).
+pub fn deadline_after(timeout: Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(timeout.min(Duration::from_secs(MAX_TIMEOUT_SECS)))
+        .unwrap_or(now)
+}
+
 /// INPAS SmartSale (DualConnector SA) control characters.
 pub const STX: u8 = 0x02;
 pub const ETX: u8 = 0x03;
@@ -247,7 +257,7 @@ pub async fn send_frame(
             .write_all(&frame, io_timeout)
             .await
             .map_err(|e| uncertain(e.to_string()))?;
-        let deadline = tokio::time::Instant::now() + io_timeout;
+        let deadline = deadline_after(io_timeout);
         loop {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
@@ -314,7 +324,7 @@ pub async fn receive_frame_ex(
     timeout: Duration,
     mut already_saw_stx: bool,
 ) -> Result<SmartSaleMessage> {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = deadline_after(timeout);
 
     for attempt in 1..=3 {
         if !already_saw_stx {
@@ -513,21 +523,32 @@ mod tests {
         sale.set_str(tags::OPERATION_CODE, ops::SALE);
         sale.set_str(tags::AMOUNT, "100");
         sale.set_str(tags::TERMINAL_ID, "123");
-        let mut reply = SmartSaleMessage::new();
-        reply.set_str(tags::STATUS, "1");
-        reply.set_str(tags::TERMINAL_ID, "123");
-        assert!(validate_reply(&sale, &reply).is_err());
+        // Эталон: верные код операции, TID и сумма — ответ принимается.
+        let mut good = SmartSaleMessage::new();
+        good.set_str(tags::STATUS, "1");
+        good.set_str(tags::OPERATION_CODE, ops::SALE);
+        good.set_str(tags::TERMINAL_ID, "123");
+        good.set_str(tags::AMOUNT, "0100");
+        assert!(validate_reply(&sale, &good).is_ok());
+
+        // Каждый случай отличается от эталона ровно одним полем.
+        let mut no_op = good.clone();
+        no_op.fields.remove(&tags::OPERATION_CODE);
+        assert!(validate_reply(&sale, &no_op).is_err());
         for op in ["", ops::SERVICE, ops::RETURN] {
+            let mut reply = good.clone();
             reply.set_str(tags::OPERATION_CODE, op);
-            assert!(validate_reply(&sale, &reply).is_err());
+            assert!(validate_reply(&sale, &reply).is_err(), "op={op}");
         }
-        reply.set_str(tags::OPERATION_CODE, ops::SALE);
-        assert!(validate_reply(&sale, &reply).is_err());
-        reply.set_str(tags::AMOUNT, "101");
-        assert!(validate_reply(&sale, &reply).is_err());
-        reply.set_str(tags::AMOUNT, "0100");
-        reply.set_str(tags::TERMINAL_ID, "321");
-        assert!(validate_reply(&sale, &reply).is_err());
+        let mut no_amount = good.clone();
+        no_amount.fields.remove(&tags::AMOUNT);
+        assert!(validate_reply(&sale, &no_amount).is_err());
+        let mut wrong_amount = good.clone();
+        wrong_amount.set_str(tags::AMOUNT, "101");
+        assert!(validate_reply(&sale, &wrong_amount).is_err());
+        let mut wrong_tid = good.clone();
+        wrong_tid.set_str(tags::TERMINAL_ID, "321");
+        assert!(validate_reply(&sale, &wrong_tid).is_err());
     }
 
     #[tokio::test]
