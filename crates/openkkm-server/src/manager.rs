@@ -1787,14 +1787,34 @@ impl DeviceManager {
                 }
             }
         }
-        let old_nums: Vec<_> = self
+        let mut old_nums: Vec<_> = self
             .actors
             .iter()
             .map(|h| *h.key())
             .filter(|n| affected(*n))
             .collect();
+        old_nums.sort_unstable();
+        // Банковская операция на любом из затрагиваемых слотов — ничего не останавливаем:
+        // иначе свободные слоты были бы остановлены, а конфигурация осталась прежней.
+        if let Some(busy) = old_nums.iter().find(|n| self.slot_in_flight(**n)) {
+            return Err(OpenKkmError::DeviceInactive(format!(
+                "На устройстве №{busy} ещё идёт банковская операция — дождитесь её завершения"
+            )));
+        }
+        let mut stopped = Vec::new();
         for n in old_nums {
-            self.stop_slot(n).await?;
+            if let Err(e) = self.stop_slot(n).await {
+                // Откат: уже остановленные слоты запускаются с прежними настройками.
+                for num in stopped {
+                    if let Some(old) = previous.iter().find(|d| d.num_device == num) {
+                        if let Err(err) = self.spawn_device_actor(old.clone()) {
+                            tracing::error!(num_device = num, %err, "Не удалось вернуть устройство после ошибки замены");
+                        }
+                    }
+                }
+                return Err(e);
+            }
+            stopped.push(n);
         }
         let result = async {
             for cfg in &devices {
@@ -5976,6 +5996,51 @@ mod late_result_tests {
             .ok_or_else(|| OpenKkmError::Internal("нет записи".into()))?;
         assert!(rec.response.requires_reconciliation || rec.response.indeterminate);
         assert!(rec.response.warning.contains("RRN-777"), "{rec:?}");
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    fn spawn_mock(mgr: &Arc<DeviceManager>, num: u32, kind: DeviceKind) -> Result<()> {
+        let cfg = mock_cfg(num, kind);
+        mgr.spawn_actor_with_driver(
+            cfg.clone(),
+            Box::new(MockDriver {
+                cfg,
+                script: Arc::default(),
+                late: Arc::default(),
+                gate: None,
+                seen: Arc::default(),
+                validator: Arc::default(),
+                busy: Arc::default(),
+            }),
+        )
+    }
+
+    // Ревью 4 п.6: замена слотов при банковской операции на одном из них не останавливает
+    // ни один слот (свободные ККТ не пропадают при прежней конфигурации).
+    #[tokio::test]
+    async fn replace_slots_checks_in_flight_before_stopping_any() -> Result<()> {
+        let h = harness(7, DeviceKind::SberbankPilot, None)?;
+        for num in 11..=15 {
+            spawn_mock(&h.mgr, num, DeviceKind::KktEmulator)?;
+        }
+        h.busy.store(true, Ordering::SeqCst);
+        if let Some(a) = h.mgr.actors.get(&7) {
+            a.in_flight.store(true, Ordering::SeqCst);
+        }
+        let res = h.mgr.replace_slots(Vec::new(), None).await;
+        assert!(res.is_err(), "{res:?}");
+        for num in [11, 12, 13, 14, 15, 7] {
+            let tx = h.mgr.actors.get(&num).map(|a| a.tx.clone());
+            assert!(
+                tx.is_some_and(|tx| !tx.is_closed()),
+                "слот {num} остановлен"
+            );
+        }
+        h.busy.store(false, Ordering::SeqCst);
+        if let Some(a) = h.mgr.actors.get(&7) {
+            a.in_flight.store(false, Ordering::SeqCst);
+        }
         h.mgr.shutdown_all().await;
         Ok(())
     }
