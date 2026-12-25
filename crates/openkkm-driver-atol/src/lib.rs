@@ -155,8 +155,18 @@ impl Atol5Driver {
         self.indeterminate_fiscal_op.store(true, Ordering::SeqCst);
         self.fd_before_pending = state_before.as_ref().map(|s| s.fd);
         // Заводской номер ФН читается в той же операции (кэш сведений о ФН мог устареть).
-        // Смена ФН между операцией и сверкой — не доказательство исхода.
-        self.fn_serial_before_pending = state_before.and_then(|s| s.serial);
+        // Смена ФН между операцией и сверкой — не доказательство исхода. getFnStatus может не
+        // содержать номер ФН — тогда он читается из getFnInfo; без него «не пробит» не
+        // подтверждается.
+        let serial_before = match state_before {
+            Some(FnState {
+                serial: Some(serial),
+                ..
+            }) => Some(serial),
+            Some(_) => self.query_fn_serial().await,
+            None => None,
+        };
+        self.fn_serial_before_pending = serial_before;
         self.pending_op = Some(PendingOp {
             kind: kind.to_string(),
             total_kopecks: if receipt {
@@ -359,10 +369,11 @@ impl Atol5Driver {
             return Err(Self::blocked("номер ФД до операции неизвестен"));
         };
         let serial_before = self.fn_serial_before_pending.clone();
-        let serial_now = match (state.serial, &serial_before) {
-            (Some(s), _) => Some(s),
-            (None, Some(_)) => self.query_fn_serial().await,
-            (None, None) => None,
+        // Номер ФН после операции читается всегда: при неизвестном номере с любой стороны
+        // замену ФН исключить нельзя, и «номер ФД не изменился» ничего не доказывает.
+        let serial_now = match state.serial {
+            Some(s) => Some(s),
+            None => self.query_fn_serial().await,
         };
         if let (Some(was), Some(is)) = (&serial_before, &serial_now) {
             if was != is {
@@ -381,6 +392,20 @@ impl Atol5Driver {
             return Ok(Reconciled::Unverified { fd: now, reason });
         }
         if now == before {
+            let unknown = match (&serial_before, &serial_now) {
+                (Some(_), Some(_)) => None,
+                (None, Some(_)) => Some("до операции"),
+                (Some(_), None) => Some("после операции"),
+                (None, None) => Some("до и после операции"),
+            };
+            if let Some(side) = unknown {
+                let reason = format!(
+                    "номер ФД не изменился ({now}), но заводской номер ФН {side} неизвестен: \
+                     нельзя исключить замену ФН, сверьте вручную"
+                );
+                tracing::warn!(fd = now, before, "АТОЛ: сверка не подтверждена — {reason}");
+                return Ok(Reconciled::Unverified { fd: now, reason });
+            }
             self.clear_pending();
             tracing::info!(
                 fd = now,
@@ -2294,6 +2319,102 @@ mod tests {
     }
 
     /// Задание продажи на сумму `total` (одна позиция).
+    /// Заводской номер ФН скриптовой ККТ.
+    const FN_SERIAL: &str = "9999000000000001";
+
+    /// Сценарий «номер ФД не изменился»: `status_serial` — номер ФН в getFnStatus,
+    /// `info_serial(вызов)` — номер ФН в getFnInfo (`None` — поле отсутствует).
+    /// Возвращает исход продажи без реквизитов и флаг блокировки после неё.
+    async fn same_fd_case(
+        status_serial: Option<&'static str>,
+        info_serial: impl Fn(usize) -> Option<&'static str> + Send + Sync + 'static,
+    ) -> (Result<Value>, bool) {
+        use std::sync::atomic::AtomicUsize;
+        let info_calls = Arc::new(AtomicUsize::new(0));
+        let (mock, _) = scripted_kkt(move |kind, _| match kind {
+            "getFnStatus" => Some(match status_serial {
+                Some(s) => json!({"fnStatus":{"fiscalDocumentNumber": 50, "serial": s}}),
+                None => json!({"fnStatus":{"fiscalDocumentNumber": 50}}),
+            }),
+            "getFnInfo" => Some(
+                match info_serial(info_calls.fetch_add(1, Ordering::SeqCst)) {
+                    Some(s) => json!({"fnInfo":{"serial": s}}),
+                    None => json!({"fnInfo":{}}),
+                },
+            ),
+            // Ответ без реквизитов, номер ФД не изменился.
+            "sell" => Some(json!({})),
+            _ => Some(json!({})),
+        });
+        let mut drv = Atol5Driver::new(test_driver().config, Box::new(mock));
+        let out = drv
+            .run_json_task(&sell_task(10.0), Duration::from_millis(300))
+            .await;
+        (out, drv.indeterminate_fiscal_op.load(Ordering::SeqCst))
+    }
+
+    /// Регрессия: getFnStatus без номера ФН и getFnInfo его не вернул — «номер ФД не
+    /// изменился» не доказывает, что чек не пробит (ФН мог быть заменён): блокировка.
+    #[tokio::test]
+    async fn unknown_fn_serial_is_not_proof_of_not_printed() {
+        let (out, blocked) = same_fd_case(None, |_| None).await;
+        assert!(
+            matches!(&out, Err(OpenKkmError::Indeterminate(m))
+                if m.contains("ФД №50") && m.contains("заводской номер ФН до и после операции неизвестен")),
+            "{out:?}"
+        );
+        assert!(blocked);
+    }
+
+    /// Регрессия: getFnStatus без номера ФН, номер ФН берётся из getFnInfo до и после
+    /// операции; ФН заменён (номер изменился) — не «не пробит».
+    #[tokio::test]
+    async fn fn_serial_from_fn_info_detects_replacement() {
+        let (out, blocked) = same_fd_case(None, |call| {
+            Some(if call == 0 {
+                FN_SERIAL
+            } else {
+                "9999000000000002"
+            })
+        })
+        .await;
+        assert!(
+            matches!(&out, Err(OpenKkmError::Indeterminate(m)) if m.contains("заменён ФН")),
+            "{out:?}"
+        );
+        assert!(blocked);
+    }
+
+    /// Номер ФН известен с одной стороны (до операции) — блокировка.
+    #[tokio::test]
+    async fn fn_serial_unknown_after_operation_blocks() {
+        let (out, blocked) = same_fd_case(None, |call| (call == 0).then_some(FN_SERIAL)).await;
+        assert!(
+            matches!(&out, Err(OpenKkmError::Indeterminate(m)) if m.contains("после операции неизвестен")),
+            "{out:?}"
+        );
+        assert!(blocked);
+    }
+
+    /// getFnStatus без номера ФН, но getFnInfo стабильно возвращает тот же ФН — «не пробит».
+    #[tokio::test]
+    async fn same_fn_serial_from_fn_info_is_not_printed() {
+        for status_serial in [None, Some(FN_SERIAL)] {
+            let (out, blocked) = same_fd_case(status_serial, |_| Some(FN_SERIAL)).await;
+            assert!(
+                matches!(
+                    out,
+                    Err(OpenKkmError::FiscalDevice {
+                        code: NOT_PRINTED_CODE,
+                        ..
+                    })
+                ),
+                "{out:?}"
+            );
+            assert!(!blocked);
+        }
+    }
+
     fn sell_task(total: f64) -> Value {
         json!({"type":"sell","items":[{"type":"position","name":"Кофе","amount":total}]})
     }
@@ -2332,9 +2453,9 @@ mod tests {
         let fd = Arc::new(AtomicU64::new(10));
         let fd_c = Arc::clone(&fd);
         let (mock, seen) = scripted_kkt(move |kind, _| match kind {
-            "getFnStatus" => {
-                Some(json!({"fnStatus":{"fiscalDocumentNumber": fd_c.load(Ordering::SeqCst)}}))
-            }
+            "getFnStatus" => Some(
+                json!({"fnStatus":{"fiscalDocumentNumber": fd_c.load(Ordering::SeqCst), "serial": FN_SERIAL}}),
+            ),
             "getDeviceStatus" => {
                 Some(json!({"deviceStatus":{"shiftState":"opened","paperPresent":true}}))
             }
@@ -2383,9 +2504,9 @@ mod tests {
             let sells = Arc::new(AtomicUsize::new(0));
             let (fd_c, sells_c) = (Arc::clone(&fd), Arc::clone(&sells));
             let (mock, _) = scripted_kkt(move |kind, _| match kind {
-                "getFnStatus" => {
-                    Some(json!({"fnStatus":{"fiscalDocumentNumber": fd_c.load(Ordering::SeqCst)}}))
-                }
+                "getFnStatus" => Some(
+                    json!({"fnStatus":{"fiscalDocumentNumber": fd_c.load(Ordering::SeqCst), "serial": FN_SERIAL}}),
+                ),
                 "sell" if sells_c.fetch_add(1, Ordering::SeqCst) == 0 => {
                     if printed {
                         fd_c.fetch_add(1, Ordering::SeqCst);
@@ -2484,9 +2605,9 @@ mod tests {
         let (mock, _) = scripted_kkt(move |kind, _| match kind {
             // Второе чтение состояния ФН (перед второй продажей) не удаётся.
             "getFnStatus" if calls_c.fetch_add(1, Ordering::SeqCst) == 1 => Some(json!({})),
-            "getFnStatus" => {
-                Some(json!({"fnStatus":{"fiscalDocumentNumber": fd_c.load(Ordering::SeqCst)}}))
-            }
+            "getFnStatus" => Some(
+                json!({"fnStatus":{"fiscalDocumentNumber": fd_c.load(Ordering::SeqCst), "serial": FN_SERIAL}}),
+            ),
             "sell" if sells_c.fetch_add(1, Ordering::SeqCst) == 0 => {
                 let n = fd_c.fetch_add(1, Ordering::SeqCst) + 1;
                 Some(json!({"fiscalParams":{"fiscalDocumentNumber": n, "fiscalDocumentSign": "1"}}))
@@ -2553,9 +2674,9 @@ mod tests {
             let fd = Arc::new(AtomicU64::new(20));
             let fd_c = Arc::clone(&fd);
             let (mock, _) = scripted_kkt(move |kind, _| match kind {
-                "getFnStatus" => {
-                    Some(json!({"fnStatus":{"fiscalDocumentNumber": fd_c.load(Ordering::SeqCst)}}))
-                }
+                "getFnStatus" => Some(
+                    json!({"fnStatus":{"fiscalDocumentNumber": fd_c.load(Ordering::SeqCst), "serial": FN_SERIAL}}),
+                ),
                 "sell" => {
                     if printed {
                         fd_c.fetch_add(1, Ordering::SeqCst);
@@ -2608,9 +2729,9 @@ mod tests {
         let sells = Arc::new(AtomicUsize::new(0));
         let (fd_c, sells_c) = (Arc::clone(&fd), Arc::clone(&sells));
         let (mock, _) = scripted_kkt(move |kind, _| match kind {
-            "getFnStatus" => {
-                Some(json!({"fnStatus":{"fiscalDocumentNumber": fd_c.load(Ordering::SeqCst)}}))
-            }
+            "getFnStatus" => Some(
+                json!({"fnStatus":{"fiscalDocumentNumber": fd_c.load(Ordering::SeqCst), "serial": FN_SERIAL}}),
+            ),
             "sell" => {
                 sells_c.fetch_add(1, Ordering::SeqCst);
                 fd_c.store(fd_after, Ordering::SeqCst);
