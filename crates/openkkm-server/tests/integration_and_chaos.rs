@@ -721,15 +721,20 @@ async fn plug_and_play_auto_provisions_and_rebinds_com_and_ip_drift() {
         TransportConfig::Tcp { host, .. } if host == "192.168.1.89"
     ));
 
-    // Simulate hardware_id changing on the same transport (e.g. COM6 learned TID 95039854):
-    // must upgrade slot 2 in-place instead of creating a duplicate slot 3!
-    let tid_learned = vec![openkkm_discovery::DiscoveredDevice {
-        hardware_id: "inpas:95039854-relearned".to_string(),
+    // На том же транспорте ответил терминал с ДРУГИМ известным TID: слот 2 не перепривязывается
+    // (иначе оплаты слота ушли бы на чужой терминал) и дубликат на том же адресе не создаётся.
+    let foreign_tid = vec![openkkm_discovery::DiscoveredDevice {
+        hardware_id: "inpas:11112222".to_string(),
+        terminal_id: Some("11112222".to_string()),
         ..drifted_scan[1].clone()
     }];
-    let upgraded_slots = mgr.apply_discovered_devices(&tid_learned).await;
-    assert_eq!(upgraded_slots, vec![2]);
-    assert_eq!(mgr.config_snapshot().await.devices.len(), 2);
+    assert!(mgr.apply_discovered_devices(&foreign_tid).await.is_empty());
+    let snap3 = mgr.config_snapshot().await;
+    assert_eq!(snap3.devices.len(), 2);
+    assert_eq!(
+        snap3.devices[1].hardware_id.as_deref(),
+        Some("inpas:95039854")
+    );
 
     mgr.shutdown_all().await;
 }

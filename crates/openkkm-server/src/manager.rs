@@ -26,13 +26,135 @@ use sysinfo::System;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, RwLock};
 
 fn kopecks(value: f64) -> Result<i64> {
-    let cents = (value * 100.0).round();
-    if value < 0.0 || !cents.is_finite() || cents >= i64::MAX as f64 {
-        return Err(OpenKkmError::InvalidRequest(
-            "Недопустимая денежная сумма".into(),
-        ));
+    openkkm_core::money::to_kopecks(value)
+        .ok_or_else(|| OpenKkmError::InvalidRequest("Недопустимая денежная сумма".into()))
+}
+
+/// Окно, в котором повтор идентичного запроса БЕЗ IdCommand распознаётся как повтор.
+const AUTO_ID_DEDUP_WINDOW: Duration = Duration::from_secs(120);
+/// Сколько ждать завершения выполняющихся команд перед OnOffUnut.
+const LIFECYCLE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Команды, повтор которых без IdCommand может дать второй чек или второе списание.
+fn is_money_command(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "RegisterCheck"
+            | "PayByPaymentCard"
+            | "ReturnPaymentByPaymentCard"
+            | "CancelPaymentByPaymentCard"
+            | "AuthorisationByPaymentCard"
+            | "AuthConfirmationByPaymentCard"
+            | "CancelAuthorisationByPaymentCard"
+            | "EmergencyReversal"
+            | "DepositingCash"
+            | "PaymentCash"
+    )
+}
+
+/// Временный (не аппаратный) идентификатор: ещё не прочитан серийный номер/TID/MAC,
+/// а в идентификаторе — адрес подключения (`inpas:serial:COM6`, `atol:serial://COM3`,
+/// `atol:usb-auto`, `inpas:dualconnector-http-…`). Такой слот можно уточнить на том же транспорте.
+fn is_provisional_hardware_id(id: Option<&str>) -> bool {
+    let Some(id) = id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let rest = id.split_once(':').map_or(id, |(_, r)| r);
+    rest.contains("://")
+        || rest.starts_with("serial:")
+        || rest.starts_with("tcp:")
+        || rest == "usb-auto"
+        || rest.starts_with("dualconnector-http")
+}
+
+/// Команды, не меняющие состояние ККТ/терминала: их повтор безопасен.
+fn is_read_only_command(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "DeviceTest"
+            | "GetDataKKT"
+            | "GetLineLength"
+            | "GetCounters"
+            | "GetDataCheck"
+            | "TransactionDetails"
+            | "GetWeight"
+            | "GetDataWeight"
+            | "ReadBarcode"
+            | "GetBarcode"
+    )
+}
+
+/// Сумма в прямых эквайринговых командах: не NaN, не отрицательная, для оплаты/возврата > 0.
+fn validate_acquiring_amount(req: &mut CommandRequest) -> Result<()> {
+    let positive_required = matches!(
+        req.command.as_str(),
+        "PayByPaymentCard"
+            | "ReturnPaymentByPaymentCard"
+            | "AuthorisationByPaymentCard"
+            | "AuthConfirmationByPaymentCard"
+    );
+    let acquiring = positive_required
+        || matches!(
+            req.command.as_str(),
+            "CancelPaymentByPaymentCard" | "CancelAuthorisationByPaymentCard" | "EmergencyReversal"
+        );
+    if !acquiring {
+        return Ok(());
     }
-    Ok(cents as i64)
+    match req.amount {
+        Some(v) => {
+            let k = openkkm_core::money::to_kopecks(v).ok_or_else(|| {
+                OpenKkmError::InvalidRequest(
+                    "Amount: недопустимая сумма (отрицательная, NaN или бесконечность)".into(),
+                )
+            })?;
+            if positive_required && k == 0 {
+                return Err(OpenKkmError::InvalidRequest(
+                    "Amount: сумма операции должна быть больше нуля".into(),
+                ));
+            }
+            req.amount = Some(openkkm_core::money::kopecks_to_rub(k));
+            Ok(())
+        }
+        None if positive_required => Err(OpenKkmError::InvalidRequest(
+            "Amount: не указана сумма операции".into(),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Ответ «оплата одобрена банком, чек не пробит»: исход операции требует сверки,
+/// повтор с новым IdCommand запрещён (второе списание). Данные оплаты возвращаются
+/// и в `RezultProcessing`, и в полях верхнего уровня.
+fn approved_without_check(
+    command: &str,
+    id_cmd: &str,
+    num_device: u32,
+    reason: String,
+    proc_res: ProcessingResult,
+) -> CommandResponse {
+    let mut resp = CommandResponse::error(command, id_cmd, num_device, ExecuteStatus::Error, "");
+    resp.mark_indeterminate(reason);
+    mirror_processing(&mut resp, &proc_res);
+    resp.rezult_processing = Some(Box::new(proc_res));
+    resp
+}
+
+fn mirror_processing(resp: &mut CommandResponse, proc_res: &ProcessingResult) {
+    let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+    resp.universal_id = non_empty(&proc_res.universal_id).or(resp.universal_id.take());
+    resp.rrn_code = non_empty(&proc_res.rrn_code).or(resp.rrn_code.take());
+    resp.authorization_code =
+        non_empty(&proc_res.authorization_code).or(resp.authorization_code.take());
+    resp.card_number = non_empty(&proc_res.card_number).or(resp.card_number.take());
+    resp.receipt_number = non_empty(&proc_res.receipt_number).or(resp.receipt_number.take());
+    resp.terminal_id = non_empty(&proc_res.terminal_id).or(resp.terminal_id.take());
+    resp.slip = non_empty(&proc_res.slip).or(resp.slip.take());
+}
+
+/// Текст блокировки разрешительным режимом для телеметрии: без названия товара.
+fn permit_block_telemetry_message(reason: &str) -> String {
+    format!("Разрешительный режим ЧЗ заблокировал продажу позиции: {reason}")
 }
 
 fn add_amount(a: i64, b: i64) -> Result<i64> {
@@ -94,7 +216,8 @@ fn validate_receipt(req: &mut CommandRequest) -> Result<f64> {
         }
         kopecks(item.price)?;
         let amount = if item.amount == 0.0 {
-            let gross = kopecks(item.quantity * item.price)?;
+            let gross = openkkm_core::money::line_kopecks(item.quantity, item.price)
+                .ok_or_else(|| OpenKkmError::InvalidRequest("Недопустимая сумма позиции".into()))?;
             let discount = kopecks(item.skidka.unwrap_or_default())?;
             if discount > gross {
                 return Err(OpenKkmError::InvalidRequest(
@@ -168,6 +291,11 @@ enum ActorMsg {
         enabled: bool,
         reply: oneshot::Sender<()>,
     },
+    /// Проверка фискального документа драйвером без обращения к устройству (до эквайринга).
+    Validate {
+        request: Box<CommandRequest>,
+        reply: oneshot::Sender<Result<()>>,
+    },
     /// Force-close stale connection and re-run `driver.init()`, returning the real result.
     Reconnect(oneshot::Sender<Result<()>>),
     Shutdown(oneshot::Sender<()>),
@@ -205,6 +333,8 @@ pub struct DeviceManager {
     audit: Arc<AuditLogger>,
     events_tx: broadcast::Sender<LiveServerEvent>,
     discovery_lock: tokio::sync::Mutex<()>,
+    /// Отпечаток запроса без IdCommand → (сгенерированный IdCommand, время приёма).
+    auto_ids: DashMap<String, (String, std::time::Instant)>,
     started_at: DateTime<Utc>,
 }
 
@@ -236,6 +366,7 @@ impl DeviceManager {
             audit,
             events_tx,
             discovery_lock: tokio::sync::Mutex::new(()),
+            auto_ids: DashMap::new(),
             started_at: Utc::now(),
         });
 
@@ -391,6 +522,9 @@ impl DeviceManager {
                     break;
                 };
                 match msg {
+                    ActorMsg::Validate { request, reply } => {
+                        let _ = reply.send(driver.validate_check(&request));
+                    }
                     ActorMsg::Shutdown(done) => {
                         driver.reset_connection().await;
                         drop(driver);
@@ -1407,23 +1541,31 @@ impl DeviceManager {
                 continue;
             }
 
-            // Case 1c: Match existing device of the SAME kind on the SAME transport (e.g. COM6 upgraded
-            // from unknown TID "inpas:serial:COM6" to real "inpas:95039854"), OR an Offline auto-managed
-            // device of the same kind on the preferred slot (1 for fiscal, 2 for acquiring).
-            // Prevents spawning duplicate slot #3 when hardware_id changes after first successful handshake!
+            // Case 1c: Match existing device of the SAME kind on the SAME transport whose hardware_id
+            // is still provisional (e.g. COM6 upgraded from unknown TID "inpas:serial:COM6" to real
+            // "inpas:95039854"). A slot with a KNOWN different serial/TID/MAC is never taken over:
+            // иначе оплата для слота ушла бы на чужой терминал (другой TID — другой мерчант).
             let dev_tr_json = serde_json::to_string(&dev.transport).ok();
             let preferred_slot = if dev.kind.is_fiscal() { 1 } else { 2 };
-            if let Some(existing_same) = current_devices.iter().find(|d| {
-                d.kind == dev.kind
-                    && (serde_json::to_string(&d.transport).ok() == dev_tr_json
-                        || (d.num_device == preferred_slot
-                            && d.auto_managed
-                            && self
-                                .actors
-                                .get(&d.num_device)
-                                .map(|h| h.status_rx.borrow().health != DeviceHealth::Online)
-                                .unwrap_or(true)))
+            let same_transport = |d: &DeviceConfig| {
+                d.kind == dev.kind && serde_json::to_string(&d.transport).ok() == dev_tr_json
+            };
+            if let Some(foreign) = current_devices.iter().find(|d| {
+                same_transport(d) && !is_provisional_hardware_id(d.hardware_id.as_deref())
             }) {
+                tracing::warn!(
+                    num_device = foreign.num_device,
+                    slot_hw_id = ?foreign.hardware_id,
+                    found_hw_id = %dev.hardware_id,
+                    "На транспорте слота найдено другое устройство (другой серийный номер/TID); \
+                     автоматическая перепривязка запрещена, проверьте настройки"
+                );
+                continue;
+            }
+            if let Some(existing_same) = current_devices
+                .iter()
+                .find(|d| same_transport(d) && is_provisional_hardware_id(d.hardware_id.as_deref()))
+            {
                 if !existing_same.enabled || !existing_same.auto_managed {
                     continue;
                 }
@@ -1624,6 +1766,7 @@ impl DeviceManager {
     /// Main entry point for `POST /Execute` and Native Messaging AddIn commands.
     pub async fn execute_command(self: &Arc<Self>, mut req: CommandRequest) -> CommandResponse {
         let cmd_name = req.command.clone();
+        let mut auto_id = false;
         if req
             .id_command
             .as_deref()
@@ -1638,6 +1781,7 @@ impl DeviceManager {
             )
         {
             req.id_command = Some(uuid::Uuid::new_v4().to_string());
+            auto_id = true;
         }
         let id_cmd = req.id_command.clone().unwrap_or_default();
 
@@ -1656,9 +1800,27 @@ impl DeviceManager {
         }
 
         // Слот не может сменить владельца между списанием и фискализацией.
+        // OnOffUnut ждёт завершения выполняющихся команд не дольше LIFECYCLE_LOCK_TIMEOUT:
+        // честный RwLock иначе остановил бы все устройства на время оплаты.
         let exclusive = cmd_name == "OnOffUnut";
         let lease = if exclusive {
-            (Some(self.lifecycle.clone().write_owned().await), None)
+            match tokio::time::timeout(LIFECYCLE_LOCK_TIMEOUT, self.lifecycle.clone().write_owned())
+                .await
+            {
+                Ok(guard) => (Some(guard), None),
+                Err(_) => {
+                    let mut resp = CommandResponse::error(
+                        cmd_name,
+                        id_cmd,
+                        req.num_device,
+                        ExecuteStatus::Error,
+                        "Устройство занято: выполняется другая команда (например, оплата). \
+                         Повторите OnOffUnut после её завершения",
+                    );
+                    resp.error_kind = Some(openkkm_core::api::ERROR_KIND_BUSY.into());
+                    return resp;
+                }
+            }
         } else {
             (None, Some(self.lifecycle.clone().read_owned().await))
         };
@@ -1680,6 +1842,7 @@ impl DeviceManager {
             return resp;
         };
 
+        let default_timeout = self.config.read().await.server.default_timeout_secs;
         let fingerprint = serde_json::to_value(&req)
             .map_err(|e| OpenKkmError::InvalidRequest(e.to_string()))
             .and_then(|body| {
@@ -1691,52 +1854,58 @@ impl DeviceManager {
                     hash
                 })
             });
-        let begin = match fingerprint {
-            Ok(hash) => {
-                self.store
-                    .try_begin_with_fingerprint(&id_cmd, &cmd_name, target_num, Some(hash))
-                    .await
-            }
-            Err(e) => Err(e),
+        let fingerprint = match fingerprint {
+            Ok(hash) => hash,
+            Err(e) => return CommandResponse::from_error(cmd_name, id_cmd, target_num, &e),
         };
-        match begin {
-            Ok(Some(record)) => return record.response,
-            Err(e) => {
-                return CommandResponse::error(
-                    cmd_name,
-                    id_cmd,
-                    target_num,
-                    ExecuteStatus::Error,
-                    e.to_string(),
-                )
+
+        let mut auto_warning = String::new();
+        if auto_id && is_money_command(&cmd_name) {
+            match self.dedup_without_id(&cmd_name, &id_cmd, target_num, &fingerprint) {
+                Ok(warning) => auto_warning = warning,
+                Err(in_flight) => return *in_flight,
             }
-            Ok(None) => {}
         }
 
-        let wait_secs = req
-            .timeout
-            .filter(|v| *v > 0)
-            .unwrap_or(self.config.read().await.server.default_timeout_secs);
+        let wait_secs = req.timeout.filter(|v| *v > 0).unwrap_or(default_timeout);
         req.timeout = Some(wait_secs);
         let mgr = Arc::clone(self);
         let req_clone = req.clone();
         let id_for_task = id_cmd.clone();
         let cmd_for_task = cmd_name.clone();
 
+        let (begin_tx, begin_rx) = oneshot::channel::<Option<CommandResponse>>();
         let (done_tx, done_rx) = oneshot::channel::<CommandResponse>();
 
+        // Регистрация и выполнение идут в отдельной задаче: обрыв HTTP-соединения (отмена
+        // future обработчика) не может оставить запись «выполняется» без выполнения.
         tokio::spawn(async move {
-            let mut running = CommandResponse::ok(&cmd_for_task, &id_for_task, target_num);
-            running.status = ExecuteStatus::Run;
-            if let Err(e) = mgr.store.update(&id_for_task, running).await {
-                let _ = done_tx.send(CommandResponse::error(
-                    cmd_for_task,
-                    id_for_task,
+            let begin = mgr
+                .store
+                .try_begin_with_fingerprint(
+                    &id_for_task,
+                    &cmd_for_task,
                     target_num,
-                    ExecuteStatus::Error,
-                    e.to_string(),
-                ));
-                return;
+                    Some(fingerprint),
+                )
+                .await;
+            match begin {
+                Ok(Some(record)) => {
+                    let _ = begin_tx.send(Some(record.response));
+                    return;
+                }
+                Err(e) => {
+                    let _ = begin_tx.send(Some(CommandResponse::from_error(
+                        &cmd_for_task,
+                        &id_for_task,
+                        target_num,
+                        &e,
+                    )));
+                    return;
+                }
+                Ok(None) => {
+                    let _ = begin_tx.send(None);
+                }
             }
 
             let t0 = std::time::Instant::now();
@@ -1747,19 +1916,55 @@ impl DeviceManager {
                 .unwrap_or_else(|| format!("Устройство №{target_num}"));
             let mut resp = mgr.execute_on_device(target_num, req_clone.clone()).await;
             resp.id_command.clone_from(&id_for_task);
+            if !auto_warning.is_empty() {
+                resp.warning = if resp.warning.is_empty() {
+                    auto_warning
+                } else {
+                    format!("{auto_warning}. {}", resp.warning)
+                };
+            }
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             mgr.audit
                 .log_command(&dev_name, &req_clone, &resp, elapsed_ms);
 
             if let Err(e) = mgr.store.update(&id_for_task, resp.clone()).await {
-                resp.status = ExecuteStatus::Error;
-                resp.error =
+                // Фактический результат известен — возвращаем его, но помечаем сверку:
+                // после перезапуска запись восстановится как «исход неизвестен».
+                resp.requires_reconciliation = true;
+                let note =
                     format!("Не удалось сохранить результат в журнале. Требуется сверка: {e}");
-                tracing::error!("{}", resp.error);
+                resp.warning = if resp.warning.is_empty() {
+                    note
+                } else {
+                    format!("{note}. {}", resp.warning)
+                };
+                tracing::error!("{}", resp.warning);
+                if let Err(e) = mgr
+                    .store
+                    .publish_unpersisted(&id_for_task, resp.clone())
+                    .await
+                {
+                    tracing::error!(%e, "Не удалось опубликовать результат команды в памяти");
+                }
             }
             drop(lease);
             let _ = done_tx.send(resp);
         });
+
+        match begin_rx.await {
+            Ok(Some(resp)) => return resp,
+            Ok(None) => {}
+            Err(_) => {
+                return CommandResponse::from_error(
+                    cmd_name,
+                    id_cmd,
+                    target_num,
+                    &OpenKkmError::Indeterminate(
+                        "внутренний канал регистрации команды закрыт".into(),
+                    ),
+                )
+            }
+        }
 
         let effective_wait = Duration::from_secs(req.wait_timeout.unwrap_or(wait_secs));
         if effective_wait.is_zero() {
@@ -1769,12 +1974,11 @@ impl DeviceManager {
         }
         match tokio::time::timeout(effective_wait, done_rx).await {
             Ok(Ok(resp)) => resp,
-            Ok(Err(_)) => CommandResponse::error(
+            Ok(Err(_)) => CommandResponse::from_error(
                 cmd_name,
                 id_cmd,
                 target_num,
-                ExecuteStatus::Error,
-                "Внутренний канал выполнения команды закрыт",
+                &OpenKkmError::Indeterminate("внутренний канал выполнения команды закрыт".into()),
             ),
             Err(_) => {
                 // Command is STILL safely running in the actor; client can poll `GetRezult(IdCommand)`!
@@ -1786,6 +1990,70 @@ impl DeviceManager {
                 running
             }
         }
+    }
+
+    /// Защита от повтора денежной команды, пришедшей без IdCommand.
+    ///
+    /// Решение: ответ из прошлого НЕ подставляется для завершённой команды, потому что два
+    /// одинаковых чека подряд — нормальная продажа (два одинаковых кофе), и подмена ответа
+    /// оставила бы покупку без чека. Но если идентичная команда без IdCommand пришла в
+    /// течение [`AUTO_ID_DEDUP_WINDOW`] и предыдущая ещё выполняется (или её исход неизвестен),
+    /// новая операция не запускается: возвращается статус предыдущей с её IdCommand —
+    /// это типичный повтор после обрыва связи, а параллельная одинаковая продажа на одной ККТ
+    /// невозможна. Для завершённой предыдущей команды операция выполняется, а в `Warning`
+    /// добавляется предупреждение о возможном дубле.
+    ///
+    /// `Ok(warning)` — выполнять (возможно, с предупреждением); `Err(resp)` — вернуть ответ.
+    fn dedup_without_id(
+        &self,
+        cmd_name: &str,
+        id_cmd: &str,
+        target_num: u32,
+        fingerprint: &str,
+    ) -> std::result::Result<String, Box<CommandResponse>> {
+        tracing::warn!(
+            command = %cmd_name,
+            num_device = target_num,
+            "Денежная команда без IdCommand: повтор после обрыва связи распознаётся только в окне {} с",
+            AUTO_ID_DEDUP_WINDOW.as_secs()
+        );
+        self.auto_ids
+            .retain(|_, (_, at)| at.elapsed() < AUTO_ID_DEDUP_WINDOW);
+        let now = std::time::Instant::now();
+        let mut warning = String::new();
+        match self.auto_ids.entry(fingerprint.to_owned()) {
+            dashmap::mapref::entry::Entry::Occupied(mut e) => {
+                let (prev_id, at) = e.get().clone();
+                let secs = at.elapsed().as_secs();
+                let prev = self.store.get(&prev_id);
+                let in_flight = prev
+                    .as_ref()
+                    .is_none_or(|r| matches!(r.status, ExecuteStatus::Run | ExecuteStatus::NotRun));
+                if in_flight {
+                    let mut resp = prev.map(|r| r.response).unwrap_or_else(|| {
+                        let mut r = CommandResponse::ok(cmd_name, &prev_id, target_num);
+                        r.status = ExecuteStatus::Run;
+                        r
+                    });
+                    resp.warning = format!(
+                        "Повтор идентичного запроса без IdCommand через {secs} с: команда IdCommand={prev_id} \
+                         ещё выполняется или требует сверки, новая операция не запущена. \
+                         Запросите GetRezult с этим IdCommand; передавайте IdCommand в запросах"
+                    );
+                    return Err(Box::new(resp));
+                }
+                warning = format!(
+                    "Идентичный запрос без IdCommand уже выполнялся {secs} с назад (IdCommand={prev_id}). \
+                     Если это повтор после обрыва связи — возможен дубль, выполните сверку. \
+                     Передавайте IdCommand, чтобы повторы распознавались надёжно"
+                );
+                e.insert((id_cmd.to_owned(), now));
+            }
+            dashmap::mapref::entry::Entry::Vacant(e) => {
+                e.insert((id_cmd.to_owned(), now));
+            }
+        }
+        Ok(warning)
     }
 
     async fn execute_on_device(&self, target_num: u32, mut req: CommandRequest) -> CommandResponse {
@@ -1802,23 +2070,32 @@ impl DeviceManager {
             "OnOffUnut" => return self.handle_on_off_unit(&req).await,
             _ => {}
         }
+        if let Err(e) = validate_acquiring_amount(&mut req) {
+            return CommandResponse::from_error(&req.command, &id_cmd, target_num, &e);
+        }
         let fiscal = req.command == "RegisterCheck" && req.is_fiscal_check.unwrap_or(true);
         let electronic_total = if fiscal {
             match validate_receipt(&mut req) {
                 Ok(sum) => sum,
                 Err(e) => {
-                    return CommandResponse::error(
-                        &req.command,
-                        &id_cmd,
-                        target_num,
-                        ExecuteStatus::Error,
-                        e.to_string(),
-                    )
+                    return CommandResponse::from_error(&req.command, &id_cmd, target_num, &e)
                 }
             }
         } else {
             0.0
         };
+        if fiscal {
+            // Проверка чека драйвером ККТ до эквайринга: ошибки сборки документа (признак
+            // агента и т. п.) не должны обнаруживаться после списания денег с карты.
+            let mut probe = req.clone();
+            probe.electronic_payment = Some(electronic_total);
+            probe.cash_less_type1 = None;
+            probe.cash_less_type2 = None;
+            probe.cash_less_type3 = None;
+            if let Err(e) = self.validate_on_actor(target_num, probe).await {
+                return CommandResponse::from_error(&req.command, &id_cmd, target_num, &e);
+            }
+        }
         let is_return = matches!(req.type_check, Some(1 | 3 | 11 | 13));
         let mut pr_results = Vec::new();
         if fiscal {
@@ -1857,11 +2134,12 @@ impl DeviceManager {
                                         "Разрешительный режим ЧЗ заблокировал продажу '{}': {}",
                                         reg.name, pr.decryption_result
                                     );
+                                    // В телеметрию — без названия товара (коммерческие данные точки).
                                     self.telemetry.report_error(
                                         None,
                                         &req.command,
                                         "permit_regim_blocked",
-                                        &err_msg,
+                                        &permit_block_telemetry_message(&pr.decryption_result),
                                         0,
                                     );
                                     return CommandResponse::error(
@@ -1931,13 +2209,18 @@ impl DeviceManager {
                     &err_msg,
                     0,
                 );
+                let acq_unknown = acq_resp.indeterminate;
                 let mut err = CommandResponse::error(
                     &req.command,
                     id_cmd,
                     target_num,
                     ExecuteStatus::Error,
-                    err_msg,
+                    err_msg.clone(),
                 );
+                if acq_unknown {
+                    // Исход оплаты неизвестен — деньги могли списаться, чек не печатался.
+                    err.mark_indeterminate(format!("{err_msg}. Чек не пробит"));
+                }
                 err.rezult_processing = Some(Box::new(ProcessingResult {
                     command: acq_cmd.to_string(),
                     status: acq_resp.status,
@@ -1986,17 +2269,23 @@ impl DeviceManager {
                 Err(e) => Err(e),
             };
             if let Err(e) = saved {
-                let mut resp = CommandResponse::error(&req.command, id_cmd, target_num, ExecuteStatus::Error,
-                    format!("Оплата одобрена, запись в журнал не удалась. Чек не отправлен, требуется сверка: {e}"));
-                resp.rezult_processing = Some(Box::new(proc_res));
-                return resp;
+                return approved_without_check(
+                    &req.command,
+                    &id_cmd,
+                    target_num,
+                    format!("Оплата одобрена, запись в журнал не удалась. Чек не отправлен, требуется сверка: {e}"),
+                    proc_res,
+                );
             }
             if kopecks(proc_res.amount).ok() != req.electronic_payment.and_then(|v| kopecks(v).ok())
             {
-                let mut resp = CommandResponse::error(&req.command, id_cmd, target_num, ExecuteStatus::Error,
-                    "Сумма одобрения терминала отличается от запрошенной. Чек не отправлен, требуется сверка");
-                resp.rezult_processing = Some(Box::new(proc_res));
-                return resp;
+                return approved_without_check(
+                    &req.command,
+                    &id_cmd,
+                    target_num,
+                    "Сумма одобрения терминала отличается от запрошенной. Чек не отправлен, требуется сверка".into(),
+                    proc_res,
+                );
             }
             // STD-02 (FNS Order ЕД-7-20/236@): automatically populate non-cash payment tags 1234-1238
             // from the approved acquiring transaction (bank card = 1, SBP = 2, RRN in tag 1237).
@@ -2121,6 +2410,17 @@ impl DeviceManager {
                 resp.slip = Some(proc_res.slip.clone());
             }
             if resp.status != ExecuteStatus::Ok {
+                // Деньги списаны, чек не подтверждён. Автоматическую отмену оплаты не делаем:
+                // ККТ могла пробить чек, а отмена при пробитом чеке хуже, чем ручная сверка.
+                let device_error = if resp.error.is_empty() {
+                    format!("ККТ вернула статус {:?}", resp.status)
+                } else {
+                    resp.error.clone()
+                };
+                resp.mark_indeterminate(format!(
+                    "Оплата одобрена банком, чек не пробит или не подтверждён ({device_error}) — \
+                     требуется сверка с ККТ/терминалом или аварийная отмена оплаты"
+                ));
                 resp.warning = format!(
                     "ВНИМАНИЕ: Оплата по карте прошла (RRN: {}, UniversalID: {}), фискализация не подтверждена. Не повторяйте оплату до сверки с терминалом!",
                     proc_res.rrn_code, proc_res.universal_id
@@ -2183,28 +2483,58 @@ impl DeviceManager {
         match reply_rx.await {
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) => {
-                let e = if e.is_retryable_transport() || matches!(e, OpenKkmError::Indeterminate(_))
+                // Для команд только чтения обрыв связи — обычная ошибка (повтор безопасен);
+                // для меняющих состояние — неизвестный исход.
+                let e = if matches!(e, OpenKkmError::Indeterminate(_))
+                    || (e.is_retryable_transport() && !is_read_only_command(&cmd))
                 {
                     OpenKkmError::Indeterminate(format!("требуется сверка перед повтором. {e}"))
                 } else {
                     e
                 };
-                CommandResponse::error(
-                    cmd,
-                    id_cmd,
-                    num_device,
-                    e.to_execute_status(),
-                    e.to_string(),
-                )
+                CommandResponse::from_error(cmd, id_cmd, num_device, &e)
             }
-            Err(_) => CommandResponse::error(
+            Err(_) if is_read_only_command(&cmd) => CommandResponse::error(
                 cmd,
                 id_cmd,
                 num_device,
                 ExecuteStatus::Error,
-                "Исход операции неизвестен, требуется сверка: устройство не вернуло ответ",
+                "Устройство не вернуло ответ",
+            ),
+            Err(_) => CommandResponse::from_error(
+                cmd,
+                id_cmd,
+                num_device,
+                &OpenKkmError::Indeterminate(
+                    "требуется сверка: устройство не вернуло ответ".into(),
+                ),
             ),
         }
+    }
+
+    /// Проверка фискального документа драйвером без обращения к устройству.
+    async fn validate_on_actor(&self, num_device: u32, req: CommandRequest) -> Result<()> {
+        let Some(tx) = self.actors.get(&num_device).map(|h| h.tx.clone()) else {
+            return Ok(());
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if tx
+            .send(ActorMsg::Validate {
+                request: Box::new(req),
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return Err(OpenKkmError::DeviceInactive(format!(
+                "Актор устройства №{num_device} недоступен"
+            )));
+        }
+        reply_rx.await.map_err(|_| {
+            OpenKkmError::DeviceInactive(format!(
+                "Устройство №{num_device} не ответило на проверку чека"
+            ))
+        })?
     }
 
     fn resolve_device(&self, req: &CommandRequest) -> Option<u32> {
@@ -2825,6 +3155,112 @@ impl WizardDeviceCandidate {
 impl StatusExt for ExecuteStatus {
     fn InvalidRequest_or_NotFound() -> Self {
         ExecuteStatus::NotFound
+    }
+}
+
+#[cfg(test)]
+mod fiscal_math_tests {
+    use super::*;
+    use openkkm_core::api::RegisterItem;
+
+    fn check(items: &[(f64, f64)], cash: f64) -> CommandRequest {
+        CommandRequest {
+            command: "RegisterCheck".into(),
+            cash: Some(cash),
+            check_strings: Some(
+                items
+                    .iter()
+                    .map(|&(quantity, price)| CheckString {
+                        register: Some(RegisterItem {
+                            name: "Товар".into(),
+                            quantity,
+                            price,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    fn amounts(req: &CommandRequest) -> Vec<f64> {
+        req.check_strings
+            .iter()
+            .flatten()
+            .filter_map(|l| l.register.as_ref().map(|r| r.amount))
+            .collect()
+    }
+
+    // П.6: 0.3×0.95 = 0.285 → 0.29 (половина вверх), а не 0.28 из-за погрешности f64.
+    #[test]
+    fn line_amounts_use_integer_kopecks() -> Result<()> {
+        let mut req = check(&[(0.3, 0.95), (0.5, 0.57), (3.0, 33.33)], 200.0);
+        validate_receipt(&mut req)?;
+        assert_eq!(amounts(&req), vec![0.29, 0.29, 99.99]);
+        // Оплата ровно на сумму чека (100.57) принимается.
+        let mut exact = check(&[(0.3, 0.95), (0.5, 0.57), (3.0, 33.33)], 100.57);
+        validate_receipt(&mut exact)?;
+        let mut short = check(&[(0.3, 0.95)], 0.28);
+        assert!(validate_receipt(&mut short).is_err());
+        Ok(())
+    }
+
+    // П.15: в телеметрию не уходит название товара.
+    #[test]
+    fn permit_block_telemetry_has_no_product_name() {
+        let msg = permit_block_telemetry_message("sold=true");
+        assert!(msg.contains("sold=true"));
+        assert!(!msg.contains("Товар"));
+    }
+
+    // П.12: временные идентификаторы распознаются, аппаратные — нет.
+    #[test]
+    fn provisional_hardware_ids() {
+        for id in [
+            None,
+            Some(""),
+            Some("inpas:serial:COM6"),
+            Some("atol:serial://COM3"),
+            Some("inpas:tcp://10.0.0.1:5555"),
+            Some("atol:usb-auto"),
+            Some("inpas:dualconnector-http-8080"),
+        ] {
+            assert!(is_provisional_hardware_id(id), "{id:?}");
+        }
+        for id in [
+            "inpas:95039854",
+            "atol:00106225250011",
+            "inpas:mac:C8:40:52:E4:7E:C5",
+        ] {
+            assert!(!is_provisional_hardware_id(Some(id)), "{id}");
+        }
+    }
+
+    // П.8: сумма прямой эквайринговой команды.
+    #[test]
+    fn acquiring_amount_validation() {
+        let req = |cmd: &str, amount: Option<f64>| CommandRequest {
+            command: cmd.into(),
+            amount,
+            ..Default::default()
+        };
+        for bad in [
+            req("PayByPaymentCard", Some(-1.0)),
+            req("PayByPaymentCard", Some(f64::NAN)),
+            req("PayByPaymentCard", Some(f64::INFINITY)),
+            req("PayByPaymentCard", Some(0.0)),
+            req("PayByPaymentCard", None),
+            req("EmergencyReversal", Some(-0.5)),
+        ] {
+            let mut r = bad;
+            assert!(validate_acquiring_amount(&mut r).is_err(), "{:?}", r.amount);
+        }
+        let mut ok = req("PayByPaymentCard", Some(0.285));
+        assert!(validate_acquiring_amount(&mut ok).is_ok());
+        assert_eq!(ok.amount, Some(0.29));
+        assert!(validate_acquiring_amount(&mut req("Settlement", None)).is_ok());
     }
 }
 
