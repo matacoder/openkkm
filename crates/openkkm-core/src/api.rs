@@ -14,9 +14,27 @@ fn optional_tax_variant<'de, D: serde::Deserializer<'de>>(
     }
 }
 
+/// `IdCommand` — строка или целое число (учётная система может передать число):
+/// число принимается как его десятичная запись.
+fn optional_id_command<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Option::<serde_json::Value>::deserialize(d)? {
+        None => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s)),
+        Some(serde_json::Value::Number(n)) if n.is_i64() || n.is_u64() => Ok(Some(n.to_string())),
+        _ => Err(serde::de::Error::custom(
+            "IdCommand должен быть строкой или целым числом",
+        )),
+    }
+}
+
 fn required_tax_variant<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     optional_tax_variant(d)?.ok_or_else(|| serde::de::Error::custom("Не указан TaxVariant"))
 }
+
+/// Заголовок запроса `POST /Execute`: значение `1` — IdCommand сгенерирован посредником
+/// (Native Messaging хостом OpenKKM), а не учётной системой. Сервер применяет к такому
+/// запросу защиту от повтора по отпечатку тела, как к запросу без IdCommand.
+pub const AUTO_ID_HEADER: &str = "X-OpenKKM-Auto-Id";
 
 /// Execution status codes returned by `POST /Execute`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -70,6 +88,7 @@ pub struct CommandRequest {
     pub id_device: Option<String>,
     pub inn_kkm: Option<String>,
     pub kkt_number: Option<String>,
+    #[serde(deserialize_with = "optional_id_command")]
     pub id_command: Option<String>,
     pub timeout: Option<u64>,
     pub wait_timeout: Option<u64>,
@@ -895,6 +914,34 @@ fn tax_variant_accepts_integer_and_string() -> serde_json::Result<()> {
         );
     }
     assert!(serde_json::from_str::<CommandRequest>(r#"{"TaxVariant":true}"#).is_err());
+    Ok(())
+}
+
+// Ревью: числовой IdCommand (1С может передать число) отклонялся при разборе запроса.
+#[test]
+fn id_command_accepts_integer_and_string() -> serde_json::Result<()> {
+    for (input, expected) in [
+        (
+            r#"{"Command":"RegisterCheck","IdCommand":12345}"#,
+            Some("12345"),
+        ),
+        (
+            r#"{"Command":"RegisterCheck","IdCommand":"12345"}"#,
+            Some("12345"),
+        ),
+        (r#"{"Command":"RegisterCheck","IdCommand":null}"#, None),
+        (r#"{"Command":"RegisterCheck"}"#, None),
+    ] {
+        assert_eq!(
+            serde_json::from_str::<CommandRequest>(input)?
+                .id_command
+                .as_deref(),
+            expected,
+            "{input}"
+        );
+    }
+    assert!(serde_json::from_str::<CommandRequest>(r#"{"IdCommand":1.5}"#).is_err());
+    assert!(serde_json::from_str::<CommandRequest>(r#"{"IdCommand":true}"#).is_err());
     Ok(())
 }
 

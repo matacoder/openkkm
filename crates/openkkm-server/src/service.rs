@@ -197,7 +197,14 @@ pub async fn run_server_with_desktop(
     .await;
 
     if let Some(h) = https_handle {
-        let _ = h.await;
+        // HTTPS останавливается с graceful-ожиданием 5 с; зависшее соединение не должно
+        // задерживать освобождение устройств.
+        if tokio::time::timeout(GRACEFUL_SHUTDOWN_LIMIT, h)
+            .await
+            .is_err()
+        {
+            tracing::warn!("HTTPS-сервер не остановился в срок — остановка продолжается");
+        }
     }
 
     tracing::info!("Shutting down device actors and releasing COM/TCP ports...");

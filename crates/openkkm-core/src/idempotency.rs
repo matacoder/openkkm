@@ -61,17 +61,29 @@ impl IdempotencyEntry {
 }
 
 /// Текущая версия алгоритма [`command_fingerprint`]:
-/// 1 — хешировался весь запрос; 2 — без транспортных полей и `null` верхнего уровня.
-pub const FINGERPRINT_VERSION: u32 = 2;
+/// 1 — хешировался весь запрос; 2 — без транспортных полей и `null` верхнего уровня,
+/// с номером слота, на который разрешён запрос; 3 — с адресом устройства так, как его
+/// передал клиент (`NumDevice`/`IdDevice`/`InnKkm`/`KktNumber`), а не с разрешённым слотом:
+/// перенос устройства в другой слот не меняет отпечаток идентичного повтора.
+pub const FINGERPRINT_VERSION: u32 = 3;
 
 fn legacy_fingerprint_version() -> u32 {
     1
 }
 
 /// Поля запроса, не влияющие на фискальный документ или оплату: идентификатор команды,
-/// параметры ожидания/тайм-аута, способ вызова и адресация устройства (устройство
-/// учитывается отдельно — номером слота, на который разрешён запрос).
+/// параметры ожидания/тайм-аута и способ вызова. Адрес устройства в запросе
+/// (`NumDevice`, `IdDevice`, `InnKkm`, `KktNumber`) входит в отпечаток как есть.
 pub const FINGERPRINT_IGNORED_FIELDS: &[&str] = &[
+    "IdCommand",
+    "Timeout",
+    "WaitTimeout",
+    "RunAsAddIn",
+    "UnitPassword",
+];
+
+/// Поля, исключавшиеся из отпечатка версии 2 (адрес устройства учитывался номером слота).
+const FINGERPRINT_V2_IGNORED_FIELDS: &[&str] = &[
     "IdCommand",
     "Timeout",
     "WaitTimeout",
@@ -83,23 +95,46 @@ pub const FINGERPRINT_IGNORED_FIELDS: &[&str] = &[
     "UnitPassword",
 ];
 
-/// Сервер передаёт SHA-256 из ring. Сортируем также вложенные объекты JSON.
-/// Транспортные поля ([`FINGERPRINT_IGNORED_FIELDS`]) и `null` верхнего уровня исключаются,
-/// чтобы повтор того же чека с другим ожиданием не считался конфликтом.
-pub fn command_fingerprint(
+fn canonical_hash(
     body: &serde_json::Value,
-    device: u32,
+    ignored: &[&str],
+    device: Option<u32>,
     sha256: impl FnOnce(&[u8]) -> [u8; 32],
 ) -> Result<String> {
     use base64::Engine;
     let mut canonical = body.clone();
     if let Some(obj) = canonical.as_object_mut() {
-        obj.retain(|k, v| !v.is_null() && !FINGERPRINT_IGNORED_FIELDS.contains(&k.as_str()));
+        obj.retain(|k, v| !v.is_null() && !ignored.contains(&k.as_str()));
     }
     canonical.sort_all_objects();
-    let bytes = serde_json::to_vec(&(device, canonical))
-        .map_err(|e| OpenKkmError::InvalidRequest(format!("Ошибка сериализации команды: {e}")))?;
+    let bytes = match device {
+        Some(device) => serde_json::to_vec(&(device, canonical)),
+        None => serde_json::to_vec(&canonical),
+    }
+    .map_err(|e| OpenKkmError::InvalidRequest(format!("Ошибка сериализации команды: {e}")))?;
     Ok(base64::engine::general_purpose::STANDARD.encode(sha256(&bytes)))
+}
+
+/// Отпечаток запроса текущей версии ([`FINGERPRINT_VERSION`]). Сервер передаёт SHA-256
+/// из ring. Сортируются также вложенные объекты JSON. Транспортные поля
+/// ([`FINGERPRINT_IGNORED_FIELDS`]) и `null` верхнего уровня исключаются, чтобы повтор
+/// того же чека с другим ожиданием не считался конфликтом. Адрес устройства берётся из
+/// запроса, а не из разрешённого слота.
+pub fn command_fingerprint(
+    body: &serde_json::Value,
+    sha256: impl FnOnce(&[u8]) -> [u8; 32],
+) -> Result<String> {
+    canonical_hash(body, FINGERPRINT_IGNORED_FIELDS, None, sha256)
+}
+
+/// Отпечаток по алгоритму версии 2 (с номером разрешённого слота) — для сверки повтора
+/// с записями журнала, сделанными прежней версией сервера.
+pub fn command_fingerprint_v2(
+    body: &serde_json::Value,
+    device: u32,
+    sha256: impl FnOnce(&[u8]) -> [u8; 32],
+) -> Result<String> {
+    canonical_hash(body, FINGERPRINT_V2_IGNORED_FIELDS, Some(device), sha256)
 }
 
 /// Отпечаток по алгоритму версии 1 (весь запрос целиком, включая транспортные поля) —
@@ -128,6 +163,8 @@ pub const LEGACY_REPLAY_WINDOW: chrono::TimeDelta = chrono::TimeDelta::hours(24)
 pub struct LegacyKey {
     /// Отпечаток запроса по алгоритму версии 1 ([`command_fingerprint_v1`]).
     pub fingerprint_v1: Option<String>,
+    /// Отпечаток запроса по алгоритму версии 2 ([`command_fingerprint_v2`]).
+    pub fingerprint_v2: Option<String>,
     /// Итог безналичной оплаты чека (ElectronicPayment + CashLessType1..3), сравнивается
     /// с `ElectronicPayment` сохранённого ответа.
     pub electronic_total: Option<i64>,
@@ -167,6 +204,7 @@ impl LegacyKey {
         let only_check = |v: Option<i64>| v.filter(|_| check);
         Self {
             fingerprint_v1,
+            fingerprint_v2: None,
             electronic_total: only_check(sum(&[
                 req.electronic_payment,
                 req.cash_less_type1,
@@ -257,39 +295,14 @@ impl LegacyKey {
         let requested = self.type_check.unwrap_or(0);
         match check {
             Some(c) => (requested != c.type_check).then_some("TypeCheck"),
-            None => {
-                // Чека в ответе нет (обычный ответ ККТ): признак расчёта (тег 1054) берётся
-                // из QR-кода чека (параметр `n`). Расходится с запросом — конфликт.
-                let stored_sign = response.qr_code.as_deref().and_then(qr_calc_sign);
-                if stored_sign.is_some() && stored_sign != calc_sign(requested) {
-                    return Some("TypeCheck");
-                }
-                // Признак расчёта не отличает обычный чек от чека коррекции, а без QR тип не
-                // подтверждается вовсе: подтверждённым считается только приход (TypeCheck 0),
-                // иначе возврат на ту же сумму принимался бы за ранее выполненную продажу.
-                (requested != 0).then_some("TypeCheck")
-            }
+            // Чека в ответе нет (обычный ответ ККТ): тип чека не подтверждается. Признак
+            // расчёта из QR-кода (тег 1054) не отличает обычный приход от чека коррекции
+            // прихода (TypeCheck 2) — по нему старый IdCommand чека коррекции получил бы
+            // результат обычной продажи. Такая запись принимается только при точном
+            // совпадении отпечатка версии 1 (проверяется до сверки реквизитов).
+            None => Some("TypeCheck (чек в сохранённом ответе отсутствует)"),
         }
     }
-}
-
-/// Признак расчёта (тег 1054: 1 — приход, 2 — возврат прихода, 3 — расход, 4 — возврат
-/// расхода), соответствующий `TypeCheck` запроса.
-fn calc_sign(type_check: i32) -> Option<u8> {
-    match type_check {
-        0 | 2 => Some(1),
-        1 | 3 => Some(2),
-        10 | 12 => Some(3),
-        11 | 13 => Some(4),
-        _ => None,
-    }
-}
-
-/// Признак расчёта из QR-кода чека (параметр `n`).
-fn qr_calc_sign(qr: &str) -> Option<u8> {
-    qr.split('&')
-        .find_map(|part| part.trim().strip_prefix("n="))
-        .and_then(|n| n.trim().parse().ok())
 }
 
 /// Параметры регистрации команды в журнале.
@@ -307,6 +320,9 @@ pub struct BeginOptions {
 #[derive(Debug, Clone)]
 pub struct AutoIdRecord {
     pub fingerprint: String,
+    /// Версия алгоритма отпечатка: текущая ([`FINGERPRINT_VERSION`]) или 2 — запись
+    /// прежней версии сервера (отпечаток с номером разрешённого слота).
+    pub fingerprint_version: u32,
     pub record: CommandRecord,
 }
 
@@ -385,7 +401,8 @@ impl Index {
 /// запрос вместе с тайм-аутами, поэтому отпечатки несравнимы). Принимается, если:
 /// совпал отпечаток версии 1 (тот же запрос байт в байт), либо сохранённые в ответе
 /// реквизиты (суммы) совпадают с запросом и запись моложе [`LEGACY_REPLAY_WINDOW`].
-/// Иначе — конфликт: старый IdCommand, повторно использованный для новой операции,
+/// Чек без сохранённого `Check` (тип чека не подтверждается) принимается только по
+/// совпадению отпечатка версии 1. Иначе — конфликт: старый IdCommand, повторно использованный для новой операции,
 /// не должен получить чужой успешный результат (продажа осталась бы без чека).
 fn legacy_replay_accepted(old: &IdempotencyEntry, legacy: &LegacyKey, command: &str) -> bool {
     let id = &old.record.id_command;
@@ -591,7 +608,7 @@ impl CommandStore {
             .await
     }
 
-    /// Записи команд, пришедших без IdCommand (с отпечатком текущей версии), — для
+    /// Записи команд, пришедших без IdCommand (с отпечатком текущей версии или версии 2), — для
     /// восстановления защиты от повтора после перезапуска сервера.
     pub fn auto_id_records(&self) -> Vec<AutoIdRecord> {
         let index = self.shared.index.read().unwrap_or_else(|e| e.into_inner());
@@ -599,10 +616,11 @@ impl CommandStore {
             .entries
             .keys()
             .filter_map(|id| index.lookup(id).ok().flatten())
-            .filter(|e| e.auto_id && e.fingerprint_version == FINGERPRINT_VERSION)
+            .filter(|e| e.auto_id && matches!(e.fingerprint_version, 2 | FINGERPRINT_VERSION))
             .filter_map(|e| {
                 Some(AutoIdRecord {
                     fingerprint: e.fingerprint?,
+                    fingerprint_version: e.fingerprint_version,
                     record: e.record,
                 })
             })
@@ -698,14 +716,22 @@ impl Shared {
                      Результат исходной команды не изменён — запросите GetRezult"
                 ))
             };
-            if previous != target {
+            // Отпечаток текущей версии содержит адрес устройства из запроса: идентичный
+            // повтор после переноса устройства в другой слот (запрос с NumDevice=0 разрешён
+            // на другой номер) — тот же запрос, возвращается сохранённый результат.
+            let same_request = old.fingerprint_version == FINGERPRINT_VERSION
+                && fingerprint.is_some()
+                && old.fingerprint == fingerprint;
+            if previous.0 != target.0 || (previous.1 != target.1 && !same_request) {
                 return Err(conflict());
             }
-            if old.fingerprint_version == FINGERPRINT_VERSION {
-                if old.fingerprint != fingerprint {
-                    return Err(conflict());
-                }
-            } else if !legacy_replay_accepted(&old, &legacy, &target.0) {
+            let accepted = match old.fingerprint_version {
+                FINGERPRINT_VERSION => old.fingerprint == fingerprint,
+                // Версия 2: отпечаток с номером разрешённого слота — сравнивается строго.
+                2 => legacy.fingerprint_v2.is_some() && old.fingerprint == legacy.fingerprint_v2,
+                _ => legacy_replay_accepted(&old, &legacy, &target.0),
+            };
+            if !accepted {
                 return Err(conflict());
             }
             return Ok(Some(old.record));
@@ -942,7 +968,13 @@ mod tests {
                 .and_then(|r| r.response.check_number),
             Some(42)
         );
-        for (device, hash) in [(1, Some("b".into())), (2, fp), (1, None)] {
+        // Тот же отпечаток на другом слоте — идентичный повтор после переноса устройства
+        // (отпечаток содержит адрес из запроса), а не конфликт.
+        assert!(reopened
+            .try_begin_with_fingerprint("1", "RegisterCheck", 2, fp.clone())
+            .await?
+            .is_some());
+        for (device, hash) in [(1, Some("b".into())), (2, Some("b".into())), (1, None)] {
             assert!(matches!(
                 reopened
                     .try_begin_with_fingerprint("1", "RegisterCheck", device, hash)
@@ -1057,26 +1089,145 @@ mod tests {
     }
 
     // П.2: поля ожидания/тайм-аута и IdCommand не входят в отпечаток.
+    fn toy_sha(b: &[u8]) -> [u8; 32] {
+        let mut h = [0u8; 32];
+        for (i, x) in b.iter().enumerate() {
+            h[i % 32] = h[i % 32].wrapping_mul(31).wrapping_add(*x);
+        }
+        h
+    }
+
     #[test]
     fn fingerprint_ignores_transport_fields() -> TestResult {
-        let hash = |v: serde_json::Value| {
-            command_fingerprint(&v, 1, |b| {
-                let mut h = [0u8; 32];
-                for (i, x) in b.iter().enumerate() {
-                    h[i % 32] = h[i % 32].wrapping_mul(31).wrapping_add(*x);
-                }
-                h
-            })
-        };
+        let hash = |v: serde_json::Value| command_fingerprint(&v, toy_sha);
         let a = hash(
-            serde_json::json!({"Command":"RegisterCheck","Cash":100.0,"Timeout":30,"WaitTimeout":0,"IdCommand":"x"}),
+            serde_json::json!({"Command":"RegisterCheck","NumDevice":0,"Cash":100.0,"Timeout":30,"WaitTimeout":0,"IdCommand":"x"}),
         )?;
         let b = hash(
-            serde_json::json!({"Command":"RegisterCheck","Cash":100.0,"Timeout":60,"WaitTimeout":null,"NumDevice":0}),
+            serde_json::json!({"Command":"RegisterCheck","Cash":100.0,"Timeout":60,"WaitTimeout":null,"NumDevice":0,"IdDevice":null}),
         )?;
-        let c = hash(serde_json::json!({"Command":"RegisterCheck","Cash":101.0}))?;
+        let c = hash(serde_json::json!({"Command":"RegisterCheck","NumDevice":0,"Cash":101.0}))?;
         assert_eq!(a, b);
         assert_ne!(a, c);
+        Ok(())
+    }
+
+    // Ревью: отпечаток включал номер слота, разрешённый из NumDevice=0, — после переноса
+    // устройства в другой слот идентичный повтор получал другой отпечаток. Теперь в отпечаток
+    // входит адрес устройства так, как его передал клиент.
+    #[test]
+    fn fingerprint_uses_requested_device_address() -> TestResult {
+        let hash = |v: serde_json::Value| command_fingerprint(&v, toy_sha);
+        let auto = serde_json::json!({"Command":"PayByPaymentCard","NumDevice":0,"Amount":10.0});
+        // Отпечаток не зависит от слота: он вычисляется только по запросу.
+        assert_eq!(hash(auto.clone())?, hash(auto.clone())?);
+        // Другой запрошенный адрес — другой отпечаток.
+        assert_ne!(
+            hash(auto.clone())?,
+            hash(serde_json::json!({"Command":"PayByPaymentCard","NumDevice":2,"Amount":10.0}))?
+        );
+        assert_ne!(
+            hash(auto.clone())?,
+            hash(
+                serde_json::json!({"Command":"PayByPaymentCard","NumDevice":0,"IdDevice":"t-1","Amount":10.0})
+            )?
+        );
+        // Отпечаток версии 2 зависел от разрешённого слота (так он и сверяется с журналом).
+        assert_ne!(
+            command_fingerprint_v2(&auto, 1, toy_sha)?,
+            command_fingerprint_v2(&auto, 2, toy_sha)?
+        );
+        Ok(())
+    }
+
+    // Запрос с NumDevice=0 зарегистрирован на слоте 1, затем устройство перенесено в слот 2:
+    // идентичный повтор с тем же IdCommand получает сохранённый результат, а не конфликт.
+    // Другой запрос с тем же IdCommand — по-прежнему конфликт.
+    #[tokio::test]
+    async fn identical_replay_after_slot_move_returns_saved_result() -> TestResult {
+        let store = CommandStore::open(None, 10)?;
+        let fp = |v: serde_json::Value| command_fingerprint(&v, toy_sha);
+        let body = serde_json::json!({"Command":"PayByPaymentCard","NumDevice":0,"Amount":10.0});
+        let opts = |f: String| BeginOptions {
+            fingerprint: Some(f),
+            ..Default::default()
+        };
+        assert!(store
+            .try_begin_with("mv-1", "PayByPaymentCard", 1, opts(fp(body.clone())?))
+            .await?
+            .is_none());
+        let replay = store
+            .try_begin_with("mv-1", "PayByPaymentCard", 2, opts(fp(body)?))
+            .await?;
+        assert!(replay.is_some());
+        let other = serde_json::json!({"Command":"PayByPaymentCard","NumDevice":0,"Amount":20.0});
+        assert!(matches!(
+            store
+                .try_begin_with("mv-1", "PayByPaymentCard", 2, opts(fp(other)?))
+                .await,
+            Err(OpenKkmError::Conflict(_))
+        ));
+        Ok(())
+    }
+
+    // Запись журнала версии 2 (отпечаток с номером слота) после обновления сервера:
+    // повтор принимается только при совпадении отпечатка версии 2.
+    #[tokio::test]
+    async fn v2_entry_is_compared_by_v2_fingerprint() -> TestResult {
+        let path = path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let body = serde_json::json!({"Command":"RegisterCheck","NumDevice":0,"Cash":5.0});
+        let v2 = command_fingerprint_v2(&body, 1, toy_sha)?;
+        let response = CommandResponse::ok("RegisterCheck", "v2-1", 1);
+        let line = serde_json::json!({
+            "id_command": "v2-1",
+            "status": ExecuteStatus::Ok,
+            "updated_at": Utc::now(),
+            "response": response,
+            "fingerprint": v2,
+            "fingerprint_version": 2,
+            "target": ["RegisterCheck", 1],
+            "auto_id": true,
+        });
+        std::fs::write(&path, format!("{line}\n"))?;
+        let store = CommandStore::open(Some(path.clone()), 10)?;
+        let key = |v2: Option<String>| BeginOptions {
+            fingerprint: command_fingerprint(&body, toy_sha).ok(),
+            legacy: LegacyKey {
+                fingerprint_v2: v2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(store
+            .try_begin_with("v2-1", "RegisterCheck", 1, key(Some(v2.clone())))
+            .await?
+            .is_some());
+        assert!(matches!(
+            store
+                .try_begin_with("v2-1", "RegisterCheck", 1, key(Some("drugoi".into())))
+                .await,
+            Err(OpenKkmError::Conflict(_))
+        ));
+        assert!(matches!(
+            store
+                .try_begin_with("v2-1", "RegisterCheck", 1, key(None))
+                .await,
+            Err(OpenKkmError::Conflict(_))
+        ));
+        // Запись версии 2 без IdCommand восстанавливается для защиты от повтора.
+        let records = store.auto_id_records();
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| (r.fingerprint_version, r.fingerprint.clone()))
+                .collect::<Vec<_>>(),
+            vec![(2, v2)]
+        );
+        drop(store);
+        cleanup(&path);
         Ok(())
     }
 
@@ -1152,8 +1303,18 @@ mod tests {
                 .await,
             Err(OpenKkmError::Conflict(_))
         ));
+        // Совпали суммы, но чек (тип чека) в ответе не сохранён — без точного совпадения
+        // отпечатка версии 1 это конфликт.
+        assert!(matches!(
+            store
+                .try_begin_with("legacy-1", "RegisterCheck", 1, legacy_key(Some(10_000)))
+                .await,
+            Err(OpenKkmError::Conflict(_))
+        ));
+        let mut same = legacy_key(Some(10_000));
+        same.legacy.fingerprint_v1 = Some("c3RhcmF5YS12ZXJzaXlh".into());
         let replay = store
-            .try_begin_with("legacy-1", "RegisterCheck", 1, legacy_key(Some(10_000)))
+            .try_begin_with("legacy-1", "RegisterCheck", 1, same)
             .await?
             .ok_or("повтор не распознан")?;
         assert_eq!(replay.status, ExecuteStatus::Ok);
@@ -1283,9 +1444,17 @@ mod tests {
                 .try_begin_with("cash", "RegisterCheck", 1, check_key(500.0, 0))
                 .await
         ));
-        // Те же наличные — повтор.
+        // Те же наличные, но тип чека не сохранён — конфликт; тот же запрос байт в байт
+        // (отпечаток версии 1) — повтор.
+        assert!(conflict(
+            store
+                .try_begin_with("cash", "RegisterCheck", 1, check_key(100.0, 0))
+                .await
+        ));
+        let mut exact = check_key(100.0, 0);
+        exact.legacy.fingerprint_v1 = Some("djE=".into());
         assert!(store
-            .try_begin_with("cash", "RegisterCheck", 1, check_key(100.0, 0))
+            .try_begin_with("cash", "RegisterCheck", 1, exact)
             .await?
             .is_some());
         // Наличные, которых сохранённый ответ не подтверждает, — конфликт.
@@ -1351,6 +1520,13 @@ mod tests {
                 Utc::now(),
                 "djM=",
             ),
+            // Чек коррекции прихода: признак расчёта в QR тот же, что у прихода (n=1).
+            legacy_line(
+                "corr",
+                &atol_reply("corr", Some(sale_qr)),
+                Utc::now(),
+                "djQ=",
+            ),
         ];
         std::fs::write(&path, lines.join("\n") + "\n")?;
         let store = CommandStore::open(Some(path.clone()), 10)?;
@@ -1378,23 +1554,39 @@ mod tests {
                 .try_begin_with("ret", "RegisterCheck", 1, check_key(100.0, 0))
                 .await
         ));
-        // Тот же приход — повтор.
+        // Ревью: чек коррекции прихода (TypeCheck 2) и обычный приход (0) дают одинаковый
+        // QR n=1 — без сохранённого Check запрос прихода по IdCommand коррекции получил бы
+        // её результат. Без точного совпадения отпечатка версии 1 — конфликт.
+        assert!(conflict(
+            store
+                .try_begin_with("corr", "RegisterCheck", 1, check_key(100.0, 0))
+                .await
+        ));
         for id in ["sale", "sale-noqr"] {
-            assert!(store
-                .try_begin_with(id, "RegisterCheck", 1, check_key(100.0, 0))
-                .await?
-                .is_some());
+            assert!(
+                conflict(
+                    store
+                        .try_begin_with(id, "RegisterCheck", 1, check_key(100.0, 0))
+                        .await
+                ),
+                "{id}"
+            );
+        }
+        // Тот же запрос байт в байт — повтор.
+        for (id, fp) in [("sale", "djE="), ("sale-noqr", "djI="), ("corr", "djQ=")] {
+            let mut exact = check_key(100.0, 0);
+            exact.legacy.fingerprint_v1 = Some(fp.into());
+            assert!(
+                store
+                    .try_begin_with(id, "RegisterCheck", 1, exact)
+                    .await?
+                    .is_some(),
+                "{id}"
+            );
         }
         drop(store);
         cleanup(&path);
         Ok(())
-    }
-
-    #[test]
-    fn qr_calc_sign_is_parsed() {
-        assert_eq!(qr_calc_sign("t=1&s=1.00&fn=1&i=1&fp=1&n=2"), Some(2));
-        assert_eq!(qr_calc_sign("t=1&s=1.00"), None);
-        assert_eq!(calc_sign(11), Some(4));
     }
 
     #[test]
