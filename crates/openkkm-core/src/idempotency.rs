@@ -1,13 +1,21 @@
-use crate::api::{CommandResponse, ExecuteStatus};
+use crate::api::{CommandResponse, ExecuteStatus, ProcessingResult};
 use crate::error::{OpenKkmError, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
-use std::sync::RwLock;
-use tokio::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+/// Минимальное число записей, по которым гарантируется дедупликация IdCommand,
+/// даже если `max_command_history` (размер истории для UI) задан меньше.
+pub const MIN_DEDUP_RETENTION: usize = 10_000;
+
+/// Текст для команды, прерванной перезапуском после одобрения оплаты банком.
+pub const APPROVED_NOT_FISCALIZED: &str =
+    "оплата одобрена банком, чек не пробит (пробитие не подтверждено) — \
+требуется сверка с ККТ и терминалом, при отсутствии чека — аварийная отмена оплаты";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandRecord {
@@ -34,7 +42,34 @@ pub struct IdempotencyEntry {
     target: Option<(String, u32)>,
 }
 
+impl IdempotencyEntry {
+    /// Записи, которые нельзя вытеснять: незавершённые и требующие сверки.
+    fn protected(&self) -> bool {
+        let r = &self.record;
+        matches!(r.status, ExecuteStatus::Run | ExecuteStatus::NotRun)
+            || r.response.indeterminate
+            || r.response.requires_reconciliation
+    }
+}
+
+/// Поля запроса, не влияющие на фискальный документ или оплату: идентификатор команды,
+/// параметры ожидания/тайм-аута, способ вызова и адресация устройства (устройство
+/// учитывается отдельно — номером слота, на который разрешён запрос).
+pub const FINGERPRINT_IGNORED_FIELDS: &[&str] = &[
+    "IdCommand",
+    "Timeout",
+    "WaitTimeout",
+    "RunAsAddIn",
+    "NumDevice",
+    "IdDevice",
+    "InnKkm",
+    "KktNumber",
+    "UnitPassword",
+];
+
 /// Сервер передаёт SHA-256 из ring. Сортируем также вложенные объекты JSON.
+/// Транспортные поля ([`FINGERPRINT_IGNORED_FIELDS`]) и `null` верхнего уровня исключаются,
+/// чтобы повтор того же чека с другим ожиданием не считался конфликтом.
 pub fn command_fingerprint(
     body: &serde_json::Value,
     device: u32,
@@ -42,16 +77,26 @@ pub fn command_fingerprint(
 ) -> Result<String> {
     use base64::Engine;
     let mut canonical = body.clone();
+    if let Some(obj) = canonical.as_object_mut() {
+        obj.retain(|k, v| !v.is_null() && !FINGERPRINT_IGNORED_FIELDS.contains(&k.as_str()));
+    }
     canonical.sort_all_objects();
     let bytes = serde_json::to_vec(&(device, canonical))
         .map_err(|e| OpenKkmError::InvalidRequest(format!("Ошибка сериализации команды: {e}")))?;
     Ok(base64::engine::general_purpose::STANDARD.encode(sha256(&bytes)))
 }
 
+struct Slot {
+    at: DateTime<Utc>,
+    bytes: Vec<u8>,
+    protected: bool,
+}
+
 #[derive(Default)]
 struct Index {
-    // Только последняя строка на команду, без пустых полей большого CommandResponse.
-    entries: HashMap<String, (DateTime<Utc>, Vec<u8>)>,
+    // Только последняя строка на команду.
+    entries: HashMap<String, Slot>,
+    order: BTreeSet<(DateTime<Utc>, String)>,
     recent: BTreeSet<(DateTime<Utc>, String)>,
     lines: usize,
 }
@@ -61,42 +106,147 @@ fn storage(err: impl std::fmt::Display) -> OpenKkmError {
 }
 
 impl Index {
-    fn insert(&mut self, rec: &CommandRecord, bytes: Vec<u8>, limit: usize) {
+    fn insert(
+        &mut self,
+        entry: &IdempotencyEntry,
+        bytes: Vec<u8>,
+        recent_limit: usize,
+        retention: usize,
+    ) {
+        let rec = &entry.record;
         let id = rec.id_command.clone();
-        if let Some((old, _)) = self.entries.insert(id.clone(), (rec.updated_at, bytes)) {
-            self.recent.remove(&(old, id.clone()));
+        let slot = Slot {
+            at: rec.updated_at,
+            bytes,
+            protected: entry.protected(),
+        };
+        if let Some(old) = self.entries.insert(id.clone(), slot) {
+            self.recent.remove(&(old.at, id.clone()));
+            self.order.remove(&(old.at, id.clone()));
         }
-        self.recent.insert((rec.updated_at, id));
-        if self.recent.len() > limit {
+        self.recent.insert((rec.updated_at, id.clone()));
+        self.order.insert((rec.updated_at, id.clone()));
+        if self.recent.len() > recent_limit {
             self.recent.pop_first();
         }
         self.lines += 1;
+        self.evict(retention, &id);
+    }
+
+    /// Вытесняет самые старые завершённые записи сверх `retention`.
+    /// Незавершённые и требующие сверки записи не удаляются никогда.
+    fn evict(&mut self, retention: usize, keep: &str) {
+        while self.entries.len() > retention {
+            let victim = self
+                .order
+                .iter()
+                .find(|(_, id)| id != keep && self.entries.get(id).is_some_and(|s| !s.protected))
+                .cloned();
+            let Some(key) = victim else { break };
+            self.order.remove(&key);
+            self.recent.remove(&key);
+            self.entries.remove(&key.1);
+        }
     }
 
     fn lookup(&self, id: &str) -> Result<Option<IdempotencyEntry>> {
         self.entries
             .get(id)
-            .map(|(_, bytes)| serde_json::from_slice(bytes).map_err(storage))
+            .map(|slot| serde_json::from_slice(&slot.bytes).map_err(storage))
             .transpose()
     }
 }
 
-pub struct CommandStore {
+/// Данные одобренной оплаты переносятся в ответ, чтобы GetRezult вернул RRN/UniversalID.
+fn attach_processing(response: &mut CommandResponse, stage: &CommandStage) {
+    let CommandStage::AcquiringApproved(value) = stage;
+    let Ok(proc_res) = serde_json::from_value::<ProcessingResult>(value.clone()) else {
+        return;
+    };
+    let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+    response.universal_id = non_empty(&proc_res.universal_id);
+    response.rrn_code = non_empty(&proc_res.rrn_code);
+    response.authorization_code = non_empty(&proc_res.authorization_code);
+    response.card_number = non_empty(&proc_res.card_number);
+    response.terminal_id = non_empty(&proc_res.terminal_id);
+    response.rezult_processing = Some(Box::new(proc_res));
+}
+
+/// Восстановление незавершённой после перезапуска команды: исход неизвестен.
+fn recover_interrupted(entry: &mut IdempotencyEntry) {
+    let rec = &mut entry.record;
+    if !matches!(rec.status, ExecuteStatus::Run | ExecuteStatus::NotRun) {
+        return;
+    }
+    let reason = match &entry.stage {
+        Some(stage) => {
+            attach_processing(&mut rec.response, stage);
+            APPROVED_NOT_FISCALIZED
+        }
+        None => "выполнение прервано перезапуском сервера",
+    };
+    rec.response
+        .mark_indeterminate(OpenKkmError::Indeterminate(reason.into()).to_string());
+    rec.status = rec.response.status;
+}
+
+struct Shared {
     index: RwLock<Index>,
+    /// Сериализует все изменения журнала (диск + индекс). Берётся только в blocking-потоке.
+    writer: Mutex<()>,
     wal_path: Option<PathBuf>,
-    wal_lock: Mutex<()>,
-    max_entries: usize,
+    recent_limit: usize,
+    retention: usize,
+    /// Эксклюзивная межпроцессная блокировка каталога данных; держится до закрытия журнала.
+    _process_lock: Option<File>,
+}
+
+pub struct CommandStore {
+    shared: Arc<Shared>,
     pub corrupted_lines: usize,
 }
 
+fn acquire_process_lock(wal: &Path) -> Result<File> {
+    let lock_path = wal.with_extension("lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(storage)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(OpenKkmError::Storage(format!(
+            "Каталог данных уже используется другим процессом OpenKKM (заблокирован {}). \
+             Остановите второй экземпляр сервера или укажите другой data_dir",
+            lock_path.display()
+        ))),
+        Err(std::fs::TryLockError::Error(err)) => Err(storage(err)),
+    }
+}
+
 impl CommandStore {
+    /// `max_entries` — размер истории команд для UI; дедупликация хранится не менее
+    /// [`MIN_DEDUP_RETENTION`] записей.
     pub fn open(wal_path: Option<PathBuf>, max_entries: usize) -> Result<Self> {
+        Self::open_with_retention(wal_path, max_entries, max_entries.max(MIN_DEDUP_RETENTION))
+    }
+
+    pub fn open_with_retention(
+        wal_path: Option<PathBuf>,
+        recent_limit: usize,
+        retention: usize,
+    ) -> Result<Self> {
+        let retention = retention.max(1);
         let mut index = Index::default();
         let mut corrupted_lines = 0;
+        let mut process_lock = None;
         if let Some(path) = &wal_path {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(storage)?;
             }
+            process_lock = Some(acquire_process_lock(path)?);
             if path.try_exists().map_err(storage)? {
                 let reader = BufReader::new(File::open(path).map_err(storage)?);
                 for (n, line) in reader.split(b'\n').enumerate() {
@@ -112,38 +262,43 @@ impl CommandStore {
                             continue;
                         }
                     };
-                    let rec = &mut entry.record;
-                    if matches!(rec.status, ExecuteStatus::Run | ExecuteStatus::NotRun) {
-                        rec.status = ExecuteStatus::Error;
-                        rec.response.status = ExecuteStatus::Error;
-                        rec.response.error = OpenKkmError::Indeterminate(
-                            "выполнение прервано перезапуском сервера".into(),
-                        )
-                        .to_string();
-                    }
-                    index.insert(
-                        &entry.record,
-                        serde_json::to_vec(&entry).map_err(storage)?,
-                        max_entries,
-                    );
+                    recover_interrupted(&mut entry);
+                    let bytes = serde_json::to_vec(&entry).map_err(storage)?;
+                    index.insert(&entry, bytes, recent_limit, retention);
                 }
             }
         }
         Ok(Self {
-            index: RwLock::new(index),
-            wal_path,
-            wal_lock: Mutex::new(()),
-            max_entries,
+            shared: Arc::new(Shared {
+                index: RwLock::new(index),
+                writer: Mutex::new(()),
+                wal_path,
+                recent_limit,
+                retention,
+                _process_lock: process_lock,
+            }),
             corrupted_lines,
         })
     }
 
     pub fn get_entry(&self, id: &str) -> Result<Option<IdempotencyEntry>> {
-        self.index.read().map_err(storage)?.lookup(id)
+        self.shared.get_entry(id)
     }
 
     pub fn get(&self, id: &str) -> Option<CommandRecord> {
         self.get_entry(id).ok().flatten().map(|e| e.record)
+    }
+
+    /// Выполняет изменение журнала в blocking-пуле. Задача доводится до конца, даже если
+    /// вызывающий future отменён (обрыв HTTP), поэтому диск и индекс не расходятся.
+    async fn blocking<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Shared) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let shared = Arc::clone(&self.shared);
+        tokio::task::spawn_blocking(move || f(&shared))
+            .await
+            .map_err(storage)?
     }
 
     pub async fn try_begin(
@@ -156,6 +311,8 @@ impl CommandStore {
             .await
     }
 
+    /// Регистрирует команду сразу в статусе `Run` (1): одновременный дубль с тем же
+    /// IdCommand получает «выполняется», а не «не выполнялась».
     pub async fn try_begin_with_fingerprint(
         &self,
         id: &str,
@@ -166,22 +323,100 @@ impl CommandStore {
         if id.is_empty() {
             return Ok(None);
         }
-        let _guard = self.wal_lock.lock().await;
-        let target = (command.to_owned(), device);
+        let (id, command) = (id.to_owned(), command.to_owned());
+        self.blocking(move |s| s.begin(&id, command, device, fingerprint))
+            .await
+    }
+
+    pub async fn update(&self, id: &str, response: CommandResponse) -> Result<()> {
+        if id.is_empty() {
+            return Ok(());
+        }
+        let id = id.to_owned();
+        self.blocking(move |s| s.update(&id, response)).await
+    }
+
+    /// Публикует результат только в памяти, когда запись на диск не удалась:
+    /// запись не остаётся навсегда «выполняется», повтор вернёт этот ответ.
+    pub async fn publish_unpersisted(&self, id: &str, response: CommandResponse) -> Result<()> {
+        if id.is_empty() {
+            return Ok(());
+        }
+        let id = id.to_owned();
+        self.blocking(move |s| {
+            let _w = s.writer.lock().map_err(storage)?;
+            let entry = s.merged(&id, response)?;
+            let bytes = serde_json::to_vec(&entry).map_err(storage)?;
+            s.index
+                .write()
+                .map_err(storage)?
+                .insert(&entry, bytes, s.recent_limit, s.retention);
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn record_stage(&self, id: &str, stage: CommandStage) -> Result<()> {
+        let id = id.to_owned();
+        self.blocking(move |s| s.record_stage(&id, stage)).await
+    }
+
+    pub fn recent(&self, limit: usize) -> Vec<CommandRecord> {
+        let index = self.shared.index.read().unwrap_or_else(|e| e.into_inner());
+        index
+            .recent
+            .iter()
+            .rev()
+            .take(limit)
+            .filter_map(|(_, id)| index.lookup(id).ok().flatten().map(|e| e.record))
+            .collect()
+    }
+
+    /// Число записей в индексе дедупликации.
+    pub fn len(&self) -> usize {
+        self.shared
+            .index
+            .read()
+            .map(|i| i.entries.len())
+            .unwrap_or_default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Shared {
+    fn get_entry(&self, id: &str) -> Result<Option<IdempotencyEntry>> {
+        self.index.read().map_err(storage)?.lookup(id)
+    }
+
+    fn begin(
+        &self,
+        id: &str,
+        command: String,
+        device: u32,
+        fingerprint: Option<String>,
+    ) -> Result<Option<CommandRecord>> {
+        let _w = self.writer.lock().map_err(storage)?;
+        let target = (command, device);
         if let Some(old) = self.get_entry(id)? {
             let response = &old.record.response;
             let previous = old
                 .target
+                .clone()
                 .unwrap_or_else(|| (response.command.clone(), response.num_device));
             if previous != target || old.fingerprint != fingerprint {
-                return Err(OpenKkmError::Conflict(
-                    "изменились команда, устройство или тело запроса".into(),
-                ));
+                return Err(OpenKkmError::Conflict(format!(
+                    "IdCommand={id} уже использован для другой команды, устройства или тела запроса. \
+                     Результат исходной команды не изменён — запросите GetRezult"
+                )));
             }
             return Ok(Some(old.record));
         }
-        let mut response = CommandResponse::ok(command, id, device);
-        response.status = ExecuteStatus::NotRun;
+        let mut response = CommandResponse::ok(&target.0, id, device);
+        response.status = ExecuteStatus::Run;
+        response.message = "Команда выполняется; запросите результат через GetRezult".into();
         self.persist(&IdempotencyEntry {
             record: CommandRecord {
                 id_command: id.into(),
@@ -196,19 +431,14 @@ impl CommandStore {
         Ok(None)
     }
 
-    pub async fn update(&self, id: &str, response: CommandResponse) -> Result<()> {
-        if id.is_empty() {
-            return Ok(());
-        }
-        let _guard = self.wal_lock.lock().await;
-        let old = self.get_entry(id)?;
+    fn merged(&self, id: &str, response: CommandResponse) -> Result<IdempotencyEntry> {
         let record = CommandRecord {
             id_command: id.into(),
             status: response.status,
             updated_at: Utc::now(),
             response,
         };
-        let entry = match old {
+        Ok(match self.get_entry(id)? {
             Some(e) => IdempotencyEntry { record, ..e },
             None => IdempotencyEntry {
                 record,
@@ -216,12 +446,17 @@ impl CommandStore {
                 stage: None,
                 target: None,
             },
-        };
+        })
+    }
+
+    fn update(&self, id: &str, response: CommandResponse) -> Result<()> {
+        let _w = self.writer.lock().map_err(storage)?;
+        let entry = self.merged(id, response)?;
         self.persist(&entry)
     }
 
-    pub async fn record_stage(&self, id: &str, stage: CommandStage) -> Result<()> {
-        let _guard = self.wal_lock.lock().await;
+    fn record_stage(&self, id: &str, stage: CommandStage) -> Result<()> {
+        let _w = self.writer.lock().map_err(storage)?;
         let mut entry = self
             .get_entry(id)?
             .ok_or_else(|| OpenKkmError::InvalidRequest("Команда не зарегистрирована".into()))?;
@@ -234,82 +469,94 @@ impl CommandStore {
         entry.record.updated_at = Utc::now();
         entry.record.status = ExecuteStatus::Run;
         entry.record.response.status = ExecuteStatus::Run;
+        attach_processing(&mut entry.record.response, &stage);
+        entry.record.response.message =
+            "Оплата одобрена банком, выполняется печать чека; запросите результат через GetRezult"
+                .into();
         entry.stage = Some(stage);
         self.persist(&entry)
     }
 
-    // Вызывается под wal_lock. Сначала синхронизация, затем публикация в памяти.
+    // Вызывается под writer. Сначала синхронизация на диск, затем публикация в памяти.
+    // Блокировка индекса на время fsync не удерживается.
     fn persist(&self, entry: &IdempotencyEntry) -> Result<()> {
         let bytes = serde_json::to_vec(entry).map_err(storage)?;
         if let Some(path) = &self.wal_path {
-            let append = || -> std::io::Result<()> {
-                use std::io::{Read, Seek, SeekFrom};
-                let mut file = OpenOptions::new()
-                    .create(true)
-                    .read(true)
-                    .write(true)
-                    .truncate(false)
-                    .open(path)?;
-                let len = file.metadata()?.len();
-                if len > 0 {
-                    file.seek(SeekFrom::End(-1))?;
-                    let mut last = [0];
-                    file.read_exact(&mut last)?;
-                    if last != *b"\n" {
-                        file.write_all(b"\n")?;
-                    }
-                }
-                let result = file
-                    .write_all(&bytes)
-                    .and_then(|_| file.write_all(b"\n"))
-                    .and_then(|_| file.sync_data());
-                if result.is_err() {
-                    if let Err(err) = file.set_len(len).and_then(|_| file.sync_data()) {
-                        tracing::error!(%err, "Не удалось откатить запись журнала");
-                    }
-                }
-                result
-            };
-            append().map_err(|err| {
+            append_line(path, &bytes).map_err(|err| {
                 tracing::error!(%err, "Не удалось записать журнал команд");
                 storage(err)
             })?;
         }
-        let mut index = self.index.write().map_err(storage)?;
-        index.insert(&entry.record, bytes, self.max_entries);
-        if let Some(path) = &self.wal_path {
-            if index.lines > index.entries.len() * 2 + 1024 {
-                let compact = || -> std::io::Result<()> {
-                    let tmp = path.with_added_extension("compact");
-                    let mut file = std::io::BufWriter::new(File::create(&tmp)?);
-                    for (_, line) in index.entries.values() {
-                        file.write_all(line)?;
-                        file.write_all(b"\n")?;
+        let snapshot = {
+            let mut index = self.index.write().map_err(storage)?;
+            index.insert(entry, bytes, self.recent_limit, self.retention);
+            let needs_compaction =
+                self.wal_path.is_some() && (index.lines > index.entries.len() * 2 + 1024);
+            needs_compaction.then(|| {
+                index
+                    .entries
+                    .values()
+                    .map(|s| s.bytes.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        if let (Some(lines), Some(path)) = (snapshot, &self.wal_path) {
+            let count = lines.len();
+            match compact(path, &lines) {
+                Ok(()) => {
+                    if let Ok(mut index) = self.index.write() {
+                        index.lines = count;
                     }
-                    file.flush()?;
-                    file.get_ref().sync_all()?;
-                    drop(file);
-                    std::fs::rename(tmp, path)
-                };
-                match compact() {
-                    Ok(()) => index.lines = index.entries.len(),
-                    Err(err) => tracing::warn!(%err, "Не удалось сжать журнал команд"),
                 }
+                Err(err) => tracing::warn!(%err, "Не удалось сжать журнал команд"),
             }
         }
         Ok(())
     }
+}
 
-    pub fn recent(&self, limit: usize) -> Vec<CommandRecord> {
-        let index = self.index.read().unwrap_or_else(|e| e.into_inner());
-        index
-            .recent
-            .iter()
-            .rev()
-            .take(limit)
-            .filter_map(|(_, id)| index.lookup(id).ok().flatten().map(|e| e.record))
-            .collect()
+fn append_line(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::End(0))?;
+    if len > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        if last != *b"\n" {
+            file.write_all(b"\n")?;
+        }
     }
+    let result = file
+        .write_all(bytes)
+        .and_then(|_| file.write_all(b"\n"))
+        .and_then(|_| file.sync_data());
+    if result.is_err() {
+        if let Err(err) = file.set_len(len).and_then(|_| file.sync_data()) {
+            tracing::error!(%err, "Не удалось откатить запись журнала");
+        }
+    }
+    result
+}
+
+/// Переписывает журнал только актуальными записями (вытесненные удаляются из файла).
+fn compact(path: &Path, lines: &[Vec<u8>]) -> std::io::Result<()> {
+    let tmp = path.with_added_extension("compact");
+    let mut file = std::io::BufWriter::new(File::create(&tmp)?);
+    for line in lines {
+        file.write_all(line)?;
+        file.write_all(b"\n")?;
+    }
+    file.flush()?;
+    file.get_ref().sync_all()?;
+    drop(file);
+    std::fs::rename(tmp, path)
 }
 
 #[cfg(test)]
@@ -318,7 +565,15 @@ mod tests {
     type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
     fn path() -> PathBuf {
-        std::env::temp_dir().join(format!("openkkm-{}.jsonl", uuid::Uuid::new_v4()))
+        std::env::temp_dir()
+            .join(format!("openkkm-{}", uuid::Uuid::new_v4()))
+            .join("commands_wal.jsonl")
+    }
+
+    fn cleanup(path: &Path) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]
@@ -363,18 +618,19 @@ mod tests {
                 Err(OpenKkmError::Conflict(_))
             ));
         }
-        assert_eq!(
-            reopened.get("2").map(|r| r.status),
-            Some(ExecuteStatus::Error)
-        );
+        // Прерванная команда — «исход неизвестен» (Run + Indeterminate), а не «ошибка».
+        let interrupted = reopened.get("2").ok_or("нет записи")?;
+        assert_eq!(interrupted.status, ExecuteStatus::Run);
+        assert!(interrupted.response.indeterminate);
         assert!(
             matches!(reopened.get_entry("2")?.and_then(|e|e.stage),Some(CommandStage::AcquiringApproved(v)) if v["rrn"]=="123")
         );
         reopened.try_begin("3", "RegisterCheck", 1).await?;
+        drop(reopened);
         assert!(CommandStore::open(Some(path.clone()), 1)?
             .get("3")
             .is_some());
-        std::fs::remove_file(path)?;
+        cleanup(&path);
         Ok(())
     }
 
@@ -388,12 +644,16 @@ mod tests {
             response: CommandResponse::ok("Pay", "old", 1),
         };
         let line = serde_json::to_string(&legacy)?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         std::fs::write(&path, format!("{line}\n").repeat(1030))?;
         let store = CommandStore::open(Some(path.clone()), 1)?;
         let mut response = legacy.response;
         response.check_number = Some(77);
         store.update("old", response).await?;
         assert_eq!(std::fs::read_to_string(&path)?.lines().count(), 1);
+        drop(store);
         let reopened = CommandStore::open(Some(path.clone()), 1)?;
         assert_eq!(
             reopened
@@ -402,7 +662,8 @@ mod tests {
                 .and_then(|r| r.response.check_number),
             Some(77)
         );
-        std::fs::remove_file(path)?;
+        drop(reopened);
+        cleanup(&path);
         Ok(())
     }
 
@@ -437,11 +698,232 @@ mod tests {
             .update("x", CommandResponse::ok("Pay", "x", 1))
             .await
             .is_err());
+        assert_eq!(store.get("x").map(|r| r.status), Some(ExecuteStatus::Run));
+        // Результат, который не удалось записать, всё равно публикуется в памяти.
+        let mut lost = CommandResponse::ok("Pay", "x", 1);
+        lost.mark_indeterminate("журнал недоступен");
+        store.publish_unpersisted("x", lost).await?;
+        assert!(store.get("x").is_some_and(|r| r.response.indeterminate));
+        std::fs::remove_dir(&path)?;
+        drop(store);
+        cleanup(&path);
+        Ok(())
+    }
+
+    // П.3: запись сразу создаётся со статусом Run — одновременный дубль видит «выполняется».
+    #[tokio::test]
+    async fn new_command_is_registered_as_running() -> TestResult {
+        let store = CommandStore::open(None, 10)?;
+        assert!(store.try_begin("a", "RegisterCheck", 1).await?.is_none());
+        let dup = store
+            .try_begin("a", "RegisterCheck", 1)
+            .await?
+            .ok_or("дубль не найден")?;
+        assert_eq!(dup.status, ExecuteStatus::Run);
+        assert_eq!(dup.response.status, ExecuteStatus::Run);
+        Ok(())
+    }
+
+    // П.2: поля ожидания/тайм-аута и IdCommand не входят в отпечаток.
+    #[test]
+    fn fingerprint_ignores_transport_fields() -> TestResult {
+        let hash = |v: serde_json::Value| {
+            command_fingerprint(&v, 1, |b| {
+                let mut h = [0u8; 32];
+                for (i, x) in b.iter().enumerate() {
+                    h[i % 32] = h[i % 32].wrapping_mul(31).wrapping_add(*x);
+                }
+                h
+            })
+        };
+        let a = hash(
+            serde_json::json!({"Command":"RegisterCheck","Cash":100.0,"Timeout":30,"WaitTimeout":0,"IdCommand":"x"}),
+        )?;
+        let b = hash(
+            serde_json::json!({"Command":"RegisterCheck","Cash":100.0,"Timeout":60,"WaitTimeout":null,"NumDevice":0}),
+        )?;
+        let c = hash(serde_json::json!({"Command":"RegisterCheck","Cash":101.0}))?;
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        Ok(())
+    }
+
+    // П.1: конфликт отпечатка — отдельный вид ошибки с понятным текстом.
+    #[tokio::test]
+    async fn conflict_is_distinguishable() -> TestResult {
+        let store = CommandStore::open(None, 10)?;
+        store
+            .try_begin_with_fingerprint("c", "RegisterCheck", 1, Some("a".into()))
+            .await?;
+        let err = store
+            .try_begin_with_fingerprint("c", "RegisterCheck", 1, Some("b".into()))
+            .await
+            .err()
+            .ok_or("нет конфликта")?;
+        let resp = CommandResponse::from_error("RegisterCheck", "c", 1, &err);
         assert_eq!(
-            store.get("x").map(|r| r.status),
-            Some(ExecuteStatus::NotRun)
+            resp.error_kind.as_deref(),
+            Some(crate::api::ERROR_KIND_CONFLICT)
         );
-        std::fs::remove_dir(path)?;
+        assert_eq!(resp.status, ExecuteStatus::Error);
+        assert!(!resp.indeterminate);
+        assert!(resp.error.contains("Конфликт IdCommand"));
+        Ok(())
+    }
+
+    // П.4: рестарт между одобрением банка и фискализацией.
+    #[tokio::test]
+    async fn acquiring_approved_survives_restart_as_indeterminate() -> TestResult {
+        let path = path();
+        let store = CommandStore::open(Some(path.clone()), 10)?;
+        store
+            .try_begin_with_fingerprint("pay", "RegisterCheck", 1, Some("f".into()))
+            .await?;
+        let proc_res = ProcessingResult {
+            universal_id: "U-1".into(),
+            rrn_code: "RRN-777".into(),
+            amount: 100.0,
+            ..Default::default()
+        };
+        store
+            .record_stage(
+                "pay",
+                CommandStage::AcquiringApproved(serde_json::to_value(&proc_res)?),
+            )
+            .await?;
+        drop(store);
+        let reopened = CommandStore::open(Some(path.clone()), 10)?;
+        for rec in [
+            reopened.get("pay").ok_or("нет записи")?,
+            reopened
+                .try_begin_with_fingerprint("pay", "RegisterCheck", 1, Some("f".into()))
+                .await?
+                .ok_or("повтор не распознан")?,
+        ] {
+            let r = &rec.response;
+            assert_eq!(r.status, ExecuteStatus::Run);
+            assert!(r.indeterminate && r.requires_reconciliation);
+            assert!(
+                r.error.contains("оплата одобрена банком, чек не пробит"),
+                "{}",
+                r.error
+            );
+            assert_eq!(r.rrn_code.as_deref(), Some("RRN-777"));
+            assert_eq!(r.universal_id.as_deref(), Some("U-1"));
+            assert_eq!(
+                r.rezult_processing.as_ref().map(|p| p.rrn_code.as_str()),
+                Some("RRN-777")
+            );
+        }
+        drop(reopened);
+        cleanup(&path);
+        Ok(())
+    }
+
+    // П.14а: завершённые записи вытесняются из памяти и файла, незавершённые — никогда.
+    #[tokio::test]
+    async fn completed_entries_are_evicted_but_pending_are_kept() -> TestResult {
+        let path = path();
+        let store = CommandStore::open_with_retention(Some(path.clone()), 10, 3)?;
+        store.try_begin("pending", "RegisterCheck", 1).await?;
+        let mut unknown = CommandResponse::ok("RegisterCheck", "unknown", 1);
+        unknown.mark_indeterminate("нет ответа");
+        store.try_begin("unknown", "RegisterCheck", 1).await?;
+        store.update("unknown", unknown).await?;
+        for i in 0..50 {
+            let id = format!("done-{i}");
+            store.try_begin(&id, "RegisterCheck", 1).await?;
+            store
+                .update(&id, CommandResponse::ok("RegisterCheck", &id, 1))
+                .await?;
+        }
+        assert_eq!(store.len(), 3);
+        assert!(store.get("pending").is_some());
+        assert!(store.get("unknown").is_some());
+        assert!(store.get("done-49").is_some());
+        assert!(store.get("done-0").is_none());
+        drop(store);
+        let reopened = CommandStore::open_with_retention(Some(path.clone()), 10, 3)?;
+        assert_eq!(reopened.len(), 3);
+        assert!(reopened
+            .get("pending")
+            .is_some_and(|r| r.response.indeterminate));
+        drop(reopened);
+        cleanup(&path);
+        Ok(())
+    }
+
+    // П.14а: компактизация удаляет вытесненные записи из файла.
+    #[tokio::test]
+    async fn compaction_drops_evicted_lines_from_file() -> TestResult {
+        let path = path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut wal = String::new();
+        for i in 0..1100 {
+            let id = format!("c-{i}");
+            let rec = CommandRecord {
+                id_command: id.clone(),
+                status: ExecuteStatus::Ok,
+                updated_at: Utc::now(),
+                response: CommandResponse::ok("Pay", &id, 1),
+            };
+            wal.push_str(&serde_json::to_string(&rec)?);
+            wal.push('\n');
+        }
+        std::fs::write(&path, wal)?;
+        let store = CommandStore::open_with_retention(Some(path.clone()), 10, 5)?;
+        assert_eq!(store.len(), 5);
+        store
+            .update("new", CommandResponse::ok("Pay", "new", 1))
+            .await?;
+        let content = std::fs::read_to_string(&path)?;
+        assert_eq!(content.lines().count(), 5, "файл не сжат");
+        assert!(!content.contains("\"c-0\""));
+        assert!(content.contains("\"new\""));
+        drop(store);
+        cleanup(&path);
+        Ok(())
+    }
+
+    // П.14в: второй процесс (второй экземпляр) с тем же data_dir получает понятную ошибку.
+    #[tokio::test]
+    async fn second_instance_with_same_data_dir_is_rejected() -> TestResult {
+        let path = path();
+        let first = CommandStore::open(Some(path.clone()), 10)?;
+        let second = CommandStore::open(Some(path.clone()), 10);
+        assert!(
+            matches!(&second, Err(OpenKkmError::Storage(s)) if s.contains("другим процессом")),
+            "{:?}",
+            second.err()
+        );
+        drop(first);
+        assert!(CommandStore::open(Some(path.clone()), 10).is_ok());
+        cleanup(&path);
+        Ok(())
+    }
+
+    // П.14б: журнал не блокирует async-поток (работает в current_thread-рантайме и параллельно).
+    #[tokio::test]
+    async fn concurrent_writes_are_serialized() -> TestResult {
+        let path = path();
+        let store = Arc::new(CommandStore::open(Some(path.clone()), 100)?);
+        let mut tasks = Vec::new();
+        for i in 0..20 {
+            let s = Arc::clone(&store);
+            tasks.push(tokio::spawn(async move {
+                s.try_begin(&format!("p-{i}"), "Pay", 1).await
+            }));
+        }
+        for t in tasks {
+            t.await??;
+        }
+        drop(store);
+        let reopened = CommandStore::open(Some(path.clone()), 100)?;
+        assert_eq!(reopened.len(), 20);
+        drop(reopened);
+        cleanup(&path);
         Ok(())
     }
 }

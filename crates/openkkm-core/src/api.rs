@@ -481,7 +481,32 @@ pub struct CommandResponse {
     // GetRezult wrapper
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rezult: Option<Box<CommandResponse>>,
+
+    // Признаки безопасности повторов (добавочные поля, старые клиенты их игнорируют).
+    /// Исход операции неизвестен: чек/оплата могли пройти. Повторять с новым IdCommand нельзя.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub indeterminate: bool,
+    /// Требуется сверка с ККТ/терминалом (возможно — аварийная отмена оплаты).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_reconciliation: bool,
+    /// Машиночитаемый вид ошибки: `Indeterminate`, `IdCommandConflict`, `DeviceBusy`, `InvalidRequest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
 }
+
+/// Значение `ErrorKind` для неизвестного исхода.
+pub const ERROR_KIND_INDETERMINATE: &str = "Indeterminate";
+/// Значение `ErrorKind` для повторного IdCommand с другим телом/устройством.
+pub const ERROR_KIND_CONFLICT: &str = "IdCommandConflict";
+/// Значение `ErrorKind` для занятого устройства.
+pub const ERROR_KIND_BUSY: &str = "DeviceBusy";
+/// Значение `ErrorKind` для отклонённого до выполнения запроса.
+pub const ERROR_KIND_INVALID: &str = "InvalidRequest";
+
+/// Пояснение к неизвестному исходу, одинаковое для всех путей.
+pub const INDETERMINATE_HINT: &str =
+    "Исход операции неизвестен. Не повторяйте операцию с новым IdCommand: \
+запросите GetRezult с тем же IdCommand и выполните сверку с ККТ/терминалом";
 
 impl CommandResponse {
     pub fn ok(command: impl Into<String>, id_command: impl Into<String>, num_device: u32) -> Self {
@@ -514,6 +539,53 @@ impl CommandResponse {
             num_device,
             ..Default::default()
         }
+    }
+
+    /// Ответ по ошибке с машиночитаемыми признаками (`Indeterminate`, `ErrorKind`).
+    pub fn from_error(
+        command: impl Into<String>,
+        id_command: impl Into<String>,
+        num_device: u32,
+        err: &crate::error::OpenKkmError,
+    ) -> Self {
+        use crate::error::OpenKkmError as E;
+        let mut resp = Self::error(
+            command,
+            id_command,
+            num_device,
+            err.to_execute_status(),
+            err.to_string(),
+        );
+        match err {
+            E::Indeterminate(_) => resp.mark_indeterminate(err.to_string()),
+            E::Conflict(_) => resp.error_kind = Some(ERROR_KIND_CONFLICT.into()),
+            E::InvalidRequest(_) => resp.error_kind = Some(ERROR_KIND_INVALID.into()),
+            _ => {}
+        }
+        resp
+    }
+
+    /// Переводит ответ в состояние «исход неизвестен».
+    ///
+    /// Почему `Status = 1` (Run), а не `2` (Error): по контракту `/Execute` статус 2 означает
+    /// «команда не выполнена», и типовая учётная система повторяет операцию с НОВЫМ IdCommand —
+    /// это второй чек или второе списание с карты. Статус 1 означает «результат ещё не готов,
+    /// опрашивайте GetRezult с тем же IdCommand»: клиент не начинает новую операцию, а при
+    /// исчерпании своего ожидания показывает кассиру необходимость сверки. Точная причина
+    /// передаётся в `Error`, а признаки — в добавочных полях `Indeterminate`,
+    /// `RequiresReconciliation` и `ErrorKind`.
+    pub fn mark_indeterminate(&mut self, reason: impl Into<String>) {
+        self.status = ExecuteStatus::Run;
+        self.indeterminate = true;
+        self.requires_reconciliation = true;
+        self.error_kind = Some(ERROR_KIND_INDETERMINATE.into());
+        self.error = reason.into();
+        self.message = INDETERMINATE_HINT.into();
+    }
+
+    /// Ответ, требующий сверки, без повтора операции.
+    pub fn is_indeterminate(&self) -> bool {
+        self.indeterminate
     }
 }
 
