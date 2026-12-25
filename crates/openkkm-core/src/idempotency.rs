@@ -136,31 +136,125 @@ pub struct LegacyKey {
     pub card_amount: Option<i64>,
     /// Сумма операции эквайринга (`Amount`), сравнивается с `Amount` сохранённого ответа.
     pub amount: Option<i64>,
+    /// Наличные (`Cash`).
+    pub cash: Option<i64>,
+    /// Предоплата/аванс (`AdvancePayment`).
+    pub advance_payment: Option<i64>,
+    /// Постоплата/кредит (`Credit`).
+    pub credit: Option<i64>,
+    /// Встречное предоставление (`CashProvision`).
+    pub cash_provision: Option<i64>,
+    /// Итог чека — сумма всех видов оплаты; сравнивается с суммой сохранённого чека.
+    pub receipt_total: Option<i64>,
+    /// Тип чека (`TypeCheck`), сравнивается с типом сохранённого чека.
+    pub type_check: Option<i32>,
 }
 
+/// Признак: сохранённая сумма не переводится в копейки (повреждена) — сверка невозможна.
+const BAD_STORED_AMOUNT: i64 = i64::MIN;
+
 impl LegacyKey {
-    /// Реквизиты сохранённого ответа, отличающиеся от запроса (сравниваются только сохранённые).
-    fn mismatch(&self, response: &CommandResponse) -> Option<&'static str> {
-        let differs = |stored: Option<f64>, requested: Option<i64>| {
-            stored.and_then(crate::money::to_kopecks).is_some_and(|s| {
-                requested.is_some_and(|r| r != s) || (requested.is_none() && s != 0)
+    /// Реквизиты для сверки, извлечённые из запроса. Сумма, которую нельзя перевести в
+    /// копейки (отрицательная, NaN), остаётся пустой и при сверке чека даёт конфликт.
+    pub fn from_request(req: &crate::api::CommandRequest, fingerprint_v1: Option<String>) -> Self {
+        let to_k = |v: Option<f64>| v.and_then(crate::money::to_kopecks);
+        let sum = |values: &[Option<f64>]| -> Option<i64> {
+            values.iter().flatten().try_fold(0i64, |acc, &v| {
+                acc.checked_add(crate::money::to_kopecks(v)?)
             })
         };
-        if differs(response.electronic_payment, self.electronic_total) {
-            return Some("ElectronicPayment");
+        let check = req.command == "RegisterCheck";
+        let only_check = |v: Option<i64>| v.filter(|_| check);
+        Self {
+            fingerprint_v1,
+            electronic_total: only_check(sum(&[
+                req.electronic_payment,
+                req.cash_less_type1,
+                req.cash_less_type2,
+                req.cash_less_type3,
+            ])),
+            card_amount: only_check(
+                to_k(req.electronic_payment).filter(|_| req.pay_by_processing.unwrap_or(false)),
+            ),
+            amount: to_k(req.amount),
+            cash: only_check(to_k(req.cash)),
+            advance_payment: only_check(to_k(req.advance_payment)),
+            credit: only_check(to_k(req.credit)),
+            cash_provision: only_check(to_k(req.cash_provision)),
+            receipt_total: only_check(sum(&[
+                req.cash,
+                req.electronic_payment,
+                req.advance_payment,
+                req.credit,
+                req.cash_provision,
+                req.cash_less_type1,
+                req.cash_less_type2,
+                req.cash_less_type3,
+            ])),
+            type_check: req.type_check.filter(|_| check),
         }
+    }
+
+    /// Реквизиты сохранённого ответа, отличающиеся от запроса.
+    ///
+    /// Для чека (`receipt`) сверяются все суммы и тип чека, а отсутствие суммы с любой
+    /// стороны считается нулём: сумма запроса, которую сохранённый ответ не подтверждает, —
+    /// конфликт. Чек без единой сохранённой суммы сверить нельзя — тоже конфликт.
+    /// Для прочих команд сравниваются только сохранённые реквизиты.
+    fn mismatch(&self, response: &CommandResponse, receipt: bool) -> Option<&'static str> {
+        let differs = |stored: Option<i64>, requested: Option<i64>| match stored {
+            Some(BAD_STORED_AMOUNT) => true,
+            Some(s) => requested.unwrap_or(0) != s,
+            None => receipt && requested.unwrap_or(0) != 0,
+        };
+        let k = |v: f64| crate::money::to_kopecks(v).unwrap_or(BAD_STORED_AMOUNT);
+        let check = response.check.as_ref();
+        let pick = |top: Option<f64>, from_check: fn(&crate::api::StoredCheck) -> f64| {
+            top.or_else(|| check.map(from_check)).map(k)
+        };
         let card = response
             .rezult_processing
             .as_ref()
             .map(|p| p.amount)
-            .filter(|a| *a > 0.0);
-        if differs(card, self.card_amount) {
-            return Some("сумма оплаты картой");
+            .filter(|a| *a > 0.0)
+            .map(k);
+        let electronic = pick(response.electronic_payment, |c| c.electronic_payment);
+        let cash = pick(response.cash, |c| c.cash);
+        let advance = pick(response.advance_payment, |c| c.advance_payment);
+        let credit = pick(response.credit, |c| c.credit);
+        let provision = pick(response.cash_provision, |c| c.cash_provision);
+        let total = check.map(|c| k(c.amount));
+        if receipt
+            && [electronic, cash, advance, credit, provision, card, total]
+                .iter()
+                .all(Option::is_none)
+        {
+            return Some("в сохранённом ответе чека нет ни одной суммы");
         }
-        if differs(response.amount, self.amount) {
-            return Some("Amount");
+        let mut fields = vec![
+            ("ElectronicPayment", electronic, self.electronic_total),
+            ("сумма оплаты картой", card, self.card_amount),
+            ("Amount", response.amount.map(k), self.amount),
+        ];
+        if receipt {
+            fields.extend([
+                ("Cash", cash, self.cash),
+                ("AdvancePayment", advance, self.advance_payment),
+                ("Credit", credit, self.credit),
+                ("CashProvision", provision, self.cash_provision),
+            ]);
+            // Итог сверяется, только если чек сохранён: каждый вид оплаты сверен выше.
+            if total.is_some() {
+                fields.push(("итог чека", total, self.receipt_total));
+            }
         }
-        None
+        if let Some((field, ..)) = fields.into_iter().find(|(_, s, r)| differs(*s, *r)) {
+            return Some(field);
+        }
+        match check {
+            Some(c) if receipt && self.type_check.unwrap_or(0) != c.type_check => Some("TypeCheck"),
+            _ => None,
+        }
     }
 }
 
@@ -259,12 +353,12 @@ impl Index {
 /// реквизиты (суммы) совпадают с запросом и запись моложе [`LEGACY_REPLAY_WINDOW`].
 /// Иначе — конфликт: старый IdCommand, повторно использованный для новой операции,
 /// не должен получить чужой успешный результат (продажа осталась бы без чека).
-fn legacy_replay_accepted(old: &IdempotencyEntry, legacy: &LegacyKey) -> bool {
+fn legacy_replay_accepted(old: &IdempotencyEntry, legacy: &LegacyKey, command: &str) -> bool {
     let id = &old.record.id_command;
     if legacy.fingerprint_v1.is_some() && old.fingerprint == legacy.fingerprint_v1 {
         return true;
     }
-    if let Some(field) = legacy.mismatch(&old.record.response) {
+    if let Some(field) = legacy.mismatch(&old.record.response, command == "RegisterCheck") {
         tracing::warn!(id_command = %id, field, "Повтор IdCommand прежней версии журнала с другими реквизитами — конфликт");
         return false;
     }
@@ -577,7 +671,7 @@ impl Shared {
                 if old.fingerprint != fingerprint {
                     return Err(conflict());
                 }
-            } else if !legacy_replay_accepted(&old, &legacy) {
+            } else if !legacy_replay_accepted(&old, &legacy, &target.0) {
                 return Err(conflict());
             }
             return Ok(Some(old.record));
@@ -998,6 +1092,12 @@ mod tests {
             legacy_line("legacy-acq", &acq, Utc::now(), "YWNx"),
             legacy_line("legacy-old", &bare, old, "djEtdG9jaG5v"),
             legacy_line("legacy-new", &bare, Utc::now(), "c3ZlemhpeQ=="),
+            legacy_line(
+                "legacy-shift",
+                &CommandResponse::ok("OpenShift", "legacy-shift", 1),
+                Utc::now(),
+                "c21lbmE=",
+            ),
         ];
         std::fs::write(&path, lines.join("\n") + "\n")?;
         let store = CommandStore::open(Some(path.clone()), 10)?;
@@ -1042,9 +1142,16 @@ mod tests {
             .try_begin_with("legacy-acq", "PayByPaymentCard", 2, acq_key(5_000))
             .await?
             .is_some());
-        // Сравнить нечего: свежая запись принимается, запись старше окна — конфликт.
+        // Чек без единой сохранённой суммы сверить нельзя — конфликт даже в окне сверки.
+        assert!(matches!(
+            store
+                .try_begin_with("legacy-new", "RegisterCheck", 1, legacy_key(Some(0)))
+                .await,
+            Err(OpenKkmError::Conflict(_))
+        ));
+        // Прочие команды без сумм: свежая запись принимается, запись старше окна — конфликт.
         assert!(store
-            .try_begin_with("legacy-new", "RegisterCheck", 1, legacy_key(Some(0)))
+            .try_begin_with("legacy-shift", "OpenShift", 1, BeginOptions::default())
             .await?
             .is_some());
         assert!(matches!(
@@ -1087,6 +1194,126 @@ mod tests {
         drop(store);
         cleanup(&path);
         Ok(())
+    }
+
+    fn check_key(cash: f64, type_check: i32) -> BeginOptions {
+        let req = crate::api::CommandRequest {
+            command: "RegisterCheck".into(),
+            cash: Some(cash),
+            electronic_payment: Some(0.0),
+            type_check: Some(type_check),
+            ..Default::default()
+        };
+        BeginOptions {
+            fingerprint: Some("novyi".into()),
+            auto_id: false,
+            legacy: LegacyKey::from_request(&req, Some("drugoi-v1".into())),
+        }
+    }
+
+    // Ревью: сверка записи прежней версии сравнивала только безналичные суммы — старый
+    // наличный чек на 100 ₽ и новый на 500 ₽ с тем же IdCommand считались повтором.
+    #[tokio::test]
+    async fn legacy_replay_compares_all_receipt_sums() -> TestResult {
+        let path = path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // Ответ с наличными (как у эмулятора).
+        let mut with_cash = CommandResponse::ok("RegisterCheck", "cash", 1);
+        with_cash.cash = Some(100.0);
+        with_cash.electronic_payment = Some(0.0);
+        // Ответ, где сохранена только безналичная часть (ElectronicPayment = 0).
+        let mut only_electronic = CommandResponse::ok("RegisterCheck", "e0", 1);
+        only_electronic.electronic_payment = Some(0.0);
+        // Ответ с сохранённым чеком: тип и итог.
+        let mut with_check = CommandResponse::ok("RegisterCheck", "chk", 1);
+        with_check.check = Some(crate::api::StoredCheck {
+            type_check: 0,
+            amount: 100.0,
+            cash: 100.0,
+            ..Default::default()
+        });
+        let lines = [
+            legacy_line("cash", &with_cash, Utc::now(), "djE="),
+            legacy_line("e0", &only_electronic, Utc::now(), "djI="),
+            legacy_line("chk", &with_check, Utc::now(), "djM="),
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n")?;
+        let store = CommandStore::open(Some(path.clone()), 10)?;
+        let conflict =
+            |r: Result<Option<CommandRecord>>| matches!(r, Err(OpenKkmError::Conflict(_)));
+        // Наличные 100 ₽ против 500 ₽ — конфликт.
+        assert!(conflict(
+            store
+                .try_begin_with("cash", "RegisterCheck", 1, check_key(500.0, 0))
+                .await
+        ));
+        // Те же наличные — повтор.
+        assert!(store
+            .try_begin_with("cash", "RegisterCheck", 1, check_key(100.0, 0))
+            .await?
+            .is_some());
+        // Наличные, которых сохранённый ответ не подтверждает, — конфликт.
+        assert!(conflict(
+            store
+                .try_begin_with("e0", "RegisterCheck", 1, check_key(500.0, 0))
+                .await
+        ));
+        // Сохранённый чек: другой тип чека или итог — конфликт, совпадение — повтор.
+        assert!(conflict(
+            store
+                .try_begin_with("chk", "RegisterCheck", 1, check_key(100.0, 2))
+                .await
+        ));
+        assert!(conflict(
+            store
+                .try_begin_with("chk", "RegisterCheck", 1, check_key(500.0, 0))
+                .await
+        ));
+        assert!(store
+            .try_begin_with("chk", "RegisterCheck", 1, check_key(100.0, 0))
+            .await?
+            .is_some());
+        drop(store);
+        cleanup(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_key_from_request_collects_all_sums() {
+        let req = crate::api::CommandRequest {
+            command: "RegisterCheck".into(),
+            cash: Some(10.0),
+            electronic_payment: Some(20.0),
+            advance_payment: Some(1.0),
+            credit: Some(2.0),
+            cash_provision: Some(3.0),
+            cash_less_type1: Some(0.5),
+            type_check: Some(1),
+            pay_by_processing: Some(true),
+            ..Default::default()
+        };
+        let key = LegacyKey::from_request(&req, None);
+        assert_eq!(key.cash, Some(1_000));
+        assert_eq!(key.electronic_total, Some(2_050));
+        assert_eq!(key.card_amount, Some(2_000));
+        assert_eq!(key.advance_payment, Some(100));
+        assert_eq!(key.credit, Some(200));
+        assert_eq!(key.cash_provision, Some(300));
+        assert_eq!(key.receipt_total, Some(3_650));
+        assert_eq!(key.type_check, Some(1));
+        let acq = crate::api::CommandRequest {
+            command: "PayByPaymentCard".into(),
+            amount: Some(5.0),
+            cash: Some(1.0),
+            ..Default::default()
+        };
+        let key = LegacyKey::from_request(&acq, None);
+        assert_eq!(
+            (key.amount, key.cash, key.receipt_total),
+            (Some(500), None, None)
+        );
     }
 
     // П.1: конфликт отпечатка — отдельный вид ошибки с понятным текстом.

@@ -83,26 +83,7 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 
 /// Реквизиты запроса для сверки с записью журнала прежней версии отпечатка.
 fn legacy_key(req: &CommandRequest, body: &serde_json::Value, device: u32) -> LegacyKey {
-    let to_k = |v: Option<f64>| v.and_then(openkkm_core::money::to_kopecks);
-    let check = req.command == "RegisterCheck";
-    LegacyKey {
-        fingerprint_v1: command_fingerprint_v1(body, device, sha256).ok(),
-        electronic_total: check
-            .then(|| {
-                sum_amounts(&[
-                    req.electronic_payment,
-                    req.cash_less_type1,
-                    req.cash_less_type2,
-                    req.cash_less_type3,
-                ])
-                .ok()
-            })
-            .flatten(),
-        card_amount: (check && req.pay_by_processing.unwrap_or(false))
-            .then(|| to_k(req.electronic_payment))
-            .flatten(),
-        amount: to_k(req.amount),
-    }
+    LegacyKey::from_request(req, command_fingerprint_v1(body, device, sha256).ok())
 }
 
 /// Восстанавливает после перезапуска связь «отпечаток запроса без IdCommand → IdCommand»:
