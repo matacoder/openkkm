@@ -75,15 +75,10 @@ async fn main() {
     let cli = Cli::parse();
 
     let explicit_config = cli.config.is_some();
-    let config_path = cli.config.unwrap_or_else(|| {
-        let cwd = PathBuf::from("openkkm.toml");
-        let adjacent = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join(&cwd)));
-        adjacent
-            .filter(|p| p.is_file() || !cwd.is_file())
-            .unwrap_or(cwd)
-    });
+    let path_env = openkkm_core::config::DefaultPathEnv::detect();
+    let config_path = cli
+        .config
+        .unwrap_or_else(|| openkkm_core::config::choose_default_config_path(&path_env));
     let config_path = std::path::absolute(&config_path).unwrap_or(config_path);
 
     match cli.command.unwrap_or(Commands::Run {
@@ -218,7 +213,9 @@ async fn main() {
             if !config.server.data_dir.is_empty()
                 && !std::path::Path::new(&config.server.data_dir).is_absolute()
             {
-                if let Some(base) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                if let Some(base) =
+                    openkkm_core::config::data_base_dir_for_config(&config_path, &path_env)
+                {
                     config.server.data_dir =
                         base.join(&config.server.data_dir).display().to_string();
                 }
@@ -234,12 +231,23 @@ async fn main() {
             }
 
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            let ctrlc_tx = shutdown_tx.clone();
-            tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
-                tracing::info!("Received Ctrl+C, initiating graceful shutdown...");
-                let _ = ctrlc_tx.send(true);
-            });
+            let signal_tx = shutdown_tx.clone();
+            match openkkm_server::service::ShutdownSignals::register() {
+                Ok(signals) => {
+                    tokio::spawn(async move {
+                        let name = signals.wait().await;
+                        tracing::info!(signal = name, "Получен сигнал остановки, корректно завершаем работу…");
+                        let _ = signal_tx.send(true);
+                    });
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "Не удалось подписаться на сигналы остановки, остаётся только Ctrl+C");
+                    tokio::spawn(async move {
+                        let _ = tokio::signal::ctrl_c().await;
+                        let _ = signal_tx.send(true);
+                    });
+                }
+            }
 
             if let Err(e) = run_server_with_desktop(
                 config,
@@ -252,6 +260,10 @@ async fn main() {
             {
                 tracing::error!(error = %e, "OpenKKM server exited with error");
                 std::process::exit(1);
+            }
+            // Самообновление на Linux: бинарник уже заменён, порт и устройства освобождены.
+            if let Some(exe) = openkkm_server::updater::take_restart_request() {
+                openkkm_server::updater::restart_after_update(&exe);
             }
         }
     }

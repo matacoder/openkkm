@@ -384,7 +384,16 @@ pub async fn maybe_relocate_to_install_dir(
         let Ok(addr) = crate::service::server_addr(bind, port) else {
             return false;
         };
-        let Ok((listener, replaced)) = crate::service::graceful_bind(addr).await else {
+        let Ok((listener, replaced)) = crate::service::graceful_bind(
+            addr,
+            AppConfig::load_or_default(config_path)
+                .ok()
+                .as_ref()
+                .and_then(crate::service::TakeoverAuth::from_config)
+                .as_ref(),
+        )
+        .await
+        else {
             tracing::warn!(%addr,"Порт занят, перенос данных отменён");
             return false;
         };
