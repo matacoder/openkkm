@@ -706,6 +706,8 @@ async function runOp(id) {
   const t0 = performance.now();
   try {
     const opts = { method: op.method, headers: {} };
+    const csrf = document.querySelector('meta[name="openkkm-csrf"]');
+    if (csrf) opts.headers["X-OpenKKM-CSRF"] = csrf.getAttribute("content") || "";
     if (op.method === "POST") {
       const ta = document.getElementById("body-" + id);
       opts.headers["Content-Type"] = "application/json";
