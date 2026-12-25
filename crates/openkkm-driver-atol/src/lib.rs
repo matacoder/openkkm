@@ -265,7 +265,7 @@ impl Atol5Driver {
                 keys.extend(
                     snap.keys
                         .iter()
-                        .filter(|k| g.get(*k).map_or(true, |s| Self::owned_by(s, serial)))
+                        .filter(|k| g.get(*k).is_none_or(|s| Self::owned_by(s, serial)))
                         .cloned(),
                 );
             }
