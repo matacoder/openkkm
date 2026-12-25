@@ -1,0 +1,158 @@
+# Выпуск релиза OpenKKM
+
+Релизы собираются и публикуются автоматически в GitHub Actions
+(`.github/workflows/release.yml`). Вручную выполняется только подготовка версии и
+постановка тега.
+
+## Чек-лист перед релизом
+
+Требования из [`AGENTS.md`](../AGENTS.md), п. 3:
+
+1. Обновлена версия в корневом `Cargo.toml` (`[workspace.package] version`).
+2. Локально или в CI зелёные проверки:
+   ```sh
+   cargo clippy --workspace --all-targets -- -D warnings
+   cargo test --workspace
+   ```
+   Те же проверки выполняет задание `verify` в `release.yml` — без них сборка релиза не начнётся.
+3. Заметки к релизу написаны на русском языке.
+4. Обязательные законодательные изменения (P0) выходят не позднее чем за 30 дней до
+   вступления нормы в силу (см. [`docs/ROADMAP.md`](ROADMAP.md)).
+
+## Как выпускается релиз
+
+```sh
+git tag v0.6.13
+git push origin v0.6.13
+```
+
+Тег вида `vX.Y.Z` запускает `release.yml`:
+
+| Задание | Что делает |
+|---|---|
+| `verify` | `cargo clippy … -D warnings` и `cargo test --workspace` на Windows и Ubuntu 22.04 |
+| `windows` | `cargo build --release -p openkkm-server`, файл `openkkm-server-windows-x86_64.exe` |
+| `linux` | проверка упаковки, `cargo zigbuild --release -p openkkm-server --target x86_64-unknown-linux-gnu.2.28`, проверка версии glibc (не выше 2.28), бинарник и архив упаковки |
+| `publish` | `SHA256SUMS.txt`, подпись `SHA256SUMS.txt.sig` (если задан ключ), публикация в GitHub Releases |
+
+### Имена файлов релиза
+
+Программа ищет файлы обновления по точным именам, поэтому менять их нельзя:
+
+| Файл | Назначение |
+|---|---|
+| `openkkm-server-windows-x86_64.exe` | сервер для Windows x86_64 |
+| `openkkm-server-linux-x86_64` | сервер для Linux x86_64 (glibc ≥ 2.28) |
+| `openkkm-linux-x86_64-packaging.tar.gz` | `install.sh`, юнит systemd, правила udev (см. [`LINUX.md`](LINUX.md)) |
+| `SHA256SUMS.txt` | контрольные суммы SHA-256 всех файлов выше |
+| `SHA256SUMS.txt.sig` | подпись Ed25519 файла `SHA256SUMS.txt` |
+
+### Формат SHA256SUMS.txt
+
+Стандартный вывод `sha256sum`: одна строка на файл — 64 шестнадцатеричных символа,
+два пробела, имя файла.
+
+```text
+3f2a…c9d1  openkkm-server-windows-x86_64.exe
+8b7e…04aa  openkkm-server-linux-x86_64
+51c0…e7f2  openkkm-linux-x86_64-packaging.tar.gz
+```
+
+Проверка вручную: `sha256sum -c SHA256SUMS.txt --ignore-missing`.
+
+### Подпись SHA256SUMS.txt.sig
+
+Подпись Ed25519 над содержимым `SHA256SUMS.txt` целиком. В релиз кладутся сырые
+64 байта (так их выдаёт `openssl pkeyutl -sign`); программа принимает также подпись в
+кодировке base64.
+
+## Проверка обновлений в программе (fail-closed)
+
+Модуль обновления (`crates/openkkm-server/src/updater.rs`) устанавливает новую версию,
+только если целостность подтверждена:
+
+- в релизе нет `SHA256SUMS.txt` — обновление отклоняется;
+- `SHA256SUMS.txt` не скачался (HTTP-ошибка, тайм-аут) — обновление отклоняется;
+- в `SHA256SUMS.txt` нет строки для скачанного файла — обновление отклоняется;
+- сумма SHA-256 не совпала — обновление отклоняется;
+- если в программу вшит публичный ключ: нет `SHA256SUMS.txt.sig` или подпись неверна —
+  обновление отклоняется.
+
+Параметр `force` в `POST /api/update/apply` пропускает **только** проверку открытой
+смены. Проверки целостности и подписи он не отключает.
+
+Пока ключ в программу не вшит (`UPDATE_SIGNING_PUBLIC_KEY = None`), подпись не
+проверяется — в журнал пишется предупреждение, а сверка SHA-256 остаётся обязательной.
+
+## Ключ подписи обновлений
+
+### Генерация
+
+На доверенном компьютере (лучше — без постоянного доступа в интернет):
+
+```sh
+openssl genpkey -algorithm ed25519 -out openkkm-update-signing.pem
+```
+
+Публичный ключ — сырые 32 байта в виде массива Rust:
+
+```sh
+openssl pkey -in openkkm-update-signing.pem -pubout -outform DER | tail -c 32 | xxd -i
+```
+
+Вывод вставляется в `crates/openkkm-server/src/updater.rs`:
+
+```rust
+pub const UPDATE_SIGNING_PUBLIC_KEY: Option<[u8; 32]> = Some([
+    0x00, 0x00, /* … 32 байта из xxd -i … */
+]);
+```
+
+и одновременно правится тест `signing_key_placeholder_is_unset` (он проверяет, что
+ключ ещё не задан): его нужно заменить проверкой, что ключ задан.
+
+### Хранение
+
+- Приватный ключ — в секрет репозитория GitHub `UPDATE_SIGNING_KEY` (PEM целиком):
+  ```sh
+  gh secret set UPDATE_SIGNING_KEY < openkkm-update-signing.pem
+  ```
+- Офлайн-копия — на зашифрованном носителе в сейфе. На рабочих компьютерах ключ не хранится.
+
+### Порядок включения
+
+После вшивания ключа релизы без `SHA256SUMS.txt.sig` перестают устанавливаться. Поэтому:
+
+1. Сначала задать секрет `UPDATE_SIGNING_KEY` и выпустить релиз — CI начнёт класть
+   `SHA256SUMS.txt.sig` (в журнале задания `publish` — «SHA256SUMS.txt подписан.»).
+2. Затем выпустить версию с вшитым публичным ключом. Её установят и старые версии
+   (они проверяют только SHA-256), а все следующие обновления будут требовать подпись.
+
+### Ручная подпись и проверка
+
+```sh
+# Подпись
+openssl pkeyutl -sign -inkey openkkm-update-signing.pem -rawin \
+  -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
+
+# Проверка
+openssl pkey -in openkkm-update-signing.pem -pubout -out pub.pem
+openssl pkeyutl -verify -pubin -inkey pub.pem -rawin \
+  -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+```
+
+Нужен OpenSSL 3.0 или новее (параметр `-rawin`).
+
+### Ротация ключа
+
+Программа знает только один публичный ключ, поэтому ротация проходит в два релиза:
+
+1. Сгенерировать новый ключ. Выпустить релиз, подписанный **старым** ключом, в который
+   вшит **новый** публичный ключ.
+2. Заменить секрет `UPDATE_SIGNING_KEY` новым приватным ключом. Следующие релизы
+   подписываются новым ключом.
+
+Установки, пропустившие промежуточный релиз, не примут подпись новым ключом — их нужно
+обновить вручную (скачать файл, проверить `sha256sum -c`, заменить бинарник или
+выполнить `install.sh`). При компрометации ключа — немедленно удалить секрет, выпустить
+версию с новым ключом и сообщить пользователям о ручном обновлении.

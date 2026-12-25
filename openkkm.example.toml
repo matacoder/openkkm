@@ -1,11 +1,11 @@
-# OpenKKM Configuration Example
-# Copy to `openkkm.toml` and adjust settings if needed.
-# With [discovery].enabled = true, connected ATOL and INPAS hardware is detected automatically!
+# Пример конфигурации OpenKKM
+# Скопируйте в `openkkm.toml` и при необходимости измените настройки.
+# При [discovery].enabled = true подключённое оборудование АТОЛ и INPAS находится автоматически.
 
 [server]
 bind_addr = "127.0.0.1"
 port = 5893
-# Uncomment to also enable HTTPS (auto-generates self-signed localhost cert if cert/key not set):
+# Раскомментируйте, чтобы включить HTTPS (без cert/key создаётся самоподписанный сертификат для localhost):
 # https_port = 5894
 auth_user = ""
 auth_password = ""
@@ -25,16 +25,32 @@ atol_tcp_ports = [5555, 16732]
 serial_baud_rates = [115200, 9600, 57600]
 
 [telemetry]
-# Анонимная диагностика ошибок (без ИНН, карт, ФИО и чеков). Для отказа установите enabled = false
+# Обезличенная телеметрия, включена по умолчанию. Отправляются только поля белого списка:
+# случайный UUID установки, версия, ОС, архитектура, тип события (startup, heartbeat,
+# error, init_error, discovery), тип устройства, имя команды, код ошибки, время выполнения
+# и текст ошибки после очистки (удаляются длинные числа, коды маркировки, ФИО, e-mail,
+# телефоны, ИНН, IP, пути профилей, всё в кавычках). Состав чеков, суммы, номера карт,
+# ФИО и ИНН не собираются. Сервер приёма видит IP-адрес отправителя.
+# Выключить: enabled = false, переключатель в веб-интерфейсе или переменная окружения
+# OPENKKM_TELEMETRY=0 (имеет приоритет, из интерфейса её не переопределить).
+# Подробнее: docs/TELEMETRY.md
 enabled = true
 endpoint = "https://openkkm.ru/api/v1/events"
+# Событие «на связи» раз в 15 минут (только версия, ОС, архитектура); false — не отправлять
 send_heartbeat = true
 
 [updater]
+# Проверять новые версии в GitHub Releases
 enabled = true
+# Автоматически устанавливать найденное обновление (false — только показать в интерфейсе)
 auto_apply = false
 github_repo = "matacoder/openkkm"
 check_interval_hours = 6
+# Разрешить программе самой устанавливать обновления; false — только уведомлять.
+# В режиме ЗПС Astra Linux (DIGSIG_ELF_MODE=1) и если каталог программы недоступен
+# для записи (служба systemd, /usr/local/bin) — автоматически только уведомление.
+# Проверка SHA-256 по SHA256SUMS.txt обязательна всегда (см. docs/RELEASE.md).
+self_install = true
 
 [permit_regim]
 enabled = false
