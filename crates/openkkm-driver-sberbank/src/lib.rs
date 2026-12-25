@@ -952,6 +952,13 @@ struct OpState {
     /// Очередь поздних результатов (ключ — `IdCommand` операции): следующий поздний результат
     /// не перезаписывает предыдущий, пока тот не забран.
     late: Mutex<std::collections::VecDeque<LateOperationResult>>,
+    /// Поздний результат положен в очередь, а сервер об этом ещё не узнал: первый опрос
+    /// `operation_in_flight()` после завершения операции вернёт `true`, чтобы актор не
+    /// пропустил операцию, завершившуюся до его проверки, и забрал результат следующим тактом.
+    late_unseen: AtomicBool,
+    /// Сервер уже видел текущую фоновую операцию (`operation_in_flight()` вернул `true`):
+    /// тогда он сам заберёт её поздний результат после завершения.
+    observed: AtomicBool,
 }
 
 impl OpState {
@@ -967,6 +974,9 @@ impl OpState {
             }
         }
         queue.push_back(result);
+        if !self.observed.swap(false, Ordering::SeqCst) {
+            self.late_unseen.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -1007,7 +1017,17 @@ impl SberbankDriver {
     /// Забирает самый ранний из ещё не забранных результатов операций, завершившихся на PIN-pad
     /// после тайм-аута (по одному за вызов, в порядке завершения).
     pub fn take_late_operation(&self) -> Option<LateOperationResult> {
-        lock_ignore_poison(&self.state.late).pop_front()
+        let mut queue = lock_ignore_poison(&self.state.late);
+        let late = queue.pop_front();
+        if queue.is_empty() {
+            self.state.late_unseen.store(false, Ordering::SeqCst);
+        }
+        late
+    }
+
+    /// Есть ли несобранные поздние результаты операций.
+    pub fn has_late_results(&self) -> bool {
+        !lock_ignore_poison(&self.state.late).is_empty()
     }
 
     /// Ответ кассе по операции, завершившейся на PIN-pad после тайм-аута.
@@ -1053,8 +1073,20 @@ impl SberbankDriver {
     /// Идёт ли операция, которая может обратиться к PIN-pad: ожидает `pilot_nt` или уже
     /// выполняется в DLL (в том числе в фоне после тайм-аута ответа кассе). Операция,
     /// отменённая по тайм-ауту до старта, не считается: DLL для неё вызвана не будет.
+    ///
+    /// Фоновая операция могла завершиться (результат уже в очереди, «занято» снято) раньше,
+    /// чем сервер проверил этот признак после тайм-аута. Тогда первый опрос после появления
+    /// несобранного позднего результата (если сервер ещё не видел эту операцию «идущей»)
+    /// возвращает `true`: сервер продолжит слежение и на
+    /// следующем такте (признак уже `false`) заберёт результат через `take_late_result`.
+    /// Признак одноразовый — иначе сервер, собирающий результаты только после окончания
+    /// операции, ждал бы бесконечно.
     pub fn operation_in_flight(&self) -> bool {
-        self.is_busy() && matches!(self.state.gate.phase(), PHASE_PENDING | PHASE_STARTED)
+        if self.is_busy() && matches!(self.state.gate.phase(), PHASE_PENDING | PHASE_STARTED) {
+            self.state.observed.store(true, Ordering::SeqCst);
+            return true;
+        }
+        self.state.late_unseen.swap(false, Ordering::SeqCst)
     }
 
     /// Тайм-аут, который драйвер применит к команде (`None` — команда выполняется без PIN-pad).
@@ -1089,6 +1121,7 @@ impl SberbankDriver {
             return Err(busy_error());
         }
         self.state.gate.phase.store(PHASE_PENDING, Ordering::SeqCst);
+        self.state.observed.store(false, Ordering::SeqCst);
         let guard = BusyGuard(Arc::clone(&self.state));
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<PilotCallOutcome>>();
         let state = Arc::clone(&self.state);
@@ -1608,6 +1641,77 @@ mod tests {
             matches!(odd, Some(ref r) if r.id_command == "id-odd" && r.indeterminate),
             "{odd:?}"
         );
+    }
+
+    /// Гонка: операция завершилась после тайм-аута раньше, чем сервер проверил
+    /// `operation_in_flight()`. Сервер должен увидеть фоновую операцию и на следующем такте
+    /// забрать результат (логика актора: собирать, когда признак снова `false`).
+    #[tokio::test]
+    async fn late_result_finished_before_in_flight_check_is_collected() {
+        let mut d = SberbankDriver::new(cfg());
+        let res = d
+            .run_blocking("PayByPaymentCard", "id-race", Some(10.0), true, 20, |g| {
+                assert!(g.try_start());
+                std::thread::sleep(Duration::from_millis(60));
+                Ok(outcome(0, "00"))
+            })
+            .await;
+        assert!(
+            matches!(res, Err(OpenKkmError::Indeterminate(_))),
+            "{res:?}"
+        );
+        for _ in 0..100 {
+            if !d.is_busy() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!d.is_busy());
+        assert!(d.has_late_results());
+        // Проверка актора после ответа кассе: операция видна, актор начинает слежение.
+        let mut busy_flag = DeviceDriver::operation_in_flight(&d);
+        assert!(
+            busy_flag,
+            "несобранный поздний результат не должен быть потерян"
+        );
+        // Такт слежения: операция завершилась — актор забирает поздние результаты.
+        let mut collected = Vec::new();
+        for _ in 0..3 {
+            if busy_flag && !DeviceDriver::operation_in_flight(&d) {
+                busy_flag = false;
+            }
+            if !busy_flag {
+                while let Some(late) = DeviceDriver::take_late_result(&mut d) {
+                    collected.push(late);
+                }
+            }
+        }
+        assert!(!busy_flag);
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].id_command, "id-race");
+        assert!(!d.has_late_results());
+        assert!(!DeviceDriver::operation_in_flight(&d));
+    }
+
+    /// Результат, забранный до опроса признака (GetRezult), не оставляет ложной «операции».
+    #[tokio::test]
+    async fn taken_late_result_clears_in_flight_signal() {
+        let mut d = SberbankDriver::new(cfg());
+        let _ = d
+            .run_blocking("PayByPaymentCard", "id-taken", Some(10.0), true, 20, |g| {
+                assert!(g.try_start());
+                std::thread::sleep(Duration::from_millis(60));
+                Ok(outcome(0, "00"))
+            })
+            .await;
+        for _ in 0..100 {
+            if !d.is_busy() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(DeviceDriver::take_late_result(&mut d).is_some());
+        assert!(!DeviceDriver::operation_in_flight(&d));
     }
 
     /// Второй поздний результат не затирает первый, пока тот не забран через GetRezult.
