@@ -1111,7 +1111,6 @@ if ($p) {{
 
     if !need_uac_services.is_empty() || !need_uac_pids.is_empty() {
         let stamp = uuid::Uuid::new_v4();
-        let ps1_path = std::env::temp_dir().join(format!("openkkm-fix-{stamp}.ps1"));
         let done_path = std::env::temp_dir().join(format!("openkkm-fix-{stamp}.done"));
 
         let mut script = String::from("$ErrorActionPreference = 'Stop'\ntry {\n");
@@ -1142,15 +1141,16 @@ $result = 'OK'
 "#,
             done_path.display().to_string().replace('\'', "''")
         ));
-        std::fs::write(
-            &ps1_path,
-            crate::autostart::encode_utf16le_with_bom(&script),
-        )
-        .map_err(|e| format!("Не удалось создать временный скрипт починки: {e}"))?;
+        // Скрипт передаётся повышенному процессу в командной строке (-EncodedCommand), а не
+        // файлом во временном каталоге: файл, записанный процессом средней целостности, можно
+        // подменить до подтверждения UAC.
+        let params = elevated_powershell_params(&script).ok_or_else(|| {
+            "Слишком много конфликтующих служб и процессов для одной команды — остановите часть из них вручную в services.msc и повторите."
+                .to_string()
+        })?;
 
-        let launched = launch_elevated_powershell(&ps1_path);
+        let launched = launch_elevated_powershell(&params);
         if !launched {
-            let _ = std::fs::remove_file(&ps1_path);
             let _ = std::fs::remove_file(&done_path);
             return Err(
                 "Запрос прав администратора (UAC) был отклонён — службы не остановлены. Подтвердите окно UAC («Да») или остановите службу вручную в services.msc."
@@ -1169,7 +1169,6 @@ $result = 'OK'
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        let _ = std::fs::remove_file(&ps1_path);
         let _ = std::fs::remove_file(&done_path);
 
         if let Some(status) = result {
@@ -1207,7 +1206,7 @@ $result = 'OK'
 /// bringing the Windows UAC dialog cleanly to the foreground without flashing a console window.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn launch_elevated_powershell(ps1_path: &std::path::Path) -> bool {
+fn launch_elevated_powershell(params: &str) -> bool {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -1222,10 +1221,7 @@ fn launch_elevated_powershell(ps1_path: &std::path::Path) -> bool {
 
     let verb = to_wide("runas");
     let file = to_wide("powershell.exe");
-    let params = to_wide(&format!(
-        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\"",
-        ps1_path.display()
-    ));
+    let params = to_wide(params);
 
     let res = unsafe {
         ShellExecuteW(
@@ -1248,9 +1244,52 @@ fn stop_services_and_pids_batched(
     Err("Автоматическая остановка служб поддерживается только в Windows".to_string())
 }
 
+/// Предел длины командной строки Windows (`CreateProcess`: 32 767 символов) с запасом.
+const MAX_ELEVATED_COMMAND_LINE: usize = 32_000;
+
+/// Кодирование скрипта для `powershell.exe -EncodedCommand` (base64 от UTF-16LE).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn encode_powershell_command(script: &str) -> String {
+    use base64::Engine;
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Параметры для повышенного PowerShell; `None`, если команда не помещается в лимит.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn elevated_powershell_params(script: &str) -> Option<String> {
+    let params = format!(
+        "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}",
+        encode_powershell_command(script)
+    );
+    (params.len() + "powershell.exe ".len() <= MAX_ELEVATED_COMMAND_LINE).then_some(params)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elevated_script_is_passed_inline_not_via_temp_file() -> Result<(), Box<dyn std::error::Error>> {
+        use base64::Engine;
+        let script = "$ErrorActionPreference = 'Stop'\nsc.exe stop 'Служба' | Out-Null\n";
+        let params = elevated_powershell_params(script).ok_or("не поместилось")?;
+        assert!(params.contains("-EncodedCommand "));
+        assert!(!params.contains("-File"));
+        assert!(!params.contains(".ps1"));
+        let b64 = params.rsplit(' ').next().ok_or("нет base64")?;
+        let raw = base64::engine::general_purpose::STANDARD.decode(b64)?;
+        let units: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        assert_eq!(String::from_utf16(&units)?, script);
+        // Слишком длинный скрипт не обрезается молча — вызывающий получает отказ.
+        assert!(elevated_powershell_params(&"x".repeat(20_000)).is_none());
+        Ok(())
+    }
 
     #[test]
     fn only_running_conflicts_can_be_stopped() {
