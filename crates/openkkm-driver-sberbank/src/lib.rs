@@ -375,7 +375,8 @@ type FnCardAuthorize15 = unsafe extern "C" fn(
     goods_data: *mut c_void,
     goods_count: c_int,
 ) -> c_int;
-type FnCardAuthorize8 = unsafe extern "C" fn(track2: *const c_char, auth_answer: *mut AuthAnswer14) -> c_int;
+type FnCardAuthorize8 =
+    unsafe extern "C" fn(track2: *const c_char, auth_answer: *mut AuthAnswer14) -> c_int;
 type FnCloseDay = unsafe extern "C" fn(auth_answer: *mut AuthAnswer) -> c_int;
 type FnGetStatistics = unsafe extern "C" fn(auth_answer: *mut AuthAnswer) -> c_int;
 type FnTestPinpad = unsafe extern "C" fn() -> c_int;
@@ -442,7 +443,9 @@ impl PilotLibrary {
 
         Err(OpenKkmError::Transport {
             endpoint: "pilot_nt".to_string(),
-            message: format!("Драйвер Сбербанк UPOS ({last_err}). Убедитесь, что установлен UPOS / SC552 (x64)."),
+            message: format!(
+                "Драйвер Сбербанк UPOS ({last_err}). Убедитесь, что установлен UPOS / SC552 (x64)."
+            ),
         })
     }
 
@@ -706,7 +709,11 @@ pub const MIN_FINANCIAL_TIMEOUT_MS: u64 = 180_000;
 pub const MIN_SERVICE_TIMEOUT_MS: u64 = 10_000;
 
 /// Итоговый тайм-аут: `Timeout` запроса (секунды) имеет приоритет над настройкой устройства.
-pub fn effective_timeout_ms(request_timeout_s: Option<u64>, settings_ms: u64, financial: bool) -> u64 {
+pub fn effective_timeout_ms(
+    request_timeout_s: Option<u64>,
+    settings_ms: u64,
+    financial: bool,
+) -> u64 {
     match request_timeout_s {
         Some(s) => s.saturating_mul(1000).max(MIN_SERVICE_TIMEOUT_MS),
         None if financial => settings_ms.max(MIN_FINANCIAL_TIMEOUT_MS),
@@ -781,8 +788,16 @@ pub fn plan_operation(req: &CommandRequest) -> Result<PilotOp> {
 fn simple_outcome(code: i32, ok_msg: &str, err_msg: String) -> PilotCallOutcome {
     PilotCallOutcome {
         exit_code: code,
-        r_code: if code == 0 { "00".to_string() } else { code.to_string() },
-        message: if code == 0 { ok_msg.to_string() } else { err_msg },
+        r_code: if code == 0 {
+            "00".to_string()
+        } else {
+            code.to_string()
+        },
+        message: if code == 0 {
+            ok_msg.to_string()
+        } else {
+            err_msg
+        },
         auth_code: String::new(),
         card_number: String::new(),
         rrn: String::new(),
@@ -1047,7 +1062,11 @@ impl SberbankDriver {
         }
         resp.print_slip_on_terminal = Some(self.settings.print_slip_on_terminal);
         resp.message = if out.message.is_empty() {
-            if ok { "ОДОБРЕНО".to_string() } else { resp.error.clone() }
+            if ok {
+                "ОДОБРЕНО".to_string()
+            } else {
+                resp.error.clone()
+            }
         } else {
             out.message
         };
@@ -1098,9 +1117,13 @@ impl DeviceDriver for SberbankDriver {
         let custom = self.settings.pilot_library_path.clone();
 
         let outcome = self
-            .run_blocking(&request.command, &id_cmd, financial, timeout_ms, move || {
-                with_pilot(custom.as_deref(), |lib| run_op(lib, &op))
-            })
+            .run_blocking(
+                &request.command,
+                &id_cmd,
+                financial,
+                timeout_ms,
+                move || with_pilot(custom.as_deref(), |lib| run_op(lib, &op)),
+            )
             .await?;
         self.map_outcome(request, outcome)
     }
@@ -1149,7 +1172,9 @@ impl DeviceDriver for SberbankDriver {
         })
         .await;
         if !matches!(res, Ok(true)) {
-            tracing::warn!("Сбербанк: сброс соединения пропущен — pilot_nt занята другой операцией");
+            tracing::warn!(
+                "Сбербанк: сброс соединения пропущен — pilot_nt занята другой операцией"
+            );
         }
     }
 }
@@ -1322,9 +1347,15 @@ mod tests {
     #[test]
     fn timeout_uses_saturating_math_and_long_default_for_payments() {
         assert_eq!(effective_timeout_ms(Some(u64::MAX), 60_000, true), u64::MAX);
-        assert_eq!(effective_timeout_ms(None, 60_000, true), MIN_FINANCIAL_TIMEOUT_MS);
+        assert_eq!(
+            effective_timeout_ms(None, 60_000, true),
+            MIN_FINANCIAL_TIMEOUT_MS
+        );
         assert_eq!(effective_timeout_ms(None, 60_000, false), 60_000);
-        assert_eq!(effective_timeout_ms(Some(1), 60_000, true), MIN_SERVICE_TIMEOUT_MS);
+        assert_eq!(
+            effective_timeout_ms(Some(1), 60_000, true),
+            MIN_SERVICE_TIMEOUT_MS
+        );
     }
 
     #[tokio::test]
@@ -1336,11 +1367,16 @@ mod tests {
                 Ok(outcome(0, "00"))
             })
             .await;
-        assert!(matches!(res, Err(OpenKkmError::Indeterminate(_))), "{res:?}");
+        assert!(
+            matches!(res, Err(OpenKkmError::Indeterminate(_))),
+            "{res:?}"
+        );
 
         // Пока операция на PIN-pad не завершилась — новые операции отклоняются как «занято».
         let busy = d
-            .run_blocking("PayByPaymentCard", "id-2", true, 30, || Ok(outcome(0, "00")))
+            .run_blocking("PayByPaymentCard", "id-2", true, 30, || {
+                Ok(outcome(0, "00"))
+            })
             .await;
         assert!(
             matches!(busy, Err(OpenKkmError::AcquiringDevice { ref code, .. }) if code == "BUSY"),
@@ -1369,7 +1405,10 @@ mod tests {
         let _ = locked_rx.recv_timeout(Duration::from_secs(5));
 
         let reset = tokio::time::timeout(Duration::from_millis(500), d.reset_connection()).await;
-        assert!(reset.is_ok(), "reset_connection заблокировался на занятой pilot_nt");
+        assert!(
+            reset.is_ok(),
+            "reset_connection заблокировался на занятой pilot_nt"
+        );
 
         let started = std::time::Instant::now();
         let _info = probe_driver_info(None);
