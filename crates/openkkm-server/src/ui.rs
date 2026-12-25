@@ -841,6 +841,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             <div>
               <div class="item-title">Автообновление OpenKKM (GitHub Releases + SHA-256)</div>
               <div id="sys-update-text" class="meta">Проверка статуса...</div>
+              <div id="sys-update-blocked" class="meta hidden" role="note" style="color:var(--warn)"></div>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button class="btn" id="btn-check-update" onclick="checkUpdates()">Проверить обновления</button>
@@ -1541,6 +1542,7 @@ function renderWizardTestCards() {
 }
 
 function commandState(data) {
+  if (data?.Indeterminate) return {unknown:true, label:"Исход неизвестен", tone:"warn"};
   switch (data?.Status) {
     case 0: return {ok:true, label:"Выполнено", tone:"ok"};
     case 5: return {ok:true, label:"Ранее выполнено", tone:"ok"};
@@ -1551,12 +1553,18 @@ function commandState(data) {
 }
 function commandNotice(data) {
   const warning = data?.Warning ? `<div role="alert" class="alert-bar error"><b>Внимание!</b> ${esc(data.Warning)}</div>` : "";
-  return warning + (data?.Status === 1 ? `<div class="callout">Выполняется. Не повторяйте команду. Проверьте результат через GetRezult по IdCommand <code>${esc(data.IdCommand)}</code></div>` : "");
+  if (data?.Indeterminate) {
+    const reason = data.Error ? `<br><small>${esc(data.Error)}</small>` : "";
+    return warning + `<div role="alert" class="callout"><b>Исход операции неизвестен — требуется сверка.</b> Чек или оплата могли пройти. Не повторяйте операцию с новым IdCommand: запросите GetRezult по IdCommand <code>${esc(data.IdCommand)}</code> и сверьте последний документ на ККТ и операции терминала.${reason}</div>`;
+  }
+  const reconcile = data?.RequiresReconciliation ? `<div role="alert" class="callout"><b>Требуется сверка</b> с ККТ/терминалом перед повтором операции.</div>` : "";
+  const hint = (data?.ErrorKind === "ReconciliationRequired" || data?.ErrorKind === "DeviceBusy") && data?.Message ? `<div class="callout">${esc(data.Message)}</div>` : "";
+  return warning + reconcile + hint + (data?.Status === 1 ? `<div class="callout">Выполняется. Не повторяйте команду. Проверьте результат через GetRezult по IdCommand <code>${esc(data.IdCommand)}</code></div>` : "");
 }
 
 function buildDeviceResultHtml(isFiscal, cmd, data, terminal) {
-  const {ok,pending} = commandState(data);
-  if (pending) return {ok:false, html:commandNotice(data)};
+  const {ok,pending,unknown} = commandState(data);
+  if (pending || unknown) return {ok:false, html:commandNotice(data)};
   if (!ok) {
     const errText = (data && data.Error) ? data.Error : "Устройство не ответило или вернуло ошибку.";
     return { ok: false, html: commandNotice(data) + `<div class="alert-bar error" style="margin:0;"><b>Не удалось проверить</b>${esc(errText)}</div>` };
@@ -1623,6 +1631,9 @@ async function executeWithPoll(body, onProgress) {
     const inner = poll?.Rezult || poll;
     if (typeof inner?.Status !== "number") break;
     if (inner.Warning || poll.Warning) data.Warning = inner.Warning || poll.Warning;
+    if (inner.Indeterminate) {
+      data = {...inner, IdCommand: inner.IdCommand || idCmd, Warning: inner.Warning || poll.Warning || data.Warning};
+    }
     if (inner.Status !== 1) {
       data = {...inner, IdCommand: inner.IdCommand || idCmd, Warning: inner.Warning || poll.Warning || data.Warning};
       break;
@@ -1812,7 +1823,7 @@ function fmtTransDate(raw) {
   return s;
 }
 function renderParsedCommandResult(cmd, data, ms, closeOnClick) {
-  const {ok,pending,label,tone} = commandState(data);
+  const {ok,pending,unknown,label,tone} = commandState(data);
   const cmdTitles = {
     GetDataKKT: "Состояние кассы (ФН и ОФД)",
     XReport: "X-отчёт (без гашения)",
@@ -1840,7 +1851,7 @@ function renderParsedCommandResult(cmd, data, ms, closeOnClick) {
   };
 
   let bodyHtml = commandNotice(data);
-  if (!ok && !pending && data && (data.Error || data.Message)) {
+  if (!ok && !pending && !unknown && data && (data.Error || data.Message)) {
     bodyHtml += `<div class="alert-bar error" style="margin:0;">${esc(data.Error || data.Message)}</div>`;
   }
 
@@ -2361,6 +2372,16 @@ function renderUpdateStatus(st) {
     txt.textContent = `Установлена актуальная версия ${fmtVer(st.current_version)}` + (st.last_error ? ` (${st.last_error})` : "");
     btn.classList.add("hidden");
   }
+  // Установка из интерфейса невозможна (например, каталог программы недоступен для записи):
+  // показываем причину рядом с кнопкой и не предлагаем заведомо неудачную установку.
+  const blocked = document.getElementById("sys-update-blocked");
+  const reason = st.install_blocked_reason || "";
+  if (blocked) {
+    blocked.textContent = reason ? "Автоматическая установка недоступна: " + reason : "";
+    blocked.classList.toggle("hidden", !reason);
+  }
+  btn.disabled = !!reason;
+  btn.title = reason;
 }
 async function saveUpdaterPolicy() {
   try {
@@ -2489,7 +2510,7 @@ async function applyUpdate(force = false) {
     }
   } finally {
     clearInterval(updTimer);
-    btn.disabled = false;
+    btn.disabled = !!lastUpdateStatus?.install_blocked_reason;
     if (checkBtn) checkBtn.disabled = false;
     btn.textContent = "Установить обновление";
   }
@@ -2566,6 +2587,7 @@ function logEvent(line) {
   const missing = cat==="SYSTEM" && level==="NOT_FOUND";
   const error = cat==="ERROR" || (!missing && /^(ERR|ERROR|NOT_FOUND|NOT_RUN|EGAIS_ERR)$/.test(level));
   const success = /^(OK|CACHED)$/.test(level);
+  const unknown = level==="INDETERMINATE";
   const head = details.match(/^dev=(.*?) cmd=(\S+)\s*(.*)$/);
   const ms = head && head[3].match(/\bms=(\d+)\b/);
   const labels = {type:"Тип",card:"Картой",cash:"Наличными",amount:"Сумма","check#":"Чек №","shift#":"Смена №",tid:"Терминал",rrn:"RRN",err:"Ошибка",warn:"Внимание",items:"Позиций",id:"ID"};
@@ -2576,7 +2598,7 @@ function logEvent(line) {
   }).join(" · ") : details;
   const title = head ? (commands[head[2]] || head[2])+" · "+head[1] : "";
   return '<div class="log-row"><time>'+esc(time)+'</time><span class="badge '+esc(color)+'">'+esc(name)+'</span>'+
-    '<span class="badge '+(error?"err":success?"ok":"info")+'">'+(missing?"Не найдена":error?"ERR":success?"OK":"INFO")+'</span>'+
+    '<span class="badge '+(error?"err":success?"ok":unknown?"warn":"info")+'">'+(missing?"Не найдена":error?"ERR":success?"OK":unknown?"Сверка":"INFO")+'</span>'+
     '<div class="log-body"><b>'+esc(title)+'</b>'+esc(desc)+'</div><small>'+esc(ms ? ms[1]+" мс":"")+'</small></div>';
 }
 function renderLogs(reset=false) {

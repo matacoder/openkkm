@@ -6,12 +6,33 @@ use serde_json::{json, Value};
 /// Build the complete Russian OpenAPI 3.1 specification for OpenKKM.
 pub fn openapi_spec(port: u16) -> Value {
     let mut spec = json!({
-        "components": {"securitySchemes": {"basicAuth": {"type":"http","scheme":"basic","description":"Логин и пароль, если авторизация включена в настройках сервера"}}},
+        "components": {
+            "securitySchemes": {"basicAuth": {"type":"http","scheme":"basic","description":"Логин и пароль, если авторизация включена в настройках сервера"}},
+            "schemas": {
+                "ExecuteResponse": {
+                    "type": "object",
+                    "description": "Ответ /Execute. Неизвестный исход приходит со Status=1 (как «выполняется») и признаком Indeterminate=true: чек или оплата могли пройти. Не повторяйте операцию с новым IdCommand — запросите GetRezult с тем же IdCommand и при необходимости выполните сверку с ККТ/терминалом.",
+                    "properties": {
+                        "Command": { "type": "string" },
+                        "IdCommand": { "type": "string" },
+                        "NumDevice": { "type": "integer" },
+                        "Status": { "type": "integer", "enum": [0, 1, 2, 3, 4, 5], "description": "0 = выполнено, 1 = выполняется или исход неизвестен (см. Indeterminate), 2 = ошибка (операция не выполнена), 3 = устройство не найдено, 4 = команда не выполнялась, 5 = выполнено ранее (повтор IdCommand)" },
+                        "Error": { "type": "string", "description": "Текст ошибки или причина неизвестного исхода" },
+                        "Warning": { "type": "string", "description": "Предупреждение для кассира: возможный дубль без IdCommand, оплата прошла без чека, поздний результат терминала, результат не сохранён в журнале" },
+                        "Message": { "type": "string", "description": "Пояснение: что делать дальше (например, «выполните сверку итогов»)" },
+                        "Indeterminate": { "type": "boolean", "description": "Исход операции неизвестен (обрыв связи или тайм-аут после отправки команды устройству). Передаётся только со значением true" },
+                        "RequiresReconciliation": { "type": "boolean", "description": "Перед повтором требуется сверка с ККТ/терминалом (возможно — аварийная отмена оплаты). Передаётся только со значением true" },
+                        "ErrorKind": { "type": "string", "enum": ["Indeterminate", "IdCommandConflict", "DeviceBusy", "InvalidRequest", "ReconciliationRequired"], "description": "Машиночитаемый вид ошибки. Indeterminate — исход неизвестен; IdCommandConflict — IdCommand уже использован для другого запроса; DeviceBusy — устройство занято (для терминала — предыдущей операцией, выполните сверку итогов); InvalidRequest — запрос отклонён до выполнения; ReconciliationRequired — терминал не начнёт новую операцию до сверки итогов (Settlement)" },
+                        "Rezult": { "type": "object", "description": "Для GetRezult: ответ исходной команды (в том числе Indeterminate и поздний результат терминала)" }
+                    }
+                }
+            }
+        },
         "openapi": "3.1.0",
         "info": {
             "title": "OpenKKM API — Кассовый и эквайринговый сервер на Rust",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Полный справочник API OpenKKM: фискальные чеки ФФД 1.2 (АТОЛ Платформа 5.0, НДС 5/7/10/20/22%), маркировка Честный ЗНАК (Разрешительный режим CDN + ТС ПИоТ + теги 1260/1265), банковский эквайринг INPAS SmartSale (PAX S300 / PAX Q25 / Verifone), асинхронное выполнение (Status=1 + GetRezult), мониторинг ОФД/ФН и локальный доверенный HTTPS. Разработчик: Денис Матаков (https://mtkv.ru, d@mtkv.ru).",
+            "description": "Полный справочник API OpenKKM: фискальные чеки ФФД 1.2 (АТОЛ Платформа 5.0, НДС 5/7/10/20/22%), маркировка Честный ЗНАК (Разрешительный режим CDN + ТС ПИоТ + теги 1260/1265), банковский эквайринг INPAS SmartSale (PAX S300 / PAX Q25 / Verifone), асинхронное выполнение (Status=1 + GetRezult), мониторинг ОФД/ФН и локальный доверенный HTTPS. Разработчик: Денис Матаков (https://mtkv.ru, d@mtkv.ru).\n\nБезопасность браузерных запросов. Origin/CORS: запросы с заголовком Origin принимаются только от этого компьютера (localhost, 127.0.0.1, [::1]), от страниц самого сервера и от адресов из списка разрешённых источников (server.allowed_origins); пустой список означает «только этот компьютер». Программы без заголовка Origin (учётные системы, 1С) работают как раньше. Заголовок Host проверяется (защита от DNS rebinding). Изменяющие запросы /api/* из браузера дополнительно требуют источник этого компьютера и CSRF-токен Web UI в заголовке X-OpenKKM-CSRF (токен встроен в страницу в meta name=openkkm-csrf).\n\nНеизвестный исход. Если связь с ККТ или терминалом оборвалась после отправки команды, ответ приходит со Status=1, Indeterminate=true, RequiresReconciliation=true и ErrorKind=Indeterminate. Не повторяйте операцию с новым IdCommand: опрашивайте GetRezult с тем же IdCommand (терминал может прислать поздний результат) и выполните сверку. После ручной сверки чека на АТОЛ, если номер последнего ФД до операции неизвестен, снимите блокировку фискальных операций командой DoAdditionalAction с AdditionalActions=ConfirmFiscalReconciled.",
             "contact": {
                 "name": "Денис Матаков (МТКВ)",
                 "url": "https://mtkv.ru",
@@ -25,7 +46,7 @@ pub fn openapi_spec(port: u16) -> Value {
             "/Execute": {
                 "post": {
                     "summary": "Выполнение команд ККТ, маркировки и эквайринга",
-                    "description": "Команды: List, XReport, OfdReport, OpenCashDrawer, OpenShift, CloseShift, RegisterCheck, DepositingCash, PaymentCash, GetCounters, GetDataCheck, GetDataKKT, ValidationMarkingCode, GetGoodCodeData, PayByPaymentCard, ReturnPaymentByPaymentCard, CancelPaymentByPaymentCard, Settlement, GetRezult, KkmRegOfd, RestartKKT.",
+                    "description": "Команды: List, XReport, OfdReport, OpenCashDrawer, OpenShift, CloseShift, RegisterCheck, DepositingCash, PaymentCash, GetCounters, GetDataCheck, GetDataKKT, ValidationMarkingCode, GetGoodCodeData, PayByPaymentCard, ReturnPaymentByPaymentCard, CancelPaymentByPaymentCard, Settlement, GetRezult, KkmRegOfd, RestartKKT, DoAdditionalAction.\n\nDoAdditionalAction для АТОЛ: AdditionalActions=ConfirmFiscalReconciled — подтверждение оператора после ручной сверки последнего документа в ФН; снимает блокировку новых фискальных операций, установленную после неизвестного исхода. Также CancelOpenedCheck и RestartKKT.\n\nНеизвестный исход приходит со Status=1 и Indeterminate=true (см. схему ExecuteResponse): запросите GetRezult с тем же IdCommand, не создавая новую операцию.",
                     "requestBody": {
                         "required": true,
                         "content": {
@@ -37,13 +58,17 @@ pub fn openapi_spec(port: u16) -> Value {
                                         "Command": { "type": "string" },
                                         "NumDevice": { "type": "integer" },
                                         "IdCommand": { "type": "string" },
-                                        "Timeout": { "type": "integer", "description": "0 с IdCommand = асинхронный запуск (Status=1) + опрос GetRezult" }
+                                        "Timeout": { "type": "integer", "description": "0 с IdCommand = асинхронный запуск (Status=1) + опрос GetRezult" },
+                                        "AdditionalActions": { "type": "string", "description": "Для DoAdditionalAction: ConfirmFiscalReconciled (АТОЛ, снять блокировку после ручной сверки), CancelOpenedCheck, RestartKKT" }
                                     }
                                 }
                             }
                         }
                     },
-                    "responses": { "200": { "description": "0 = Ок, 1 = Выполняется (Run), 5 = AlreadyDone из WAL, 2 = Ошибка" } }
+                    "responses": { "200": {
+                        "description": "0 = Ок, 1 = Выполняется (Run) или исход неизвестен (Indeterminate=true), 5 = AlreadyDone из WAL, 2 = Ошибка",
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ExecuteResponse" } } }
+                    } }
                 }
             },
             "/health": { "get": { "summary": "Доступность и версия сервера", "responses": { "200": { "description": "OK" } } } },
@@ -64,7 +89,7 @@ pub fn openapi_spec(port: u16) -> Value {
             "/api/browsers/install": { "post": { "summary": "Подготовить расширение Manifest V3 и Native Host в HKCU", "responses": { "200": { "description": "OK" } } } },
             "/api/autostart": { "get": { "summary": "Статус автозапуска (без прав админа)", "responses": { "200": { "description": "OK" } } } },
             "/api/telemetry": { "get": { "summary": "Статус анонимной отправки ошибок (Opt-Out)", "responses": { "200": { "description": "OK" } } } },
-            "/api/update/status": { "get": { "summary": "Статус автообновления (GitHub Releases + SHA-256)", "responses": { "200": { "description": "OK" } } } }
+            "/api/update/status": { "get": { "summary": "Статус автообновления (GitHub Releases + SHA-256)", "responses": { "200": { "description": "Статус. Поле install_blocked_reason — почему обновление нельзя установить из интерфейса (только уведомление)" } } } }
         }
     });
     let paths = &mut spec["paths"];
@@ -155,6 +180,11 @@ pub fn openapi_spec(port: u16) -> Value {
         paths[path][method] =
             json!({"summary":summary,"responses":{"200":{"description":"Результат операции"}}});
     }
+    paths["/api/shutdown"]["post"]["responses"]["409"] = json!({
+        "description": "Выполняется фискальная или банковская операция — остановка отклонена, повторите после её завершения"
+    });
+    paths["/api/shutdown"]["post"]["responses"]["403"] =
+        json!({"description": "Запрос из браузера (с заголовком Origin) отклонён"});
     for path in ["/execute", "/Execute/sync", "/Execute/async"] {
         paths[path] = paths["/Execute"].clone();
     }
@@ -768,5 +798,43 @@ mod tests {
             spec["paths"]["/api/diagnostics/fix"]["post"]["security"][0]["basicAuth"].is_array()
         );
         assert!(spec["paths"]["/api/wizard/status"]["get"]["security"][0]["basicAuth"].is_array());
+    }
+
+    #[test]
+    fn documents_indeterminate_outcome_and_browser_security() {
+        let spec = openapi_spec(5893);
+        let props = &spec["components"]["schemas"]["ExecuteResponse"]["properties"];
+        for field in [
+            "Indeterminate",
+            "RequiresReconciliation",
+            "ErrorKind",
+            "Warning",
+            "Status",
+        ] {
+            assert!(props[field].is_object(), "{field}");
+        }
+        let kinds = props["ErrorKind"]["enum"].to_string();
+        for kind in ["Indeterminate", "DeviceBusy", "ReconciliationRequired"] {
+            assert!(kinds.contains(kind), "{kind}");
+        }
+        for path in ["/Execute", "/Execute/async"] {
+            assert_eq!(
+                spec["paths"][path]["post"]["responses"]["200"]["content"]["application/json"]
+                    ["schema"]["$ref"],
+                "#/components/schemas/ExecuteResponse"
+            );
+        }
+        let execute = spec["paths"]["/Execute"]["post"]["description"].to_string();
+        assert!(execute.contains("ConfirmFiscalReconciled") && execute.contains("GetRezult"));
+        let info = spec["info"]["description"].to_string();
+        for needle in [
+            "X-OpenKKM-CSRF",
+            "только этот компьютер",
+            "Status=1",
+            "Origin",
+        ] {
+            assert!(info.contains(needle), "{needle}");
+        }
+        assert!(spec["paths"]["/api/shutdown"]["post"]["responses"]["409"].is_object());
     }
 }

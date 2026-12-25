@@ -14,10 +14,11 @@ function section(start,end) {
 const ui=vm.createContext({setTimeout:fn=>fn()});
 vm.runInContext([
   section("function esc(","(() =>"),
-  section("function commandState(","function buildDeviceResultHtml"),
+  section("function commandState(","async function executeWithPoll("),
   section("async function executeWithPoll(","async function runWizardDeviceCheck"),
   section("function renderParsedCommandResult(","function toggleAddDeviceForm"),
-  section("let logLines =", "async function loadLogsPanel")
+  section("let logLines =", "async function loadLogsPanel"),
+  section("function fmtVer(", "async function saveUpdaterPolicy")
 ].join("\n"),ui);
 
 test("Карточка различает выполнение, отсутствие устройства и повтор",()=>{
@@ -72,4 +73,67 @@ test("Отсутствие результата опроса отображае�
   assert.doesNotMatch(missing,/badge err|>ERR</);
   assert.match(row("[ERROR  ] ERR"),/badge err/);
   assert.match(row("[ERROR  ] NOT_FOUND"),/badge err/);
+});
+
+test("Неизвестный исход показывается как «требуется сверка», а не «выполняется»",()=>{
+  const data={Status:1,Indeterminate:true,RequiresReconciliation:true,ErrorKind:"Indeterminate",
+    Error:"Тайм-аут <b>терминала</b>",IdCommand:"u-1"};
+  const html=ui.renderParsedCommandResult("PayByPaymentCard",data,5);
+  assert.match(html,/Исход неизвестен/);
+  assert.match(html,/требуется сверка/);
+  assert.ok(html.includes("u-1") && html.includes("Тайм-аут &lt;b&gt;терминала&lt;/b&gt;"));
+  assert.doesNotMatch(html,/>Выполняется</);
+  const dev=ui.buildDeviceResultHtml(false,"PayByPaymentCard",data,true);
+  assert.equal(dev.ok,false);
+  assert.match(dev.html,/требуется сверка/);
+  // Подсказка «выполните сверку итогов» для занятого терминала.
+  const busy=ui.renderParsedCommandResult("PayByPaymentCard",{Status:2,ErrorKind:"ReconciliationRequired",
+    Error:"Ошибка эквайрингового терминала (код RECONCILE)",Message:"Выполните сверку итогов (Settlement)"},1);
+  assert.ok(busy.includes("Выполните сверку итогов") && busy.includes("RECONCILE"));
+  const rec=ui.renderParsedCommandResult("RegisterCheck",{Status:0,RequiresReconciliation:true,Warning:"Журнал"},1);
+  assert.match(rec,/Требуется сверка/);
+});
+
+test("Опрос GetRezult переносит признак неизвестного исхода",async()=>{
+  let n=0;
+  ui.apiFetch=async()=>{
+    n++;
+    if(n===1)return {json:()=>({Status:1,IdCommand:"q-1"})};
+    if(n===2)return {json:()=>({Status:0,Rezult:{Status:1,Indeterminate:true,Error:"нет ответа"}})};
+    return {json:()=>({Status:0,Rezult:{Status:0,RrnCode:"1"}})};
+  };
+  const res=await ui.executeWithPoll({Command:"PayByPaymentCard"});
+  assert.equal(res.Status,0);
+  assert.equal(res.IdCommand,"q-1");
+  n=0;
+  ui.apiFetch=async()=>{
+    n++;
+    if(n===1)return {json:()=>({Status:1,IdCommand:"q-2"})};
+    if(n===2)return {json:()=>({Status:0,Rezult:{Status:1,Indeterminate:true,Error:"нет ответа"}})};
+    throw Error("обрыв");
+  };
+  const unknown=await ui.executeWithPoll({Command:"PayByPaymentCard"});
+  assert.equal(unknown.Indeterminate,true);
+  assert.equal(unknown.IdCommand,"q-2");
+});
+
+test("Лента журнала выделяет записи INDETERMINATE",()=>{
+  const row=ui.logEvent("2026-12-25 12:00:00 [CARD   ] INDETERMINATE dev=#2 (Терминал) cmd=PayByPaymentCard ms=60000");
+  assert.match(row,/badge warn">Сверка</);
+  assert.doesNotMatch(row,/>INFO</);
+});
+
+test("Причина запрета установки обновления видна рядом с кнопкой",()=>{
+  const mk=()=>({textContent:"",title:"",disabled:false,checked:false,classList:{set:new Set(["hidden"]),
+    add(c){this.set.add(c)},remove(c){this.set.delete(c)},toggle(c,on){on?this.set.add(c):this.set.delete(c)}}});
+  const els={"sys-update-text":mk(),"btn-apply-update":mk(),"sys-update-blocked":mk(),"sys-upd-auto":mk(),"sys-upd-shift":mk()};
+  ui.document={getElementById:id=>els[id]};
+  ui.renderUpdateStatus({update_available:true,latest_version:"0.9.0",current_version:"0.8.0",
+    install_blocked_reason:"каталог программы недоступен для записи"});
+  assert.match(els["sys-update-blocked"].textContent,/недоступен для записи/);
+  assert.equal(els["sys-update-blocked"].classList.set.has("hidden"),false);
+  assert.equal(els["btn-apply-update"].disabled,true);
+  ui.renderUpdateStatus({update_available:true,latest_version:"0.9.0",current_version:"0.8.0"});
+  assert.equal(els["sys-update-blocked"].classList.set.has("hidden"),true);
+  assert.equal(els["btn-apply-update"].disabled,false);
 });
