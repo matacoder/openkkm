@@ -1,0 +1,16 @@
+# Правила udev для оборудования OpenKKM.
+# Дают группе dialout доступ на чтение и запись к ККТ АТОЛ (VID 2912)
+# и платёжным терминалам PAX (VID 2fb8), подключённым по USB.
+#
+# Установка (выполняет install.sh):
+#   sudo install -m 0644 99-openkkm.rules /etc/udev/rules.d/99-openkkm.rules
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+# После этого переподключите кабель устройства.
+
+# АТОЛ: последовательный порт (/dev/ttyACM*) и само USB-устройство.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2912", GROUP="dialout", MODE="0660"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="2912", GROUP="dialout", MODE="0660"
+
+# PAX: последовательный порт (/dev/ttyACM*) и само USB-устройство.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2fb8", GROUP="dialout", MODE="0660"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="2fb8", GROUP="dialout", MODE="0660"
