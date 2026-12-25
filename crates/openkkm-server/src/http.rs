@@ -1188,18 +1188,30 @@ async fn events_sse_stream(
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = state.manager.subscribe_events();
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
-                    return Some((Ok(Event::default().event("openkkm").data(payload)), rx));
+    // Поток завершается по сигналу остановки сервера: иначе graceful shutdown ждал бы
+    // закрытия вкладки Web UI и не доходил до остановки устройств.
+    let stopping = state.manager.subscribe_stopping();
+    let stream =
+        futures_util::stream::unfold((rx, stopping), |(mut rx, mut stopping)| async move {
+            loop {
+                let next = tokio::select! {
+                    ev = rx.recv() => ev,
+                    _ = stopping.wait_for(|v| *v) => return None,
+                };
+                match next {
+                    Ok(ev) => {
+                        let payload =
+                            serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                        return Some((
+                            Ok(Event::default().event("openkkm").data(payload)),
+                            (rx, stopping),
+                        ));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
             }
-        }
-    });
+        });
     Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))

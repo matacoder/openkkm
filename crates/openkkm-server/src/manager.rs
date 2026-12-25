@@ -770,6 +770,9 @@ pub struct DeviceManager {
     telemetry: TelemetryReporter,
     audit: Arc<AuditLogger>,
     events_tx: broadcast::Sender<LiveServerEvent>,
+    /// Сервер останавливается: длительные HTTP-потоки (SSE) завершаются по этому сигналу,
+    /// чтобы graceful shutdown дошёл до остановки устройств.
+    stopping_tx: watch::Sender<bool>,
     discovery_lock: tokio::sync::Mutex<()>,
     /// Отпечаток запроса без IdCommand → резерв сгенерированного IdCommand.
     auto_ids: DashMap<String, AutoIdSlot>,
@@ -828,6 +831,7 @@ impl DeviceManager {
             telemetry,
             audit,
             events_tx,
+            stopping_tx: watch::channel(false).0,
             discovery_lock: tokio::sync::Mutex::new(()),
             auto_ids,
             auto_id_dedup_window,
@@ -1299,6 +1303,7 @@ impl DeviceManager {
     }
 
     pub async fn shutdown_all(&self) {
+        self.begin_shutdown();
         self.shutdown_all_within(IN_FLIGHT_SHUTDOWN_WAIT).await;
     }
 
@@ -2466,6 +2471,16 @@ impl DeviceManager {
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<LiveServerEvent> {
         self.events_tx.subscribe()
+    }
+
+    /// Сигнал остановки сервера: завершает потоки событий (SSE).
+    pub fn begin_shutdown(&self) {
+        self.stopping_tx.send_replace(true);
+    }
+
+    /// Подписка на сигнал остановки сервера (`true` — сервер останавливается).
+    pub fn subscribe_stopping(&self) -> watch::Receiver<bool> {
+        self.stopping_tx.subscribe()
     }
 
     /// Обновление безопасно только при подтверждённом закрытии всех смен.
@@ -6041,6 +6056,42 @@ mod late_result_tests {
         if let Some(a) = h.mgr.actors.get(&7) {
             a.in_flight.store(false, Ordering::SeqCst);
         }
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // Ревью 4 п.8: поток событий /api/events/stream завершается по сигналу остановки сервера,
+    // иначе graceful shutdown не дошёл бы до остановки устройств.
+    #[tokio::test]
+    async fn sse_stream_ends_on_shutdown_signal() -> Result<()> {
+        use tower::ServiceExt;
+        let h = harness(7, DeviceKind::KktEmulator, None)?;
+        let app = crate::http::build_router(crate::http::AppState {
+            manager: Arc::clone(&h.mgr),
+            updater: crate::updater::AutoUpdater::new(Default::default()),
+            auth_user: String::new(),
+            auth_password: String::new(),
+            shutdown_tx: None,
+        });
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/events/stream")
+            .body(axum::body::Body::empty())
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let resp = match app.oneshot(req).await {
+            Ok(r) => r,
+            Err(never) => match never {},
+        };
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = tokio::spawn(axum::body::to_bytes(resp.into_body(), 1 << 20));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!body.is_finished(), "поток событий завершился без сигнала");
+        h.mgr.begin_shutdown();
+        let ended = tokio::time::timeout(Duration::from_secs(3), body).await;
+        assert!(
+            matches!(ended, Ok(Ok(Ok(_)))),
+            "поток событий не завершился по сигналу остановки"
+        );
         h.mgr.shutdown_all().await;
         Ok(())
     }

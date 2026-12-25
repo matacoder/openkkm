@@ -178,11 +178,23 @@ pub async fn run_server_with_desktop(
         }
     }
 
-    let http_res = axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
+    // Сигнал остановки сразу завершает потоки событий (SSE) Web UI.
+    let mgr_stop = manager.clone();
+    let mut stop_rx = shutdown_rx.clone();
+    tokio::spawn(async move {
+        if stop_rx.wait_for(|v| *v).await.is_ok() {
+            mgr_stop.begin_shutdown();
+        }
+    });
+    let http_res = serve_with_bounded_shutdown(
+        listener,
+        router,
+        async move {
             let _ = shutdown_rx.wait_for(|v| *v).await;
-        })
-        .await;
+        },
+        GRACEFUL_SHUTDOWN_LIMIT,
+    )
+    .await;
 
     if let Some(h) = https_handle {
         let _ = h.await;
@@ -195,6 +207,44 @@ pub async fn run_server_with_desktop(
     manager.shutdown_all().await;
 
     http_res.map_err(|e| OpenKkmError::Internal(format!("HTTP server error: {e}")))
+}
+
+/// Сколько graceful shutdown ждёт закрытия HTTP-соединений после сигнала остановки:
+/// по истечении сервер останавливается, а устройства — освобождаются.
+const GRACEFUL_SHUTDOWN_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// HTTP-сервер с graceful shutdown, ограниченным по времени: незакрытое соединение
+/// (например, поток событий старой версии Web UI) не блокирует остановку сервера.
+async fn serve_with_bounded_shutdown(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+    signal: impl std::future::Future<Output = ()> + Send + 'static,
+    limit: std::time::Duration,
+) -> std::io::Result<()> {
+    use std::future::IntoFuture;
+    let (fired_tx, mut fired_rx) = watch::channel(false);
+    let serve = axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            signal.await;
+            fired_tx.send_replace(true);
+        })
+        .into_future();
+    tokio::pin!(serve);
+    tokio::select! {
+        res = &mut serve => res,
+        _ = async {
+            if fired_rx.wait_for(|v| *v).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(limit).await;
+        } => {
+            tracing::warn!(
+                "HTTP-соединения не закрылись за {} с после сигнала остановки — сервер останавливается принудительно",
+                limit.as_secs()
+            );
+            Ok(())
+        }
+    }
 }
 
 pub(crate) fn server_addr(bind: &str, port: u16) -> Result<SocketAddr> {
@@ -276,7 +326,10 @@ pub(crate) async fn graceful_bind(
                 tracing::warn!(status = %resp.status(), %addr, "Предыдущий экземпляр отказался останавливаться");
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::AddrInUse,
-                    format!("предыдущий экземпляр отклонил остановку (HTTP {})", resp.status()),
+                    format!(
+                        "предыдущий экземпляр отклонил остановку (HTTP {})",
+                        resp.status()
+                    ),
                 ));
             }
             Err(e) => tracing::debug!(error = %e, "Владелец порта не ответил на /api/shutdown"),
@@ -539,6 +592,45 @@ pub mod win_service {
 mod tests {
     use super::*;
 
+    // Ревью 4 п.8: незакрытое HTTP-соединение не блокирует остановку дольше лимита.
+    #[tokio::test]
+    async fn graceful_shutdown_is_bounded_by_limit(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let router = axum::Router::new().route(
+            "/hang",
+            axum::routing::get(|| async {
+                std::future::pending::<()>().await;
+                ""
+            }),
+        );
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let server = tokio::spawn(serve_with_bounded_shutdown(
+            listener,
+            router,
+            async move {
+                let _ = stop_rx.wait_for(|v| *v).await;
+            },
+            std::time::Duration::from_millis(300),
+        ));
+        let mut client = tokio::net::TcpStream::connect(addr).await?;
+        client
+            .write_all(b"GET /hang HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await?;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!server.is_finished());
+        stop_tx.send_replace(true);
+        let res = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+        assert!(
+            matches!(res, Ok(Ok(Ok(())))),
+            "остановка не завершилась за лимит"
+        );
+        drop(client);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn graceful_takeover_targets_only_the_bound_socket(
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -575,7 +667,10 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode("admin:пароль".as_bytes())
         };
         assert!(
-            headers.contains(&format!("\r\nauthorization: basic {}\r\n", expected.to_ascii_lowercase())),
+            headers.contains(&format!(
+                "\r\nauthorization: basic {}\r\n",
+                expected.to_ascii_lowercase()
+            )),
             "Basic Auth не передан: {headers}"
         );
         assert!(replaced);
@@ -612,7 +707,9 @@ mod tests {
             let mut buf = [0u8; 2048];
             let _ = socket.read(&mut buf).await?;
             socket
-                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await?;
             Ok::<_, std::io::Error>(owner)
         });
@@ -622,15 +719,19 @@ mod tests {
         };
         assert!(err.contains("уже запущен другой экземпляр"), "{err}");
         let owner = server.await??;
-        assert_eq!(owner.local_addr()?, addr, "владелец порта должен остаться жив");
+        assert_eq!(
+            owner.local_addr()?,
+            addr,
+            "владелец порта должен остаться жив"
+        );
         Ok(())
     }
 
     /// Порт занят процессом, который не отвечает по HTTP: принудительного завершения нет,
     /// после короткого ожидания — ошибка «уже запущен другой экземпляр».
     #[tokio::test]
-    async fn silent_port_owner_is_never_killed() -> std::result::Result<(), Box<dyn std::error::Error>>
-    {
+    async fn silent_port_owner_is_never_killed(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let owner = std::net::TcpListener::bind("127.0.0.1:0")?;
         let addr = owner.local_addr()?;
         let started = std::time::Instant::now();
@@ -643,8 +744,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn sigterm_triggers_graceful_shutdown() -> std::result::Result<(), Box<dyn std::error::Error>>
-    {
+    async fn sigterm_triggers_graceful_shutdown(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let signals = ShutdownSignals::register()?;
         let waiter = tokio::spawn(signals.wait());
         let status = std::process::Command::new("kill")
@@ -659,7 +760,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_signals_register() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
         assert!(rt.is_ok_and(|rt| rt.block_on(async { ShutdownSignals::register().is_ok() })));
     }
 }
