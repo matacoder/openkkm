@@ -21,6 +21,8 @@ pub type MockResponder = Box<dyn Fn(&[u8]) -> Vec<MockAction> + Send + Sync>;
 #[derive(Default)]
 pub struct MockState {
     pub connected: bool,
+    /// Имитация EOF, обнаруженного во время `purge_rx` (удалённая сторона закрыла соединение).
+    pub disconnect_on_purge: bool,
     pub connect_failures_remaining: usize,
     pub max_read_chunk: usize,
     pub sent_frames: Vec<Vec<u8>>,
@@ -71,6 +73,13 @@ impl MockTransport {
         }
     }
 
+    /// Следующий `purge_rx` обнаружит закрытие соединения удалённой стороной (EOF).
+    pub fn set_disconnect_on_purge(&self, value: bool) {
+        if let Ok(mut st) = self.state.lock() {
+            st.disconnect_on_purge = value;
+        }
+    }
+
     pub fn sent_frames(&self) -> Vec<Vec<u8>> {
         self.state
             .lock()
@@ -90,7 +99,10 @@ impl ByteTransport for MockTransport {
     }
 
     async fn connect(&mut self) -> Result<()> {
-        let mut st = self.state.lock().map_err(|_| OpenKkmError::Internal("Mock mutex poisoned".into()))?;
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| OpenKkmError::Internal("Mock mutex poisoned".into()))?;
         if st.connect_failures_remaining > 0 {
             st.connect_failures_remaining -= 1;
             return Err(OpenKkmError::Transport {
@@ -112,11 +124,18 @@ impl ByteTransport for MockTransport {
     async fn purge_rx(&mut self) {
         if let Ok(mut st) = self.state.lock() {
             st.rx_buffer.clear();
+            if st.disconnect_on_purge {
+                st.disconnect_on_purge = false;
+                st.connected = false;
+            }
         }
     }
 
     async fn write_all(&mut self, data: &[u8], _timeout: Duration) -> Result<()> {
-        let mut st = self.state.lock().map_err(|_| OpenKkmError::Internal("Mock mutex poisoned".into()))?;
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| OpenKkmError::Internal("Mock mutex poisoned".into()))?;
         if !st.connected {
             return Err(OpenKkmError::Transport {
                 endpoint: self.endpoint(),
@@ -134,7 +153,10 @@ impl ByteTransport for MockTransport {
     }
 
     async fn read_some(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize> {
-        let mut st = self.state.lock().map_err(|_| OpenKkmError::Internal("Mock mutex poisoned".into()))?;
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| OpenKkmError::Internal("Mock mutex poisoned".into()))?;
         if !st.connected {
             return Err(OpenKkmError::Transport {
                 endpoint: self.endpoint(),
