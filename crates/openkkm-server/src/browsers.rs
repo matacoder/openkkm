@@ -2,6 +2,7 @@
 //! and Firefox: generates a ready-to-load Manifest V3 extension + registers Native Messaging Hosts in HKCU
 //! (works WITHOUT administrator rights) and opens the native Settings app window.
 
+use crate::http::PAGE_ORIGIN_HEADER;
 use openkkm_core::{OpenKkmError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -335,9 +336,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {{
       sendResponse({{ ok: false, error: "Страница не входит в список разрешённых источников OpenKKM" }});
       return false;
     }}
+    // Сервер сверяет исходную страницу с текущим списком разрешённых источников.
+    const pageOrigin = isExtensionPage(sender)
+      ? `chrome-extension://${{chrome.runtime.id}}`
+      : senderOrigin(sender);
     fetch(`${{DEFAULT_URL}}/Execute`, {{
       method: "POST",
-      headers: {{ "Content-Type": "application/json" }},
+      headers: {{ "Content-Type": "application/json", "{PAGE_ORIGIN_HEADER}": pageOrigin }},
       body: JSON.stringify(msg.payload || {{}})
     }})
       .then((r) => r.json())
@@ -804,6 +809,12 @@ mod tests {
         assert!(bg.contains(r#"const ALLOWED_ORIGINS = ["https://pos.example.ru:8443"];"#));
         assert!(bg.contains("isAllowedPage(sender)"));
         assert!(!bg.contains("_sender"));
+        // Сервер сверяет исходную страницу с текущим allowed_origins.
+        assert!(
+            bg.contains(r#""x-openkkm-page-origin": pageOrigin"#),
+            "{bg}"
+        );
+        assert!(bg.contains("senderOrigin(sender)"));
 
         let content = read(&tmp, "content.js");
         assert!(content.contains("ev.source !== window"));

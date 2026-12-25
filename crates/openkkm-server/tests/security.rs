@@ -5,8 +5,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use openkkm_core::config::AppConfig;
 use openkkm_server::http::{
-    basic_auth_matches, build_router, csrf_token, guard_request, host_allowed, origin_allowed,
-    AppState, RequestGuard, CSRF_HEADER,
+    basic_auth_matches, build_router, csrf_token, guard_request, host_allowed,
+    host_is_this_machine, origin_allowed, AppState, RequestGuard, CSRF_HEADER, PAGE_ORIGIN_HEADER,
 };
 use openkkm_server::manager::DeviceManager;
 use std::sync::Arc;
@@ -386,4 +386,173 @@ fn origin_and_host_rules() {
         ),
         RequestGuard::Allowed
     );
+}
+
+// Ревью п.5: доверяется только имя этого компьютера (точное, `.local`, полное доменное),
+// а не любой домен с тем же первым сегментом — иначе DNS rebinding через `pc1.evil.com`.
+#[test]
+fn machine_hostname_match_is_exact() {
+    assert!(host_is_this_machine("pc1", "PC1", None));
+    assert!(host_is_this_machine("PC1.local", "pc1", None));
+    assert!(host_is_this_machine("pc1.corp.ru", "pc1", Some("CORP.RU")));
+    assert!(host_is_this_machine("pc1.corp.ru.", "pc1", Some("corp.ru")));
+    assert!(!host_is_this_machine("pc1.evil.com", "pc1", None));
+    assert!(!host_is_this_machine(
+        "pc1.evil.com",
+        "pc1",
+        Some("corp.ru")
+    ));
+    assert!(!host_is_this_machine("pc1.local.evil.com", "pc1", None));
+    assert!(!host_is_this_machine("xpc1", "pc1", None));
+    // Полное имя из /etc/hostname.
+    assert!(host_is_this_machine(
+        "kassa.shop.lan",
+        "kassa.shop.lan",
+        None
+    ));
+    assert!(host_is_this_machine("kassa", "kassa.shop.lan", None));
+    assert!(!host_is_this_machine(
+        "kassa.evil.com",
+        "kassa.shop.lan",
+        None
+    ));
+    assert!(!host_is_this_machine("", "pc1", None));
+}
+
+// Ревью п.6: запрос от расширения OpenKKM проверяется по исходной странице и текущему
+// списку разрешённых источников (вшитый в расширение список мог устареть).
+#[tokio::test]
+async fn extension_requests_are_checked_against_current_page_allowlist() {
+    let (app, mgr) = app_with(|c| c.server.allowed_origins = vec!["https://crm.example.ru".into()]);
+    let ext = openkkm_server::browsers::extension_origin();
+    let cases: [(Option<&str>, StatusCode); 5] = [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some("https://removed.example.ru"), StatusCode::UNAUTHORIZED),
+        (Some("https://crm.example.ru"), StatusCode::OK),
+        (Some("http://localhost:3000"), StatusCode::OK),
+        (Some(ext.as_str()), StatusCode::OK),
+    ];
+    for (page, expected) in cases {
+        let mut headers = vec![("Origin", ext.as_str())];
+        if let Some(p) = page {
+            headers.push((PAGE_ORIGIN_HEADER, p));
+        }
+        let r = send(&app, execute(&headers)).await;
+        assert_eq!(r.status(), expected, "{page:?}");
+    }
+    // Удаление домена из списка действует сразу, без переустановки расширения.
+    mgr.update_security(String::new(), String::new(), vec![], None)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let r = send(
+        &app,
+        execute(&[
+            ("Origin", ext.as_str()),
+            (PAGE_ORIGIN_HEADER, "https://crm.example.ru"),
+        ]),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    // Два значения заголовка — отказ.
+    let mut req = execute(&[("Origin", ext.as_str())]);
+    for v in ["http://localhost", "https://evil.example"] {
+        req.headers_mut().append(
+            PAGE_ORIGIN_HEADER,
+            v.parse().unwrap_or_else(|_| unreachable!()),
+        );
+    }
+    assert_eq!(send(&app, req).await.status(), StatusCode::UNAUTHORIZED);
+    mgr.shutdown_all().await;
+}
+
+fn save_security(user: &str, pass: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/api/security")
+        .header("Content-Type", "application/json")
+        .header("Origin", "http://localhost:5893")
+        .header(CSRF_HEADER, csrf_token())
+        .header(
+            "Authorization",
+            format!(
+                "Basic {}",
+                base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    "cashier:secret"
+                )
+            ),
+        )
+        .body(Body::from(
+            serde_json::json!({
+                "auth_user": user, "auth_password": pass, "allowed_origins": []
+            })
+            .to_string(),
+        ))
+        .unwrap_or_else(|_| unreachable!())
+}
+
+// Ревью п.7: явно сохранённая через UI пустая пара отключает авторизацию, а не возвращает
+// стартовую пару (раньше 1С получала 401 при пустом пароле в UI).
+#[tokio::test]
+async fn cleared_credentials_in_ui_take_priority_over_startup_pair() {
+    let (app, mgr) = app_with(|c| {
+        c.server.auth_user = "cashier".into();
+        c.server.auth_password = "secret".into();
+    });
+    assert_eq!(
+        send(&app, execute(&[])).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let r = send(&app, save_security("", "")).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(send(&app, execute(&[])).await.status(), StatusCode::OK);
+    mgr.shutdown_all().await;
+}
+
+// Ревью п.7: стартовая пара (без пары в конфигурации) видна в UI как заданная, а сохранение
+// других настроек с маской пароля её не сбрасывает.
+#[tokio::test]
+async fn startup_credentials_are_reported_and_kept_on_masked_save() {
+    let mut cfg = AppConfig::default();
+    cfg.server.allow_emulator = true;
+    cfg.server.data_dir = String::new();
+    let mgr = DeviceManager::new(cfg, None).unwrap_or_else(|_| unreachable!());
+    let app = build_router(AppState {
+        manager: mgr.clone(),
+        updater: openkkm_server::updater::AutoUpdater::new(Default::default()),
+        auth_user: "cashier".into(),
+        auth_password: "secret".into(),
+        shutdown_tx: None,
+    });
+    let get = Request::builder()
+        .uri("/api/security")
+        .header(
+            "Authorization",
+            format!(
+                "Basic {}",
+                base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    "cashier:secret"
+                )
+            ),
+        )
+        .body(Body::empty())
+        .unwrap_or_else(|_| unreachable!());
+    let r = send(&app, get).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(r.into_body(), 1 << 20)
+        .await
+        .unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    assert_eq!(v["credentials_from_startup"], true, "{v}");
+    assert_eq!(v["has_password"], true, "{v}");
+    assert_eq!(v["auth_user"], "cashier");
+
+    let r = send(&app, save_security("cashier", "••••••••")).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        send(&app, execute(&[])).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    mgr.shutdown_all().await;
 }

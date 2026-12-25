@@ -518,6 +518,9 @@ pub struct DeviceManager {
     active_commands: Arc<std::sync::atomic::AtomicUsize>,
     /// Слот → число команд, переданных актору и ещё не завершённых.
     busy_devices: Arc<DashMap<u32, usize>>,
+    /// Настройки безопасности сохранены через Web UI в этом сеансе: пара логин/пароль
+    /// конфигурации (в том числе пустая) действует вместо стартовой.
+    security_updated: std::sync::atomic::AtomicBool,
     started_at: DateTime<Utc>,
 }
 
@@ -556,6 +559,7 @@ impl DeviceManager {
             lifecycle_lock_timeout: Duration::from_millis(config.server.lifecycle_lock_timeout_ms),
             active_commands: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             busy_devices: Arc::new(DashMap::new()),
+            security_updated: std::sync::atomic::AtomicBool::new(false),
             started_at: Utc::now(),
         });
 
@@ -1127,6 +1131,11 @@ impl DeviceManager {
         res
     }
 
+    /// Логин/пароль сохранены через Web UI в этом сеансе (см. `http::AppState`).
+    pub fn security_updated_at_runtime(&self) -> bool {
+        self.security_updated.load(Ordering::Acquire)
+    }
+
     pub async fn update_security(
         &self,
         auth_user: String,
@@ -1139,6 +1148,7 @@ impl DeviceManager {
         app_cfg.server.auth_password = auth_password;
         app_cfg.server.allowed_origins = allowed_origins;
         app_cfg.server.https_port = https_port;
+        self.security_updated.store(true, Ordering::Release);
         if let Some(ref path) = self.config_path {
             app_cfg.save(path)?;
         }
@@ -2784,7 +2794,9 @@ impl DeviceManager {
             return None;
         }
         let ms = match cfg.kind {
-            DeviceKind::SberbankPilot => cfg.sberbank.clone().unwrap_or_default().command_timeout_ms,
+            DeviceKind::SberbankPilot => {
+                cfg.sberbank.clone().unwrap_or_default().command_timeout_ms
+            }
             DeviceKind::InpasSmartSale => cfg.inpas.clone().unwrap_or_default().command_timeout_ms,
             _ => 0,
         };

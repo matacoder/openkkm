@@ -11,7 +11,7 @@ use axum::{Json, Router};
 use base64::Engine;
 use futures_util::stream::Stream;
 use openkkm_core::api::{CommandRequest, CommandResponse, ExecuteStatus};
-use openkkm_core::config::DeviceConfig;
+use openkkm_core::config::{AppConfig, DeviceConfig};
 use serde_json::json;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -215,8 +215,33 @@ pub fn host_allowed(
         return true;
     }
     machine_hostname().is_some_and(|name| {
-        host == name || host.split('.').next().is_some_and(|first| first == name)
+        let domain = std::env::var("USERDNSDOMAIN").ok();
+        host_is_this_machine(host, &name, domain.as_deref())
     })
+}
+
+/// Имя хоста указывает на этот компьютер: точное имя, `имя.local` или полное доменное имя
+/// (`имя.домен`, если домен известен, либо имя из `/etc/hostname`, если оно уже полное).
+/// Произвольный домен с тем же первым сегментом (`pc1.evil.com`) не доверяется — иначе
+/// DNS rebinding через такой домен прошёл бы проверку Host и Origin.
+pub fn host_is_this_machine(host: &str, machine_name: &str, dns_domain: Option<&str>) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let name = machine_name
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() || name.is_empty() {
+        return false;
+    }
+    let short = name.split('.').next().unwrap_or(&name).to_owned();
+    let mut accepted = vec![name.clone(), short.clone(), format!("{short}.local")];
+    if let Some(domain) = dns_domain
+        .map(|d| d.trim().trim_matches('.').to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+    {
+        accepted.push(format!("{short}.{domain}"));
+    }
+    accepted.contains(&host)
 }
 
 fn is_mutating(method: &Method) -> bool {
@@ -229,7 +254,31 @@ pub enum RequestGuard {
     Allowed,
     BadHost,
     BadOrigin,
+    /// Запрос от расширения OpenKKM без исходной страницы или со страницы, которой нет
+    /// в текущем списке разрешённых источников.
+    BadPageOrigin,
     BadCsrf,
+}
+
+/// Заголовок, в котором расширение OpenKKM передаёт источник страницы (`sender.origin`).
+/// Список страниц, вшитый в расширение при установке, мог устареть: сервер сверяет
+/// страницу с текущим `allowed_origins`.
+pub const PAGE_ORIGIN_HEADER: &str = "x-openkkm-page-origin";
+
+fn extension_page_origin_allowed(headers: &HeaderMap, allowed_origins: &[String]) -> bool {
+    let mut values = headers.get_all(PAGE_ORIGIN_HEADER).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    let Ok(page) = value.to_str() else {
+        return false;
+    };
+    let page = page.trim();
+    is_local_origin(page)
+        || page.eq_ignore_ascii_case(&crate::browsers::extension_origin())
+        || allowed_origins
+            .iter()
+            .any(|o| normalize_origin(o).eq_ignore_ascii_case(page))
 }
 
 /// Проверка Host/Origin/CSRF (без Basic Auth) — вынесена для тестов.
@@ -253,6 +302,14 @@ pub fn guard_request(
         };
         if !origin_allowed(origin, host, allowed_origins) {
             return RequestGuard::BadOrigin;
+        }
+        if *method != Method::OPTIONS
+            && origin
+                .trim()
+                .eq_ignore_ascii_case(&crate::browsers::extension_origin())
+            && !extension_page_origin_allowed(headers, allowed_origins)
+        {
+            return RequestGuard::BadPageOrigin;
         }
         if path.starts_with("/api/") && is_mutating(method) && !admin_origin_allowed(origin, host) {
             return RequestGuard::BadOrigin;
@@ -332,15 +389,24 @@ fn reject(status: StatusCode, message: &str) -> Response {
 impl AppState {
     async fn effective_credentials(&self) -> (String, String, String, Vec<String>) {
         let cfg = self.manager.config_snapshot().await;
-        // Пара (логин, пароль) всегда берётся из одного источника, чтобы пароль из CLI/env
-        // не затенялся пустым паролем конфигурации.
-        let (user, pass) =
-            if !cfg.server.auth_user.is_empty() || !cfg.server.auth_password.is_empty() {
-                (cfg.server.auth_user, cfg.server.auth_password)
-            } else {
-                (self.auth_user.clone(), self.auth_password.clone())
-            };
+        let (user, pass) = if self.uses_startup_credentials(&cfg) {
+            (self.auth_user.clone(), self.auth_password.clone())
+        } else {
+            (cfg.server.auth_user, cfg.server.auth_password)
+        };
         (user, pass, cfg.server.bind_addr, cfg.server.allowed_origins)
+    }
+
+    /// Действует ли стартовая пара `AppState` вместо пары конфигурации.
+    ///
+    /// Приоритет: пара из конфигурации, если она задана или сохранена через Web UI в этом
+    /// сеансе (в том числе явно пустая — тогда авторизация отключена, как показывает UI);
+    /// иначе — стартовая пара. Пара всегда берётся целиком из одного источника.
+    fn uses_startup_credentials(&self, cfg: &AppConfig) -> bool {
+        cfg.server.auth_user.is_empty()
+            && cfg.server.auth_password.is_empty()
+            && !self.manager.security_updated_at_runtime()
+            && !(self.auth_user.is_empty() && self.auth_password.is_empty())
     }
 }
 
@@ -378,6 +444,18 @@ async fn authorize(
             return reject(
                 StatusCode::UNAUTHORIZED,
                 "Ошибка авторизации или недопустимый Origin",
+            );
+        }
+        RequestGuard::BadPageOrigin => {
+            state.manager.audit().log_system(
+                "WARN",
+                "Запрос расширения OpenKKM отклонён: страница не входит в список разрешённых источников",
+            );
+            return reject(
+                StatusCode::UNAUTHORIZED,
+                "Страница не входит в список разрешённых источников OpenKKM. Добавьте её в настройках \
+                 безопасности; если расширение установлено старой версией — переустановите его \
+                 в разделе «Браузеры»",
             );
         }
         RequestGuard::BadCsrf => {
@@ -1252,9 +1330,21 @@ async fn init_lm_chz_handler(State(state): State<AppState>) -> Response {
 
 async fn get_security(State(state): State<AppState>) -> impl IntoResponse {
     let cfg = state.manager.config_snapshot().await;
+    // Показываем действующую пару: если она задана параметрами запуска, UI не должен
+    // выглядеть как «пароль не задан».
+    let startup = state.uses_startup_credentials(&cfg);
+    let (user, has_password) = if startup {
+        (state.auth_user.clone(), !state.auth_password.is_empty())
+    } else {
+        (
+            cfg.server.auth_user.clone(),
+            !cfg.server.auth_password.is_empty(),
+        )
+    };
     Json(json!({
-        "auth_user": cfg.server.auth_user,
-        "has_password": !cfg.server.auth_password.is_empty(),
+        "auth_user": user,
+        "has_password": has_password,
+        "credentials_from_startup": startup,
         "allowed_origins": cfg.server.allowed_origins,
         "https_port": cfg.server.https_port,
         "tls_cert_path": cfg.server.tls_cert_path,
@@ -1274,10 +1364,17 @@ async fn set_security(
     Json(body): Json<SecurityUpdateBody>,
 ) -> Response {
     let current = state.manager.config_snapshot().await;
+    // Неизменённый пароль (маска или отсутствие поля) — действующий, в том числе стартовый:
+    // сохранение других настроек не должно молча отключать авторизацию.
+    let current_pass = if state.uses_startup_credentials(&current) {
+        state.auth_password.clone()
+    } else {
+        current.server.auth_password
+    };
     let pass = match body.auth_password {
-        Some(ref p) if p == "••••••••" => current.server.auth_password,
+        Some(ref p) if p == "••••••••" => current_pass,
         Some(p) => p,
-        None => current.server.auth_password,
+        None => current_pass,
     };
     let origins: Vec<String> = body
         .allowed_origins
