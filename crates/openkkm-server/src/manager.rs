@@ -44,6 +44,34 @@ const AUTO_ID_UNRESOLVED_RETENTION: Duration = Duration::from_secs(24 * 3600);
 /// Верхний предел `Timeout`/`WaitTimeout` запроса, с: большие значения (вплоть до u64::MAX)
 /// переполняют вычисление крайнего срока в драйверах.
 pub const MAX_COMMAND_TIMEOUT_SECS: u64 = 3600;
+/// Предельное время ответа `execute_command`, с: не меньше максимального ожидания результата
+/// команды плюс запас на ожидание блокировки слота и регистрацию в журнале. По истечении
+/// клиент получает Status=1 «выполняется — опросите GetRezult», а команда продолжается.
+pub const EXECUTE_RESPONSE_DEADLINE_SECS: u64 = MAX_COMMAND_TIMEOUT_SECS + 60;
+
+/// Ответ «запрос выполняется, исход пока неизвестен»: внешний тайм-аут ожидания ответа
+/// сработал раньше, чем завершилась команда. Status=1 с IdCommand — клиент опрашивает GetRezult
+/// и не повторяет операцию вслепую.
+pub fn still_running_response(
+    command: impl Into<String>,
+    id_command: impl Into<String>,
+    num_device: u32,
+) -> CommandResponse {
+    let id_command = id_command.into();
+    let mut resp = CommandResponse::ok(command, id_command.clone(), num_device);
+    resp.status = ExecuteStatus::Run;
+    resp.indeterminate = true;
+    resp.message = if id_command.is_empty() {
+        "Запрос выполняется, исход пока неизвестен: опросите GetRezult. Передавайте IdCommand, \
+         чтобы результат можно было запросить"
+            .into()
+    } else {
+        format!(
+            "Запрос выполняется, исход пока неизвестен: опросите GetRezult с IdCommand={id_command}"
+        )
+    };
+    resp
+}
 
 /// Исход команды ещё не определён: выполняется, не подтверждён или требует сверки.
 fn is_unresolved(r: &CommandRecord) -> bool {
@@ -680,6 +708,12 @@ pub struct DeviceManager {
     dedup_completed_without_id: bool,
     /// Ожидание завершения команд перед OnOffUnut (`server.lifecycle_lock_timeout_ms`).
     lifecycle_lock_timeout: Duration,
+    /// Предельное время ответа `execute_command`, мс (`EXECUTE_RESPONSE_DEADLINE_SECS`;
+    /// в тестах уменьшается).
+    execute_deadline_ms: std::sync::atomic::AtomicU64,
+    /// Сохранение и применение настроек разрешительного режима выполняются по одному:
+    /// иначе параллельные сохранения применились бы в обратном порядке.
+    permit_save_lock: tokio::sync::Mutex<()>,
     /// Число выполняющихся команд, меняющих состояние ККТ/терминала.
     active_commands: Arc<std::sync::atomic::AtomicUsize>,
     /// Слот → число команд, переданных актору и ещё не завершённых.
@@ -727,6 +761,10 @@ impl DeviceManager {
             auto_id_dedup_window,
             dedup_completed_without_id,
             lifecycle_lock_timeout: Duration::from_millis(config.server.lifecycle_lock_timeout_ms),
+            execute_deadline_ms: std::sync::atomic::AtomicU64::new(
+                EXECUTE_RESPONSE_DEADLINE_SECS * 1000,
+            ),
+            permit_save_lock: tokio::sync::Mutex::new(()),
             active_commands: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             busy_devices: Arc::new(DashMap::new()),
             security_updated: std::sync::atomic::AtomicBool::new(false),
@@ -2321,25 +2359,73 @@ impl DeviceManager {
     }
 
     /// Main entry point for `POST /Execute` and Native Messaging AddIn commands.
+    ///
+    /// Ответ возвращается не позже `EXECUTE_RESPONSE_DEADLINE_SECS`: если к этому времени
+    /// команда не завершилась, клиент получает Status=1 с IdCommand («выполняется — опросите
+    /// GetRezult»), а выполнение продолжается в фоновой задаче.
     pub async fn execute_command(self: &Arc<Self>, mut req: CommandRequest) -> CommandResponse {
-        let cmd_name = req.command.clone();
-        let mut auto_id = false;
-        if req
+        let auto_id = Self::assign_auto_id(&mut req);
+        let (cmd, id, num) = (
+            req.command.clone(),
+            req.id_command.clone().unwrap_or_default(),
+            req.num_device,
+        );
+        match tokio::time::timeout(
+            self.execute_deadline(),
+            self.execute_command_inner(req, auto_id),
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(_) => {
+                tracing::warn!(
+                    command = %cmd,
+                    id_command = %id,
+                    "Ответ на команду не получен за предельное время ожидания: клиенту возвращено «выполняется»"
+                );
+                still_running_response(cmd, id, num)
+            }
+        }
+    }
+
+    /// Предельное время ответа `execute_command`.
+    pub fn execute_deadline(&self) -> Duration {
+        Duration::from_millis(self.execute_deadline_ms.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_execute_deadline(&self, limit: Duration) {
+        let ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+        self.execute_deadline_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Присваивает IdCommand запросу без него (кроме серверных команд). `true` — присвоен.
+    fn assign_auto_id(req: &mut CommandRequest) -> bool {
+        let auto = req
             .id_command
             .as_deref()
             .is_none_or(|s| s.trim().is_empty())
             && !matches!(
-                cmd_name.as_str(),
+                req.command.as_str(),
                 "List"
                     | "GetServerData"
                     | "GetRezult"
                     | "GetGoodCodeData"
                     | "ValidationMarkingCode"
-            )
-        {
+            );
+        if auto {
             req.id_command = Some(uuid::Uuid::new_v4().to_string());
-            auto_id = true;
         }
+        auto
+    }
+
+    async fn execute_command_inner(
+        self: &Arc<Self>,
+        req: CommandRequest,
+        auto_id: bool,
+    ) -> CommandResponse {
+        let mut req = req;
+        let cmd_name = req.command.clone();
         let id_cmd = req.id_command.clone().unwrap_or_default();
         if let Err(e) = validate_client_id_command(&id_cmd) {
             return CommandResponse::from_error(cmd_name, id_cmd, req.num_device, &e);
@@ -5523,5 +5609,85 @@ mod late_result_tests {
         assert_eq!(seen_count(&h), 2);
         h.mgr.shutdown_all().await;
         Ok(())
+    }
+
+    // Ревью 4 п.3: внешний предел ожидания ответа короче выполнения команды — клиент получает
+    // Status=1 с IdCommand и «опросите GetRezult» (а не Status=2 с пустым IdCommand), команда
+    // продолжается и её результат доступен через GetRezult. Проверяется и через POST /Execute.
+    #[tokio::test]
+    async fn execute_deadline_returns_running_with_id_command() -> Result<()> {
+        use tower::ServiceExt;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let h = harness(7, DeviceKind::SberbankPilot, Some(Arc::clone(&gate)))?;
+        h.mgr.set_execute_deadline(Duration::from_millis(300));
+        let first = h
+            .mgr
+            .execute_command(request(serde_json::json!({
+                "Command":"PayByPaymentCard","NumDevice":7,"Amount":10.0,
+                "IdCommand":"dl-1","WaitTimeout":3600
+            }))?)
+            .await;
+        assert_eq!(first.status, ExecuteStatus::Run, "{first:?}");
+        assert_eq!(first.id_command, "dl-1");
+        assert!(first.indeterminate, "{first:?}");
+        assert!(first.message.contains("GetRezult"), "{}", first.message);
+
+        // Без IdCommand клиент получает сгенерированный IdCommand, по которому можно опросить.
+        let app = crate::http::build_router(crate::http::AppState {
+            manager: Arc::clone(&h.mgr),
+            updater: crate::updater::AutoUpdater::new(Default::default()),
+            auth_user: String::new(),
+            auth_password: String::new(),
+            shutdown_tx: None,
+        });
+        let body = serde_json::json!({
+            "Command":"PayByPaymentCard","NumDevice":7,"Amount":20.0,"WaitTimeout":3600
+        });
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/Execute")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let resp = match app.oneshot(req).await {
+            Ok(r) => r,
+            Err(never) => match never {},
+        };
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let json: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        assert_eq!(json["Status"], 1, "{json}");
+        let auto = json["IdCommand"].as_str().unwrap_or_default().to_owned();
+        assert!(!auto.is_empty(), "{json}");
+
+        gate.notify_one();
+        assert!(wait_completed(&h.mgr, "dl-1").await);
+        let done = get_rezult(&h.mgr, "dl-1").await?;
+        assert_eq!(done.status, ExecuteStatus::Ok, "{done:?}");
+        gate.notify_one();
+        assert!(wait_completed(&h.mgr, &auto).await);
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // Ревью 4 п.3: предел ответа менеджера и HTTP-тайм-аут /Execute не короче
+    // максимального ожидания команды.
+    #[test]
+    fn execute_timeouts_cover_max_command_wait() {
+        assert!(EXECUTE_RESPONSE_DEADLINE_SECS > MAX_COMMAND_TIMEOUT_SECS);
+        for path in ["/Execute", "/execute", "/Execute/sync", "/Execute/async"] {
+            assert!(
+                crate::http::request_timeout(path)
+                    > Duration::from_secs(EXECUTE_RESPONSE_DEADLINE_SECS),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            crate::http::request_timeout("/api/devices"),
+            Duration::from_secs(330)
+        );
     }
 }

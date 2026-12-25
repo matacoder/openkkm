@@ -13,6 +13,14 @@ const MAX_NATIVE_MSG_LEN: usize = 400_000;
 /// Максимальный размер ответа хоста браузеру (ограничение Native Messaging — 1 МБ).
 pub const MAX_RESPONSE_LEN: usize = 1024 * 1024;
 
+/// HTTP-тайм-аут сервера для `/Execute`, с (`openkkm-server`: `EXECUTE_HTTP_TIMEOUT_SECS` =
+/// `MAX_COMMAND_TIMEOUT_SECS` 3600 + 60 + 30). Команда может выполняться до этого времени.
+pub const SERVER_EXECUTE_TIMEOUT_SECS: u64 = 3600 + 60 + 30;
+
+/// Тайм-аут ожидания ответа сервера: не меньше серверного, чтобы ответ «выполняется»
+/// или результат сервера дошёл до расширения раньше, чем хост прервёт ожидание.
+pub const ADDIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(SERVER_EXECUTE_TIMEOUT_SECS + 30);
+
 #[derive(Parser)]
 #[command(
     name = "openkkm-addin",
@@ -97,6 +105,61 @@ fn error_json(message: String) -> Vec<u8> {
     serde_json::to_vec(&err_resp).unwrap_or_default()
 }
 
+/// Ответ при тайм-ауте ожидания сервера: запрос отправлен и, возможно, выполняется —
+/// Status=1 с IdCommand из запроса (если был), чтобы учётная система опросила GetRezult,
+/// а не повторила операцию.
+pub fn still_running_json(request: &[u8]) -> Vec<u8> {
+    let parsed: serde_json::Value = serde_json::from_slice(request).unwrap_or_default();
+    let field = |name: &str| {
+        parsed
+            .get(name)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let (command, id) = (field("Command"), field("IdCommand"));
+    let num = parsed
+        .get("NumDevice")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    let mut resp = CommandResponse::ok(command, id.clone(), num);
+    resp.status = ExecuteStatus::Run;
+    resp.indeterminate = true;
+    resp.message = if id.is_empty() {
+        "Запрос выполняется, ответ сервера OpenKKM не получен: опросите GetRezult. \
+         Передавайте IdCommand, чтобы результат можно было запросить"
+            .into()
+    } else {
+        format!(
+            "Запрос выполняется, ответ сервера OpenKKM не получен: опросите GetRezult с IdCommand={id}"
+        )
+    };
+    serde_json::to_vec(&resp).unwrap_or_default()
+}
+
+/// Отправляет запрос расширения серверу и возвращает ответ для браузера.
+pub async fn forward(
+    client: &reqwest::Client,
+    url: &str,
+    auth: Option<&str>,
+    msg: Vec<u8>,
+) -> Vec<u8> {
+    let mut request = client
+        .post(url)
+        .header("Content-Type", "application/json; charset=UTF-8")
+        .body(msg.clone());
+    if let Some(value) = auth {
+        request = request.header("Authorization", value);
+    }
+    match request.send().await {
+        Ok(resp) => read_limited(resp, &msg).await,
+        // Соединение не установлено — запрос до сервера не дошёл, это определённая ошибка.
+        Err(e) if e.is_timeout() && !e.is_connect() => still_running_json(&msg),
+        Err(e) => error_json(format!("Сервер OpenKKM недоступен ({url}): {e}")),
+    }
+}
+
 /// Ответ сервера, пригодный для передачи браузеру: больше 1 МБ — понятная ошибка.
 pub fn limit_response(body: Vec<u8>) -> Vec<u8> {
     if body.len() > MAX_RESPONSE_LEN {
@@ -110,7 +173,7 @@ pub fn limit_response(body: Vec<u8>) -> Vec<u8> {
 }
 
 /// Читает тело ответа, прекращая чтение после превышения лимита (не держит в памяти лишнее).
-async fn read_limited(mut resp: reqwest::Response) -> Vec<u8> {
+async fn read_limited(mut resp: reqwest::Response, request: &[u8]) -> Vec<u8> {
     if resp
         .content_length()
         .is_some_and(|len| len > MAX_RESPONSE_LEN as u64)
@@ -127,6 +190,7 @@ async fn read_limited(mut resp: reqwest::Response) -> Vec<u8> {
                 }
             }
             Ok(None) => return buf,
+            Err(e) if e.is_timeout() => return still_running_json(request),
             Err(e) => return error_json(format!("Ошибка чтения ответа OpenKKM: {e}")),
         }
     }
@@ -233,7 +297,7 @@ async fn main() {
     }
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(310))
+        .timeout(ADDIN_REQUEST_TIMEOUT)
         .connect_timeout(Duration::from_secs(3))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
@@ -255,17 +319,7 @@ async fn main() {
             }
         };
 
-        let mut request = client
-            .post(&cli.url)
-            .header("Content-Type", "application/json; charset=UTF-8")
-            .body(msg);
-        if let Some(ref value) = auth {
-            request = request.header("Authorization", value);
-        }
-        let response_bytes = match request.send().await {
-            Ok(resp) => read_limited(resp).await,
-            Err(e) => error_json(format!("Сервер OpenKKM недоступен ({}): {e}", cli.url)),
-        };
+        let response_bytes = forward(&client, &cli.url, auth.as_deref(), msg).await;
 
         if write_native_message(&mut stdout, &response_bytes).is_err() {
             break;
@@ -356,6 +410,70 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Ревью 4 п.3: тайм-аут хоста не короче серверного ожидания /Execute.
+    #[test]
+    fn addin_timeout_not_shorter_than_server() {
+        assert!(SERVER_EXECUTE_TIMEOUT_SECS > 3600);
+        assert!(ADDIN_REQUEST_TIMEOUT > Duration::from_secs(SERVER_EXECUTE_TIMEOUT_SECS));
+    }
+
+    // Ревью 4 п.3: сервер принял запрос и не ответил до тайм-аута — Status=1 с IdCommand
+    // из запроса и «опросите GetRezult», а не Status=2.
+    #[tokio::test]
+    async fn timeout_returns_running_with_id_command() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await;
+        assert!(listener.is_ok());
+        let Ok(listener) = listener else { return };
+        let addr = listener
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_default();
+        // Сервер принимает соединение и запрос, но не отвечает.
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let url = format!("http://{addr}/Execute");
+        let msg = br#"{"Command":"PayByPaymentCard","NumDevice":2,"IdCommand":"ext-1"}"#.to_vec();
+        let out = forward(&client, &url, None, msg).await;
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+        assert_eq!(parsed["Status"], 1, "{parsed}");
+        assert_eq!(parsed["IdCommand"], "ext-1", "{parsed}");
+        assert_eq!(parsed["NumDevice"], 2, "{parsed}");
+        assert!(parsed["Message"]
+            .as_str()
+            .is_some_and(|m| m.contains("GetRezult")));
+
+        // Без IdCommand — тоже «выполняется», без подстановки чужого идентификатора.
+        let out = forward(
+            &client,
+            &url,
+            None,
+            br#"{"Command":"RegisterCheck"}"#.to_vec(),
+        )
+        .await;
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+        assert_eq!(parsed["Status"], 1, "{parsed}");
+        assert_eq!(parsed["IdCommand"], "", "{parsed}");
+        server.abort();
+
+        // Сервер недоступен (соединение не установлено) — определённая ошибка Status=2.
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .connect_timeout(Duration::from_millis(200))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let out = forward(&client, "http://127.0.0.1:1/Execute", None, b"{}".to_vec()).await;
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+        assert_eq!(parsed["Status"], 2, "{parsed}");
     }
 
     #[test]
