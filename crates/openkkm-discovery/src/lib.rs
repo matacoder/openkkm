@@ -8,7 +8,8 @@ use openkkm_core::config::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 async fn confirm_dualconnector(url: &str) -> bool {
     use openkkm_driver_inpas::{
@@ -88,9 +89,103 @@ impl DiscoveredDevice {
     }
 }
 
+/// Интервал по умолчанию между зондами DualConnector.dll (каждый зонд — служебная операция на
+/// терминале через PowerShell/DLL, поэтому повторять его на каждом цикле скана нельзя).
+pub const DEFAULT_DLL_PROBE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// Параметры активного зондирования при скане Plug-and-Play.
+///
+/// Умолчания безопасны: активные кадры уходят только в порты/хосты известных производителей.
+#[derive(Debug, Clone)]
+pub struct ScanOptions {
+    /// Разрешить активные кадры АТОЛ 5.x / INPAS в COM-порты без известного VID
+    /// (универсальные USB-COM адаптеры, неизвестные устройства).
+    pub probe_unknown_serial: bool,
+    /// Разрешить зондирование LAN-соседей без OUI известных производителей терминалов/ККТ.
+    pub probe_unknown_lan: bool,
+    /// Минимальный интервал между зондами DualConnector.dll в пределах процесса.
+    pub dll_probe_min_interval: Duration,
+    /// Эквайринговое устройство сейчас выполняет операцию — зонд DualConnector запрещён.
+    pub acquiring_busy: bool,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            probe_unknown_serial: false,
+            probe_unknown_lan: false,
+            dll_probe_min_interval: DEFAULT_DLL_PROBE_INTERVAL,
+            acquiring_busy: false,
+        }
+    }
+}
+
+/// Пора ли выполнять очередной зонд DualConnector.dll.
+pub fn dll_probe_due(last: Option<Instant>, now: Instant, interval: Duration) -> bool {
+    match last {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev) >= interval,
+    }
+}
+
+/// Результат последнего зонда DualConnector.dll: момент запуска и найденный терминал.
+#[derive(Debug, Default)]
+struct DllProbeState {
+    last: Option<Instant>,
+    device: Option<DiscoveredDevice>,
+}
+
+/// Решение о зонде DualConnector.dll на текущем скане.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // короткоживущее значение, не хранится
+enum DllProbeDecision {
+    /// Зонд пора выполнить (окно занято на текущий момент).
+    Run,
+    /// Зонд выполнялся недавно — используется его результат.
+    Cached(Option<DiscoveredDevice>),
+}
+
+/// Атомарно решает, выполнять ли зонд: при `Run` момент запуска сразу фиксируется в `state`,
+/// поэтому параллельный скан в том же окне получит `Cached`.
+fn decide_dll_probe(
+    state: &mut DllProbeState,
+    now: Instant,
+    interval: Duration,
+) -> DllProbeDecision {
+    if dll_probe_due(state.last, now, interval) {
+        state.last = Some(now);
+        state.device = None;
+        DllProbeDecision::Run
+    } else {
+        DllProbeDecision::Cached(state.device.clone())
+    }
+}
+
+static LAST_DLL_PROBE: Mutex<DllProbeState> = Mutex::new(DllProbeState {
+    last: None,
+    device: None,
+});
+
+fn with_dll_probe_state<T>(f: impl FnOnce(&mut DllProbeState) -> T) -> T {
+    let mut guard = LAST_DLL_PROBE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&mut guard)
+}
+
 /// Snapshot of currently attached serial ports (used to detect USB plug/unplug events cheaply).
 pub fn serial_port_signature() -> Vec<String> {
-    let mut ports: Vec<String> = usb::enumerate_serial_candidates()
+    signature_of(usb::enumerate_serial_candidates())
+}
+
+/// Асинхронная версия [`serial_port_signature`] для вызова из async-кода (перечисление портов
+/// выполняется в `spawn_blocking`).
+pub async fn serial_port_signature_async() -> Vec<String> {
+    signature_of(usb::enumerate_serial_candidates_async().await)
+}
+
+fn signature_of(candidates: Vec<usb::SerialCandidate>) -> Vec<String> {
+    let mut ports: Vec<String> = candidates
         .into_iter()
         .map(|c| {
             format!(
@@ -111,6 +206,15 @@ pub fn serial_port_signature() -> Vec<String> {
 pub async fn scan_all(
     cfg: &DiscoveryConfig,
     busy_endpoints: &HashSet<String>,
+) -> Vec<DiscoveredDevice> {
+    scan_all_with(cfg, busy_endpoints, &ScanOptions::default()).await
+}
+
+/// То же, что [`scan_all`], с явными параметрами активного зондирования.
+pub async fn scan_all_with(
+    cfg: &DiscoveryConfig,
+    busy_endpoints: &HashSet<String>,
+    opts: &ScanOptions,
 ) -> Vec<DiscoveredDevice> {
     let mut found = Vec::new();
     let mut seen_hw_ids = HashSet::new();
@@ -210,40 +314,68 @@ pub async fn scan_all(
     if !inpas_managed_by_dc {
         use openkkm_driver_inpas::dualconnector_dll::DualConnectorDllClient;
         if let Ok(client) = DualConnectorDllClient::new(None) {
-            if let Ok(tid) = client
-                .probe_terminal(std::time::Duration::from_secs(10))
-                .await
-            {
+            // DualConnector.dll установлен: зонд (служебная операция на терминале) выполняется не
+            // чаще `dll_probe_min_interval` и никогда — во время операции эквайринга.
+            let decision = if opts.acquiring_busy {
+                None
+            } else {
+                Some(with_dll_probe_state(|s| {
+                    decide_dll_probe(s, Instant::now(), opts.dll_probe_min_interval)
+                }))
+            };
+            let dll_device = match decision {
+                Some(DllProbeDecision::Run) => {
+                    let probed = client
+                        .probe_terminal(std::time::Duration::from_secs(10))
+                        .await
+                        .ok()
+                        .map(|tid| DiscoveredDevice {
+                            kind: DeviceKind::InpasSmartSale,
+                            display_name: format!("INPAS DualConnector №{tid}"),
+                            hardware_id: format!("inpas:{tid}"),
+                            transport: TransportConfig::DualConnectorDll {
+                                dll_path: Some(client.dll_path().display().to_string()),
+                                timeout_ms: 60000,
+                            },
+                            serial_number: None,
+                            terminal_id: Some(tid),
+                            mac_address: None,
+                            usb_vid_pid: None,
+                            firmware_version: Some("INPAS-DC-DLL".into()),
+                        });
+                    with_dll_probe_state(|s| s.device = probed.clone());
+                    probed
+                }
+                Some(DllProbeDecision::Cached(cached)) => cached,
+                None => {
+                    // Идёт операция эквайринга: PAX-порты на этом скане не трогаем вовсе.
+                    inpas_managed_by_dc = true;
+                    None
+                }
+            };
+            if let Some(dev) = dll_device {
                 inpas_managed_by_dc = true;
-                let hardware_id = format!("inpas:{tid}");
-                if seen_hw_ids.insert(hardware_id.clone()) {
-                    found.push(DiscoveredDevice {
-                        kind: DeviceKind::InpasSmartSale,
-                        display_name: format!("INPAS DualConnector №{tid}"),
-                        hardware_id,
-                        transport: TransportConfig::DualConnectorDll {
-                            dll_path: Some(client.dll_path().display().to_string()),
-                            timeout_ms: 60000,
-                        },
-                        serial_number: None,
-                        terminal_id: Some(tid),
-                        mac_address: None,
-                        usb_vid_pid: None,
-                        firmware_version: Some("INPAS-DC-DLL".into()),
-                    });
+                if seen_hw_ids.insert(dev.hardware_id.clone()) {
+                    found.push(dev);
                 }
             }
         }
     }
 
     // 1. Scan USB / Serial ports in parallel
-    let serial_candidates = usb::enumerate_serial_candidates();
+    let serial_candidates = usb::enumerate_serial_candidates_async().await;
     let mut serial_tasks = Vec::new();
     for cand in serial_candidates {
         // Never touch PAX/INPAS USB-COM ports when DualConnector (HTTP or DLL) is installed on this PC
         if inpas_managed_by_dc && cand.hint != usb::UsbVendorHint::Atol {
             continue;
         }
+        if probe::serial_probe_plan(cand.hint, !inpas_managed_by_dc, opts.probe_unknown_serial)
+            == (false, false)
+        {
+            continue;
+        }
+        let allow_unknown = opts.probe_unknown_serial;
         let canonical = openkkm_transport::serial::canonical_port_name(&cand.port_name);
         let ep_key = format!("serial://{canonical}");
         if busy_endpoints.contains(&ep_key)
@@ -253,7 +385,7 @@ pub async fn scan_all(
         }
         let bauds = cfg.serial_baud_rates.clone();
         serial_tasks.push(tokio::spawn(async move {
-            probe::probe_serial_candidate(&cand, &bauds, !inpas_managed_by_dc).await
+            probe::probe_serial_candidate(&cand, &bauds, !inpas_managed_by_dc, allow_unknown).await
         }));
     }
 
@@ -267,7 +399,10 @@ pub async fn scan_all(
 
     // 2. Scan LAN ARP neighbors (PAX Q25 / PAX S300 Ethernet terminals & network ATOL KKT)
     if cfg.scan_lan {
-        let lan_candidates = lan::enumerate_lan_candidates();
+        let lan_candidates = lan::select_lan_probe_targets(
+            lan::enumerate_lan_candidates_async().await,
+            opts.probe_unknown_lan,
+        );
         let mut lan_tasks = Vec::new();
         for host in lan_candidates {
             let inpas_ports = cfg.inpas_tcp_ports.clone();
@@ -297,6 +432,60 @@ mod discovery_tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+
+    #[test]
+    fn default_scan_options_are_conservative() {
+        let opts = ScanOptions::default();
+        assert!(!opts.probe_unknown_serial);
+        assert!(!opts.probe_unknown_lan);
+        assert!(!opts.acquiring_busy);
+        assert!(opts.dll_probe_min_interval >= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn dll_probe_is_rate_limited_and_reuses_last_result() {
+        let interval = Duration::from_secs(600);
+        let t0 = Instant::now();
+        let mut state = DllProbeState::default();
+        assert!(matches!(
+            decide_dll_probe(&mut state, t0, interval),
+            DllProbeDecision::Run
+        ));
+        state.device = Some(DiscoveredDevice {
+            kind: DeviceKind::InpasSmartSale,
+            display_name: "INPAS DualConnector №1".into(),
+            hardware_id: "inpas:00000001".into(),
+            transport: TransportConfig::Virtual,
+            serial_number: None,
+            terminal_id: Some("00000001".into()),
+            mac_address: None,
+            usb_vid_pid: None,
+            firmware_version: None,
+        });
+        // Повторный скан через минуту — без зонда, с прежним результатом.
+        match decide_dll_probe(&mut state, t0 + Duration::from_secs(60), interval) {
+            DllProbeDecision::Cached(Some(dev)) => assert_eq!(dev.hardware_id, "inpas:00000001"),
+            other => unreachable!("ожидался кэш, получено {other:?}"),
+        }
+        // По истечении интервала — снова зонд.
+        assert!(matches!(
+            decide_dll_probe(&mut state, t0 + interval, interval),
+            DllProbeDecision::Run
+        ));
+        assert!(dll_probe_due(None, t0, interval));
+        assert!(!dll_probe_due(
+            Some(t0),
+            t0 + Duration::from_secs(1),
+            interval
+        ));
+    }
+
+    #[tokio::test]
+    async fn async_port_signature_matches_sync() {
+        let a = serial_port_signature_async().await;
+        let b = serial_port_signature();
+        assert_eq!(a, b);
+    }
 
     #[tokio::test]
     async fn only_service_xml_confirms_dc() -> std::io::Result<()> {

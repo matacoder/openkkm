@@ -148,12 +148,40 @@ pub async fn probe_inpas_transport(
     })
 }
 
+/// Какие активные зонды допустимо послать в COM-порт: `(АТОЛ 5.x, INPAS SmartSale)`.
+///
+/// В порты без известного VID производителя ККТ/терминала (весы, дисплеи покупателя, ККТ других
+/// протоколов, универсальные USB-COM адаптеры) активные кадры шлются только при явном разрешении
+/// `allow_unknown` — чужое устройство может воспринять кадр как команду.
+pub fn serial_probe_plan(
+    hint: UsbVendorHint,
+    allow_inpas: bool,
+    allow_unknown: bool,
+) -> (bool, bool) {
+    match hint {
+        UsbVendorHint::Atol => (true, false),
+        UsbVendorHint::InpasTerminal => (false, allow_inpas),
+        UsbVendorHint::GenericSerialAdapter | UsbVendorHint::Unknown => {
+            if allow_unknown {
+                (true, allow_inpas)
+            } else {
+                (false, false)
+            }
+        }
+    }
+}
+
 /// Probe a USB/COM candidate across candidate baud rates using vendor hint prioritization.
 pub async fn probe_serial_candidate(
     cand: &SerialCandidate,
     bauds: &[u32],
     allow_inpas: bool,
+    allow_unknown: bool,
 ) -> Option<DiscoveredDevice> {
+    let (try_atol_first, try_inpas) = serial_probe_plan(cand.hint, allow_inpas, allow_unknown);
+    if !try_atol_first && !try_inpas {
+        return None;
+    }
     // Never probe a COM port currently held by an active OpenKKM actor/probe!
     if openkkm_transport::serial::is_port_held_by_self(&cand.port_name) {
         return None;
@@ -163,18 +191,6 @@ pub async fn probe_serial_candidate(
         (Some(v), Some(p)) => Some(format!("{v:04X}:{p:04X}")),
         _ => None,
     };
-
-    let try_atol_first = matches!(
-        cand.hint,
-        UsbVendorHint::Atol | UsbVendorHint::GenericSerialAdapter | UsbVendorHint::Unknown
-    );
-    let try_inpas = allow_inpas
-        && matches!(
-            cand.hint,
-            UsbVendorHint::InpasTerminal
-                | UsbVendorHint::GenericSerialAdapter
-                | UsbVendorHint::Unknown
-        );
 
     for &baud in bauds {
         let tr_cfg = TransportConfig::Serial {
@@ -251,7 +267,7 @@ pub async fn probe_lan_candidate(
     }
 
     // 2. Probe network ATOL 5.x TCP ports (skip if host is already known to be a PAX terminal)
-    if !host.is_known_pos_vendor {
+    if crate::lan::may_be_network_kkt(host) {
         for &port in atol_ports {
             let ep = format!("tcp://{}:{port}", host.ip);
             if busy_endpoints.contains(&ep) {
@@ -319,6 +335,48 @@ mod tests {
         assert_eq!(dev.kind, DeviceKind::Atol5);
         assert_eq!(dev.hardware_id, "atol:00106225250011");
         assert!(dev.display_name.contains("АТОЛ 55Ф"));
+    }
+
+    #[test]
+    fn unknown_serial_ports_are_not_probed_without_permission() {
+        for hint in [UsbVendorHint::Unknown, UsbVendorHint::GenericSerialAdapter] {
+            assert_eq!(serial_probe_plan(hint, true, false), (false, false));
+            assert_eq!(serial_probe_plan(hint, true, true), (true, true));
+            assert_eq!(serial_probe_plan(hint, false, true), (true, false));
+        }
+        assert_eq!(
+            serial_probe_plan(UsbVendorHint::Atol, true, false),
+            (true, false)
+        );
+        assert_eq!(
+            serial_probe_plan(UsbVendorHint::InpasTerminal, true, false),
+            (false, true)
+        );
+        assert_eq!(
+            serial_probe_plan(UsbVendorHint::InpasTerminal, false, false),
+            (false, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_vid_candidate_is_skipped_immediately() {
+        let cand = SerialCandidate {
+            port_name: "COM250".into(),
+            vid: Some(0x1234),
+            pid: Some(0x5678),
+            usb_serial: None,
+            manufacturer: Some("Весы".into()),
+            product: None,
+            hint: UsbVendorHint::Unknown,
+        };
+        let started = std::time::Instant::now();
+        assert!(
+            probe_serial_candidate(&cand, &[115_200, 9_600], true, false)
+                .await
+                .is_none()
+        );
+        // Ни одной попытки открыть порт: результат мгновенный, без тайм-аутов зондов.
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 
     #[tokio::test]

@@ -77,6 +77,15 @@ pub mod ops {
     pub const SERVICE: &str = "63";
 }
 
+/// Операции, меняющие деньги (продажа, возврат, отмена, преавторизация/подтверждение,
+/// аварийная отмена): неизвестный исход по ним — всегда `Indeterminate`.
+pub fn is_financial_op(op: &str) -> bool {
+    matches!(
+        op,
+        ops::SALE | ops::RETURN | ops::CANCEL | ops::PRE_AUTH | ops::EMERGENCY_REVERSAL
+    )
+}
+
 /// Exact INPAS SmartSale SA CRC-16 (poly 0x8005, init 0x0000, MSB-first, byte-swapped output).
 pub fn crc16_inpas(data: &[u8]) -> u16 {
     let mut crc: u16 = 0;
@@ -225,6 +234,14 @@ pub async fn send_frame(
     let uncertain = |reason: String| {
         OpenKkmError::Indeterminate(format!("INPAS: {reason}. Не повторяйте операцию до сверки"))
     };
+    // Если соединение уже закрыто, ни один байт кадра не уйдёт: это обычная ошибка транспорта,
+    // а не «неизвестный исход».
+    if !transport.is_connected() {
+        return Err(OpenKkmError::Transport {
+            endpoint: transport.endpoint(),
+            message: "Соединение с терминалом INPAS закрыто до отправки кадра".to_string(),
+        });
+    }
     for attempt in 1..=3 {
         transport
             .write_all(&frame, io_timeout)
@@ -393,6 +410,8 @@ pub async fn run_command(
     command_timeout: Duration,
 ) -> Result<SmartSaleMessage> {
     transport.purge_rx().await;
+    // `purge_rx` мог обнаружить EOF и закрыть соединение — переподключаемся до записи.
+    transport.ensure_connected(3).await?;
     let outcome = send_frame(transport, request, io_timeout).await?;
     let reply = receive_frame_ex(
         transport,
@@ -567,5 +586,60 @@ mod tests {
             res.get_str(tags::AUTHORIZATION_CODE).as_deref(),
             Some("A12345")
         );
+    }
+
+    /// Эталон из каталога CRC (CRC-16/UMTS, она же CRC-16/BUYPASS: poly 0x8005, init 0,
+    /// без отражения, xorout 0): check("123456789") = 0xFEE8. `crc16_inpas` возвращает значение
+    /// с переставленными байтами, поэтому в кадре CRC идёт старшим байтом вперёд.
+    #[test]
+    fn crc16_matches_catalogue_check_value() {
+        assert_eq!(crc16_inpas(b"123456789").swap_bytes(), 0xFEE8);
+        let mut msg = SmartSaleMessage::new();
+        msg.set_str(tags::OPERATION_CODE, ops::TEST_LINK);
+        let frame = msg.encode_frame().unwrap_or_default();
+        let n = frame.len();
+        let std_crc = crc16_inpas(&frame[..n - 2]).swap_bytes();
+        assert_eq!([frame[n - 2], frame[n - 1]], std_crc.to_be_bytes());
+    }
+
+    #[tokio::test]
+    async fn closed_link_before_send_is_transport_error_not_indeterminate() {
+        let mut mock = MockTransport::new("closed");
+        let mut sale = SmartSaleMessage::new();
+        sale.set_str(tags::OPERATION_CODE, ops::SALE);
+        let res = send_frame(&mut mock, &sale, Duration::from_millis(200)).await;
+        assert!(
+            matches!(res, Err(OpenKkmError::Transport { .. })),
+            "{res:?}"
+        );
+        assert!(mock.sent_frames().is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_command_reconnects_after_eof_detected_by_purge() -> Result<()> {
+        let mut mock = MockTransport::with_responder("eof-purge", |written| {
+            if written.len() == 1 {
+                return vec![];
+            }
+            let mut resp = SmartSaleMessage::new();
+            resp.set_str(tags::OPERATION_CODE, ops::TEST_LINK);
+            resp.set_str(tags::COMMAND_RESULT, "0");
+            let mut bytes = vec![ACK];
+            bytes.extend_from_slice(&resp.encode_frame().unwrap_or_default());
+            vec![MockAction::Bytes(bytes)]
+        });
+        mock.connect().await?;
+        mock.set_disconnect_on_purge(true);
+        let mut req = SmartSaleMessage::new();
+        req.set_str(tags::OPERATION_CODE, ops::TEST_LINK);
+        let reply = run_command(
+            &mut mock,
+            &req,
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        )
+        .await?;
+        assert_eq!(reply.get_str(tags::COMMAND_RESULT).as_deref(), Some("0"));
+        Ok(())
     }
 }

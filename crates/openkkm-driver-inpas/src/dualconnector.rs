@@ -226,6 +226,40 @@ fn dualconnector_error_desc(code: &str) -> &'static str {
     }
 }
 
+/// Коды `errorcode` DualConnector, при которых операция гарантированно не начиналась
+/// (ошибка конфигурации/данных запроса или отмена до авторизации).
+fn is_definite_dualconnector_error(code: &str) -> bool {
+    matches!(code.trim(), "2" | "4" | "6" | "7" | "9" | "10" | "15")
+}
+
+/// Для операций, меняющих деньги, ошибки с неизвестным исходом (TIMEOUT=1, SYSTEM_ERROR=3,
+/// ERROR_CONNECT=13, неизвестные коды, неразобранный XML, тайм-аут HTTP) превращаются в
+/// `Indeterminate`: операция могла пройти в банке, повтор без сверки — двойное списание.
+/// Для информационных операций ошибка возвращается как есть.
+pub(crate) fn escalate_for_financial(op_code: &str, err: OpenKkmError) -> OpenKkmError {
+    if !crate::protocol::is_financial_op(op_code) {
+        return err;
+    }
+    let tail = "исход операции неизвестен, не повторяйте её до сверки с терминалом";
+    match err {
+        OpenKkmError::AcquiringDevice { code, message }
+            if !is_definite_dualconnector_error(&code) =>
+        {
+            OpenKkmError::Indeterminate(format!("{message}; {tail}"))
+        }
+        OpenKkmError::Protocol { message, .. } => {
+            OpenKkmError::Indeterminate(format!("{message}; {tail}"))
+        }
+        OpenKkmError::Timeout { context, .. } => {
+            OpenKkmError::Indeterminate(format!("{context}; {tail}"))
+        }
+        OpenKkmError::Transport { message, .. } => {
+            OpenKkmError::Indeterminate(format!("{message}; {tail}"))
+        }
+        other => other,
+    }
+}
+
 fn extract_simple_tag(xml: &str, tag_name: &str) -> Option<String> {
     let lower = xml.to_ascii_lowercase();
     let open = format!("<{tag_name}>");
@@ -423,11 +457,31 @@ impl DualConnectorHttpClient {
     }
 
     /// Send an SA command to `DC Service` via HTTP POST XML and parse the XML response.
+    ///
+    /// Для финансовых операций любая ошибка после возможной отправки запроса (тайм-аут,
+    /// обрыв чтения ответа, HTTP-ошибка, неразобранный XML, `errorcode` 1/3/13) — `Indeterminate`.
+    /// Ошибка установления TCP-соединения (запрос точно не ушёл) остаётся ошибкой транспорта.
     pub async fn exchange(
         &self,
         msg: &SmartSaleMessage,
         cmd_timeout: Duration,
     ) -> Result<SmartSaleMessage> {
+        let op = msg
+            .get_str(crate::protocol::tags::OPERATION_CODE)
+            .unwrap_or_default();
+        match self.exchange_raw(msg, cmd_timeout).await {
+            Ok(reply) => Ok(reply),
+            Err((sent, e)) if sent => Err(escalate_for_financial(&op, e)),
+            Err((_, e)) => Err(e),
+        }
+    }
+
+    /// Возвращает ошибку вместе с признаком «запрос мог дойти до службы».
+    async fn exchange_raw(
+        &self,
+        msg: &SmartSaleMessage,
+        cmd_timeout: Duration,
+    ) -> std::result::Result<SmartSaleMessage, (bool, OpenKkmError)> {
         let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
         let session_id = format!("OPENKKM_{}_{seq}", chrono::Utc::now().timestamp_millis());
         let timeout_secs = cmd_timeout.as_secs().max(5);
@@ -448,7 +502,9 @@ impl DualConnectorHttpClient {
             .send()
             .await
             .map_err(|e| {
-                if e.is_timeout() {
+                // Ошибка соединения/построения запроса — запрос точно не ушёл.
+                let maybe_sent = !(e.is_connect() || e.is_builder());
+                let err = if e.is_timeout() {
                     OpenKkmError::Timeout {
                         timeout_ms: http_timeout.as_millis() as u64,
                         context: format!(
@@ -464,24 +520,33 @@ impl DualConnectorHttpClient {
                             self.url
                         ),
                     }
-                }
+                };
+                (maybe_sent, err)
             })?;
 
         let status = resp.status();
-        let raw_bytes = resp.bytes().await.map_err(|e| OpenKkmError::Transport {
-            endpoint: self.url.clone(),
-            message: format!("Ошибка чтения HTTP-ответа INPAS DualConnector: {e}"),
+        let raw_bytes = resp.bytes().await.map_err(|e| {
+            (
+                true,
+                OpenKkmError::Transport {
+                    endpoint: self.url.clone(),
+                    message: format!("Ошибка чтения HTTP-ответа INPAS DualConnector: {e}"),
+                },
+            )
         })?;
 
         if !status.is_success() {
-            return Err(OpenKkmError::Transport {
-                endpoint: self.url.clone(),
-                message: format!("INPAS DualConnector вернул HTTP {status}"),
-            });
+            return Err((
+                true,
+                OpenKkmError::Transport {
+                    endpoint: self.url.clone(),
+                    message: format!("INPAS DualConnector вернул HTTP {status}"),
+                },
+            ));
         }
 
-        let reply = parse_xml_response(&raw_bytes)?;
-        crate::protocol::validate_reply(msg, &reply)?;
+        let reply = parse_xml_response(&raw_bytes).map_err(|e| (true, e))?;
+        crate::protocol::validate_reply(msg, &reply).map_err(|e| (true, e))?;
         Ok(reply)
     }
 }

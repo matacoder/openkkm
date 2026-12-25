@@ -100,13 +100,24 @@ pub fn enumerate_serial_candidates() -> Vec<SerialCandidate> {
     out
 }
 
+/// Асинхронная версия [`enumerate_serial_candidates`]: перечисление портов (SetupAPI / sysfs)
+/// выполняется в пуле блокирующих задач и не останавливает рабочие потоки tokio.
+pub async fn enumerate_serial_candidates_async() -> Vec<SerialCandidate> {
+    tokio::task::spawn_blocking(enumerate_serial_candidates)
+        .await
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn classifies_atol_and_pax_usb_ids() {
-        assert_eq!(classify_usb(Some(VID_ATOL), None, None), UsbVendorHint::Atol);
+        assert_eq!(
+            classify_usb(Some(VID_ATOL), None, None),
+            UsbVendorHint::Atol
+        );
         assert_eq!(
             classify_usb(Some(VID_PAX), None, None),
             UsbVendorHint::InpasTerminal

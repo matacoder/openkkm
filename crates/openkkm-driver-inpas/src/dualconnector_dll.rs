@@ -48,6 +48,7 @@ pub fn find_installed_dualconnector_dll() -> Option<PathBuf> {
     INSTALLATIONS.into_iter().find_map(trusted_path)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Serialize)]
 struct BridgeRequest {
     dll_path: String,
@@ -55,6 +56,7 @@ struct BridgeRequest {
     fields: BTreeMap<String, String>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Deserialize)]
 struct BridgeResponse {
     ok: bool,
@@ -71,6 +73,7 @@ struct BridgeResponse {
 /// Receives `BridgeRequest` JSON on UTF-8 `stdin` and writes `BridgeResponse` JSON on UTF-8 `stdout`.
 /// Never interpolates untrusted values into script source!
 #[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 const DC_BRIDGE_PS_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
@@ -320,6 +323,8 @@ pub struct DualConnectorDllClient {
     dll_path: PathBuf,
 }
 
+// Мост PowerShell используется только на Windows; на других ОС часть методов нужна лишь тестам.
+#[cfg_attr(not(windows), allow(dead_code))]
 impl DualConnectorDllClient {
     pub fn new(dll_path: Option<String>) -> Result<Self> {
         let resolved = match dll_path.filter(|s| !s.trim().is_empty()) {
@@ -551,22 +556,21 @@ impl DualConnectorDllClient {
             },
         };
         let mut child = cmd.spawn().map_err(|_| worker_error("worker_spawn"))?;
-        use tokio::io::AsyncReadExt;
         let failed = || worker_error("worker_io");
         let result = tokio::time::timeout(hard_timeout, async {
             let mut stdin = child.stdin.take().ok_or_else(failed)?;
             stdin.write_all(payload_json).await.map_err(|_| failed())?;
             stdin.shutdown().await.map_err(|_| failed())?;
             drop(stdin);
-            let mut stdout = Vec::new();
-            child
-                .stdout
-                .take()
-                .ok_or_else(failed)?
-                .take(4 * 1024 * 1024)
-                .read_to_end(&mut stdout)
+            // Читаем stdout до EOF целиком (сверх лимита — отбрасываем), чтобы мост не
+            // блокировался на записи в заполненный канал до жёсткого тайм-аута.
+            let mut pipe = child.stdout.take().ok_or_else(failed)?;
+            let (stdout, overflow) = read_capped(&mut pipe, BRIDGE_STDOUT_LIMIT)
                 .await
                 .map_err(|_| failed())?;
+            if overflow {
+                return Err(worker_error("worker_output_too_large"));
+            }
             if !child.wait().await.map_err(|_| failed())?.success() {
                 return Err(worker_error("worker_exit"));
             }
@@ -667,8 +671,67 @@ impl DualConnectorDllClient {
     }
 }
 
+/// Предел размера JSON-ответа моста DualConnector.
+#[cfg_attr(not(windows), allow(dead_code))]
+const BRIDGE_STDOUT_LIMIT: usize = 4 * 1024 * 1024;
+
+/// Читает поток до EOF, сохраняя не более `cap` байт; остальное вычитывается и отбрасывается,
+/// чтобы процесс-источник никогда не блокировался на записи. Возвращает данные и признак переполнения.
+#[cfg_attr(not(windows), allow(dead_code))]
+async fn read_capped<R>(reader: &mut R, cap: usize) -> std::io::Result<(Vec<u8>, bool)>
+where
+    R: tokio::io::AsyncRead + Unpin + ?Sized,
+{
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::new();
+    let mut overflow = false;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let room = cap.saturating_sub(out.len());
+        if n > room {
+            overflow = true;
+        }
+        out.extend_from_slice(&buf[..n.min(room)]);
+    }
+    Ok((out, overflow))
+}
+
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn bridge_stdout_is_drained_past_limit_without_blocking() -> std::io::Result<()> {
+        let big = vec![b'x'; 5 * 1024 * 1024];
+        let mut reader: &[u8] = &big;
+        let (data, overflow) = super::read_capped(&mut reader, 4 * 1024 * 1024).await?;
+        assert!(overflow);
+        assert_eq!(data.len(), 4 * 1024 * 1024);
+        assert!(reader.is_empty(), "поток должен быть вычитан до конца");
+
+        // Писатель в канал ограниченной ёмкости завершается, только если его читают до EOF.
+        let (mut w, mut r) = tokio::io::duplex(1024);
+        let writer = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let chunk = [b'y'; 1024];
+            for _ in 0..(6 * 1024) {
+                if w.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::read_capped(&mut r, 4 * 1024 * 1024),
+        )
+        .await;
+        assert!(matches!(res, Ok(Ok((_, true)))));
+        let _ = writer.await;
+        Ok(())
+    }
+
     use super::*;
 
     #[test]
