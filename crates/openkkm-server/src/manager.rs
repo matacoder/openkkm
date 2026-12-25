@@ -9,7 +9,10 @@ use openkkm_core::api::{
 };
 use openkkm_core::config::{AppConfig, DeviceConfig, DeviceKind, TransportConfig, UpdateConfig};
 use openkkm_core::driver::{DeviceDriver, DeviceHealth, DeviceStatusSnapshot};
-use openkkm_core::idempotency::{command_fingerprint, CommandRecord, CommandStage, CommandStore};
+use openkkm_core::idempotency::{
+    command_fingerprint, command_fingerprint_v1, BeginOptions, CommandRecord, CommandStage,
+    CommandStore, LegacyKey,
+};
 use openkkm_core::marking::{extract_unified_marking_code, parse_marking_code, PermitRegimClient};
 use openkkm_core::{OpenKkmError, Result};
 use openkkm_discovery::DiscoveredDevice;
@@ -47,6 +50,109 @@ fn is_unresolved(r: &CommandRecord) -> bool {
     matches!(r.status, ExecuteStatus::Run | ExecuteStatus::NotRun)
         || r.response.indeterminate
         || r.response.requires_reconciliation
+}
+
+/// Команда успешно завершена и её исход определён.
+fn is_completed_ok(r: &CommandRecord) -> bool {
+    !is_unresolved(r) && matches!(r.status, ExecuteStatus::Ok | ExecuteStatus::AlreadyDone)
+}
+
+/// Денежная операция по карте: оплата/возврат/отмена на терминале или чек с оплатой картой
+/// (`PayByProcessing`). Для них действует `server.dedup_completed_without_id`.
+fn is_card_money_request(req: &CommandRequest) -> bool {
+    match req.command.as_str() {
+        "PayByPaymentCard"
+        | "ReturnPaymentByPaymentCard"
+        | "CancelPaymentByPaymentCard"
+        | "AuthorisationByPaymentCard"
+        | "AuthConfirmationByPaymentCard"
+        | "CancelAuthorisationByPaymentCard"
+        | "EmergencyReversal" => true,
+        "RegisterCheck" => {
+            req.pay_by_processing.unwrap_or(false) && req.electronic_payment.unwrap_or(0.0) > 0.0
+        }
+        _ => false,
+    }
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut hash = [0; 32];
+    hash.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
+    hash
+}
+
+/// Реквизиты запроса для сверки с записью журнала прежней версии отпечатка.
+fn legacy_key(req: &CommandRequest, body: &serde_json::Value, device: u32) -> LegacyKey {
+    let to_k = |v: Option<f64>| v.and_then(openkkm_core::money::to_kopecks);
+    let check = req.command == "RegisterCheck";
+    LegacyKey {
+        fingerprint_v1: command_fingerprint_v1(body, device, sha256).ok(),
+        electronic_total: check
+            .then(|| {
+                sum_amounts(&[
+                    req.electronic_payment,
+                    req.cash_less_type1,
+                    req.cash_less_type2,
+                    req.cash_less_type3,
+                ])
+                .ok()
+            })
+            .flatten(),
+        card_amount: (check && req.pay_by_processing.unwrap_or(false))
+            .then(|| to_k(req.electronic_payment))
+            .flatten(),
+        amount: to_k(req.amount),
+    }
+}
+
+/// Восстанавливает после перезапуска связь «отпечаток запроса без IdCommand → IdCommand»:
+/// незавершённые и «исход неизвестен» (не старше суток), а при
+/// `dedup_completed_without_id` — и успешно завершённые в окне дедупликации.
+fn restore_auto_ids(
+    store: &CommandStore,
+    window: Duration,
+    dedup_completed: bool,
+) -> DashMap<String, (String, std::time::Instant)> {
+    let now_utc = Utc::now();
+    let now = std::time::Instant::now();
+    let mut best: std::collections::HashMap<String, CommandRecord> = Default::default();
+    for item in store.auto_id_records() {
+        let rec = item.record;
+        let age = now_utc
+            .signed_duration_since(rec.updated_at)
+            .to_std()
+            .unwrap_or_default();
+        let keep = if is_unresolved(&rec) {
+            age < AUTO_ID_UNRESOLVED_RETENTION
+        } else {
+            dedup_completed && age < window && is_completed_ok(&rec)
+        };
+        if !keep {
+            continue;
+        }
+        let better = |old: &CommandRecord| {
+            (is_unresolved(&rec), rec.updated_at) > (is_unresolved(old), old.updated_at)
+        };
+        if best.get(&item.fingerprint).is_none_or(better) {
+            best.insert(item.fingerprint, rec);
+        }
+    }
+    let map = DashMap::new();
+    for (fingerprint, rec) in best {
+        let age = now_utc
+            .signed_duration_since(rec.updated_at)
+            .to_std()
+            .unwrap_or_default();
+        let at = now.checked_sub(age).unwrap_or(now);
+        map.insert(fingerprint, (rec.id_command, at));
+    }
+    if !map.is_empty() {
+        tracing::info!(
+            count = map.len(),
+            "Восстановлена защита от повтора команд без IdCommand из журнала"
+        );
+    }
+    map
 }
 
 /// Счётчик выполняющихся команд; уменьшается при любом завершении (в том числе при отмене).
@@ -512,6 +618,9 @@ pub struct DeviceManager {
     auto_ids: DashMap<String, (String, std::time::Instant)>,
     /// Окно распознавания повтора денежной команды без IdCommand (`server.auto_id_dedup_window_secs`).
     auto_id_dedup_window: Duration,
+    /// Повтор завершённой денежной операции по карте без IdCommand в окне возвращает
+    /// сохранённый результат (`server.dedup_completed_without_id`).
+    dedup_completed_without_id: bool,
     /// Ожидание завершения команд перед OnOffUnut (`server.lifecycle_lock_timeout_ms`).
     lifecycle_lock_timeout: Duration,
     /// Число выполняющихся команд, меняющих состояние ККТ/терминала.
@@ -541,6 +650,9 @@ impl DeviceManager {
         let telemetry = TelemetryReporter::start(&config.telemetry);
         let audit = Arc::new(AuditLogger::open(&config.server.data_dir));
         let (events_tx, _) = broadcast::channel(128);
+        let auto_id_dedup_window = Duration::from_secs(config.server.auto_id_dedup_window_secs);
+        let dedup_completed_without_id = config.server.dedup_completed_without_id;
+        let auto_ids = restore_auto_ids(&store, auto_id_dedup_window, dedup_completed_without_id);
 
         let mgr = Arc::new(Self {
             config_path,
@@ -554,8 +666,9 @@ impl DeviceManager {
             audit,
             events_tx,
             discovery_lock: tokio::sync::Mutex::new(()),
-            auto_ids: DashMap::new(),
-            auto_id_dedup_window: Duration::from_secs(config.server.auto_id_dedup_window_secs),
+            auto_ids,
+            auto_id_dedup_window,
+            dedup_completed_without_id,
             lifecycle_lock_timeout: Duration::from_millis(config.server.lifecycle_lock_timeout_ms),
             active_commands: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             busy_devices: Arc::new(DashMap::new()),
@@ -1143,15 +1256,19 @@ impl DeviceManager {
         allowed_origins: Vec<String>,
         https_port: Option<u16>,
     ) -> Result<()> {
+        // Сначала запись на диск, затем применение: при ошибке записи сервер продолжает
+        // работать со старыми логином/паролем, а не остаётся без защиты.
         let mut app_cfg = self.config.write().await;
-        app_cfg.server.auth_user = auth_user;
-        app_cfg.server.auth_password = auth_password;
-        app_cfg.server.allowed_origins = allowed_origins;
-        app_cfg.server.https_port = https_port;
-        self.security_updated.store(true, Ordering::Release);
+        let mut next = app_cfg.clone();
+        next.server.auth_user = auth_user;
+        next.server.auth_password = auth_password;
+        next.server.allowed_origins = allowed_origins;
+        next.server.https_port = https_port;
         if let Some(ref path) = self.config_path {
-            app_cfg.save(path)?;
+            next.save(path)?;
         }
+        *app_cfg = next;
+        self.security_updated.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -2156,25 +2273,27 @@ impl DeviceManager {
         };
 
         let default_timeout = self.config.read().await.server.default_timeout_secs;
-        let fingerprint = serde_json::to_value(&req)
+        let fingerprinted = serde_json::to_value(&req)
             .map_err(|e| OpenKkmError::InvalidRequest(e.to_string()))
             .and_then(|body| {
-                command_fingerprint(&body, target_num, |bytes| {
-                    let mut hash = [0; 32];
-                    hash.copy_from_slice(
-                        ring::digest::digest(&ring::digest::SHA256, bytes).as_ref(),
-                    );
-                    hash
-                })
+                let hash = command_fingerprint(&body, target_num, sha256)?;
+                Ok((hash, legacy_key(&req, &body, target_num)))
             });
-        let fingerprint = match fingerprint {
-            Ok(hash) => hash,
+        let (fingerprint, legacy) = match fingerprinted {
+            Ok(v) => v,
             Err(e) => return CommandResponse::from_error(cmd_name, id_cmd, target_num, &e),
         };
 
         let mut auto_warning = String::new();
         if auto_id && is_money_command(&cmd_name) {
-            match self.dedup_without_id(&cmd_name, &id_cmd, target_num, &fingerprint) {
+            let repeat_completed = self.dedup_completed_without_id && is_card_money_request(&req);
+            match self.dedup_without_id(
+                &cmd_name,
+                &id_cmd,
+                target_num,
+                &fingerprint,
+                repeat_completed,
+            ) {
                 Ok(warning) => auto_warning = warning,
                 Err(in_flight) => return *in_flight,
             }
@@ -2211,14 +2330,15 @@ impl DeviceManager {
         // Регистрация и выполнение идут в отдельной задаче: обрыв HTTP-соединения (отмена
         // future обработчика) не может оставить запись «выполняется» без выполнения.
         tokio::spawn(async move {
+            let opts = BeginOptions {
+                fingerprint: Some(fingerprint),
+                // Защита от повтора без IdCommand действует только для денежных команд.
+                auto_id: auto_id && is_money_command(&cmd_for_task),
+                legacy,
+            };
             let begin = mgr
                 .store
-                .try_begin_with_fingerprint(
-                    &id_for_task,
-                    &cmd_for_task,
-                    target_num,
-                    Some(fingerprint),
-                )
+                .try_begin_with(&id_for_task, &cmd_for_task, target_num, opts)
                 .await;
             match begin {
                 Ok(Some(record)) => {
@@ -2335,6 +2455,11 @@ impl DeviceManager {
     /// невозможна. Для завершённой предыдущей команды операция выполняется, а в `Warning`
     /// добавляется предупреждение о возможном дубле.
     ///
+    /// `repeat_completed` (`server.dedup_completed_without_id` для оплат/возвратов по карте и
+    /// чеков с оплатой картой): успешно завершённая идентичная операция в окне не повторяется —
+    /// возвращается её сохранённый результат (при потере HTTP-ответа повтор учётной системы
+    /// не приводит ко второму списанию), но два одинаковых чека подряд без IdCommand невозможны.
+    ///
     /// `Ok(warning)` — выполнять (возможно, с предупреждением); `Err(resp)` — вернуть ответ.
     fn dedup_without_id(
         &self,
@@ -2342,6 +2467,7 @@ impl DeviceManager {
         id_cmd: &str,
         target_num: u32,
         fingerprint: &str,
+        repeat_completed: bool,
     ) -> std::result::Result<String, Box<CommandResponse>> {
         tracing::warn!(
             command = %cmd_name,
@@ -2378,6 +2504,20 @@ impl DeviceManager {
                          ещё выполняется или требует сверки, новая операция не запущена. \
                          Запросите GetRezult с этим IdCommand; передавайте IdCommand в запросах"
                     );
+                    return Err(Box::new(resp));
+                }
+                if let Some(done) = prev.filter(|r| repeat_completed && is_completed_ok(r)) {
+                    let mut resp = done.response;
+                    let note = format!(
+                        "Повтор распознан, операция не выполнялась повторно: идентичный запрос \
+                         без IdCommand уже выполнен {secs} с назад (IdCommand={prev_id}), возвращён \
+                         его результат. Если нужна новая операция — передайте IdCommand"
+                    );
+                    resp.warning = if resp.warning.is_empty() {
+                        note
+                    } else {
+                        format!("{note}. {}", resp.warning)
+                    };
                     return Err(Box::new(resp));
                 }
                 warning = format!(
@@ -2422,15 +2562,18 @@ impl DeviceManager {
         } else {
             0.0
         };
-        if fiscal {
-            // Проверка чека драйвером ККТ до эквайринга: ошибки сборки документа (признак
-            // агента и т. п.) не должны обнаруживаться после списания денег с карты.
+        // Проверка чека драйвером ККТ до эквайринга: ошибки сборки документа (признак
+        // агента, длина TLV и т. п.) не должны обнаруживаться после списания денег с карты.
+        let probe_of = |req: &CommandRequest| {
             let mut probe = req.clone();
             probe.electronic_payment = Some(electronic_total);
             probe.cash_less_type1 = None;
             probe.cash_less_type2 = None;
             probe.cash_less_type3 = None;
-            if let Err(e) = self.validate_on_actor(target_num, probe).await {
+            probe
+        };
+        if fiscal {
+            if let Err(e) = self.validate_on_actor(target_num, probe_of(&req)).await {
                 return CommandResponse::from_error(&req.command, &id_cmd, target_num, &e);
             }
         }
@@ -2492,6 +2635,13 @@ impl DeviceManager {
                         }
                     }
                 }
+            }
+        }
+        if fiscal && !pr_results.is_empty() {
+            // Коды маркировки и реквизиты разрешительного режима (тег 1265) изменили документ —
+            // повторная проверка до эквайринга (у ККТ ограничена длина TLV реквизитов).
+            if let Err(e) = self.validate_on_actor(target_num, probe_of(&req)).await {
+                return CommandResponse::from_error(&req.command, &id_cmd, target_num, &e);
             }
         }
 
@@ -3789,6 +3939,8 @@ mod late_result_tests {
     use std::sync::Mutex;
 
     type Script = Arc<Mutex<VecDeque<Result<CommandResponse>>>>;
+    /// Проверка чека драйвером (`DeviceDriver::validate_check`), задаётся тестом.
+    type Validator = Arc<Mutex<Option<fn(&CommandRequest) -> Result<()>>>>;
 
     /// Драйвер-заглушка: ответы по очереди из `script`, поздние результаты из `late`,
     /// необязательная задержка выполнения до сигнала `gate`.
@@ -3798,6 +3950,7 @@ mod late_result_tests {
         late: Arc<Mutex<VecDeque<CommandResponse>>>,
         gate: Option<Arc<tokio::sync::Notify>>,
         seen: Arc<Mutex<Vec<CommandRequest>>>,
+        validator: Validator,
     }
 
     #[async_trait::async_trait]
@@ -3824,6 +3977,12 @@ mod late_result_tests {
                 ))
             })
         }
+        fn validate_check(&self, request: &CommandRequest) -> Result<()> {
+            match self.validator.lock().ok().and_then(|v| *v) {
+                Some(check) => check(request),
+                None => Ok(()),
+            }
+        }
         fn list_item(&self, _active: bool) -> UnitListItem {
             UnitListItem::default()
         }
@@ -3839,6 +3998,7 @@ mod late_result_tests {
         late: Arc<Mutex<VecDeque<CommandResponse>>>,
         /// Запросы, дошедшие до драйвера.
         seen: Arc<Mutex<Vec<CommandRequest>>>,
+        validator: Validator,
     }
 
     fn mock_cfg(num: u32, kind: DeviceKind) -> DeviceConfig {
@@ -3883,6 +4043,7 @@ mod late_result_tests {
         let script: Script = Arc::default();
         let late: Arc<Mutex<VecDeque<CommandResponse>>> = Arc::default();
         let seen: Arc<Mutex<Vec<CommandRequest>>> = Arc::default();
+        let validator: Validator = Arc::default();
         let mut dcfg = mock_cfg(num, kind);
         tune_dev(&mut dcfg);
         mgr.spawn_actor_with_driver(
@@ -3893,6 +4054,7 @@ mod late_result_tests {
                 late: Arc::clone(&late),
                 gate,
                 seen: Arc::clone(&seen),
+                validator: Arc::clone(&validator),
             }),
         )?;
         Ok(Harness {
@@ -3900,6 +4062,7 @@ mod late_result_tests {
             script,
             late,
             seen,
+            validator,
         })
     }
 
@@ -4487,6 +4650,304 @@ mod late_result_tests {
             Some(MAX_COMMAND_TIMEOUT_SECS)
         );
         h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    fn dedup_completed(cfg: &mut AppConfig) {
+        cfg.server.dedup_completed_without_id = true;
+    }
+
+    fn seen_count(h: &Harness) -> usize {
+        h.seen.lock().map(|s| s.len()).unwrap_or_default()
+    }
+
+    // Повторное ревью п.1: по умолчанию завершённая идентичная оплата без IdCommand
+    // выполняется снова (с предупреждением о возможном дубле).
+    #[tokio::test]
+    async fn completed_repeat_without_id_runs_again_by_default() -> Result<()> {
+        let h = harness(7, DeviceKind::SberbankPilot, None)?;
+        let first = h
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({}))?)
+            .await;
+        assert_eq!(first.status, ExecuteStatus::Ok, "{first:?}");
+        let again = h
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({}))?)
+            .await;
+        assert_eq!(again.status, ExecuteStatus::Ok, "{again:?}");
+        assert_ne!(again.id_command, first.id_command);
+        assert!(
+            again.warning.contains("возможен дубль"),
+            "{}",
+            again.warning
+        );
+        assert_eq!(seen_count(&h), 2);
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // Повторное ревью п.1: при `dedup_completed_without_id = true` повтор завершённой оплаты
+    // в окне возвращает сохранённый результат, терминал второй раз не вызывается.
+    #[tokio::test]
+    async fn completed_repeat_without_id_returns_saved_result_when_enabled() -> Result<()> {
+        let h = harness_with(7, DeviceKind::SberbankPilot, None, dedup_completed, |_| {})?;
+        let mut paid = CommandResponse::ok("PayByPaymentCard", "", 7);
+        paid.rrn_code = Some("RRN-1".into());
+        push(&h.script, Ok(paid));
+        let first = h
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({}))?)
+            .await;
+        assert_eq!(first.status, ExecuteStatus::Ok, "{first:?}");
+        let again = h
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({"Timeout":30}))?)
+            .await;
+        assert_eq!(again.status, ExecuteStatus::Ok, "{again:?}");
+        assert_eq!(again.id_command, first.id_command);
+        assert_eq!(again.rrn_code.as_deref(), Some("RRN-1"));
+        assert!(
+            again
+                .warning
+                .contains("Повтор распознан, операция не выполнялась повторно"),
+            "{}",
+            again.warning
+        );
+        assert!(again.warning.contains("передайте IdCommand"));
+        assert_eq!(seen_count(&h), 1);
+        // Операция на другую сумму — новая, выполняется.
+        let other = h
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({"Amount":20.0}))?)
+            .await;
+        assert_ne!(other.id_command, first.id_command);
+        assert_eq!(seen_count(&h), 2);
+        // Отказ не запоминается как результат: повтор после отказа выполняется снова.
+        push(
+            &h.script,
+            Ok(CommandResponse::error(
+                "PayByPaymentCard",
+                "",
+                7,
+                ExecuteStatus::Error,
+                "Отказ банка",
+            )),
+        );
+        let declined = h
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({"Amount":30.0}))?)
+            .await;
+        assert_eq!(declined.status, ExecuteStatus::Error, "{declined:?}");
+        let retry = h
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({"Amount":30.0}))?)
+            .await;
+        assert_ne!(retry.id_command, declined.id_command);
+        assert_eq!(seen_count(&h), 4);
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    fn temp_data_dir(dir: &std::path::Path) -> impl FnOnce(&mut AppConfig) + '_ {
+        move |cfg| cfg.server.data_dir = dir.to_string_lossy().into_owned()
+    }
+
+    // Повторное ревью п.2: связь «отпечаток → автоматический IdCommand» восстанавливается
+    // из журнала: повтор операции с неизвестным исходом после перезапуска не запускает новую.
+    #[tokio::test]
+    async fn auto_id_dedup_survives_restart_for_indeterminate() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openkkm-autoid-{}", uuid::Uuid::new_v4()));
+        let h = harness_with(
+            7,
+            DeviceKind::SberbankPilot,
+            None,
+            temp_data_dir(&dir),
+            |_| {},
+        )?;
+        push(
+            &h.script,
+            Err(OpenKkmError::Indeterminate("тайм-аут PIN-pad".into())),
+        );
+        let first = h
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({}))?)
+            .await;
+        assert!(first.indeterminate, "{first:?}");
+        h.mgr.shutdown_all().await;
+        drop(h);
+
+        let restarted = harness_with(
+            7,
+            DeviceKind::SberbankPilot,
+            None,
+            temp_data_dir(&dir),
+            |_| {},
+        )?;
+        let repeat = restarted
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({}))?)
+            .await;
+        assert_eq!(repeat.id_command, first.id_command, "{repeat:?}");
+        assert!(
+            repeat.warning.contains("новая операция не запущена"),
+            "{}",
+            repeat.warning
+        );
+        assert_eq!(seen_count(&restarted), 0);
+        restarted.mgr.shutdown_all().await;
+        drop(restarted);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    // Повторное ревью п.1+2: при `dedup_completed_without_id = true` завершённая в окне
+    // операция восстанавливается после перезапуска и не выполняется повторно.
+    #[tokio::test]
+    async fn completed_auto_id_survives_restart_when_enabled() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openkkm-autoid-{}", uuid::Uuid::new_v4()));
+        let tune = |dir: &std::path::Path| {
+            let dir = dir.to_string_lossy().into_owned();
+            move |cfg: &mut AppConfig| {
+                cfg.server.data_dir = dir;
+                cfg.server.dedup_completed_without_id = true;
+            }
+        };
+        let h = harness_with(7, DeviceKind::SberbankPilot, None, tune(&dir), |_| {})?;
+        let first = h
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({}))?)
+            .await;
+        assert_eq!(first.status, ExecuteStatus::Ok, "{first:?}");
+        h.mgr.shutdown_all().await;
+        drop(h);
+
+        let restarted = harness_with(7, DeviceKind::SberbankPilot, None, tune(&dir), |_| {})?;
+        let repeat = restarted
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({}))?)
+            .await;
+        assert_eq!(repeat.id_command, first.id_command, "{repeat:?}");
+        assert!(repeat.warning.contains("операция не выполнялась повторно"));
+        assert_eq!(seen_count(&restarted), 0);
+        restarted.mgr.shutdown_all().await;
+        drop(restarted);
+
+        // Без настройки завершённая операция после перезапуска выполняется как новая.
+        let plain = harness_with(
+            7,
+            DeviceKind::SberbankPilot,
+            None,
+            temp_data_dir(&dir),
+            |_| {},
+        )?;
+        let fresh = plain
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({}))?)
+            .await;
+        assert_ne!(fresh.id_command, first.id_command);
+        assert_eq!(seen_count(&plain), 1);
+        plain.mgr.shutdown_all().await;
+        drop(plain);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    fn reject_industry_props(req: &CommandRequest) -> Result<()> {
+        let with_props = req.check_strings.iter().flatten().any(|line| {
+            line.register
+                .as_ref()
+                .and_then(|r| r.good_code_data.as_ref())
+                .is_some_and(|gc| gc.industry_props.is_some())
+        });
+        if with_props {
+            return Err(OpenKkmError::InvalidRequest(
+                "Реквизит 1265 не помещается в TLV ККТ".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    // Повторное ревью п.4: реквизиты разрешительного режима меняют документ — чек
+    // проверяется драйвером повторно и не уходит в ККТ, если проверка не пройдена.
+    #[tokio::test]
+    async fn check_is_revalidated_after_permit_mode_props() -> Result<()> {
+        const CODE: &str = "010463010678999621OKCODE1";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let endpoint = format!(
+            "http://{}",
+            listener
+                .local_addr()
+                .map_err(|e| OpenKkmError::Internal(e.to_string()))?
+        );
+        let lm = axum::Router::new().route(
+            "/api/v1/cis/outCheck",
+            axum::routing::post(
+                |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    axum::Json(serde_json::json!({"reqId":"req-1","reqTimestamp":123,"inst":"lm",
+                    "results":[{"cis":body["cis_list"][0],"isBlocked":false,"sold":false,"valid":true}]}))
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, lm).await });
+        let h = harness_with(
+            1,
+            DeviceKind::KktEmulator,
+            None,
+            |cfg| {
+                cfg.devices.clear();
+                cfg.permit_regim.enabled = true;
+                cfg.permit_regim.lm_chz_enabled = true;
+                cfg.permit_regim.lm_chz_url = endpoint;
+            },
+            |_| {},
+        )?;
+        if let Ok(mut v) = h.validator.lock() {
+            *v = Some(reject_industry_props);
+        }
+        use base64::Engine;
+        let req = request(serde_json::json!({
+            "Command":"RegisterCheck","NumDevice":1,"IdCommand":"pr-1","TaxVariant":0,"Cash":10.0,
+            "CheckStrings":[{"Register":{"Name":"Товар","Quantity":1,"Price":10,"Tax":22,
+                "GoodCodeData":{"MarkingCodeBase64":
+                    base64::engine::general_purpose::STANDARD.encode(CODE)}}}]
+        }))?;
+        let resp = h.mgr.execute_command(req).await;
+        server.abort();
+        assert_eq!(resp.status, ExecuteStatus::Error, "{resp:?}");
+        assert!(resp.error.contains("1265"), "{}", resp.error);
+        assert_eq!(seen_count(&h), 0, "чек ушёл в ККТ без повторной проверки");
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // Повторное ревью п.5: при ошибке записи конфигурации настройки безопасности не
+    // применяются — сервер не остаётся без пароля.
+    #[tokio::test]
+    async fn security_settings_are_not_applied_when_save_fails() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openkkm-sec-{}", uuid::Uuid::new_v4()));
+        // Путь конфигурации — каталог: запись файла на его место невозможна.
+        let cfg_path = dir.join("openkkm.toml");
+        std::fs::create_dir_all(&cfg_path).map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir.clear();
+        cfg.telemetry.enabled = false;
+        cfg.server.auth_user = "admin".into();
+        cfg.server.auth_password = "secret".into();
+        let mgr = DeviceManager::new(cfg, Some(cfg_path))?;
+        let res = mgr
+            .update_security(String::new(), String::new(), Vec::new(), None)
+            .await;
+        assert!(res.is_err(), "запись в каталог должна завершиться ошибкой");
+        let snap = mgr.config_snapshot().await;
+        assert_eq!(snap.server.auth_user, "admin");
+        assert_eq!(snap.server.auth_password, "secret");
+        assert!(!mgr.security_updated_at_runtime());
+        mgr.shutdown_all().await;
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }
 }
