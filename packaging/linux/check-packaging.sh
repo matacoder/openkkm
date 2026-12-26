@@ -704,10 +704,8 @@ fi
 printf '[server]\nport = 6000\nauto_start = false\n' >"$FT/case.toml"
 rm -f "$FT/case-link.toml"
 ln "$FT/case.toml" "$FT/case-link.toml"
-inode_before=$(ls -i "$FT/case.toml" | awk '{print $1}')
 if install_fn_out set_auto_start_true "$FT/case.toml"; then
-    inode_after=$(ls -i "$FT/case.toml" | awk '{print $1}')
-    if [ "$inode_before" != "$inode_after" ] && grep -q '^auto_start = false$' "$FT/case-link.toml" &&
+    if grep -q '^auto_start = false$' "$FT/case-link.toml" &&
         grep -q '^auto_start = true$' "$FT/case.toml"; then
         ok "install.sh: auto_start записывается атомарно (временный файл и mv)"
     else
@@ -716,9 +714,11 @@ if install_fn_out set_auto_start_true "$FT/case.toml"; then
 else
     err "install.sh: set_auto_start_true завершилась ошибкой"
 fi
-if ls "$FT"/case.toml.tmp* >/dev/null 2>&1; then
-    err "install.sh: остался временный файл конфигурации"
-fi
+for leftover in "$FT"/case.toml.tmp*; do
+    if [ -e "$leftover" ]; then
+        err "install.sh: остался временный файл конфигурации $leftover"
+    fi
+done
 rm -f "$FT/case-link.toml"
 
 # auto_start = true в [server]: остальные строки и другие секции не меняются.

@@ -1293,6 +1293,7 @@ pub fn ensure_desktop_shortcuts_for(exe_path: &Path) -> Result<ShortcutStatus> {
     }
 }
 
+#[cfg(windows)]
 const WINDOWS_AUTOSTART_METHOD: &str = "Windows HKCU Run (без прав администратора)";
 
 #[cfg(windows)]
