@@ -182,6 +182,15 @@ is-active)
         [ -z "$FAKE_ACTIVE_TEXT" ] || printf '%s\n' "$FAKE_ACTIVE_TEXT"
         exit 1
     fi
+    # FAKE_ACTIVE_QUEUE — очередь состояний: каждый вызов берёт первую строку (activating,
+    # reloading и т. п.); пустая очередь — состояние по FAKE_STATE.
+    if [ -s "${FAKE_ACTIVE_QUEUE:-/nonexistent}" ]; then
+        st=$(sed -n 1p "$FAKE_ACTIVE_QUEUE")
+        sed -i 1d "$FAKE_ACTIVE_QUEUE"
+        [ "$2" = --quiet ] || printf '%s\n' "$st"
+        [ "$st" = active ]
+        exit
+    fi
     if [ -n "${FAKE_STATE:-}" ] && [ -f "$FAKE_STATE" ]; then
         rc=$(cat "$FAKE_STATE")
     else
@@ -204,6 +213,12 @@ start | restart | stop | enable | disable | daemon-reload)
     stop)
         printf '3\n' >"$FAKE_STATE"
         : >"$FAKE_RUNNING"
+        # FAKE_AFTER_STOP — состояния is-active после первой остановки (служба с
+        # Restart=always запустилась снова сама).
+        if [ -n "${FAKE_AFTER_STOP:-}" ] && [ ! -e "$FAKE_ACTIVE_QUEUE.stopped" ]; then
+            : >"$FAKE_ACTIVE_QUEUE.stopped"
+            printf '%s\n' "$FAKE_AFTER_STOP" >"$FAKE_ACTIVE_QUEUE"
+        fi
         ;;
     start | restart)
         if grep -q BROKEN "$FAKE_BIN"; then
@@ -295,8 +310,9 @@ run_install_fn() {
         FAKE_FAIL_MARK="$FT/failmark"
         FAKE_RUNNING="$FT/running"
         FAKE_ENABLED="$FT/enabled"
+        FAKE_ACTIVE_QUEUE="$FT/active-queue"
         FAKE_CURL_BODY="${FAKE_CURL_BODY:-$FT/health.json}"
-        export PATH FAKE_LOG FAKE_RESTARTS FAKE_CURL_BODY FAKE_FAIL_MARK FAKE_RUNNING FAKE_ENABLED
+        export PATH FAKE_LOG FAKE_RESTARTS FAKE_CURL_BODY FAKE_FAIL_MARK FAKE_RUNNING FAKE_ENABLED FAKE_ACTIVE_QUEUE
         export OPENKKM_INSTALL_SOURCE_ONLY=1
         # shellcheck disable=SC1090,SC1091
         . "$INSTALL"
@@ -308,6 +324,8 @@ run_install_fn() {
         fi
         export OPENKKM_VERIFY_ATTEMPTS=6
         export OPENKKM_VERIFY_SLEEP=0
+        export OPENKKM_STATE_WAIT=3
+        export OPENKKM_STATE_SLEEP=0
         "$@"
     ) >/dev/null 2>&1
 }
@@ -339,7 +357,8 @@ log_has() {
 reset_fakes() {
     FAKE_OWNER=root FAKE_READ_FAIL=0 FAKE_CURL_RC=0 FAKE_ACTIVE_RC=0 FAKE_CRASH=0
     FAKE_FAIL_ONCE='' FAKE_KILL_ONCE=''
-    unset FAKE_ENABLED_TEXT FAKE_ACTIVE_TEXT
+    unset FAKE_ENABLED_TEXT FAKE_ACTIVE_TEXT FAKE_AFTER_STOP
+    rm -f "$FT/active-queue" "$FT/active-queue.stopped"
     export FAKE_OWNER FAKE_READ_FAIL FAKE_CURL_RC FAKE_ACTIVE_RC FAKE_CRASH FAKE_FAIL_ONCE FAKE_KILL_ONCE
 }
 
@@ -942,6 +961,79 @@ for text in "" "unknown-state"; do
     expect "is-active вернул «$text» — ошибка" fail run_update "$FT/new-ok" old enabled
     nothing_changed "is-active «$text»"
 done
+# --- Переходные состояния службы (activating, deactivating, reloading) ---
+# Запускающаяся служба (activating) — работающая: установщик ждёт стабильного состояния,
+# останавливает её, а откат запускает прежнюю версию снова.
+reset_fakes
+printf 'activating\nactivating\nactive\n' >"$FT/active-queue"
+expect "служба запускается (activating → active): новая версия не стартует — откат с запуском" fail \
+    run_update "$FT/new-broken" old
+log_has "systemctl stop openkkm (# 0.6.12 )"
+previous_restored "activating → active"
+
+# Останавливающаяся служба (deactivating → inactive) — остановленная, откат её не запускает.
+reset_fakes
+printf 'deactivating\ninactive\n' >"$FT/active-queue"
+expect "служба останавливается (deactivating → inactive): новая версия не стартует — ошибка" fail \
+    run_update "$FT/new-broken" old enabled stopped
+service_state_is 3 "deactivating → inactive: служба после отката остановлена"
+if grep -qF "restart openkkm (# 0.6.12" "$FT/log"; then
+    err "install.sh: откат запустил службу, остановленную до обновления"
+else
+    ok "install.sh: deactivating → inactive: откат не запускал прежнюю версию"
+fi
+
+# Переходное состояние не заканчивается за отведённое время — ошибка без изменений.
+for text in reloading activating deactivating; do
+    reset_fakes
+    printf '%s\n' "$text" "$text" "$text" "$text" "$text" "$text" >"$FT/active-queue"
+    expect "служба в состоянии «$text» дольше ожидания — ошибка" fail \
+        run_update "$FT/new-ok" old enabled
+    nothing_changed "is-active «$text» дольше ожидания"
+    service_state_is 0 "«$text»: служба не останавливалась"
+done
+
+# Служба после systemctl stop снова работает (Restart=always) — файлы не заменяются,
+# новая версия не запускается, прежняя работает.
+for after in "active" "inactive
+activating"; do
+    shown=$(printf "%s" "$after" | tr "\n" "/")
+    reset_fakes
+    FAKE_AFTER_STOP=$after
+    export FAKE_AFTER_STOP
+    expect "после остановки служба «$shown» — ошибка до замены файлов" fail \
+        run_update "$FT/new-ok" old
+    if grep -qF "(# 0.7.0" "$FT/log"; then
+        err "install.sh: «$shown»: файлы заменены после незавершённой остановки: $(tr '\n' ';' <"$FT/log")"
+    else
+        ok "install.sh: «$shown»: файлы не заменялись, новая версия не запускалась"
+    fi
+    previous_restored "после остановки «$shown»"
+done
+
+# Остановленная служба тоже останавливается перед заменой файлов: с Restart=always она
+# могла запуститься сама. Запустилась снова — ошибка, после отката она остановлена.
+reset_fakes
+FAKE_AFTER_STOP="inactive
+active"
+export FAKE_AFTER_STOP
+expect "остановленная служба запустилась сама во время обновления — ошибка" fail \
+    run_update "$FT/new-ok" old enabled stopped
+log_has "systemctl stop openkkm (# 0.6.12 )"
+if grep -qF "(# 0.7.0" "$FT/log"; then
+    err "install.sh: остановленная служба: файлы заменены, хотя служба запустилась снова"
+else
+    ok "install.sh: остановленная служба запустилась снова — файлы не заменялись"
+fi
+service_state_is 3 "остановленная до обновления служба после отката остановлена"
+state_restored "остановленная служба запустилась сама" enabled
+reset_fakes
+printf 'inactive\n' >"$FT/active-queue"
+expect "обновление остановленной службы — успех" 0 run_update "$FT/new-ok" old enabled stopped
+installed_is 0.7.0
+log_before "systemctl stop openkkm" "systemctl daemon-reload"
+unset FAKE_AFTER_STOP
+
 # Прежние версии systemd о неустановленном юните пишут только в stderr: первая установка.
 reset_fakes
 FAKE_ENABLED_TEXT=""
