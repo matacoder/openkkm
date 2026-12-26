@@ -817,6 +817,10 @@ const OPERATION_ACTIVE_MESSAGE: &str =
 const SHIFT_OPEN_MESSAGE: &str =
     "Смена открыта или её состояние неизвестно. Проверьте ККТ перед обновлением.";
 const ALREADY_INSTALLING_MESSAGE: &str = "Установка обновления уже выполняется";
+const AUTO_APPLY_DISABLED_MESSAGE: &str =
+    "Автоустановка обновлений отключена в настройках — замена бинарника отменена";
+const AUTO_APPLY_SETTINGS_CHANGED_MESSAGE: &str =
+    "Настройки автоустановки изменились во время установки — замена бинарника отменена";
 
 /// Проверка перед установкой: операции в полёте запрещают её всегда, открытая смена —
 /// только без `force`.
@@ -884,6 +888,34 @@ impl AutoUpdater {
     /// Барьер установки обновления для обработчика `/Execute`.
     pub fn gate(&self) -> &InstallGate {
         &self.gate
+    }
+
+    /// Барьер перед заменой бинарника при автоустановке. Скачивание длится долго: за это
+    /// время автообновление или автоустановку могли выключить, а «только при закрытой
+    /// смене» — включить. Поэтому настройки перечитываются до и после закрытия барьера;
+    /// если автоустановка выключена, замена отменяется, барьер открывается.
+    async fn acquire_auto_install_lock(&self, safety: &dyn UpdateSafety) -> Result<InstallLock> {
+        let force = self.auto_install_force().await?;
+        let lock = self.acquire_install_lock(force, safety).await?;
+        // Под барьером — ещё раз: настройки могли измениться, пока ждали команды.
+        if self.auto_install_force().await? != force {
+            drop(lock);
+            return Err(OpenKkmError::InvalidRequest(
+                AUTO_APPLY_SETTINGS_CHANGED_MESSAGE.into(),
+            ));
+        }
+        Ok(lock)
+    }
+
+    /// Разрешена ли автоустановка по актуальным настройкам; `force` — без проверки смены.
+    async fn auto_install_force(&self) -> Result<bool> {
+        let cfg = self.config.read().await;
+        if !cfg.enabled || !cfg.auto_apply {
+            return Err(OpenKkmError::InvalidRequest(
+                AUTO_APPLY_DISABLED_MESSAGE.into(),
+            ));
+        }
+        Ok(!cfg.auto_apply_only_when_shift_closed)
     }
 
     /// Закрыть барьер для новых команд и повторно проверить кассы: после скачивания
@@ -1091,12 +1123,36 @@ impl AutoUpdater {
         force: bool,
         safety: &dyn UpdateSafety,
     ) -> Result<(UpdateStatus, Option<InstallLock>)> {
+        self.apply_update_with(Some(force), safety).await
+    }
+
+    /// Автоустановка: как [`AutoUpdater::apply_update`], но разрешение и режим
+    /// (`force`) берутся из актуальных настроек и перечитываются перед заменой бинарника —
+    /// выключенная во время скачивания автоустановка отменяет замену.
+    pub async fn apply_auto_update(
+        &self,
+        safety: &dyn UpdateSafety,
+    ) -> Result<(UpdateStatus, Option<InstallLock>)> {
+        self.apply_update_with(None, safety).await
+    }
+
+    /// `manual_force`: `Some(force)` — установка по запросу пользователя, `None` —
+    /// автоустановка по настройкам.
+    async fn apply_update_with(
+        &self,
+        manual_force: Option<bool>,
+        safety: &dyn UpdateSafety,
+    ) -> Result<(UpdateStatus, Option<InstallLock>)> {
         #[cfg(windows)]
         if std::env::args().skip(1).any(|arg| arg == "service") {
             return Err(OpenKkmError::InvalidRequest("Для обновления службы остановите её командой sc.exe stop OpenKKM, замените EXE и выполните sc.exe start OpenKKM".into()));
         }
         // До проверки релиза и скачивания: вторая установка сразу получает отказ.
         let _slot = self.begin_install()?;
+        let force = match manual_force {
+            Some(force) => force,
+            None => self.auto_install_force().await?,
+        };
         check_update_safety(force, safety)?;
         let st = self.check_now().await;
         // Проверка не удалась (нет связи, отказ GitHub, неразборчивый ответ) — это не
@@ -1170,7 +1226,11 @@ impl AutoUpdater {
         }
 
         // Повторная проверка под барьером: новые команды с этого момента отклоняются.
-        let lock = match self.acquire_install_lock(force, safety).await {
+        let lock = match manual_force {
+            Some(_) => self.acquire_install_lock(force, safety).await,
+            None => self.acquire_auto_install_lock(safety).await,
+        };
+        let lock = match lock {
             Ok(lock) => lock,
             Err(e) => {
                 let _ = std::fs::remove_file(&new_exe);
@@ -1245,8 +1305,7 @@ impl AutoUpdater {
                                 );
                             } else {
                                 updater.status.write().await.deferred_until_shift_closed = false;
-                                let force = !cfg.auto_apply_only_when_shift_closed;
-                                match updater.apply_update(force, safety.as_ref()).await {
+                                match updater.apply_auto_update(safety.as_ref()).await {
                                     Ok((applied, lock)) if applied.staged_restart_required => {
                                         tracing::info!(
                                             version = ?applied.latest_version,
@@ -1411,6 +1470,85 @@ mod tests {
         });
         let res = updater.acquire_install_lock(true, safety.as_ref()).await;
         assert!(res.is_err(), "оплата, начатая до барьера, запрещает замену");
+        assert!(updater.gate().enter().is_some());
+    }
+
+    fn auto_cfg() -> UpdateConfig {
+        UpdateConfig {
+            enabled: true,
+            auto_apply: true,
+            auto_apply_only_when_shift_closed: false,
+            ..UpdateConfig::default()
+        }
+    }
+
+    /// Ревью: выключение автоустановки не отменяло уже начатый цикл — после скачивания
+    /// бинарник всё равно заменялся. Теперь настройки перечитываются перед заменой.
+    #[tokio::test]
+    async fn auto_install_rechecks_settings_before_replacing_binary() -> TestResult {
+        let safety = FakeSafety::default();
+        let updater = AutoUpdater::new(auto_cfg());
+        drop(updater.acquire_auto_install_lock(&safety).await?);
+
+        for disabled in [
+            UpdateConfig {
+                auto_apply: false,
+                ..auto_cfg()
+            },
+            UpdateConfig {
+                enabled: false,
+                ..auto_cfg()
+            },
+        ] {
+            updater.update_config(disabled).await;
+            let refused = updater.acquire_auto_install_lock(&safety).await;
+            assert!(
+                matches!(&refused, Err(OpenKkmError::InvalidRequest(m)) if m == AUTO_APPLY_DISABLED_MESSAGE),
+                "{:?}",
+                refused.err()
+            );
+            assert!(!updater.gate().is_installing(), "отказ не держит барьер");
+            assert!(updater.gate().enter().is_some());
+        }
+
+        // Во время скачивания включили «только при закрытой смене», а смена открыта.
+        updater
+            .update_config(UpdateConfig {
+                auto_apply_only_when_shift_closed: true,
+                ..auto_cfg()
+            })
+            .await;
+        safety.shift_open.store(true, Ordering::SeqCst);
+        let refused = updater.acquire_auto_install_lock(&safety).await;
+        assert!(refused
+            .as_ref()
+            .err()
+            .and_then(safety_refusal_message)
+            .is_some_and(|m| m.contains("Смена открыта")));
+        assert!(updater.gate().enter().is_some());
+        Ok(())
+    }
+
+    /// Автоустановку выключили, пока барьер ждал завершения принятой команды.
+    #[tokio::test]
+    async fn auto_install_disabled_while_waiting_for_gate_is_cancelled() {
+        let safety = FakeSafety::default();
+        let updater = AutoUpdater::new(auto_cfg());
+        let permit = updater.gate().enter();
+        assert!(permit.is_some());
+        let u = Arc::clone(&updater);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            u.update_config(UpdateConfig {
+                auto_apply: false,
+                ..auto_cfg()
+            })
+            .await;
+            drop(permit);
+        });
+        let res = updater.acquire_auto_install_lock(&safety).await;
+        assert!(res.is_err(), "замена после выключения автоустановки");
+        assert!(!updater.gate().is_installing());
         assert!(updater.gate().enter().is_some());
     }
 
