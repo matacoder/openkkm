@@ -100,6 +100,8 @@ curl -X POST http://127.0.0.1:5893/Execute \
   -d '{"Command":"PayByPaymentCard","NumDevice":2,"Amount":250.00,"IdCommand":"pay-001"}'
 ```
 
+Стабильный контракт API `v1` (OpenAPI 3.1): [`docs/openapi/openkkm-v1.yaml`](docs/openapi/openkkm-v1.yaml). Правила версионирования и контрактные тесты описаны в [`docs/API.md`](docs/API.md).
+
 ---
 
 ## Обновления и релизы

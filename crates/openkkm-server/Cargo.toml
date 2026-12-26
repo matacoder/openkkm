@@ -50,5 +50,9 @@ windows-sys = { version = "0.52", features = [
     "Win32_Security",
 ] }
 
+[dev-dependencies]
+# Разбор docs/openapi/openkkm-v1.yaml в контрактных тестах (чистый Rust, без unsafe-кода).
+yaml-rust2 = "0.13"
+
 [lints]
 workspace = true
