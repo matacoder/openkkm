@@ -428,6 +428,8 @@ impl InpasDriver {
         let mut first_inter_diag: Option<String> = None;
         let mut last_inter_diag = String::new();
         let mut saw_initial_stx = send_outcome == protocol::SendOutcome::IncomingStx;
+        // Поля результата с противоречивыми повторами в любом кадре ответа этой операции.
+        let mut conflict = std::collections::BTreeSet::new();
 
         // Receive frames until the terminal sends the final response frame or deadline expires.
         // Link-level ACK (0x06) is sent by `receive_frame_ex`; we NEVER send unsolicited Op=63
@@ -504,6 +506,13 @@ impl InpasDriver {
                 continue;
             }
 
+            // Противоречие поля результата в любом кадре ответа финансовой операции (не
+            // только в финальном) делает исход неизвестным: кадр, где 39 сначала «1», а затем
+            // пустое, не должен пропускаться как промежуточный ради следующего отказа.
+            if is_financial && conflict.is_empty() {
+                conflict.clone_from(&reply.conflicting);
+            }
+
             if is_financial
                 && reply_op != req_op
                 && (reply.fields.contains_key(&tags::STATUS)
@@ -555,6 +564,18 @@ impl InpasDriver {
             };
 
             if is_final {
+                if !conflict.is_empty() {
+                    let list = conflict
+                        .iter()
+                        .map(u8::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(OpenKkmError::Indeterminate(format!(
+                        "в ответе INPAS поле результата ({list}) встречалось несколько раз с \
+                         разными значениями — исход операции неизвестен, сверьте операцию на \
+                         терминале"
+                    )));
+                }
                 protocol::validate_reply(msg, &reply)?;
                 final_reply = Some(reply);
                 break;
@@ -1938,6 +1959,63 @@ mod tests {
             };
             assert_eq!(protocol::classify_financial_reply(&reply), expected);
         }
+    }
+
+    /// Ревью: в прямом SA-протоколе противоречие поля результата в промежуточном кадре
+    /// (39=1, затем пустое 39, без 15) не должно пропускаться — следующий кадр с отказом
+    /// не делает исход определённым: итог финансовой операции неизвестен.
+    #[tokio::test]
+    async fn conflict_in_intermediate_frame_makes_outcome_indeterminate() {
+        let tlv = |tag: u8, v: &str| {
+            let mut out = vec![tag, v.len() as u8, 0];
+            out.extend_from_slice(v.as_bytes());
+            out
+        };
+        let frame = |payload: Vec<u8>| {
+            let mut f = vec![
+                protocol::STX,
+                payload.len() as u8,
+                (payload.len() >> 8) as u8,
+            ];
+            f.extend_from_slice(&payload);
+            let crc = protocol::crc16_inpas(&f);
+            f.push((crc & 0xFF) as u8);
+            f.push((crc >> 8) as u8);
+            f
+        };
+        let mut intermediate = Vec::new();
+        intermediate.extend(tlv(tags::OPERATION_CODE, ops::SALE));
+        intermediate.extend(tlv(tags::STATUS, "1"));
+        intermediate.extend(tlv(tags::STATUS, ""));
+        let mut declined = SmartSaleMessage::new();
+        declined.set_str(tags::OPERATION_CODE, ops::SALE);
+        declined.set_str(tags::AMOUNT, "1000");
+        declined.set_str(tags::STATUS, "16");
+        declined.set_str(tags::RESPONSE_CODE_HOST, "51");
+        declined.set_str(tags::TERMINAL_ID, "95039854");
+        declined.set_str(tags::RECEIPT_DATA_90, "ОТКАЗ");
+        let mut bytes = vec![protocol::ACK];
+        bytes.extend(frame(intermediate));
+        bytes.extend(declined.encode_frame().unwrap_or_default());
+        let mock = MockTransport::with_responder("inpas-inter-conflict", move |written| {
+            if written.len() == 1 && written[0] == protocol::ACK {
+                return vec![];
+            }
+            vec![MockAction::Bytes(bytes.clone())]
+        });
+        let mut drv = InpasDriver::new(test_inpas_cfg("95039854"), Box::new(mock));
+        let res = drv
+            .execute(&CommandRequest {
+                command: "PayByPaymentCard".to_string(),
+                num_device: 2,
+                amount: Some(10.0),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::Indeterminate(m)) if m.contains("(39)")),
+            "{res:?}"
+        );
     }
 
     /// Фактический тайм-аут учитывает тайм-аут транспорта DualConnector.dll (а не только
