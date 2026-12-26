@@ -815,6 +815,9 @@ mod tests {
         Ok(())
     }
 
+    type RequestLog = Arc<std::sync::Mutex<Vec<String>>>;
+    type OwnerTask = tokio::task::JoinHandle<std::io::Result<Option<tokio::net::TcpListener>>>;
+
     const OPENKKM_HEALTH: &str = r#"{"status":"ok","server":"OpenKKM","version":"0.6.12"}"#;
 
     /// Фиктивный владелец порта: на `GET /health` отвечает `health` (`None` — 200 с телом
@@ -825,10 +828,7 @@ mod tests {
         listener: tokio::net::TcpListener,
         health: Option<&'static str>,
         other_status: &'static str,
-    ) -> (
-        Arc<std::sync::Mutex<Vec<String>>>,
-        tokio::task::JoinHandle<std::io::Result<Option<tokio::net::TcpListener>>>,
-    ) {
+    ) -> (RequestLog, OwnerTask) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = Arc::clone(&log);
