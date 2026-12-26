@@ -48,6 +48,17 @@ pub trait DeviceDriver: Send + Sync {
         Ok(())
     }
 
+    /// Проверка готовности к фискальному документу перед оплатой по карте.
+    ///
+    /// Вызывается менеджером ДО эквайринга. В отличие от [`Self::validate_check`] может
+    /// обращаться к устройству: драйвер выполняет те же проверки, что и перед отправкой
+    /// документа (например, определяет ККТ и проверяет, что предыдущая операция сверена),
+    /// чтобы отказ ККТ не обнаружился после списания денег. По умолчанию —
+    /// [`Self::validate_check`].
+    async fn prepare_check(&mut self, request: &CommandRequest) -> Result<()> {
+        self.validate_check(request)
+    }
+
     /// Build a `List` entry snapshot for this device.
     fn list_item(&self, active: bool) -> UnitListItem;
 

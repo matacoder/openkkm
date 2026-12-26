@@ -603,7 +603,8 @@ enum ActorMsg {
         enabled: bool,
         reply: oneshot::Sender<()>,
     },
-    /// Проверка фискального документа драйвером без обращения к устройству (до эквайринга).
+    /// Проверка готовности к фискальному документу драйвером (до эквайринга): сборка
+    /// документа и проверки устройства, которые драйвер выполнил бы перед его отправкой.
     Validate {
         request: Box<CommandRequest>,
         reply: oneshot::Sender<Result<()>>,
@@ -1180,7 +1181,7 @@ impl DeviceManager {
                 };
                 match msg {
                     ActorMsg::Validate { request, reply } => {
-                        let _ = reply.send(driver.validate_check(&request));
+                        let _ = reply.send(driver.prepare_check(&request).await);
                     }
                     ActorMsg::TakeLateResult { key, reply } => {
                         late_pending = stash_late_results(
@@ -3755,7 +3756,7 @@ impl DeviceManager {
         }
     }
 
-    /// Проверка фискального документа драйвером без обращения к устройству.
+    /// Проверка готовности к фискальному документу драйвером (`prepare_check`) до эквайринга.
     async fn validate_on_actor(&self, num_device: u32, req: CommandRequest) -> Result<()> {
         let Some(tx) = self.actors.get(&num_device).map(|h| h.tx.clone()) else {
             return Ok(());
@@ -4652,7 +4653,7 @@ mod late_result_tests {
     use std::sync::Mutex;
 
     type Script = Arc<Mutex<VecDeque<Result<CommandResponse>>>>;
-    /// Проверка чека драйвером (`DeviceDriver::validate_check`), задаётся тестом.
+    /// Проверка готовности к чеку драйвером (`DeviceDriver::prepare_check`), задаётся тестом.
     type Validator = Arc<Mutex<Option<fn(&CommandRequest) -> Result<()>>>>;
 
     /// Драйвер-заглушка: ответы по очереди из `script`, поздние результаты из `late`,
@@ -4692,7 +4693,7 @@ mod late_result_tests {
                 ))
             })
         }
-        fn validate_check(&self, request: &CommandRequest) -> Result<()> {
+        async fn prepare_check(&mut self, request: &CommandRequest) -> Result<()> {
             match self.validator.lock().ok().and_then(|v| *v) {
                 Some(check) => check(request),
                 None => Ok(()),
@@ -5684,6 +5685,59 @@ mod late_result_tests {
                 "Реквизит 1265 не помещается в TLV ККТ".into(),
             ));
         }
+        Ok(())
+    }
+
+    fn kkt_not_identified(_: &CommandRequest) -> Result<()> {
+        Err(OpenKkmError::DeviceInactive(
+            "АТОЛ: не удалось определить ККТ (заводской номер не получен)".into(),
+        ))
+    }
+
+    // Ревью: проверка готовности ККТ (определение ККТ, сверка) выполняется драйвером до
+    // оплаты по карте (`prepare_check`): при отказе терминал не вызывается, деньги не
+    // списываются.
+    #[tokio::test]
+    async fn kkt_readiness_is_checked_before_card_payment() -> Result<()> {
+        let h = harness_with(
+            1,
+            DeviceKind::KktEmulator,
+            None,
+            |cfg| cfg.devices.clear(),
+            |_| {},
+        )?;
+        let acquiring: Arc<Mutex<Vec<CommandRequest>>> = Arc::default();
+        let cfg7 = mock_cfg(7, DeviceKind::SberbankPilot);
+        h.mgr.spawn_actor_with_driver(
+            cfg7.clone(),
+            Box::new(MockDriver {
+                cfg: cfg7,
+                script: Arc::default(),
+                late: Arc::default(),
+                gate: None,
+                seen: Arc::clone(&acquiring),
+                validator: Arc::default(),
+                busy: Arc::default(),
+            }),
+        )?;
+        if let Ok(mut v) = h.validator.lock() {
+            *v = Some(kkt_not_identified);
+        }
+        let resp = h.mgr.execute_command(sale("prep-1")?).await;
+        assert_eq!(resp.status, ExecuteStatus::Error, "{resp:?}");
+        assert!(
+            resp.error.contains("не удалось определить ККТ"),
+            "{}",
+            resp.error
+        );
+        assert!(!resp.indeterminate);
+        assert_eq!(
+            acquiring.lock().map(|s| s.len()).unwrap_or(usize::MAX),
+            0,
+            "оплата по карте не запускалась"
+        );
+        assert_eq!(seen_count(&h), 0, "чек не отправлялся");
+        h.mgr.shutdown_all().await;
         Ok(())
     }
 

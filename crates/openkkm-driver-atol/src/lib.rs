@@ -17,7 +17,7 @@ use openkkm_core::money;
 use openkkm_core::{OpenKkmError, Result};
 use openkkm_transport::ByteTransport;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc, OnceLock,
@@ -83,36 +83,45 @@ pub struct Atol5Driver {
     /// Идёт ли блокирующий вызов DTO10. Сбрасывается только по завершении вызова DLL
     /// (тайм-аут ответа кассе вызов не прерывает).
     dll_busy: Arc<AtomicBool>,
-    /// Ключ устройства (транспорт) в процессном реестре несверенных операций: блокировка
-    /// переживает пересоздание драйвера для того же устройства. `None` — драйвер не
+    /// Ключ транспорта в процессном реестре несверенных операций. `None` — драйвер не
     /// участвует в реестре (явный транспорт, тесты).
+    ///
+    /// Инвариант реестра: несверенная операция принадлежит конкретной ККТ (заводскому
+    /// номеру); транспортный ключ — лишь подсказка, какая ККТ была на этом порту. Без
+    /// подтверждённого в текущем соединении заводского номера ККТ драйвер с реестром не
+    /// выполняет фискальных операций, не сверяет и не снимает блокировку.
     pending_key: Option<String>,
-    /// Заводской номер ККТ, которой принадлежит несверенная операция в памяти драйвера
-    /// (`None` — не известен). Записи реестра с другим номером к этой ККТ не применяются.
+    /// Заводской номер ККТ, которой принадлежит несверенная операция в памяти драйвера.
     pending_serial: Option<String>,
-    /// В этой сессии драйвера заводской номер ККТ известен и реестр по нему проверен.
-    /// Без этого фискальная операция драйвера с реестром не выполняется.
-    kkt_checked: bool,
+    /// Заводской номер ККТ, подтверждённый в текущем соединении (реестр по нему проверен).
+    /// Сбрасывается при каждом закрытии порта, переподключении и ошибке транспорта: на том
+    /// же порту может оказаться другая ККТ.
+    session_kkt: Option<String>,
 }
 
-/// Несверенная фискальная операция устройства — сохраняется в процессном реестре.
+/// Несверенная фискальная операция ККТ — сохраняется в процессном реестре.
 #[derive(Debug, Clone)]
 struct PendingSnapshot {
     fd_before: Option<u64>,
     fn_serial_before: Option<String>,
     op: Option<PendingOp>,
-    /// Заводской номер ККТ, на которой выполнялась операция (`None` — не был известен).
-    kkt_serial: Option<String>,
-    /// Все ключи реестра, под которыми опубликована эта операция (транспорты, через
-    /// которые была доступна ККТ, и её заводской номер): сверка снимает их все, иначе
-    /// запись прежнего транспорта восстановила бы уже снятую блокировку.
-    keys: BTreeSet<String>,
 }
 
-/// Процессный реестр несверенных фискальных операций по ключу устройства.
-fn pending_registry() -> &'static std::sync::Mutex<HashMap<String, PendingSnapshot>> {
-    static REGISTRY: OnceLock<std::sync::Mutex<HashMap<String, PendingSnapshot>>> = OnceLock::new();
-    REGISTRY.get_or_init(Default::default)
+/// Процессный реестр несверенных фискальных операций.
+#[derive(Default)]
+struct PendingRegistry {
+    /// Несверенная операция по заводскому номеру ККТ — единственный источник блокировки.
+    by_kkt: HashMap<String, PendingSnapshot>,
+    /// Подсказка: транспорт → заводской номер ККТ с несверенной операцией на этом порту.
+    hints: HashMap<String, String>,
+}
+
+fn pending_registry() -> std::sync::MutexGuard<'static, PendingRegistry> {
+    static REGISTRY: OnceLock<std::sync::Mutex<PendingRegistry>> = OnceLock::new();
+    match REGISTRY.get_or_init(Default::default).lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
 }
 
 /// Снимает признак «идёт вызов DLL» до освобождения сессии — и при завершении вызова, и
@@ -158,12 +167,26 @@ impl Atol5Driver {
             dll_busy: Arc::new(AtomicBool::new(false)),
             pending_key,
             pending_serial: None,
-            kkt_checked: false,
+            session_kkt: None,
         };
-        // Запись по транспорту — лишь подсказка до того, как станет известен заводской номер
-        // ККТ: после его получения запись другой ККТ к этой не применяется.
+        // Подсказка по транспорту блокирует операции до определения ККТ; после получения
+        // заводского номера запись другой ККТ к этой не применяется.
         if let Some(key) = drv.pending_key.clone() {
-            drv.restore_pending(&key, None);
+            let hinted = {
+                let g = pending_registry();
+                g.hints
+                    .get(&key)
+                    .and_then(|sn| g.by_kkt.get(sn).map(|s| (sn.clone(), s.clone())))
+            };
+            if let Some((serial, snap)) = hinted {
+                tracing::warn!(
+                    key,
+                    kkt = serial,
+                    "АТОЛ: на этом порту была ККТ с несверенной фискальной операцией — операции \
+                     заблокированы до определения ККТ"
+                );
+                drv.apply_snapshot(serial, snap);
+            }
         }
         drv
     }
@@ -179,66 +202,13 @@ impl Atol5Driver {
         }
     }
 
-    fn kkt_key(serial: &str) -> String {
-        format!("atol-kkt:{serial}")
-    }
-
-    /// Заводской номер ККТ, которой принадлежит несверенная операция: номер из восстановленной
-    /// записи или номер ККТ этой сессии.
-    fn owner_serial(&self) -> Option<String> {
-        self.pending_serial.clone().or_else(|| {
-            let sn = self.cached_info.kkt_number.trim();
-            (!sn.is_empty()).then(|| sn.to_string())
-        })
-    }
-
-    /// Ключи текущего устройства в реестре: транспорт и (если известен) заводской номер ККТ.
-    fn registry_keys(&self, serial: Option<&str>) -> Vec<String> {
-        let mut keys = Vec::new();
-        if let Some(key) = &self.pending_key {
-            keys.push(key.clone());
-            if let Some(sn) = serial {
-                keys.push(Self::kkt_key(sn));
-            }
-        }
-        keys
-    }
-
-    /// Запись реестра принадлежит ККТ с номером `serial` (неизвестный номер с любой стороны
-    /// не доказывает чужую ККТ).
-    fn owned_by(snap: &PendingSnapshot, serial: Option<&str>) -> bool {
-        match (snap.kkt_serial.as_deref(), serial) {
-            (Some(a), Some(b)) => a == b,
-            _ => true,
-        }
-    }
-
-    /// Восстанавливает несверенную операцию, сохранённую прежним экземпляром драйвера.
-    /// Запись другой ККТ (`expected_serial` не совпал с номером записи) не применяется.
-    fn restore_pending(&mut self, key: &str, expected_serial: Option<&str>) -> bool {
-        if self.indeterminate_fiscal_op.load(Ordering::SeqCst) {
-            return false;
-        }
-        let snapshot = match pending_registry().lock() {
-            Ok(g) => g.get(key).cloned(),
-            Err(p) => p.into_inner().get(key).cloned(),
-        };
-        let Some(snap) = snapshot else {
-            return false;
-        };
-        if !Self::owned_by(&snap, expected_serial) {
-            return false;
-        }
-        tracing::warn!(
-            key,
-            "АТОЛ: восстановлена несверенная фискальная операция прежнего экземпляра драйвера"
-        );
+    /// Применяет несверенную операцию ККТ `serial` из реестра к памяти драйвера.
+    fn apply_snapshot(&mut self, serial: String, snap: PendingSnapshot) {
         self.fd_before_pending = snap.fd_before;
         self.fn_serial_before_pending = snap.fn_serial_before;
         self.pending_op = snap.op;
-        self.pending_serial = snap.kkt_serial;
+        self.pending_serial = Some(serial);
         self.indeterminate_fiscal_op.store(true, Ordering::SeqCst);
-        true
     }
 
     /// Снимает несверенную операцию только из памяти драйвера (реестр не меняется).
@@ -250,95 +220,89 @@ impl Atol5Driver {
         self.pending_serial = None;
     }
 
-    /// Ключи этой ККТ в реестре: собственные и ключи, связанные с ними в записях этой же ККТ
-    /// (например, транспорт, через который ККТ была доступна прежде). Записи других ККТ
-    /// (другой заводской номер) не затрагиваются: собственный транспортный ключ может быть
-    /// перезаписан как подсказка, связанные ключи чужой ККТ — нет.
-    fn linked_keys(
-        g: &HashMap<String, PendingSnapshot>,
-        own: Vec<String>,
-        serial: Option<&str>,
-    ) -> BTreeSet<String> {
-        let mut keys: BTreeSet<String> = own.iter().cloned().collect();
-        for key in &own {
-            if let Some(snap) = g.get(key).filter(|s| Self::owned_by(s, serial)) {
-                keys.extend(
-                    snap.keys
-                        .iter()
-                        .filter(|k| g.get(*k).is_none_or(|s| Self::owned_by(s, serial)))
-                        .cloned(),
-                );
-            }
-        }
-        keys
+    /// Соединение закрыто или прервано: на том же порту может оказаться другая ККТ, её
+    /// заводской номер нужно подтвердить заново.
+    fn forget_kkt(&mut self) {
+        self.session_kkt = None;
     }
 
-    /// Сохраняет несверенную операцию в реестре процесса.
+    /// Сохраняет несверенную операцию в реестре процесса под заводским номером ККТ-владельца
+    /// и ставит подсказку для транспорта.
     fn publish_pending(&self) {
-        let serial = self.owner_serial();
-        let own = self.registry_keys(serial.as_deref());
-        if own.is_empty() {
+        let (Some(key), Some(serial)) = (&self.pending_key, &self.pending_serial) else {
             return;
-        }
-        let mut g = match pending_registry().lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
         };
-        let keys = Self::linked_keys(&g, own, serial.as_deref());
-        let snap = PendingSnapshot {
-            fd_before: self.fd_before_pending,
-            fn_serial_before: self.fn_serial_before_pending.clone(),
-            op: self.pending_op.clone(),
-            kkt_serial: serial,
-            keys: keys.clone(),
-        };
-        for key in keys {
-            g.insert(key, snap.clone());
-        }
+        let mut g = pending_registry();
+        g.by_kkt.insert(
+            serial.clone(),
+            PendingSnapshot {
+                fd_before: self.fd_before_pending,
+                fn_serial_before: self.fn_serial_before_pending.clone(),
+                op: self.pending_op.clone(),
+            },
+        );
+        g.hints.insert(key.clone(), serial.clone());
     }
 
-    /// Запоминает заводской номер ККТ и сверяет его с реестром: несверенная операция могла
-    /// остаться от прежнего экземпляра драйвера для этой ККТ на другом транспорте. Вызывается
-    /// везде, где номер становится известен. Номер ККТ — главный ключ: операция, восстановленная
-    /// по транспорту, но принадлежащая другой ККТ, к этой не применяется (и из реестра не
-    /// снимается). Возвращает `true`, если блокировка восстановлена по номеру ККТ.
-    fn learn_kkt_serial(&mut self, serial: &str) -> bool {
+    /// Запоминает заводской номер ККТ текущего соединения и сверяет его с реестром.
+    /// Несверенная операция в памяти, принадлежащая другой ККТ (подсказка по транспорту),
+    /// к этой ККТ не применяется и из реестра не снимается.
+    fn learn_kkt_serial(&mut self, serial: &str) {
         let serial = serial.trim();
         if serial.is_empty() {
-            return false;
+            return;
         }
         self.cached_info.kkt_number = serial.to_string();
-        if self.pending_key.is_none() {
-            return false;
-        }
-        if self.indeterminate_fiscal_op.load(Ordering::SeqCst)
-            && self.pending_serial.as_deref().is_some_and(|p| p != serial)
-        {
-            tracing::warn!(
-                kkt = serial,
-                other = self.pending_serial.as_deref().unwrap_or_default(),
-                "АТОЛ: несверенная операция по транспорту принадлежит другой ККТ — к этой ККТ не применяется"
-            );
-            self.forget_local_pending();
-        }
-        let restored = self.restore_pending(&Self::kkt_key(serial), Some(serial));
+        self.session_kkt = Some(serial.to_string());
+        let Some(key) = self.pending_key.clone() else {
+            return;
+        };
         if self.indeterminate_fiscal_op.load(Ordering::SeqCst) {
-            if self.pending_serial.is_none() {
-                self.pending_serial = Some(serial.to_string());
+            match self.pending_serial.as_deref() {
+                Some(owner) if owner == serial => return,
+                Some(owner) => {
+                    tracing::warn!(
+                        kkt = serial,
+                        other = owner,
+                        "АТОЛ: несверенная операция по подсказке транспорта принадлежит другой ККТ — к этой ККТ не применяется"
+                    );
+                    self.forget_local_pending();
+                }
+                None => {
+                    // Операция без владельца (не должна возникать в режиме реестра) —
+                    // считается операцией этой ККТ: блокировка сохраняется.
+                    self.pending_serial = Some(serial.to_string());
+                    self.publish_pending();
+                    return;
+                }
             }
-            self.publish_pending();
         }
-        self.kkt_checked = true;
-        restored
+        let mut g = pending_registry();
+        if let Some(snap) = g.by_kkt.get(serial).cloned() {
+            g.hints.insert(key.clone(), serial.to_string());
+            drop(g);
+            tracing::warn!(
+                key,
+                kkt = serial,
+                "АТОЛ: восстановлена несверенная фискальная операция этой ККТ"
+            );
+            self.apply_snapshot(serial.to_string(), snap);
+        } else if g.hints.get(&key).is_some_and(|sn| sn != serial) {
+            // Подсказка устарела: на порту другая ККТ. Запись прежней ККТ остаётся в реестре.
+            g.hints.remove(&key);
+        }
     }
 
-    /// Перед фискальной операцией драйвера с реестром заводской номер ККТ должен быть известен
-    /// в этой сессии и проверен по реестру: иначе несверенная операция этой ККТ, оставшаяся
-    /// от прежнего экземпляра на другом транспорте, была бы пропущена. Номер запрашивается
-    /// у ККТ; не получен — операция не выполняется.
-    async fn ensure_kkt_identified(&mut self) -> Result<()> {
-        if self.pending_key.is_none() || self.kkt_checked {
-            return Ok(());
+    /// Перед фискальной операцией, сверкой или снятием блокировки драйвер с реестром должен
+    /// знать заводской номер ККТ текущего соединения и проверить по нему реестр. Номер
+    /// запрашивается у ККТ; не получен — операция не выполняется. Возвращает номер ККТ
+    /// (`None` — драйвер не участвует в реестре).
+    async fn ensure_kkt_identified(&mut self) -> Result<Option<String>> {
+        if self.pending_key.is_none() {
+            return Ok(None);
+        }
+        if let Some(sn) = &self.session_kkt {
+            return Ok(Some(sn.clone()));
         }
         for (kind, secs) in [("getDeviceInfo", 5), ("getDeviceStatus", 10)] {
             if let Ok(reply) = self
@@ -347,8 +311,8 @@ impl Atol5Driver {
             {
                 if let Some(sn) = Self::serial_of(&reply) {
                     self.learn_kkt_serial(&sn);
-                    if self.kkt_checked {
-                        return Ok(());
+                    if self.session_kkt.is_some() {
+                        return Ok(self.session_kkt.clone());
                     }
                 }
             }
@@ -358,6 +322,21 @@ impl Atol5Driver {
              не выполнялась. Проверьте связь с ККТ и повторите"
                 .into(),
         ))
+    }
+
+    /// Готовность к фискальной операции: ККТ определена, предыдущая операция сверена.
+    /// Одна и та же проверка — перед оплатой по карте и перед отправкой документа в ККТ.
+    async fn ensure_fiscal_ready(&mut self) -> Result<Option<String>> {
+        let owner = self.ensure_kkt_identified().await?;
+        self.ensure_reconciled().await?;
+        Ok(owner)
+    }
+
+    /// Порт закрывается после каждой команды: каждая команда начинается с неподтверждённой ККТ.
+    fn begin_command(&mut self) {
+        if self.settings.close_port_after_command {
+            self.forget_kkt();
+        }
     }
 
     /// Заводской номер ККТ из ответа getDeviceStatus/getDeviceInfo.
@@ -402,37 +381,54 @@ impl Atol5Driver {
         }
     }
 
+    /// Задания, создающие фискальный документ или меняющие регистрацию/ФН: перед ними ККТ
+    /// должна быть определена, а предыдущая операция — сверена.
+    fn is_fiscal_kind(kind: &str) -> bool {
+        Self::is_receipt_kind(kind)
+            || matches!(
+                kind,
+                "openShift" | "closeShift" | "cashIn" | "cashOut" | "registration" | "fnChange"
+            )
+    }
+
     async fn run_json_task(&mut self, task: &Value, total_timeout: Duration) -> Result<Value> {
         let kind = task["type"].as_str().unwrap_or_default();
         let receipt = Self::is_receipt_kind(kind);
-        let fiscal = receipt || matches!(kind, "openShift" | "closeShift" | "cashIn" | "cashOut");
-        if !fiscal {
+        if !Self::is_fiscal_kind(kind) {
             return self.dispatch_json(task, total_timeout).await;
         }
-        self.ensure_kkt_identified().await?;
-        self.ensure_reconciled().await?;
+        let owner = self.ensure_fiscal_ready().await?;
         // Номер последнего ФД до операции — основа последующей сверки. Он читается только
         // в этой же операции: ранее известный номер мог устареть (другой клиент пробил
         // документ), и рост номера ложно «подтвердил» бы чужой ФД. Не прочитан — сверка
         // невозможна, при потере ответа операция блокируется до ручного подтверждения.
         let state_before = self.query_fn_state().await;
-        // Флаг остаётся установленным и при внешней отмене будущего во время вызова DLL.
-        self.indeterminate_fiscal_op.store(true, Ordering::SeqCst);
-        self.fd_before_pending = state_before.as_ref().map(|s| s.fd);
         // Заводской номер ФН читается в той же операции (кэш сведений о ФН мог устареть).
         // Смена ФН между операцией и сверкой — не доказательство исхода. getFnStatus может не
         // содержать номер ФН — тогда он читается из getFnInfo; без него «не пробит» не
         // подтверждается.
-        let serial_before = match state_before {
+        let serial_before = match &state_before {
             Some(FnState {
                 serial: Some(serial),
                 ..
-            }) => Some(serial),
+            }) => Some(serial.clone()),
             Some(_) => self.query_fn_serial().await,
             None => None,
         };
+        // Ошибка транспорта при подготовке сбрасывает определённую ККТ: на порту уже может
+        // быть другая ККТ — документ не отправляется.
+        if owner.is_some() && self.session_kkt != owner {
+            return Err(OpenKkmError::DeviceInactive(
+                "АТОЛ: связь с ККТ прервалась при подготовке операции — фискальная операция не \
+                 выполнялась. Проверьте связь с ККТ и повторите"
+                    .into(),
+            ));
+        }
+        // Флаг остаётся установленным и при внешней отмене будущего во время вызова DLL.
+        self.indeterminate_fiscal_op.store(true, Ordering::SeqCst);
+        self.fd_before_pending = state_before.as_ref().map(|s| s.fd);
         self.fn_serial_before_pending = serial_before;
-        self.pending_serial = self.owner_serial();
+        self.pending_serial = owner;
         self.pending_op = Some(PendingOp {
             kind: kind.to_string(),
             total_kopecks: if receipt {
@@ -486,27 +482,15 @@ impl Atol5Driver {
         )
     }
 
+    /// Сверка завершена: блокировка снимается из памяти и из реестра — запись ККТ-владельца
+    /// и все подсказки транспортов, указывающие на неё. Записи других ККТ не затрагиваются.
     fn clear_pending(&mut self) {
-        self.indeterminate_fiscal_op.store(false, Ordering::SeqCst);
-        self.fd_before_pending = None;
-        self.fn_serial_before_pending = None;
-        self.pending_op = None;
-        let serial = self.owner_serial();
-        self.pending_serial = None;
-        let own = self.registry_keys(serial.as_deref());
-        if !own.is_empty() {
-            let mut g = match pending_registry().lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            // Записи другой ККТ (в том числе по общему транспорту) сверка этой ККТ не снимает.
-            for key in Self::linked_keys(&g, own, serial.as_deref()) {
-                if g.get(&key)
-                    .is_some_and(|s| Self::owned_by(s, serial.as_deref()))
-                {
-                    g.remove(&key);
-                }
-            }
+        let owner = self.pending_serial.take();
+        self.forget_local_pending();
+        if let (Some(_), Some(serial)) = (&self.pending_key, owner) {
+            let mut g = pending_registry();
+            g.by_kkt.remove(&serial);
+            g.hints.retain(|_, sn| *sn != serial);
         }
     }
 
@@ -574,16 +558,17 @@ impl Atol5Driver {
             }
             None => return Err("ККТ не вернула номер последнего документа".into()),
         }
-        if let Some(doc_type) = ["receiptType", "type"]
+        // Тип документа обязателен: совпадение номера ФД и суммы не отличает наш чек от
+        // чужого документа (например, возврата на ту же сумму).
+        let doc_type = ["receiptType", "type"]
             .iter()
             .find_map(|k| params.get(*k).and_then(Value::as_str))
-        {
-            if doc_type != pending.kind {
-                return Err(format!(
-                    "тип последнего документа ({doc_type}) не совпадает с операцией ({})",
-                    pending.kind
-                ));
-            }
+            .ok_or_else(|| "ККТ не вернула тип последнего документа".to_string())?;
+        if doc_type != pending.kind {
+            return Err(format!(
+                "тип последнего документа ({doc_type}) не совпадает с операцией ({})",
+                pending.kind
+            ));
         }
         let actual = params.get("total").and_then(Self::as_kopecks);
         if Self::is_receipt_kind(&pending.kind) {
@@ -611,10 +596,11 @@ impl Atol5Driver {
     /// Исход НОВОЙ операции определён (она не выполнялась), поэтому не Indeterminate.
     fn blocked(reason: &str) -> OpenKkmError {
         OpenKkmError::DeviceInactive(format!(
-            "АТОЛ: предыдущая фискальная операция не сверена ({reason}). Новые фискальные \
-             операции не выполняются: проверьте последний документ на ККТ и выполните GetDataKKT; \
-             если номер ФД до операции неизвестен — после ручной сверки выполните \
-             DoAdditionalAction с AdditionalActions = \"ConfirmFiscalReconciled\""
+            "АТОЛ: предыдущая фискальная операция не сверена ({reason}). Сначала выполните \
+             сверку: новые фискальные операции не выполняются — проверьте последний документ \
+             на ККТ и выполните GetDataKKT; если исход не подтверждается автоматически — после \
+             ручной сверки выполните DoAdditionalAction с AdditionalActions = \
+             \"ConfirmFiscalReconciled\""
         ))
     }
 
@@ -639,12 +625,22 @@ impl Atol5Driver {
         }
     }
 
-    /// Сверка по номеру последнего ФД. Документ считается пробитым только если номер вырос
-    /// ровно на 1 и реквизиты последнего документа совпали с операцией; рост больше чем на 1
-    /// или несовпадение реквизитов — неподтверждённый исход, блокировка сохраняется.
-    /// «Не пробит» — только если номер ФД не изменился и ФН тот же: уменьшение номера или
-    /// смена заводского номера ФН (замена ФН) ничего не доказывает — блокировка сохраняется.
+    /// Сверка по номеру последнего ФД. Автоматически подтверждается только одно из двух:
+    /// «пробит» — номер ФД вырос ровно на 1, заводской номер ФН известен до и после операции
+    /// и не изменился, тип и сумма последнего документа совпали с операцией; «не пробит» —
+    /// номер ФД и известный с обеих сторон ФН не изменились. Всё остальное (рост больше чем
+    /// на 1, уменьшение номера, смена или неизвестный номер ФН, несовпадение или отсутствие
+    /// реквизитов) — неподтверждённый исход, блокировка сохраняется до ручной сверки.
     async fn reconcile_pending(&mut self) -> Result<Reconciled> {
+        // Драйвер с реестром сверяет только операцию ККТ, подтверждённой в этом соединении:
+        // иначе документы другой ККТ сняли бы её блокировку.
+        if self.pending_key.is_some()
+            && (self.session_kkt.is_none() || self.session_kkt != self.pending_serial)
+        {
+            return Err(Self::blocked(
+                "не удалось определить ККТ, сверка невозможна",
+            ));
+        }
         let Some(state) = self.query_fn_state().await else {
             return Err(Self::blocked("не удалось прочитать номер последнего ФД"));
         };
@@ -654,55 +650,56 @@ impl Atol5Driver {
         };
         let serial_before = self.fn_serial_before_pending.clone();
         // Номер ФН после операции читается всегда: при неизвестном номере с любой стороны
-        // замену ФН исключить нельзя, и «номер ФД не изменился» ничего не доказывает.
+        // замену ФН исключить нельзя — ни «не пробит», ни «пробит» не подтверждаются.
         let serial_now = match state.serial {
             Some(s) => Some(s),
             None => self.query_fn_serial().await,
         };
+        let unverified = |reason: String| {
+            tracing::warn!(fd = now, before, "АТОЛ: сверка не подтверждена — {reason}");
+            Ok(Reconciled::Unverified { fd: now, reason })
+        };
         if let (Some(was), Some(is)) = (&serial_before, &serial_now) {
             if was != is {
-                let reason = format!(
+                return unverified(format!(
                     "заводской номер ФН изменился ({was} → {is}): вероятно, заменён ФН, сверьте вручную"
-                );
-                tracing::warn!(fd = now, before, "АТОЛ: сверка не подтверждена — {reason}");
-                return Ok(Reconciled::Unverified { fd: now, reason });
+                ));
             }
         }
         if now < before {
-            let reason = format!(
+            return unverified(format!(
                 "номер ФД уменьшился с {before} до {now}: вероятно, заменён ФН, сверьте вручную"
-            );
-            tracing::warn!(fd = now, before, "АТОЛ: сверка не подтверждена — {reason}");
-            return Ok(Reconciled::Unverified { fd: now, reason });
+            ));
+        }
+        if now - before > 1 {
+            return unverified(format!(
+                "номер ФД вырос с {before} до {now}: после операции пробиты и другие документы"
+            ));
+        }
+        let unknown = match (&serial_before, &serial_now) {
+            (Some(_), Some(_)) => None,
+            (None, Some(_)) => Some("до операции"),
+            (Some(_), None) => Some("после операции"),
+            (None, None) => Some("до и после операции"),
+        };
+        if let Some(side) = unknown {
+            let fd_change = if now == before {
+                format!("номер ФД не изменился ({now})")
+            } else {
+                format!("номер ФД вырос с {before} до {now}")
+            };
+            return unverified(format!(
+                "{fd_change}, но заводской номер ФН {side} неизвестен: нельзя исключить \
+                 замену ФН, сверьте вручную"
+            ));
         }
         if now == before {
-            let unknown = match (&serial_before, &serial_now) {
-                (Some(_), Some(_)) => None,
-                (None, Some(_)) => Some("до операции"),
-                (Some(_), None) => Some("после операции"),
-                (None, None) => Some("до и после операции"),
-            };
-            if let Some(side) = unknown {
-                let reason = format!(
-                    "номер ФД не изменился ({now}), но заводской номер ФН {side} неизвестен: \
-                     нельзя исключить замену ФН, сверьте вручную"
-                );
-                tracing::warn!(fd = now, before, "АТОЛ: сверка не подтверждена — {reason}");
-                return Ok(Reconciled::Unverified { fd: now, reason });
-            }
             self.clear_pending();
             tracing::info!(
                 fd = now,
                 "АТОЛ: сверка — неподтверждённая операция не пробита"
             );
             return Ok(Reconciled::NotPrinted);
-        }
-        if now - before > 1 {
-            let reason = format!(
-                "номер ФД вырос с {before} до {now}: после операции пробиты и другие документы"
-            );
-            tracing::warn!(fd = now, before, "АТОЛ: сверка не подтверждена — {reason}");
-            return Ok(Reconciled::Unverified { fd: now, reason });
         }
         match self.verify_last_document(now).await {
             Ok(params) => {
@@ -848,7 +845,31 @@ impl Atol5Driver {
         }
     }
 
+    /// Выполняет JSON-задание. Закрытие сессии из-за ошибки, переподключение и ошибка
+    /// транспорта сбрасывают подтверждённую ККТ: следующая фискальная операция определит её
+    /// заново (на том же порту может оказаться другая ККТ).
     async fn dispatch_json(&mut self, task: &Value, total_timeout: Duration) -> Result<Value> {
+        let mut reconnected = false;
+        let result = self
+            .dispatch_raw(task, total_timeout, &mut reconnected)
+            .await;
+        let dto = matches!(self.backend, AtolBackend::Dto10(_));
+        let dropped = reconnected
+            || result.as_ref().err().is_some_and(|e| {
+                dto || e.is_retryable_transport() || matches!(e, OpenKkmError::Indeterminate(_))
+            });
+        if dropped {
+            self.forget_kkt();
+        }
+        result
+    }
+
+    async fn dispatch_raw(
+        &mut self,
+        task: &Value,
+        total_timeout: Duration,
+        reconnected: &mut bool,
+    ) -> Result<Value> {
         let close_after = self.settings.close_port_after_command;
         let busy = Arc::clone(&self.dll_busy);
         match &mut self.backend {
@@ -905,6 +926,7 @@ impl Atol5Driver {
                                 tid,
                                 "АТОЛ: ККТ не подтвердила, что TID свободен, переподключение и повтор"
                             );
+                            *reconnected = true;
                             transport.disconnect().await;
                             transport.ensure_connected(3).await?;
                             continue;
@@ -1764,7 +1786,24 @@ impl DeviceDriver for Atol5Driver {
         Ok(())
     }
 
+    /// Перед оплатой по карте — та же проверка, что и перед отправкой чека: сборка задания,
+    /// определение ККТ по заводскому номеру, проверка реестра и сверка предыдущей операции.
+    /// Отказ здесь — до списания денег.
+    async fn prepare_check(&mut self, request: &CommandRequest) -> Result<()> {
+        if !matches!(request.command.as_str(), "RegisterCheck" | "") {
+            return Ok(());
+        }
+        let task = self.build_register_check_task(request)?;
+        if task["type"] == "nonFiscal" {
+            return Ok(());
+        }
+        self.begin_command();
+        self.ensure_fiscal_ready().await?;
+        Ok(())
+    }
+
     async fn init(&mut self) -> Result<()> {
+        self.begin_command();
         let status = self
             .run_json_task(
                 &json!({ "type": "getDeviceStatus" }),
@@ -2009,6 +2048,7 @@ impl DeviceDriver for Atol5Driver {
     }
 
     async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
+        self.begin_command();
         let id_cmd = request.id_command.clone().unwrap_or_default();
         let num = self.config.num_device;
         let timeout = Duration::from_secs(
@@ -2126,8 +2166,9 @@ impl DeviceDriver for Atol5Driver {
                 let task = self.build_register_check_task(request)?;
                 let fiscal = task["type"] != "nonFiscal";
                 if fiscal {
-                    // До отмены «зависшего» документа: сначала сверка предыдущей операции.
-                    self.ensure_reconciled().await?;
+                    // До отмены «зависшего» документа: сначала определение ККТ и сверка
+                    // предыдущей операции.
+                    self.ensure_fiscal_ready().await?;
                 }
                 if fiscal
                     && request
@@ -2295,7 +2336,18 @@ impl DeviceDriver for Atol5Driver {
                 let action = request.additional_actions.as_deref().unwrap_or("");
                 match action {
                     "ConfirmFiscalReconciled" => {
-                        // Явное подтверждение оператора после ручной сверки по ФН.
+                        // Явное подтверждение оператора после ручной сверки по ФН. Снимается
+                        // только блокировка ККТ, подтверждённой в этом соединении: подсказка
+                        // по транспорту для другой ККТ отбрасывается при определении ККТ, а
+                        // запись той ККТ в реестре остаётся.
+                        if self.ensure_kkt_identified().await.is_err() {
+                            return Err(OpenKkmError::DeviceInactive(
+                                "АТОЛ: не удалось определить ККТ (заводской номер не получен), \
+                                 сверка невозможна — блокировка не снята. Проверьте связь с ККТ \
+                                 и повторите"
+                                    .into(),
+                            ));
+                        }
                         if self.indeterminate_fiscal_op.load(Ordering::SeqCst) {
                             tracing::warn!("АТОЛ: блокировка фискальных операций снята оператором");
                         }
@@ -2390,6 +2442,7 @@ impl DeviceDriver for Atol5Driver {
     }
 
     async fn reset_connection(&mut self) {
+        self.forget_kkt();
         match &mut self.backend {
             AtolBackend::Dto10(sess) => {
                 if let Ok(guard) = Arc::clone(sess).try_lock_owned() {
@@ -2734,11 +2787,9 @@ mod tests {
             "применена запись ККТ A"
         );
         {
-            let g = pending_registry()
-                .lock()
-                .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
-            let a = g.get(&Atol5Driver::kkt_key(KKT_A)).map(|s| s.fd_before);
-            let b = g.get(&Atol5Driver::kkt_key(KKT_B)).map(|s| s.fd_before);
+            let g = pending_registry();
+            let a = g.by_kkt.get(KKT_A).map(|s| s.fd_before);
+            let b = g.by_kkt.get(KKT_B).map(|s| s.fd_before);
             assert_eq!(
                 (a, b),
                 (Some(Some(50)), Some(Some(70))),
@@ -2814,6 +2865,210 @@ mod tests {
         Ok(())
     }
 
+    fn confirm_request() -> CommandRequest {
+        CommandRequest {
+            command: "DoAdditionalAction".into(),
+            additional_actions: Some("ConfirmFiscalReconciled".into()),
+            ..Default::default()
+        }
+    }
+
+    fn sent(seen: &Arc<std::sync::Mutex<Vec<String>>>, kind: &str) -> usize {
+        seen.lock()
+            .map(|g| g.iter().filter(|k| *k == kind).count())
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Скриптовая ККТ, сообщающая заводской номер `serial()` (`None` — номер не сообщает);
+    /// фискальные задания выполняются с реквизитами, getFnStatus — ФД 10.
+    fn kkt_with_serial(
+        serial: impl Fn() -> Option<&'static str> + Send + Sync + 'static,
+    ) -> (MockTransport, Arc<std::sync::Mutex<Vec<String>>>) {
+        scripted_kkt(move |kind, _| match kind {
+            "getDeviceInfo" | "getDeviceStatus" => Some(match serial() {
+                Some(sn) => json!({"deviceInfo":{"serial": sn}}),
+                None => json!({"deviceInfo":{}}),
+            }),
+            "getFnStatus" => {
+                Some(json!({"fnStatus":{"fiscalDocumentNumber": 10, "serial": FN_SERIAL}}))
+            }
+            "reportX" => None,
+            _ => Some(
+                json!({"fiscalParams":{"fiscalDocumentNumber": 11, "fiscalDocumentSign": "1"}}),
+            ),
+        })
+    }
+
+    /// Ревью (п.1): подтверждённая ККТ сбрасывается при закрытии порта, переподключении и
+    /// ошибке транспорта. На тот же порт подключили другую ККТ с несверенной операцией —
+    /// она определяется заново, и её блокировка не пропускается.
+    #[tokio::test]
+    async fn kkt_identity_is_forgotten_when_connection_drops() -> Result<()> {
+        const KKT_A: &str = "00106700000020-drop-a";
+        const KKT_B: &str = "00106700000021-drop-b";
+        pending_on_transport_a("atol-drop-other", KKT_B).await?;
+        let short = Duration::from_millis(200);
+        for (port, how) in [
+            ("atol-drop-port1", "reset"),
+            ("atol-drop-port2", "transport"),
+            ("atol-drop-port3", "close_after"),
+        ] {
+            let swapped = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&swapped);
+            let (mock, seen) = kkt_with_serial(move || {
+                Some(if flag.load(Ordering::SeqCst) {
+                    KKT_B
+                } else {
+                    KKT_A
+                })
+            });
+            let mut cfg = shared_cfg(port);
+            if how == "close_after" {
+                if let Some(atol) = cfg.atol.as_mut() {
+                    atol.close_port_after_command = true;
+                }
+            }
+            let mut drv = Atol5Driver::new_shared(cfg, Box::new(mock));
+            let open = CommandRequest {
+                command: "OpenShift".into(),
+                ..Default::default()
+            };
+            drv.execute(&open).await?;
+            match how {
+                "reset" => drv.reset_connection().await,
+                "transport" => assert!(drv
+                    .run_json_task(&json!({"type":"reportX"}), short)
+                    .await
+                    .is_err()),
+                _ => {}
+            }
+            swapped.store(true, Ordering::SeqCst);
+            let res = drv.execute(&open).await;
+            assert!(
+                matches!(&res, Err(OpenKkmError::DeviceInactive(m)) if m.contains("не сверена")),
+                "{how}: {res:?}"
+            );
+            assert_eq!(
+                sent(&seen, "openShift"),
+                1,
+                "{how}: смена на ККТ B не открывалась"
+            );
+            assert_eq!(drv.pending_serial.as_deref(), Some(KKT_B), "{how}");
+            // Запись ККТ B остаётся в реестре для следующего сценария.
+            drv.forget_local_pending();
+        }
+        pending_registry().by_kkt.remove(KKT_B);
+        Ok(())
+    }
+
+    /// Ревью (п.3): проверка готовности перед оплатой по карте выполняет ту же идентификацию
+    /// ККТ и проверку реестра, что и чек: отказ — до списания денег.
+    #[tokio::test]
+    async fn prepare_check_identifies_kkt_before_payment() -> Result<()> {
+        const KKT: &str = "00106700000022-prepare";
+        pending_on_transport_a("atol-prepare-a", KKT).await?;
+        let (mock, seen) = kkt_with_serial(|| Some(KKT));
+        let mut moved = Atol5Driver::new_shared(shared_cfg("atol-prepare-b"), Box::new(mock));
+        assert!(
+            moved.validate_check(&sale_request()).is_ok(),
+            "без обмена с ККТ блокировка не видна"
+        );
+        let res = moved.prepare_check(&sale_request()).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::DeviceInactive(m)) if m.contains("не сверена")),
+            "{res:?}"
+        );
+        assert_eq!(sent(&seen, "sell"), 0);
+        moved.clear_pending();
+        // ККТ не сообщает номер — отказ до оплаты.
+        let (mock, _) = kkt_with_serial(|| None);
+        let mut unknown = Atol5Driver::new_shared(shared_cfg("atol-prepare-c"), Box::new(mock));
+        let res = unknown.prepare_check(&sale_request()).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::DeviceInactive(m)) if m.contains("не удалось определить ККТ")),
+            "{res:?}"
+        );
+        // Определённая ККТ без несверенных операций — проверка проходит.
+        let (mock, _) = kkt_with_serial(|| Some("00106700000023-prepare-ok"));
+        let mut ok = Atol5Driver::new_shared(shared_cfg("atol-prepare-d"), Box::new(mock));
+        ok.prepare_check(&sale_request()).await?;
+        Ok(())
+    }
+
+    /// Ревью (п.4): после перестановки касс на порту восстановлена подсказка с операцией
+    /// прежней ККТ. ConfirmFiscalReconciled без подтверждённого номера текущей ККТ — ошибка;
+    /// для другой ККТ — снимается только подсказка, запись прежней ККТ остаётся.
+    #[tokio::test]
+    async fn confirm_reconciled_requires_identified_kkt() -> Result<()> {
+        const KKT_A: &str = "00106700000024-confirm-a";
+        const KKT_B: &str = "00106700000025-confirm-b";
+        const PORT: &str = "atol-confirm-port";
+        pending_on_transport_a(PORT, KKT_A).await?;
+        let has_record = || pending_registry().by_kkt.contains_key(KKT_A);
+        // Новая ККТ на порту не сообщает номер.
+        let (mock, _) = kkt_with_serial(|| None);
+        let mut silent = Atol5Driver::new_shared(shared_cfg(PORT), Box::new(mock));
+        assert!(
+            silent.indeterminate_fiscal_op.load(Ordering::SeqCst),
+            "подсказка"
+        );
+        let res = silent.execute(&confirm_request()).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::DeviceInactive(m)) if m.contains("сверка невозможна")),
+            "{res:?}"
+        );
+        assert!(has_record(), "запись ККТ A не снята");
+        // Другая ККТ: подсказка отброшена, запись ККТ A остаётся.
+        let (mock, _) = kkt_with_serial(|| Some(KKT_B));
+        let mut other = Atol5Driver::new_shared(shared_cfg(PORT), Box::new(mock));
+        other.execute(&confirm_request()).await?;
+        assert!(!other.indeterminate_fiscal_op.load(Ordering::SeqCst));
+        assert!(has_record(), "запись ККТ A не снята");
+        // Сама ККТ A — блокировка снимается.
+        let (mock, _) = kkt_with_serial(|| Some(KKT_A));
+        let mut own = Atol5Driver::new_shared(shared_cfg("atol-confirm-port2"), Box::new(mock));
+        own.execute(&confirm_request()).await?;
+        assert!(!has_record());
+        Ok(())
+    }
+
+    /// Ревью (п.5): регистрация и замена ФН (KkmRegOfd) требуют определения ККТ и отсутствия
+    /// несверенной операции.
+    #[tokio::test]
+    async fn registration_requires_identified_and_reconciled_kkt() -> Result<()> {
+        const KKT: &str = "00106700000026-reg";
+        pending_on_transport_a("atol-reg-a", KKT).await?;
+        for command in ["ChangeKkm", "ChangeFn"] {
+            let req = CommandRequest {
+                command: "KkmRegOfd".into(),
+                reg_kkm_ofd: Some(openkkm_core::api::RegKkmOfd {
+                    command: command.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let (mock, seen) = kkt_with_serial(|| Some(KKT));
+            let mut drv = Atol5Driver::new_shared(shared_cfg("atol-reg-b"), Box::new(mock));
+            let res = drv.execute(&req).await;
+            assert!(
+                matches!(&res, Err(OpenKkmError::DeviceInactive(m)) if m.contains("Сначала выполните сверку")),
+                "{command}: {res:?}"
+            );
+            assert_eq!(sent(&seen, "registration") + sent(&seen, "fnChange"), 0);
+            drv.forget_local_pending();
+            let (mock, seen) = kkt_with_serial(|| None);
+            let mut unknown = Atol5Driver::new_shared(shared_cfg("atol-reg-c"), Box::new(mock));
+            let res = unknown.execute(&req).await;
+            assert!(
+                matches!(&res, Err(OpenKkmError::DeviceInactive(m)) if m.contains("не удалось определить ККТ")),
+                "{command}: {res:?}"
+            );
+            assert_eq!(sent(&seen, "registration") + sent(&seen, "fnChange"), 0);
+        }
+        pending_registry().by_kkt.remove(KKT);
+        Ok(())
+    }
+
     /// Драйвер с явным транспортом (без реестра) не видит чужих блокировок.
     #[test]
     fn unshared_driver_ignores_registry() {
@@ -2821,6 +3076,7 @@ mod tests {
         let shared = Atol5Driver::new_shared(cfg.clone(), Box::new(MockTransport::new("m")));
         let mut snap = shared;
         snap.fd_before_pending = Some(1);
+        snap.pending_serial = Some("00106700000013-unshared".into());
         snap.indeterminate_fiscal_op.store(true, Ordering::SeqCst);
         snap.publish_pending();
         let plain = Atol5Driver::new(cfg.clone(), Box::new(MockTransport::new("m")));
@@ -3112,7 +3368,8 @@ mod tests {
     /// Ответ getLastFiscalParams для ФД `fd` на сумму `total`.
     fn last_params(fd: u64, total: f64) -> Option<Value> {
         Some(json!({"fiscalParams":{
-            "fiscalDocumentNumber": fd, "fiscalDocumentSign": "123456", "total": total
+            "fiscalDocumentNumber": fd, "fiscalDocumentSign": "123456", "total": total,
+            "receiptType": "sell"
         }}))
     }
 
@@ -3506,6 +3763,72 @@ mod tests {
         Ok(())
     }
 
+    /// Ревью (п.2): рост номера ФД на 1 и совпавшая сумма, но тип последнего документа не
+    /// сообщён — чужой документ на ту же сумму не исключён: блокировка.
+    #[tokio::test]
+    async fn fd_growth_by_one_without_doc_type_is_not_confirmation() {
+        let last = Some(json!({"fiscalParams":{
+            "fiscalDocumentNumber": 51, "fiscalDocumentSign": "123456", "total": 10.0
+        }}));
+        let (first, second, sells, drv) = reconcile_case(51, last).await;
+        assert_unverified(&first, &second, 51);
+        assert!(
+            matches!(&first, Err(OpenKkmError::Indeterminate(m)) if m.contains("тип последнего документа")),
+            "{first:?}"
+        );
+        assert_eq!(sells, 1);
+        assert!(drv.indeterminate_fiscal_op.load(Ordering::SeqCst));
+    }
+
+    /// Ревью (п.2): рост номера ФД на 1, тип и сумма совпали, но заводской номер ФН до или
+    /// после операции неизвестен — после замены ФН совпадение номера ФД и суммы чужого чека
+    /// не доказывает, что пробит наш чек: блокировка.
+    #[tokio::test]
+    async fn fd_growth_by_one_with_unknown_fn_serial_is_not_confirmation() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        // (номер ФН до операции, номер ФН после операции) из getFnInfo.
+        for (before, after) in [
+            (None, Some("9999000000000002")),
+            (Some(FN_SERIAL), None),
+            (None, None),
+        ] {
+            let fd = Arc::new(AtomicU64::new(50));
+            let info_calls = Arc::new(AtomicUsize::new(0));
+            let (fd_c, calls_c) = (Arc::clone(&fd), Arc::clone(&info_calls));
+            let (mock, _) = scripted_kkt(move |kind, _| match kind {
+                "getFnStatus" => {
+                    Some(json!({"fnStatus":{"fiscalDocumentNumber": fd_c.load(Ordering::SeqCst)}}))
+                }
+                "getFnInfo" => {
+                    let serial = if calls_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                        before
+                    } else {
+                        after
+                    };
+                    Some(match serial {
+                        Some(s) => json!({"fnInfo":{"serial": s}}),
+                        None => json!({"fnInfo":{}}),
+                    })
+                }
+                "sell" => {
+                    fd_c.store(51, Ordering::SeqCst);
+                    Some(json!({}))
+                }
+                "getLastFiscalParams" => last_params(51, 10.0),
+                _ => Some(json!({})),
+            });
+            let mut drv = Atol5Driver::new(test_driver().config, Box::new(mock));
+            let out = drv
+                .run_json_task(&sell_task(10.0), Duration::from_millis(300))
+                .await;
+            assert!(
+                matches!(&out, Err(OpenKkmError::Indeterminate(m))
+                    if m.contains("ФД №51") && m.contains("заводской номер ФН")),
+                "{before:?}/{after:?}: {out:?}"
+            );
+            assert!(drv.indeterminate_fiscal_op.load(Ordering::SeqCst));
+        }
+    }
     /// Ревью: номер ФД уменьшился (например, после замены ФН) — это не доказательство,
     /// что чек не пробит. Блокировка сохраняется, повтор продажи не отправляется.
     #[tokio::test]
