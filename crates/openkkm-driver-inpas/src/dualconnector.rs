@@ -308,49 +308,42 @@ pub fn parse_xml_response(raw_bytes: &[u8]) -> Result<SmartSaleMessage> {
 
     let mut msg = SmartSaleMessage::new();
     let mut cursor = 0usize;
-    let bytes = xml.as_bytes();
-    while cursor < bytes.len() {
-        let Some(rel_start) = xml[cursor..].find("<field") else {
-            break;
-        };
+    while let Some(rel_start) = xml[cursor..].find("<field") {
         let tag_start = cursor + rel_start;
-        let Some(rel_gt) = xml[tag_start..].find('>') else {
-            break;
-        };
-        let open_end = tag_start + rel_gt;
-        let open_header = &xml[tag_start..=open_end];
-
-        // Self-closing <field id="19"/>
-        if open_header.ends_with("/>") {
-            cursor = open_end + 1;
+        let after_name = tag_start + "<field".len();
+        // Другой элемент с тем же началом имени (<fields>, <fieldset>) — не поле.
+        if !xml[after_name..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() || c == '>' || c == '/')
+        {
+            cursor = after_name;
             continue;
         }
-
-        let Some(rel_close) = xml[open_end + 1..].find("</field>") else {
-            break;
+        let field = parse_field(&xml, after_name).map_err(|reason| OpenKkmError::Protocol {
+            protocol: "INPAS-DC-HTTP".into(),
+            message: format!(
+                "Не удалось однозначно разобрать поле XML-ответа DualConnector: {reason}"
+            ),
+        })?;
+        cursor = field.end;
+        let Some(value) = field.value else {
+            // Пустой элемент <field id="19"/> — значения нет.
+            continue;
         };
-        let val_start = open_end + 1;
-        let val_end = val_start + rel_close;
-        cursor = val_end + "</field>".len();
-
-        // Extract id="XX" or id='XX'
-        let id_val = extract_id_attr(open_header);
-        if let Some(tag_num) = id_val.and_then(|s| s.trim().parse::<u8>().ok()) {
-            use crate::protocol::tags;
-            if matches!(
-                tag_num,
-                tags::OPERATION_CODE | tags::TERMINAL_ID | tags::AMOUNT
-            ) && msg.fields.contains_key(&tag_num)
-            {
-                return Err(OpenKkmError::Protocol {
-                    protocol: "INPAS-DC-HTTP".into(),
-                    message: format!("Повторное поле DualConnector {tag_num}"),
-                });
-            }
-            let decoded_val = xml_unescape(&xml[val_start..val_end]);
-            let (encoded, _, _) = WINDOWS_1251.encode(&decoded_val);
-            msg.push_reply_field(tag_num, encoded.into_owned());
+        use crate::protocol::tags;
+        if matches!(
+            field.id,
+            tags::OPERATION_CODE | tags::TERMINAL_ID | tags::AMOUNT
+        ) && msg.fields.contains_key(&field.id)
+        {
+            return Err(OpenKkmError::Protocol {
+                protocol: "INPAS-DC-HTTP".into(),
+                message: format!("Повторное поле DualConnector {}", field.id),
+            });
         }
+        let (encoded, _, _) = WINDOWS_1251.encode(&value);
+        msg.push_reply_field(field.id, encoded.into_owned());
     }
 
     if msg.fields.is_empty() {
@@ -371,22 +364,116 @@ pub fn parse_xml_response(raw_bytes: &[u8]) -> Result<SmartSaleMessage> {
     Ok(msg)
 }
 
-fn extract_id_attr(open_tag: &str) -> Option<&str> {
-    let lower = open_tag.to_ascii_lowercase();
-    let pos = lower.find("id=")?;
-    let rest = &open_tag[pos + 3..];
-    let mut chars = rest.chars();
-    let quote = chars.next()?;
-    if quote == '"' || quote == '\'' {
-        let inner = &rest[1..];
-        let end = inner.find(quote)?;
-        Some(&inner[..end])
-    } else {
-        let end = rest
-            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
-            .unwrap_or(rest.len());
-        Some(&rest[..end])
+/// Разобранный элемент `<field>` XML-ответа DualConnector.
+struct XmlField {
+    id: u8,
+    /// Значение (сущности раскрыты); `None` — пустой элемент `<field .../>`.
+    value: Option<String>,
+    /// Позиция сразу за элементом.
+    end: usize,
+}
+
+/// Разбирает элемент `field`, имя которого заканчивается в `xml[..pos]`. Атрибуты — по
+/// правилам XML: `имя = "значение"` или `имя='значение'` с пробелами вокруг `=` и сущностями
+/// в значении. Элемент принимается, только если разбирается однозначно: ровно один атрибут
+/// `id` с номером поля 0–255, без повторов атрибутов, без вложенной разметки в значении и с
+/// закрывающим `</field>`. Иначе — `Err` с причиной.
+fn parse_field(xml: &str, mut pos: usize) -> std::result::Result<XmlField, String> {
+    let bytes = xml.as_bytes();
+    let skip_ws = |mut i: usize| {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut id: Option<String> = None;
+    let self_closing = loop {
+        pos = skip_ws(pos);
+        match bytes.get(pos) {
+            None => return Err("элемент field не закрыт".into()),
+            Some(b'>') => {
+                pos += 1;
+                break false;
+            }
+            Some(b'/') if bytes.get(pos + 1) == Some(&b'>') => {
+                pos += 2;
+                break true;
+            }
+            Some(_) => {}
+        }
+        let name_start = pos;
+        while pos < bytes.len()
+            && (bytes[pos].is_ascii_alphanumeric()
+                || matches!(bytes[pos], b'_' | b'-' | b'.' | b':'))
+        {
+            pos += 1;
+        }
+        if pos == name_start {
+            return Err("некорректный атрибут элемента field".into());
+        }
+        let name = xml[name_start..pos].to_ascii_lowercase();
+        if names.contains(&name) {
+            return Err(format!("атрибут {name} указан повторно"));
+        }
+        pos = skip_ws(pos);
+        if bytes.get(pos) != Some(&b'=') {
+            return Err(format!("у атрибута {name} нет значения"));
+        }
+        pos = skip_ws(pos + 1);
+        let quote = match bytes.get(pos) {
+            Some(q @ (b'"' | b'\'')) => *q,
+            _ => return Err(format!("значение атрибута {name} не в кавычках")),
+        };
+        let value_start = pos + 1;
+        let Some(rel_end) = xml[value_start..].find(char::from(quote)) else {
+            return Err(format!("значение атрибута {name} не закрыто"));
+        };
+        let raw = &xml[value_start..value_start + rel_end];
+        if raw.contains('<') {
+            return Err(format!("недопустимый символ в атрибуте {name}"));
+        }
+        pos = value_start + rel_end + 1;
+        if name == "id" {
+            id = Some(xml_unescape(raw));
+        }
+        names.push(name);
+    };
+    let id = id.ok_or_else(|| "у элемента field нет атрибута id".to_string())?;
+    let id = id.trim();
+    let id = id
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| id.parse::<u8>().ok())
+        .flatten()
+        .ok_or_else(|| "некорректный номер поля в атрибуте id".to_string())?;
+    if self_closing {
+        return Ok(XmlField {
+            id,
+            value: None,
+            end: pos,
+        });
     }
+    let Some(rel_close) = xml[pos..].find("</field") else {
+        return Err(format!("поле {id} не закрыто"));
+    };
+    let content = &xml[pos..pos + rel_close];
+    let close_end = skip_ws(pos + rel_close + "</field".len());
+    if bytes.get(close_end) != Some(&b'>') {
+        return Err(format!("некорректный закрывающий тег поля {id}"));
+    }
+    let markup_free = !content.contains('<')
+        || (content.starts_with("<![CDATA[")
+            && content.ends_with("]]>")
+            && !content["<![CDATA[".len()..content.len() - "]]>".len()].contains("]]>"));
+    if !markup_free {
+        return Err(format!("значение поля {id} содержит разметку"));
+    }
+    Ok(XmlField {
+        id,
+        value: Some(xml_unescape(content)),
+        end: close_end + 1,
+    })
 }
 
 /// HTTP XML client for INPAS DualConnector 2.0 (`DC Service` / `DCProxy`).
@@ -674,6 +761,75 @@ mod tests {
             assert!(
                 matches!(res, Err(OpenKkmError::Indeterminate(_))),
                 "id={id}: {res:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Ревью: разбор искал буквально `id=` — поле `<field id = "39">` пропускалось, а
+    /// `<field xid="1" id="39">` читалось как поле 1. Теперь атрибуты разбираются по правилам
+    /// XML, а неоднозначный элемент field в ответе финансовой операции — исход неизвестен.
+    #[test]
+    fn xml_field_attributes_are_parsed_strictly() -> Result<()> {
+        let parse =
+            |fields: &str| parse_xml_response(format!("<response>{fields}</response>").as_bytes());
+        // Пробелы вокруг «=», одинарные кавычки, сущности, пробел в закрывающем теге.
+        let reply = parse(
+            r#"<field id = "39">1</field><field  id='15' >00</field><field name="x" id="&#50;5">1</field><field id="19">OK</field >"#,
+        )?;
+        assert_eq!(reply.get_str(tags::STATUS).as_deref(), Some("1"));
+        assert_eq!(
+            reply.get_str(tags::RESPONSE_CODE_HOST).as_deref(),
+            Some("00")
+        );
+        assert_eq!(reply.get_str(tags::OPERATION_CODE).as_deref(), Some("1"));
+        assert_eq!(reply.get_str(tags::TEXT_RESPONSE).as_deref(), Some("OK"));
+        // Атрибут, оканчивающийся на «id», — не номер поля.
+        let reply = parse(r#"<field xid="1" id="39">16</field>"#)?;
+        assert_eq!(reply.get_str(tags::STATUS).as_deref(), Some("16"));
+        assert!(!reply.fields.contains_key(&1));
+        // Другой элемент с тем же началом имени не принимается за поле.
+        let reply = parse(r#"<fields id="39">1</fields><field id="39">16</field>"#)?;
+        assert_eq!(reply.get_str(tags::STATUS).as_deref(), Some("16"));
+
+        let mut sale = SmartSaleMessage::new();
+        sale.set_str(tags::OPERATION_CODE, ops::SALE);
+        sale.set_str(tags::AMOUNT, "15050");
+        // Повтор поля результата в записи с пробелами — противоречие, а не «одобрено».
+        let reply = parse(
+            r#"<field id="00">15050</field><field id="25">1</field><field id="15">00</field><field id="39">1</field><field id = "39">16</field>"#,
+        )?;
+        let res = crate::protocol::validate_reply(&sale, &reply)
+            .and_then(|()| require_explicit_outcome(&sale, &reply));
+        assert!(
+            matches!(res, Err(OpenKkmError::Indeterminate(_))),
+            "{res:?}"
+        );
+        assert!(reply.conflicting.contains(&tags::STATUS));
+        // Неоднозначный элемент field: ошибка разбора, для финансовой операции — исход неизвестен.
+        for bad in [
+            r#"<field id=39>1</field>"#,
+            r#"<field>1</field>"#,
+            r#"<field id="39" ID="15">1</field>"#,
+            r#"<field id="3 9">1</field>"#,
+            r#"<field id="300">1</field>"#,
+            r#"<field id="39">1<field id="15">00</field>"#,
+            r#"<field id="39">1"#,
+            r#"<field id="39>1</field>"#,
+        ] {
+            let err = parse(&format!(r#"<field id="00">15050</field>{bad}"#))
+                .err()
+                .ok_or_else(|| OpenKkmError::Internal(format!("разобран: {bad}")))?;
+            assert!(
+                matches!(err, OpenKkmError::Protocol { .. }),
+                "{bad}: {err:?}"
+            );
+            assert!(
+                matches!(
+                    escalate_for_financial(ops::SALE, err),
+                    OpenKkmError::Indeterminate(_)
+                ),
+                "{bad}"
             );
         }
         Ok(())
