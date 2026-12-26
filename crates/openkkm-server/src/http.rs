@@ -1221,6 +1221,10 @@ async fn update_config(
     State(state): State<AppState>,
     Json(body): Json<UpdateConfigBody>,
 ) -> Response {
+    // Сохранение и применение — одна операция: параллельные сохранения не применятся
+    // в обратном порядке.
+    static SAVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _save = SAVE_LOCK.lock().await;
     let mut cfg = state.updater.config_snapshot().await;
     cfg.auto_apply = body.auto_apply;
     if let Some(only_closed) = body.auto_apply_only_when_shift_closed {
@@ -1229,9 +1233,11 @@ async fn update_config(
     if let Some(hours) = body.check_interval_hours {
         cfg.check_interval_hours = hours.clamp(1, 168);
     }
-    state.updater.update_config(cfg.clone()).await;
-    match state.manager.update_updater_config(cfg).await {
+    // Сначала на диск, потом в память: при ошибке записи автообновление работает
+    // с прежними настройками.
+    match state.manager.update_updater_config(cfg.clone()).await {
         Ok(()) => {
+            state.updater.update_config(cfg).await;
             Json(json!({ "ok": true, "status": state.updater.status().await })).into_response()
         }
         Err(e) => (
@@ -1593,6 +1599,48 @@ async fn install_tls_cert(
 #[cfg(test)]
 mod tests {
     use super::parse_execute_request;
+
+    /// Ревью: настройки автообновления применялись в памяти до сохранения на диск — при
+    /// ошибке записи сервер работал с несохранёнными настройками (после перезапуска они
+    /// молча возвращались).
+    #[tokio::test]
+    async fn update_config_is_not_applied_when_save_fails(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("openkkm-updcfg-{}", uuid::Uuid::new_v4()));
+        let cfg_path = dir.join("openkkm.toml");
+        // Каталог на месте файла конфигурации — запись завершится ошибкой.
+        std::fs::create_dir_all(&cfg_path)?;
+        let mut cfg = openkkm_core::config::AppConfig::default();
+        cfg.server.data_dir.clear();
+        cfg.telemetry.enabled = false;
+        cfg.updater.auto_apply = false;
+        let updater = crate::updater::AutoUpdater::new(cfg.updater.clone());
+        let manager = DeviceManager::new(cfg, Some(cfg_path))?;
+        let state = AppState {
+            manager: manager.clone(),
+            updater: updater.clone(),
+            auth_user: String::new(),
+            auth_password: String::new(),
+            shutdown_tx: None,
+        };
+        let body = UpdateConfigBody {
+            auto_apply: true,
+            auto_apply_only_when_shift_closed: Some(false),
+            check_interval_hours: Some(5),
+        };
+        let resp = update_config(State(state), Json(body)).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let applied = updater.config_snapshot().await;
+        assert!(!applied.auto_apply);
+        assert!(applied.auto_apply_only_when_shift_closed);
+        assert!(!updater.status().await.auto_apply);
+        assert!(!manager.config_snapshot().await.updater.auto_apply);
+        manager.shutdown_all().await;
+        drop(manager);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
 
     #[test]
     fn parses_forgiving_third_party_execute_json() {
