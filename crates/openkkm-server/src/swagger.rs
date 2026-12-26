@@ -1,268 +1,29 @@
-//! Built-in OpenAPI 3.1 specification (`/openapi.json`) and 100% offline interactive Swagger UI (`/swagger`)
-//! in a clean, restraint-focused design without visual clutter.
+//! Встроенная спецификация OpenAPI 3.1 (`/openapi.json`) и автономный справочник команд
+//! (`/swagger`).
+//!
+//! Единственный источник спецификации — контракт v1 `docs/openapi/openkkm-v1.yaml`.
+//! `openapi_v1.json` — тот же файл, заранее переведённый в JSON (без YAML-разборщика
+//! в составе сервера). Контрактный тест `embedded_openapi_json_matches_yaml` сверяет их;
+//! обновление: `OPENKKM_UPDATE_GOLDEN=1 cargo test -p openkkm-server --test contract`.
 
 use serde_json::{json, Value};
 
-/// Build the complete Russian OpenAPI 3.1 specification for OpenKKM.
-pub fn openapi_spec(port: u16) -> Value {
-    let mut spec = json!({
-        "components": {
-            "securitySchemes": {"basicAuth": {"type":"http","scheme":"basic","description":"Логин и пароль, если авторизация включена в настройках сервера"}},
-            "schemas": {
-                "ExecuteResponse": {
-                    "type": "object",
-                    "description": "Ответ /Execute. Неизвестный исход приходит со Status=1 (как «выполняется») и признаком Indeterminate=true: чек или оплата могли пройти. Не повторяйте операцию с новым IdCommand — запросите GetRezult с тем же IdCommand и при необходимости выполните сверку с ККТ/терминалом.",
-                    "properties": {
-                        "Command": { "type": "string" },
-                        "IdCommand": { "type": "string" },
-                        "NumDevice": { "type": "integer" },
-                        "Status": { "type": "integer", "enum": [0, 1, 2, 3, 4, 5], "description": "0 = выполнено, 1 = выполняется или исход неизвестен (см. Indeterminate), 2 = ошибка (операция не выполнена), 3 = устройство не найдено, 4 = команда не выполнялась, 5 = выполнено ранее (повтор IdCommand)" },
-                        "Error": { "type": "string", "description": "Текст ошибки или причина неизвестного исхода" },
-                        "Warning": { "type": "string", "description": "Предупреждение для кассира: возможный дубль без IdCommand, оплата прошла без чека, поздний результат терминала, результат не сохранён в журнале" },
-                        "Message": { "type": "string", "description": "Пояснение: что делать дальше (например, «выполните сверку итогов»)" },
-                        "Indeterminate": { "type": "boolean", "description": "Исход операции неизвестен (обрыв связи или тайм-аут после отправки команды устройству). Передаётся только со значением true" },
-                        "RequiresReconciliation": { "type": "boolean", "description": "Перед повтором требуется сверка с ККТ/терминалом (возможно — аварийная отмена оплаты). Передаётся только со значением true" },
-                        "ErrorKind": { "type": "string", "enum": ["Indeterminate", "IdCommandConflict", "DeviceBusy", "InvalidRequest", "ReconciliationRequired"], "description": "Машиночитаемый вид ошибки. Indeterminate — исход неизвестен; IdCommandConflict — IdCommand уже использован для другого запроса; DeviceBusy — устройство занято (для терминала — предыдущей операцией, выполните сверку итогов); InvalidRequest — запрос отклонён до выполнения; ReconciliationRequired — терминал не начнёт новую операцию до сверки итогов (Settlement)" },
-                        "Rezult": { "type": "object", "description": "Для GetRezult: ответ исходной команды (в том числе Indeterminate и поздний результат терминала)" }
-                    }
-                }
-            }
-        },
-        "openapi": "3.1.0",
-        "info": {
-            "title": "OpenKKM API — Кассовый и эквайринговый сервер на Rust",
-            "version": env!("CARGO_PKG_VERSION"),
-            "description": "Полный справочник API OpenKKM: фискальные чеки ФФД 1.2 (АТОЛ Платформа 5.0, НДС 5/7/10/20/22%), маркировка Честный ЗНАК (Разрешительный режим CDN + ТС ПИоТ + теги 1260/1265), банковский эквайринг INPAS SmartSale (PAX S300 / PAX Q25 / Verifone), асинхронное выполнение (Status=1 + GetRezult), мониторинг ОФД/ФН и локальный доверенный HTTPS. Разработчик: Денис Матаков (https://mtkv.ru, d@mtkv.ru).\n\nБезопасность браузерных запросов. Origin/CORS: запросы с заголовком Origin принимаются только от этого компьютера (localhost, 127.0.0.1, [::1]), от страниц самого сервера и от адресов из списка разрешённых источников (server.allowed_origins); пустой список означает «только этот компьютер». Программы без заголовка Origin (учётные системы, 1С) работают как раньше. Заголовок Host проверяется (защита от DNS rebinding). Изменяющие запросы /api/* из браузера дополнительно требуют источник этого компьютера и CSRF-токен Web UI в заголовке X-OpenKKM-CSRF (токен встроен в страницу в meta name=openkkm-csrf).\n\nНеизвестный исход. Если связь с ККТ или терминалом оборвалась после отправки команды, ответ приходит со Status=1, Indeterminate=true, RequiresReconciliation=true и ErrorKind=Indeterminate. Не повторяйте операцию с новым IdCommand: опрашивайте GetRezult с тем же IdCommand (терминал может прислать поздний результат) и выполните сверку. После ручной сверки чека на АТОЛ, если номер последнего ФД до операции неизвестен, снимите блокировку фискальных операций командой DoAdditionalAction с AdditionalActions=ConfirmFiscalReconciled.",
-            "contact": {
-                "name": "Денис Матаков (МТКВ)",
-                "url": "https://mtkv.ru",
-                "email": "d@mtkv.ru"
-            }
-        },
-        "servers": [
-            { "url": format!("http://127.0.0.1:{port}"), "description": "Локальный сервер OpenKKM" }
-        ],
-        "paths": {
-            "/Execute": {
-                "post": {
-                    "summary": "Выполнение команд ККТ, маркировки и эквайринга",
-                    "description": "Команды: List, XReport, OfdReport, OpenCashDrawer, OpenShift, CloseShift, RegisterCheck, DepositingCash, PaymentCash, GetCounters, GetDataCheck, GetDataKKT, ValidationMarkingCode, GetGoodCodeData, PayByPaymentCard, ReturnPaymentByPaymentCard, CancelPaymentByPaymentCard, Settlement, GetRezult, KkmRegOfd, RestartKKT, DoAdditionalAction.\n\nDoAdditionalAction для АТОЛ: AdditionalActions=ConfirmFiscalReconciled — подтверждение оператора после ручной сверки последнего документа в ФН; снимает блокировку новых фискальных операций, установленную после неизвестного исхода. Также CancelOpenedCheck и RestartKKT.\n\nНеизвестный исход приходит со Status=1 и Indeterminate=true (см. схему ExecuteResponse): запросите GetRezult с тем же IdCommand, не создавая новую операцию.",
-                    "requestBody": {
-                        "required": true,
-                        "content": {
-                            "application/json": {
-                                "schema": {
-                                    "type": "object",
-                                    "required": ["Command"],
-                                    "properties": {
-                                        "Command": { "type": "string" },
-                                        "NumDevice": { "type": "integer" },
-                                        "IdCommand": { "type": "string" },
-                                        "Timeout": { "type": "integer", "description": "0 с IdCommand = асинхронный запуск (Status=1) + опрос GetRezult" },
-                                        "AdditionalActions": { "type": "string", "description": "Для DoAdditionalAction: ConfirmFiscalReconciled (АТОЛ, снять блокировку после ручной сверки), CancelOpenedCheck, RestartKKT" }
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    "responses": { "200": {
-                        "description": "0 = Ок, 1 = Выполняется (Run) или исход неизвестен (Indeterminate=true), 5 = AlreadyDone из WAL, 2 = Ошибка",
-                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ExecuteResponse" } } }
-                    } }
-                }
-            },
-            "/health": { "get": { "summary": "Доступность и версия сервера", "responses": { "200": { "description": "OK" } } } },
-            "/api/alerts": { "get": { "summary": "Предупреждения по ОФД, сроку/памяти ФН и ленте", "responses": { "200": { "description": "Список алертов" } } } },
-            "/api/drivers": { "get": { "summary": "Проверка драйверов АТОЛ ДТО 10 (точная версия) и INPAS", "responses": { "200": { "description": "Отчёт диагностики" } } } },
-            "/api/devices": { "get": { "summary": "Список настроенных устройств", "responses": { "200": { "description": "OK" } } } },
-            "/api/discover": { "post": { "summary": "Plug & Play поиск касс и терминалов (USB + LAN)", "responses": { "200": { "description": "OK" } } } },
-            "/api/permit-regim": {
-                "get": { "summary": "Текущие настройки Разрешительного режима ЧЗ", "responses": { "200": { "description": "OK" } } },
-                "post": { "summary": "Обновить X-API-KEY и URL Локального модуля ТС ПИоТ без перезапуска", "responses": { "200": { "description": "OK" } } }
-            },
-            "/api/security": {
-                "get": { "summary": "Настройки Basic Auth, CORS allowlist и HTTPS", "responses": { "200": { "description": "OK" } } },
-                "post": { "summary": "Применить пароль, белый список доменов CORS и HTTPS-порт", "responses": { "200": { "description": "OK" } } }
-            },
-            "/api/tls/install-cert": { "post": { "summary": "Создать и установить доверенный localhost HTTPS-сертификат без прав админа", "responses": { "200": { "description": "OK" } } } },
-            "/api/browsers": { "get": { "summary": "Статус Chrome / Яндекс / Edge / Firefox и расширения", "responses": { "200": { "description": "OK" } } } },
-            "/api/browsers/install": { "post": { "summary": "Подготовить расширение Manifest V3 и Native Host в HKCU", "responses": { "200": { "description": "OK" } } } },
-            "/api/autostart": { "get": { "summary": "Статус автозапуска (без прав админа)", "responses": { "200": { "description": "OK" } } } },
-            "/api/telemetry": { "get": { "summary": "Статус анонимной отправки ошибок (Opt-Out)", "responses": { "200": { "description": "OK" } } } },
-            "/api/update/status": { "get": { "summary": "Статус автообновления (GitHub Releases + SHA-256)", "responses": { "200": { "description": "Статус. Поле install_blocked_reason — почему обновление нельзя установить из интерфейса (только уведомление)" } } } }
-        }
-    });
-    let paths = &mut spec["paths"];
-    for (path, method, summary) in [
-        (
-            "/api/devices",
-            "post",
-            "Добавить устройство или изменить его настройки",
-        ),
-        (
-            "/api/devices/{num}",
-            "delete",
-            "Удалить устройство по номеру",
-        ),
-        (
-            "/api/diagnostics",
-            "get",
-            "Проверить службы, процессы и порты",
-        ),
-        (
-            "/api/diagnostics/fix",
-            "post",
-            "Выполнить исправление и получить новый отчёт",
-        ),
-        ("/api/shortcuts", "get", "Проверить ярлыки"),
-        ("/api/shortcuts", "post", "Создать или обновить ярлыки"),
-        ("/api/logs", "get", "Просмотреть журнал с фильтром"),
-        ("/api/logs/download/{file}", "get", "Скачать файл журнала"),
-        (
-            "/api/diag/archive",
-            "get",
-            "Скачать диагностический архив (ZIP) для поддержки: секреты скрыты, журналы обезличены. Из браузера — только со страницы OpenKKM этого компьютера и с X-OpenKKM-CSRF",
-        ),
-        ("/api/logs/open-folder", "post", "Открыть папку журналов"),
-        (
-            "/api/events/stream",
-            "get",
-            "Получать события openkkm по SSE",
-        ),
-        (
-            "/api/wizard/status",
-            "get",
-            "Получить текущее состояние мастера",
-        ),
-        ("/api/wizard/scan", "post", "Найти устройства для настройки"),
-        (
-            "/api/wizard/apply-devices",
-            "post",
-            "Сохранить выбранные устройства",
-        ),
-        (
-            "/api/wizard/apply-system",
-            "post",
-            "Сохранить системные параметры мастера",
-        ),
-        (
-            "/api/wizard/complete",
-            "post",
-            "Завершить первичную настройку",
-        ),
-        (
-            "/api/update/config",
-            "post",
-            "Изменить параметры автообновления",
-        ),
-        ("/api/update/check", "post", "Проверить наличие обновлений"),
-        ("/api/update/apply", "post", "Установить обновление"),
-        (
-            "/api/browsers/open-folder",
-            "post",
-            "Открыть папку расширения",
-        ),
-        (
-            "/api/browsers/open-page/{id}",
-            "post",
-            "Открыть страницу расширений браузера",
-        ),
-        (
-            "/api/permit-regim/init-lm",
-            "post",
-            "Инициализировать локальный модуль",
-        ),
-        ("/api/ports", "get", "Перечислить порты"),
-        ("/api/history", "get", "Получить историю команд"),
-        ("/api/autostart", "post", "Изменить автозапуск"),
-        ("/api/telemetry", "post", "Изменить настройку телеметрии"),
-        (
-            "/api/shutdown",
-            "post",
-            "Остановить сервер локальным запросом без заголовка Origin",
-        ),
-    ] {
-        paths[path][method] =
-            json!({"summary":summary,"responses":{"200":{"description":"Результат операции"}}});
+/// Контракт v1 в JSON (см. описание модуля).
+pub const OPENAPI_V1_JSON: &str = include_str!("openapi_v1.json");
+
+/// Спецификация для `/openapi.json`: контракт v1, первый адрес сервера — порт этого экземпляра.
+pub fn openapi_spec(port: u16) -> Result<Value, serde_json::Error> {
+    let mut spec: Value = serde_json::from_str(OPENAPI_V1_JSON)?;
+    if let Some(first) = spec
+        .get_mut("servers")
+        .and_then(Value::as_array_mut)
+        .and_then(|servers| servers.first_mut())
+        .and_then(Value::as_object_mut)
+    {
+        first.insert("url".into(), json!(format!("http://127.0.0.1:{port}")));
+        first.insert("description".into(), json!("Этот сервер OpenKKM"));
     }
-    paths["/api/shutdown"]["post"]["responses"]["409"] = json!({
-        "description": "Выполняется фискальная или банковская операция — остановка отклонена, повторите после её завершения"
-    });
-    paths["/api/shutdown"]["post"]["responses"]["403"] =
-        json!({"description": "Запрос из браузера (с заголовком Origin) отклонён"});
-    for path in ["/execute", "/Execute/sync", "/Execute/async"] {
-        paths[path] = paths["/Execute"].clone();
-    }
-    paths["/Execute/async"]["post"]["summary"] =
-        json!("Запустить команду асинхронно при наличии IdCommand");
-    for (path, method, name, kind) in [
-        ("/api/devices/{num}", "delete", "num", "integer"),
-        ("/api/logs/download/{file}", "get", "file", "string"),
-        ("/api/browsers/open-page/{id}", "post", "id", "string"),
-    ] {
-        paths[path][method]["parameters"] =
-            json!([{"name":name,"in":"path","required":true,"schema":{"type":kind}}]);
-    }
-    paths["/api/logs"]["get"]["parameters"] = json!([
-        {"name":"file","in":"query","schema":{"type":"string"}},
-        {"name":"filter","in":"query","schema":{"type":"string"}},
-        {"name":"limit","in":"query","schema":{"type":"integer","minimum":0}}
-    ]);
-    for (path, mime) in [
-        ("/api/events/stream", "text/event-stream"),
-        ("/api/logs/download/{file}", "text/plain"),
-        ("/api/diag/archive", "application/zip"),
-    ] {
-        paths[path]["get"]["responses"]["200"]["content"][mime] =
-            json!({"schema":{"type":"string"}});
-    }
-    for (path, required, properties) in [
-        (
-            "/api/diagnostics/fix",
-            vec!["action"],
-            json!({"action":{"type":"string","example":"fix_all"},"target":{"type":["string","null"]}}),
-        ),
-        (
-            "/api/wizard/apply-devices",
-            vec!["devices"],
-            json!({"devices":{"type":"array","items":{"type":"object"}}}),
-        ),
-        (
-            "/api/wizard/apply-system",
-            vec!["auto_start", "updater_enabled", "telemetry_enabled"],
-            json!({"auto_start":{"type":"boolean"},"updater_enabled":{"type":"boolean"},"telemetry_enabled":{"type":"boolean"}}),
-        ),
-        (
-            "/api/update/config",
-            vec!["auto_apply"],
-            json!({"auto_apply":{"type":"boolean"},"auto_apply_only_when_shift_closed":{"type":"boolean"},"check_interval_hours":{"type":"integer","minimum":0}}),
-        ),
-        (
-            "/api/autostart",
-            vec!["enabled"],
-            json!({"enabled":{"type":"boolean"}}),
-        ),
-        (
-            "/api/telemetry",
-            vec!["enabled"],
-            json!({"enabled":{"type":"boolean"}}),
-        ),
-    ] {
-        paths[path]["post"]["requestBody"] = json!({"required":true,"content":{"application/json":{"schema":{"type":"object","required":required,"properties":properties}}}});
-    }
-    if let Some(routes) = paths.as_object_mut() {
-        for (path, item) in routes {
-            if let Some(operations) = item.as_object_mut() {
-                for op in operations.values_mut() {
-                    if path != "/health" {
-                        op["security"] = json!([{"basicAuth":[]}]);
-                        op["responses"]["401"] = json!({"description":"Требуется авторизация"});
-                    }
-                }
-            }
-        }
-    }
-    spec
+    Ok(spec)
 }
 
 /// Self-contained offline interactive Swagger UI (`/swagger`), matching the clean editorial palette.
@@ -438,8 +199,9 @@ pub const SWAGGER_HTML: &str = r##"<!DOCTYPE html>
     <h2>Как устроен API OpenKKM</h2>
     <p>
       Кассовые, маркировочные и эквайринговые операции вызываются через <code>POST /Execute</code> с полем <code>Command</code>.
-      Передавайте уникальный UUID в <code>IdCommand</code> — журнал WAL гарантирует отсутствие двойных чеков (<code>Status = 5</code>).
-      Для длинных оплат по карте передавайте <code>Timeout: 0</code> — сервер сразу вернёт <code>Status = 1 (Run)</code>, а итог можно забрать через <code>GetRezult</code>.
+      Передавайте уникальный UUID в <code>IdCommand</code>: повтор запроса с тем же <code>IdCommand</code> не выполняет операцию заново, а возвращает сохранённый ответ с исходным <code>Status</code> — двойного чека не будет.
+      Для длинных оплат по карте передавайте <code>WaitTimeout: 0</code> (или вызывайте <code>POST /Execute/async</code>) — сервер сразу вернёт <code>Status = 1 (Run)</code>, а итог можно забрать через <code>GetRezult</code>.
+      Полный контракт — <a href="/openapi.json" target="_blank">openapi.json</a>.
     </p>
   </div>
 
@@ -616,13 +378,13 @@ const OPS = [
     id: "paycard", cat: "inpas", method: "POST", path: "/Execute", cmd: "PayByPaymentCard",
     title: "PayByPaymentCard — Оплата картой на INPAS (PAX S300 / Q25)",
     why: "Отправляет сумму на терминал по встроенному протоколу SmartSale, возвращает RRN, код авторизации и слип.",
-    tip: "Передайте Timeout: 0 для немедленного асинхронного ответа (Status=1) и опроса результата через GetRezult.",
+    tip: "Передайте WaitTimeout: 0 (или вызовите /Execute/async) для немедленного ответа со Status=1 и опроса результата через GetRezult с тем же IdCommand.",
     body: { Command: "PayByPaymentCard", NumDevice: 2, IdCommand: "pay-card-001", Amount: 250.00 }
   },
   {
     id: "getrezult", cat: "inpas", method: "POST", path: "/Execute", cmd: "GetRezult",
     title: "GetRezult — Получение результата асинхронной команды по IdCommand",
-    why: "Возвращает Status=1 пока команда выполняется, и финальный результат из WAL после завершения.",
+    why: "Ответ GetRezult приходит со Status=0, ответ исходной команды — в поле Rezult: пока команда выполняется, Rezult.Status=1, после завершения — сохранённый итог. IdCommand не найден — Status=3.",
     tip: "Идеально для долгих банковских оплат в веб-приложениях и 1С.",
     body: { Command: "GetRezult", IdCommand: "pay-card-001" }
   },
@@ -772,75 +534,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn documents_http_routes_and_authentication() {
-        let spec = openapi_spec(5893);
-        assert_eq!(
-            spec["components"]["securitySchemes"]["basicAuth"]["scheme"],
-            "basic"
-        );
-        for line in include_str!("http.rs").lines() {
-            let Some(route) = line.trim().strip_prefix(".route(\"") else {
-                continue;
-            };
-            let Some((path, handlers)) = route.split_once('"') else {
-                continue;
-            };
-            if !path.starts_with("/api/")
-                && !path.to_ascii_lowercase().starts_with("/execute")
-                && path != "/health"
-            {
-                continue;
-            }
-            for method in ["get", "post", "delete"] {
-                if handlers.contains(&format!("{method}(")) {
-                    assert!(
-                        spec["paths"][path][method]["responses"].is_object(),
-                        "{method} {path}"
-                    );
-                }
-            }
+    fn serves_contract_with_local_port_and_optional_auth() -> Result<(), serde_json::Error> {
+        let spec = openapi_spec(6001)?;
+        assert_eq!(spec["openapi"], "3.1.0");
+        assert_eq!(spec["servers"][0]["url"], "http://127.0.0.1:6001");
+        // Basic Auth необязателен: требуется, только если в настройках задан пароль.
+        assert_eq!(spec["security"], json!([{}, {"basicAuth": []}]));
+        assert_eq!(spec["paths"]["/health"]["get"]["security"], json!([]));
+        for path in ["/", "/setup", "/swagger", "/openapi.json", "/Execute/async"] {
+            assert!(spec["paths"][path].is_object(), "{path}");
         }
-        assert!(
-            spec["paths"]["/api/diagnostics/fix"]["post"]["security"][0]["basicAuth"].is_array()
-        );
-        assert!(spec["paths"]["/api/wizard/status"]["get"]["security"][0]["basicAuth"].is_array());
+        let status = spec["components"]["schemas"]["ExecuteStatus"]["enum"].clone();
+        assert_eq!(status, json!([0, 1, 2, 3, 4, 5, 6]));
+        Ok(())
     }
 
     #[test]
-    fn documents_indeterminate_outcome_and_browser_security() {
-        let spec = openapi_spec(5893);
-        let props = &spec["components"]["schemas"]["ExecuteResponse"]["properties"];
-        for field in [
-            "Indeterminate",
-            "RequiresReconciliation",
-            "ErrorKind",
-            "Warning",
-            "Status",
-        ] {
-            assert!(props[field].is_object(), "{field}");
-        }
-        let kinds = props["ErrorKind"]["enum"].to_string();
-        for kind in ["Indeterminate", "DeviceBusy", "ReconciliationRequired"] {
-            assert!(kinds.contains(kind), "{kind}");
-        }
-        for path in ["/Execute", "/Execute/async"] {
-            assert_eq!(
-                spec["paths"][path]["post"]["responses"]["200"]["content"]["application/json"]
-                    ["schema"]["$ref"],
-                "#/components/schemas/ExecuteResponse"
-            );
-        }
-        let execute = spec["paths"]["/Execute"]["post"]["description"].to_string();
-        assert!(execute.contains("ConfirmFiscalReconciled") && execute.contains("GetRezult"));
-        let info = spec["info"]["description"].to_string();
-        for needle in [
-            "X-OpenKKM-CSRF",
-            "только этот компьютер",
-            "Status=1",
-            "Origin",
-        ] {
-            assert!(info.contains(needle), "{needle}");
-        }
-        assert!(spec["paths"]["/api/shutdown"]["post"]["responses"]["409"].is_object());
+    fn reference_page_does_not_promise_status_5() {
+        assert!(!SWAGGER_HTML.contains("Status = 5"));
+        assert!(SWAGGER_HTML.contains("WaitTimeout: 0"));
     }
 }

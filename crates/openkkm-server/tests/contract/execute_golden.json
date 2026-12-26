@@ -837,6 +837,7 @@
   "46 GetRezult без IdCommand": {
     "Command": "string=\"GetRezult\"",
     "Error": "string",
+    "ErrorKind": "string=\"InvalidRequest\"",
     "IdCommand": "string",
     "Message": "string",
     "NumDevice": "integer",
@@ -846,6 +847,7 @@
   "47 неизвестная команда": {
     "Command": "string=\"NoSuchCommand\"",
     "Error": "string",
+    "ErrorKind": "string=\"InvalidRequest\"",
     "IdCommand": "string",
     "Message": "string",
     "NumDevice": "integer",
@@ -883,10 +885,21 @@
   "51 некорректный JSON": {
     "Command": "string=\"Execute\"",
     "Error": "string",
+    "ErrorKind": "string=\"InvalidRequest\"",
     "IdCommand": "string",
     "Message": "string",
     "NumDevice": "integer",
     "Status": "integer=2",
+    "Warning": "string"
+  },
+  "52 GetDataKKT терминал": {
+    "Command": "string=\"GetDataKKT\"",
+    "Error": "string",
+    "IdCommand": "string",
+    "Message": "string",
+    "NumDevice": "integer",
+    "Status": "integer=0",
+    "TerminalID": "string",
     "Warning": "string"
   }
 }

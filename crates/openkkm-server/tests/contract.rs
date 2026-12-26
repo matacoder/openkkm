@@ -6,6 +6,9 @@
 //! * эталонные запросы `/Execute` к эмулятору ККТ и терминала проходят валидацию по схеме
 //!   запроса, ответы — по схеме `ExecuteResponse` в строгом режиме (незадокументированное
 //!   поле ответа — ошибка);
+//! * встроенный `/openapi.json` (`src/openapi_v1.json`) совпадает с контрактом v1;
+//! * список известных серверу команд совпадает с дискриминатором `ExecuteRequest`
+//!   и включает все команды драйверов;
 //! * «золотой» снапшот имён и типов полей ответов (`tests/contract/execute_golden.json`)
 //!   фиксирует обратную совместимость: удаление, переименование или смена типа поля
 //!   ломает тест. Новое поле требует осознанного обновления снапшота:
@@ -28,6 +31,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 const SPEC_YAML: &str = include_str!("../../../docs/openapi/openkkm-v1.yaml");
 const HTTP_RS: &str = include_str!("../src/http.rs");
 const GOLDEN_JSON: &str = include_str!("contract/execute_golden.json");
+const EMBEDDED_SPEC_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/openapi_v1.json");
 const GOLDEN_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/contract/execute_golden.json"
@@ -631,6 +635,7 @@ fn scenarios() -> Vec<Scenario> {
             remember_universal_id: false,
             poll_until_done: false,
         },
+        sc("52 GetDataKKT терминал", json!({"Command": "GetDataKKT", "NumDevice": 2})),
     ]
 }
 
@@ -913,6 +918,25 @@ async fn execute_reference_responses_match_schema_and_golden_snapshot() -> TestR
     assert_eq!(status("45 GetRezult неизвестный IdCommand"), Some(json!(3)));
     assert_eq!(status("48 устройство не найдено"), Some(json!(3)));
     assert_eq!(status("51 некорректный JSON"), Some(json!(2)));
+    // Запрос отклонён до выполнения: прежний Status и ErrorKind = InvalidRequest.
+    let kind = |name: &str| by_name.get(name).map(|r| r["ErrorKind"].clone());
+    assert_eq!(status("46 GetRezult без IdCommand"), Some(json!(3)));
+    assert_eq!(status("47 неизвестная команда"), Some(json!(2)));
+    for name in [
+        "46 GetRezult без IdCommand",
+        "47 неизвестная команда",
+        "51 некорректный JSON",
+    ] {
+        assert_eq!(kind(name), Some(json!("InvalidRequest")), "{name}");
+    }
+    // GetDataKKT с номером терминала выполняется на терминале, а не «устройство не найдено».
+    assert_eq!(status("52 GetDataKKT терминал"), Some(json!(0)));
+    assert_eq!(
+        by_name
+            .get("52 GetDataKKT терминал")
+            .map(|r| r["NumDevice"].clone()),
+        Some(json!(2))
+    );
 
     let update = std::env::var(UPDATE_GOLDEN_ENV).is_ok_and(|v| v == "1");
     if update {
@@ -1013,30 +1037,136 @@ fn documented_commands_are_handled_by_server_or_drivers() -> TestResult {
     Ok(())
 }
 
-/// Встроенная справочная спецификация `/openapi.json` не противоречит контракту v1.
+/// Встроенный `/openapi.json` — контракт v1 из `docs/openapi/openkkm-v1.yaml`, переведённый
+/// в JSON (`src/openapi_v1.json`). Обновление: `OPENKKM_UPDATE_GOLDEN=1`.
 #[test]
-fn builtin_openapi_json_is_consistent_with_contract() -> TestResult {
+fn embedded_openapi_json_matches_yaml() -> TestResult {
     let spec = load_spec()?;
-    let builtin = openkkm_server::swagger::openapi_spec(5893);
-    let contract_props = spec["components"]["schemas"]["ExecuteResponse"]["properties"]
-        .as_object()
-        .ok_or("нет ExecuteResponse")?;
-    let builtin_props = builtin["components"]["schemas"]["ExecuteResponse"]["properties"]
-        .as_object()
-        .ok_or("нет ExecuteResponse во встроенной спецификации")?;
-    let unknown: Vec<&String> = builtin_props
-        .keys()
-        .filter(|k| !contract_props.contains_key(*k))
-        .collect();
+    if std::env::var(UPDATE_GOLDEN_ENV).is_ok_and(|v| v == "1") {
+        std::fs::write(
+            EMBEDDED_SPEC_PATH,
+            serde_json::to_string_pretty(&spec)? + "\n",
+        )?;
+        return Ok(());
+    }
+    let embedded: Value = serde_json::from_str(openkkm_server::swagger::OPENAPI_V1_JSON)?;
     assert!(
-        unknown.is_empty(),
-        "поля /openapi.json не описаны в контракте: {unknown:?}"
+        embedded == spec,
+        "src/openapi_v1.json отстал от docs/openapi/openkkm-v1.yaml: \
+         {UPDATE_GOLDEN_ENV}=1 cargo test -p openkkm-server --test contract"
     );
-    assert_eq!(
-        builtin_props["ErrorKind"]["enum"], spec["components"]["schemas"]["ErrorKind"]["enum"],
-        "значения ErrorKind в /openapi.json и контракте расходятся"
+    // Отдаётся тот же документ, меняется только адрес сервера.
+    let mut served = openkkm_server::swagger::openapi_spec(5893)?;
+    served["servers"] = spec["servers"].clone();
+    assert!(
+        served == spec,
+        "/openapi.json отличается от контракта не только адресом"
     );
     Ok(())
+}
+
+/// Команды, которые сервер пропускает к устройству, — ровно команды контракта; каждая
+/// команда, которую обрабатывает хоть один драйвер, в этом списке (иначе её отклонил бы
+/// сервер с `ErrorKind = InvalidRequest`).
+#[test]
+fn known_commands_match_spec_and_drivers() -> TestResult {
+    let spec = load_spec()?;
+    let mapping: BTreeSet<String> = spec
+        .pointer("/components/schemas/ExecuteRequest/discriminator/mapping")
+        .and_then(Value::as_object)
+        .ok_or("нет дискриминатора ExecuteRequest")?
+        .keys()
+        .cloned()
+        .collect();
+    let known: BTreeSet<String> = openkkm_server::manager::KNOWN_COMMANDS
+        .iter()
+        .map(|c| (*c).to_string())
+        .collect();
+    assert_eq!(
+        known, mapping,
+        "KNOWN_COMMANDS и дискриминатор ExecuteRequest расходятся"
+    );
+    let drivers = [
+        ("peripherals.rs", include_str!("../src/peripherals.rs")),
+        ("atol", include_str!("../../openkkm-driver-atol/src/lib.rs")),
+        (
+            "shtrih",
+            include_str!("../../openkkm-driver-shtrih/src/lib.rs"),
+        ),
+        (
+            "inpas",
+            include_str!("../../openkkm-driver-inpas/src/lib.rs"),
+        ),
+        (
+            "sberbank",
+            include_str!("../../openkkm-driver-sberbank/src/lib.rs"),
+        ),
+        (
+            "kkt-emulator",
+            include_str!("../../openkkm-driver-emulator/src/kkt.rs"),
+        ),
+        (
+            "gate-emulator",
+            include_str!("../../openkkm-driver-emulator/src/gate.rs"),
+        ),
+    ];
+    let mut unknown = Vec::new();
+    for (name, source) in drivers {
+        let commands = driver_match_commands(source);
+        assert!(
+            !commands.is_empty(),
+            "{name}: не найден разбор команд драйвера"
+        );
+        unknown.extend(
+            commands
+                .into_iter()
+                .filter(|c| !known.contains(c))
+                .map(|c| format!("{name}: {c}")),
+        );
+    }
+    assert!(
+        unknown.is_empty(),
+        "драйверы обрабатывают команды, которых нет в KNOWN_COMMANDS и контракте: {unknown:?}"
+    );
+    Ok(())
+}
+
+/// Имена команд из веток `match`, завершающихся `other => Err(UnsupportedCommand)`.
+fn driver_match_commands(source: &str) -> BTreeSet<String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let mut out = BTreeSet::new();
+    for (end, line) in lines.iter().enumerate() {
+        if !line.contains("other => Err(OpenKkmError::UnsupportedCommand") {
+            continue;
+        }
+        let arm = indent(line);
+        let Some(start) = (0..end)
+            .rev()
+            .find(|&i| lines[i].contains("match ") && indent(lines[i]) + 4 == arm)
+        else {
+            continue;
+        };
+        let mut in_pattern = false;
+        for l in &lines[start + 1..end] {
+            let t = l.trim();
+            if indent(l) == arm && (t.starts_with('"') || t.starts_with('|')) {
+                in_pattern = true;
+            }
+            if in_pattern && (t.starts_with('"') || t.starts_with('|')) {
+                let pattern = t.split("=>").next().unwrap_or_default();
+                for part in pattern.split('"').skip(1).step_by(2) {
+                    if part.chars().all(|c| c.is_ascii_alphabetic()) && !part.is_empty() {
+                        out.insert(part.to_string());
+                    }
+                }
+            }
+            if t.contains("=>") {
+                in_pattern = false;
+            }
+        }
+    }
+    out
 }
 
 #[tokio::test]
@@ -1086,7 +1216,56 @@ async fn http_level_contract() -> TestResult {
     assert_eq!(lenient.body["NumDevice"], json!(1));
     assert_eq!(lenient.body["IdCommand"], json!("12345"));
 
-    // Чужой Origin — 401 с телом ExecuteResponse; Origin этого компьютера — разрешён (CORS).
+    // Неизвестная команда отклоняется сервером до устройства (Status=2, InvalidRequest);
+    // при неверном адресе устройства — как и прежде, Status=3.
+    let unknown = send(
+        &app,
+        "POST",
+        "/Execute",
+        &[],
+        Some(r#"{"Command":"NoSuchCommand","NumDevice":1,"IdCommand":"contract-unknown"}"#.into()),
+    )
+    .await?;
+    assert_eq!(unknown.body["Status"], json!(2));
+    assert_eq!(unknown.body["ErrorKind"], json!("InvalidRequest"));
+    assert_eq!(unknown.body["IdCommand"], json!("contract-unknown"));
+    let text = unknown.body["Error"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("не поддерживается") && text.contains("неизвестная команда NoSuchCommand"),
+        "{text}"
+    );
+    let unknown_missing = send(
+        &app,
+        "POST",
+        "/Execute",
+        &[],
+        Some(r#"{"Command":"NoSuchCommand","NumDevice":99}"#.into()),
+    )
+    .await?;
+    assert_eq!(unknown_missing.body["Status"], json!(3));
+    // Неверный тип поля и отсутствие Command — Status=2, InvalidRequest.
+    for raw in [
+        r#"{"Command":"XReport","NumDevice":[1]}"#,
+        r#"{"NumDevice":1}"#,
+    ] {
+        let bad = send(&app, "POST", "/Execute", &[], Some(raw.into())).await?;
+        assert_eq!(bad.body["Status"], json!(2), "{raw}");
+        assert_eq!(bad.body["ErrorKind"], json!("InvalidRequest"), "{raw}");
+    }
+    // GetDataKKT без номера — по-прежнему ККТ.
+    let default_kkt = send(
+        &app,
+        "POST",
+        "/Execute",
+        &[],
+        Some(r#"{"Command":"GetDataKKT"}"#.into()),
+    )
+    .await?;
+    assert_eq!(default_kkt.body["Status"], json!(0));
+    assert_eq!(default_kkt.body["NumDevice"], json!(1));
+
+    // Чужой Origin — 401 с телом ExecuteResponse; без пароля — без WWW-Authenticate (иначе
+    // браузер показал бы окно ввода пароля). Origin этого компьютера — разрешён (CORS).
     let foreign = send(
         &app,
         "POST",
@@ -1097,6 +1276,10 @@ async fn http_level_contract() -> TestResult {
     .await?;
     assert_eq!(foreign.status, StatusCode::UNAUTHORIZED);
     assert_eq!(foreign.body["Status"], json!(2));
+    assert!(
+        foreign.headers.get(header::WWW_AUTHENTICATE).is_none(),
+        "без пароля отказ по Origin не запрашивает Basic Auth"
+    );
     assert_eq!(
         validate_named(&spec, "ExecuteResponse", &foreign.body, true),
         Vec::<String>::new()
@@ -1178,6 +1361,23 @@ async fn http_level_contract() -> TestResult {
     .await?;
     assert_eq!(allowed.status, StatusCode::OK);
     assert_eq!(allowed.body["Status"], json!(0));
+    // С паролем отказ по Origin сохраняет WWW-Authenticate.
+    let foreign_secured = send(
+        &secured,
+        "POST",
+        "/Execute",
+        &[
+            ("Origin", "https://contract.invalid"),
+            ("Authorization", token.as_str()),
+        ],
+        Some(r#"{"Command":"List"}"#.into()),
+    )
+    .await?;
+    assert_eq!(foreign_secured.status, StatusCode::UNAUTHORIZED);
+    assert!(foreign_secured
+        .headers
+        .get(header::WWW_AUTHENTICATE)
+        .is_some());
     let open_health = send(&secured, "GET", "/health", &[], None).await?;
     assert_eq!(open_health.status, StatusCode::OK);
     Ok(())

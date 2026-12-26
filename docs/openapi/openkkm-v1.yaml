@@ -7,7 +7,7 @@
 openapi: 3.1.0
 info:
   title: OpenKKM HTTP API
-  version: 1.0.0
+  version: 1.0.1
   summary: Локальный кассовый сервер OpenKKM — контракт v1
   description: |-
     Контракт v1 локального HTTP API OpenKKM.
@@ -32,7 +32,8 @@ info:
     **Безопасность браузерных запросов.** Запросы без заголовка `Origin` (учётные системы, 1С,
     службы) по источнику не ограничиваются. С заголовком `Origin` принимаются только источники
     этого компьютера (`localhost`, `127.0.0.1`, `[::1]`), страница самого сервера, расширение
-    OpenKKM и адреса из `server.allowed_origins`; иначе — HTTP 401. Заголовок `Host` проверяется
+    OpenKKM и адреса из `server.allowed_origins`; иначе — HTTP 401 (заголовок `WWW-Authenticate`
+    передаётся, только если задан пароль). Заголовок `Host` проверяется
     (защита от DNS rebinding); недопустимый `Host` — HTTP 403. Изменяющие запросы `/api/*`
     из браузера требуют источник этого компьютера и заголовок `X-OpenKKM-CSRF` с токеном
     из `<meta name="openkkm-csrf">` страницы Web UI; иначе — HTTP 403 (401 для чужого `Origin`).
@@ -69,7 +70,14 @@ paths:
         `ValidationMarkingCode`) не адресуются устройству. Остальные выполняются на устройстве,
         выбранном по `NumDevice` / `IdDevice` / `InnKkm` / `KktNumber`; при `NumDevice = 0`
         выбирается подходящее включённое устройство с наименьшим номером (ККТ — для фискальных
-        команд, терминал — для эквайринга, весы и сканер — для своих команд).
+        команд, терминал — для эквайринга, весы и сканер — для своих команд). `GetDataKKT`
+        и `DeviceTest` с `NumDevice > 0` или `IdDevice` выполняются на устройстве любого типа
+        с этим адресом; `GetDataKKT` без адреса выбирает ККТ.
+
+        Запрос, отклонённый до выполнения, приходит с `ErrorKind = InvalidRequest` (см. схему
+        `ErrorKind`): некорректный JSON или неверный тип поля — `Status = 2` (если `Command`
+        прочитать не удалось, `Command = "Execute"`); неизвестное имя команды — `Status = 2`
+        (при неверном адресе устройства — `Status = 3`); `GetRezult` без `IdCommand` — `Status = 3`.
 
         Для каждой денежной операции передавайте уникальный `IdCommand`: повтор запроса с тем же
         `IdCommand` и тем же телом не выполняет операцию повторно и возвращает сохранённый ответ;
@@ -139,8 +147,9 @@ paths:
       summary: Запустить команду асинхронно
       description: |-
         Как `POST /Execute`, но с `WaitTimeout = 0`: команда устройства запускается в фоне,
-        ответ приходит сразу со `Status = 1`. Результат запрашивается командой `GetRezult`
-        с тем же `IdCommand` (передайте его в запросе). Команды сервера выполняются сразу.
+        ответ приходит сразу со `Status = 1` без `Indeterminate` (команда принята и выполняется).
+        Результат запрашивается командой `GetRezult` с тем же `IdCommand` (передайте его
+        в запросе). Команды сервера выполняются сразу. Варианты `Status = 1` — в схеме `ExecuteStatus`.
       parameters:
         - $ref: '#/components/parameters/AutoIdHeader'
       requestBody:
@@ -246,8 +255,10 @@ paths:
       x-internal: true
       tags: [webui]
       operationId: openapiJson
-      summary: Справочная спецификация для встроенного справочника
-      description: Формируется сервером для страницы /swagger. Контракт v1 — этот файл (docs/openapi/openkkm-v1.yaml).
+      summary: Контракт v1 в формате JSON
+      description: |-
+        Этот файл (docs/openapi/openkkm-v1.yaml) в формате JSON, вшитый в сервер при сборке.
+        Первый адрес в `servers` — адрес и порт работающего экземпляра.
       responses:
         '200':
           $ref: '#/components/responses/InternalJson'
@@ -876,12 +887,14 @@ components:
             $ref: '#/components/schemas/ExecuteResponse'
     Unauthorized:
       description: |-
-        Неверный логин/пароль Basic Auth (с заголовком `WWW-Authenticate: Basic realm="OpenKKM"`),
-        недопустимый `Origin` или страница, не входящая в разрешённые источники.
-        Команда не выполнялась.
+        Неверный логин/пароль Basic Auth, недопустимый `Origin` или страница, не входящая
+        в разрешённые источники. Команда не выполнялась.
       headers:
         WWW-Authenticate:
-          description: Передаётся при ошибке Basic Auth и проверки Origin
+          description: |-
+            `Basic realm="OpenKKM"`. Передаётся, только если в настройках задан пароль
+            (ошибка Basic Auth или отказ по Origin). Без пароля отказ по Origin приходит без этого
+            заголовка, чтобы браузер не показывал окно ввода пароля.
           schema:
             type: string
       content:
@@ -943,14 +956,23 @@ components:
       description: |-
         Итог команды.
         * `0` — выполнено (Ok);
-        * `1` — выполняется или исход неизвестен (Run): при `Indeterminate = true` чек/оплата
-          могли пройти; опрашивайте `GetRezult` с тем же `IdCommand`;
+        * `1` — выполняется или исход неизвестен (Run); опрашивайте `GetRezult` с тем же
+          `IdCommand` и не повторяйте операцию с новым. Варианты ответа:
+          - без `Indeterminate` — команда принята и выполняется: `WaitTimeout = 0` или
+            `POST /Execute/async` (без `Message`), либо истёк `WaitTimeout` (`Message` с подсказкой
+            про `GetRezult`);
+          - `Indeterminate = true` без `RequiresReconciliation` и `ErrorKind` — ответ не получен
+            за предельное время ожидания сервера, команда ещё может выполняться;
+          - `Indeterminate = true`, `RequiresReconciliation = true`, `ErrorKind = Indeterminate` —
+            связь с устройством оборвалась после отправки команды: чек/оплата могли пройти,
+            нужна сверка с ККТ/терминалом;
         * `2` — ошибка, операция не выполнена (Error);
         * `3` — устройство или запись не найдены (NotFound);
         * `4` — команда не выполнялась (NotRun) — зарезервировано;
-        * `5` — выполнено ранее (AlreadyDone) — зарезервировано: повтор `IdCommand` возвращает
-          сохранённый ответ с его исходным `Status`;
-        * `6` — ошибка ЕГАИС — зарезервировано.
+        * `5` — выполнено ранее (AlreadyDone) — зарезервировано. Повтор запроса с тем же
+          `IdCommand` и тем же телом возвращает сохранённый ответ с его исходным `Status`
+          (обычно `0`), а не `5`;
+        * `6` — ошибка ЕГАИС (EgaisError) — зарезервировано.
         Значения 4–6 текущая версия сервера не возвращает, но клиент должен их допускать.
       x-enum-varnames: [Ok, Run, Error, NotFound, NotRun, AlreadyDone, EgaisError]
     ErrorKind:
@@ -961,7 +983,9 @@ components:
         * `IdCommandConflict` — `IdCommand` уже использован для другого запроса;
         * `DeviceBusy` — устройство занято (для терминала — предыдущей операцией; выполните
           сверку итогов) или сервер устанавливает обновление/останавливается;
-        * `InvalidRequest` — запрос отклонён до выполнения;
+        * `InvalidRequest` — запрос отклонён до выполнения, операция не начиналась: некорректный
+          JSON, неверный тип поля, неизвестное имя команды (`Status = 2`), `GetRezult` без
+          `IdCommand` (`Status = 3`), недопустимый `IdCommand` или параметры команды;
         * `ReconciliationRequired` — терминал не начнёт новую операцию до сверки итогов.
         Список может расширяться в v1: неизвестное значение обрабатывайте как ошибку без особых признаков.
       enum: [Indeterminate, IdCommandConflict, DeviceBusy, InvalidRequest, ReconciliationRequired]
@@ -1113,8 +1137,9 @@ components:
     GetRezultRequest:
       description: |-
         Результат ранее запущенной команды по `IdCommand` (команда сервера). Ответ — конверт
-        `Command = GetRezult`, `Status = 0`, исходный ответ — в поле `Rezult`. Команда не найдена —
-        `Status = 3`. Доступна и во время остановки сервера.
+        `Command = GetRezult`, `Status = 0`, исходный ответ — в поле `Rezult` (пока команда
+        выполняется — `Rezult.Status = 1`). Команда не найдена — `Status = 3`. Без `IdCommand` —
+        `Status = 3` и `ErrorKind = InvalidRequest`. Доступна и во время остановки сервера.
       allOf:
         - $ref: '#/components/schemas/ExecuteRequestBase'
         - type: object
@@ -1151,8 +1176,9 @@ components:
                 $ref: '#/components/schemas/GoodCodeDataInput'
     KktInfoRequest:
       description: |-
-        Запросы состояния и сервисные команды ККТ: `GetDataKKT` (состояние ККТ, ФН и смены),
-        `DeviceTest` (проверка связи с любым устройством), `GetLineLength`/`PrintLineLength`
+        Запросы состояния и сервисные команды ККТ: `GetDataKKT` (состояние ККТ, ФН и смены;
+        с `NumDevice`/`IdDevice` — состояние устройства любого типа, например терминала;
+        без адреса — ККТ), `DeviceTest` (проверка связи с любым устройством), `GetLineLength`/`PrintLineLength`
         (ширина ленты), `GetCounters` (счётчики смены), `RestartKKT` (перезагрузка ККТ).
       allOf:
         - $ref: '#/components/schemas/ExecuteRequestBase'
