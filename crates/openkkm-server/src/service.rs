@@ -85,8 +85,27 @@ pub(crate) async fn run_server_inner(
     // so the new instance never races with the outgoing process over ATOL USB or INPAS COM handles!
     // Работающий экземпляр останавливается только по его токену захвата из каталога данных.
     let takeover_token = TakeoverToken::read(&config.server.data_dir);
-    let (listener, replaced_prev) =
-        bind_or_replace_previous_instance(http_addr, &takeover_token).await?;
+    let (listener, replaced_prev) = match bind_at_startup(
+        http_addr,
+        &takeover_token,
+        takeover_forbidden(),
+    )
+    .await?
+    {
+        StartupBind::Bound(listener, replaced) => (listener, replaced),
+        StartupBind::AlreadyRunning => {
+            // Установленная копия, запущенная скачанной: OpenKKM уже работает на порту —
+            // не останавливаем его, а только открываем его веб-панель.
+            tracing::info!(
+                %http_addr,
+                "Порт занят уже работающим OpenKKM, захват запрещён — открывается его веб-панель"
+            );
+            if !silent {
+                browsers::open_settings_window(&format!("http://{local_addr}/"));
+            }
+            return Ok(());
+        }
+    };
     if replaced_prev {
         // Brief grace window so Windows finishes releasing USB/COM handles from the terminated instance
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
@@ -687,6 +706,54 @@ pub(crate) fn port_busy_message(addr: SocketAddr, detail: &str) -> String {
     )
 }
 
+/// Переменная окружения «захват порта запрещён» (`1`). Её выставляет скачанная копия,
+/// запуская установленный OpenKKM: отрицательная проверка `/health` не доказывает, что
+/// установленный экземпляр не работает (мог не успеть ответить), и запущенная копия не
+/// должна останавливать его через захват порта.
+pub const NO_TAKEOVER_ENV: &str = "OPENKKM_NO_TAKEOVER";
+
+static NO_TAKEOVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Запомнить запрет захвата порта из [`NO_TAKEOVER_ENV`] и убрать переменную из окружения
+/// процесса, чтобы её не унаследовали перезапуски после обновления (новой версии захват
+/// нужен). Вызывается в начале `main`, до запуска runtime и других потоков.
+pub fn capture_no_takeover_env() {
+    if std::env::var_os(NO_TAKEOVER_ENV).is_some_and(|v| v == "1") {
+        NO_TAKEOVER.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    std::env::remove_var(NO_TAKEOVER_ENV);
+}
+
+fn takeover_forbidden() -> bool {
+    NO_TAKEOVER.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Итог привязки к HTTP-порту при запуске.
+enum StartupBind {
+    /// Порт получен; `true` — прежний экземпляр штатно остановлен захватом.
+    Bound(tokio::net::TcpListener, bool),
+    /// Порт занят, а захват запрещён ([`NO_TAKEOVER_ENV`]): работает другой экземпляр.
+    AlreadyRunning,
+}
+
+async fn bind_at_startup(
+    addr: SocketAddr,
+    token: &TakeoverCredential,
+    no_takeover: bool,
+) -> Result<StartupBind> {
+    if no_takeover {
+        return match tokio::net::TcpListener::bind(addr).await {
+            Ok(l) => Ok(StartupBind::Bound(l, false)),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => Ok(StartupBind::AlreadyRunning),
+            Err(e) => Err(OpenKkmError::Internal(format!(
+                "Не удалось открыть HTTP-порт {addr}: {e}"
+            ))),
+        };
+    }
+    let (listener, replaced) = bind_or_replace_previous_instance(addr, token).await?;
+    Ok(StartupBind::Bound(listener, replaced))
+}
+
 async fn bind_or_replace_previous_instance(
     addr: SocketAddr,
     token: &TakeoverCredential,
@@ -1283,6 +1350,36 @@ mod tests {
             assert!(heads.iter().all(|h| !h.starts_with("post ")), "{heads:?}");
             server.abort();
         }
+        Ok(())
+    }
+
+    /// Ревью 22 п.3: установленная копия, запущенная скачанной (захват запрещён), при
+    /// занятом порту не просит работающий экземпляр остановиться — только сообщает, что
+    /// он уже работает; свободный порт занимает как обычно.
+    #[tokio::test]
+    async fn startup_bind_without_takeover_never_stops_running_instance(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let owner = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = owner.local_addr()?;
+        let (log, server) = fake_owner(owner, None, "200 OK");
+        let outcome = bind_at_startup(addr, &test_token(), true).await?;
+        assert!(
+            matches!(outcome, StartupBind::AlreadyRunning),
+            "занятый порт захвачен при запрете захвата"
+        );
+        assert!(
+            logged(&log).iter().all(|h| !h.starts_with("post ")),
+            "работающему экземпляру отправлена команда остановки"
+        );
+        server.abort();
+
+        let free = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let free_addr = free.local_addr()?;
+        drop(free);
+        assert!(matches!(
+            bind_at_startup(free_addr, &test_token(), true).await?,
+            StartupBind::Bound(_, false)
+        ));
         Ok(())
     }
 

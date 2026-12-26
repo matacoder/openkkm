@@ -63,6 +63,9 @@ enum Commands {
 }
 
 fn main() {
+    // До запуска runtime (один поток): запрет захвата порта запоминается и убирается из
+    // окружения, чтобы его не унаследовали перезапуски после обновления.
+    openkkm_server::service::capture_no_takeover_env();
     // Завершение runtime ограничено по времени: зависший блокирующий вызов драйвера
     // не держит процесс после остановки сервера.
     if let Err(e) = openkkm_server::service::block_on_with_bounded_shutdown(async_main()) {

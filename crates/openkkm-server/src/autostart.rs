@@ -883,32 +883,96 @@ where
     Ok(HandOver::Launched(target))
 }
 
+/// Сколько ждать ответа работающего OpenKKM на `/health`, прежде чем считать, что он не
+/// работает: занятый фискальной операцией или только что запущенный экземпляр может
+/// отвечать дольше одной попытки.
+const PROBE_TOTAL: std::time::Duration = std::time::Duration::from_secs(3);
+/// Тайм-аут одной попытки проверки `/health`.
+const PROBE_ATTEMPT: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// Версия OpenKKM, отвечающего на `http://127.0.0.1:{port}/health` (`None` — не отвечает).
+/// Повторяет проверку в течение [`PROBE_TOTAL`]; порт никем не слушается — сразу `None`.
 async fn probe_running_version(port: u16) -> Option<String> {
+    probe_running_version_within(port, PROBE_TOTAL, PROBE_ATTEMPT).await
+}
+
+async fn probe_running_version_within(
+    port: u16,
+    total: std::time::Duration,
+    attempt: std::time::Duration,
+) -> Option<String> {
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(500))
+        .no_proxy()
+        .timeout(attempt)
         .build()
         .ok()?;
-    let json = client
+    let started = std::time::Instant::now();
+    loop {
+        match probe_health_once(&client, port).await {
+            Ok(version) => return Some(version),
+            Err(ProbeMiss::NotListening) => return None,
+            Err(ProbeMiss::NoAnswer) => {}
+        }
+        if started.elapsed() + std::time::Duration::from_millis(200) >= total {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+enum ProbeMiss {
+    /// Порт никем не слушается (соединение отклонено).
+    NotListening,
+    /// Не ответил вовремя или ответил не как OpenKKM.
+    NoAnswer,
+}
+
+async fn probe_health_once(
+    client: &reqwest::Client,
+    port: u16,
+) -> std::result::Result<String, ProbeMiss> {
+    let resp = client
         .get(format!("http://127.0.0.1:{port}/health"))
         .send()
         .await
-        .ok()?
+        .map_err(|e| {
+            if e.is_connect() && !e.is_timeout() {
+                ProbeMiss::NotListening
+            } else {
+                ProbeMiss::NoAnswer
+            }
+        })?;
+    let json = resp
         .error_for_status()
-        .ok()?
+        .map_err(|_| ProbeMiss::NoAnswer)?
         .json::<serde_json::Value>()
         .await
-        .ok()?;
+        .map_err(|_| ProbeMiss::NoAnswer)?;
     let is_openkkm = json
         .get("server")
         .and_then(|v| v.as_str())
         .is_some_and(|s| s.eq_ignore_ascii_case("OpenKKM"));
-    is_openkkm.then(|| {
-        json.get("version")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string()
-    })
+    if !is_openkkm {
+        return Err(ProbeMiss::NoAnswer);
+    }
+    Ok(json
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string())
+}
+
+/// Команда запуска установленного OpenKKM из скачанной копии: с запретом захвата порта
+/// ([`crate::service::NO_TAKEOVER_ENV`]) — если установленный экземпляр всё же работает
+/// (не успел ответить на проверку), запущенная копия не останавливает его, а только
+/// открывает его веб-панель и завершается.
+#[cfg(any(windows, test))]
+fn installed_instance_command(exe: &Path, dir: &Path, args: &[String]) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.current_dir(dir)
+        .args(args)
+        .env(crate::service::NO_TAKEOVER_ENV, "1");
+    cmd
 }
 
 /// Скачанный EXE (Загрузки, Рабочий стол, Temp или имя файла релиза) на Windows.
@@ -960,9 +1024,7 @@ pub async fn maybe_relocate_to_install_dir(
                 probe_running_version,
                 crate::browsers::open_settings_window,
                 |exe, dir| {
-                    std::process::Command::new(exe)
-                        .current_dir(dir)
-                        .args(forward_args)
+                    installed_instance_command(exe, dir, forward_args)
                         .spawn()
                         .map(|_| ())
                 },
@@ -2904,5 +2966,71 @@ mod tests {
         assert!(entry.exists());
         std::fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    // Ревью 22 п.3: работающий установленный экземпляр, ответивший на /health позже 500 мс
+    // (занят операцией), считался «не запущенным» — скачанная копия запускала установленный
+    // файл, и тот мог штатно захватить порт. Проверка ждёт ответа до ~3 с с повторами.
+    #[tokio::test]
+    async fn slow_health_answer_still_counts_as_running(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+                    let body = r#"{"status":"ok","server":"OpenKKM","version":"9.9.9"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let version = probe_running_version(port).await;
+        server.abort();
+        assert_eq!(
+            version.as_deref(),
+            Some("9.9.9"),
+            "медленный ответ /health принят за «не запущен»"
+        );
+        Ok(())
+    }
+
+    // Порт никем не слушается — проверка ограничена по времени (~3 с).
+    #[tokio::test]
+    async fn probe_of_free_port_is_bounded(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        let started = std::time::Instant::now();
+        assert_eq!(probe_running_version(port).await, None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        Ok(())
+    }
+
+    // Ревью 22 п.3: установленный файл запускается с запретом захвата порта.
+    #[test]
+    fn installed_instance_is_launched_without_port_takeover() {
+        let cmd = installed_instance_command(
+            Path::new("C:/OpenKKM/openkkm-server.exe"),
+            Path::new("C:/OpenKKM"),
+            &["run".to_string()],
+        );
+        let forbids = cmd.get_envs().any(|(k, v)| {
+            k == std::ffi::OsStr::new(crate::service::NO_TAKEOVER_ENV)
+                && v == Some(std::ffi::OsStr::new("1"))
+        });
+        assert!(
+            forbids,
+            "установленная копия запускается с правом захвата порта"
+        );
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["run"]);
     }
 }
