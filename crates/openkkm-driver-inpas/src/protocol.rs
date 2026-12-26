@@ -110,7 +110,7 @@ pub enum FinancialOutcome {
     Ambiguous,
 }
 
-fn host_code_is_ok(h: &str) -> bool {
+pub(crate) fn host_code_is_ok(h: &str) -> bool {
     matches!(h, "00" | "000" | "R00" | "r00")
 }
 

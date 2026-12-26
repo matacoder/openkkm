@@ -2170,6 +2170,26 @@ mod tests {
             matches!(res, Err(OpenKkmError::AcquiringDevice { ref code, .. }) if code == "4"),
             "{res:?}"
         );
+        // Ревью: REQUEST_ERROR (4) вместе с признаками одобрения — исход неизвестен.
+        let mut drv = dc_driver(
+            dc_http_server(
+                r#"<response><errorcode>4</errorcode><field id="39">1</field><field id="15">00</field></response>"#,
+                1,
+            )
+            .await,
+        );
+        let res = drv
+            .execute(&CommandRequest {
+                command: "PayByPaymentCard".to_string(),
+                num_device: 2,
+                amount: Some(10.0),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(res, Err(OpenKkmError::Indeterminate(_))),
+            "{res:?}"
+        );
     }
 
     #[tokio::test]

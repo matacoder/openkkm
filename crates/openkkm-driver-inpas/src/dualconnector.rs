@@ -260,13 +260,89 @@ pub(crate) fn escalate_for_financial(op_code: &str, err: OpenKkmError) -> OpenKk
     }
 }
 
-fn extract_simple_tag(xml: &str, tag_name: &str) -> Option<String> {
+/// Код ошибки DualConnector из всех элементов `<errorcode>` ответа: `None` — ошибки нет
+/// (элементов нет, либо все пустые или `0`). Несколько элементов с разными значениями или
+/// элемент, который не разбирается однозначно (атрибуты, нет закрывающего тега), — ошибка
+/// протокола: для финансовой операции исход неизвестен.
+fn response_errorcode(xml: &str) -> Result<Option<String>> {
+    let ambiguous = |reason: &str| OpenKkmError::Protocol {
+        protocol: "INPAS-DC-HTTP".into(),
+        message: format!("Неоднозначный код ошибки в XML-ответе DualConnector: {reason}"),
+    };
     let lower = xml.to_ascii_lowercase();
-    let open = format!("<{tag_name}>");
-    let close = format!("</{tag_name}>");
-    let s = lower.find(&open)? + open.len();
-    let e = lower[s..].find(&close)? + s;
-    Some(xml_unescape(xml[s..e].trim()))
+    const OPEN: &str = "<errorcode";
+    const CLOSE: &str = "</errorcode>";
+    let mut codes: Vec<String> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(OPEN) {
+        let after_name = cursor + rel + OPEN.len();
+        match lower[after_name..].chars().next() {
+            Some('>') => {}
+            Some(c) if c.is_whitespace() || c == '/' => {
+                return Err(ambiguous("элемент errorcode с атрибутами или пустой"));
+            }
+            // Другой элемент с тем же началом имени.
+            _ => {
+                cursor = after_name;
+                continue;
+            }
+        }
+        let start = after_name + 1;
+        let end = lower[start..]
+            .find(CLOSE)
+            .map(|e| e + start)
+            .ok_or_else(|| ambiguous("нет закрывающего тега errorcode"))?;
+        let raw = xml_unescape(xml[start..end].trim());
+        let value = match raw.trim() {
+            "" => "0".to_string(),
+            v => v.to_string(),
+        };
+        if !codes.contains(&value) {
+            codes.push(value);
+        }
+        cursor = end + CLOSE.len();
+    }
+    match codes.as_slice() {
+        [] => Ok(None),
+        [code] if code == "0" => Ok(None),
+        [code] => {
+            let safe = code.len() <= 5 && code.bytes().all(|b| b.is_ascii_digit() || b == b'-');
+            Ok(Some(if safe { code.clone() } else { "?".into() }))
+        }
+        _ => Err(ambiguous(
+            "несколько элементов errorcode с разными значениями",
+        )),
+    }
+}
+
+/// Признак того, что операция могла быть одобрена банком: статус 1/17, код хоста
+/// «одобрено», код авторизации, RRN или противоречивый повтор поля ответа.
+fn approval_sign(msg: &SmartSaleMessage) -> Option<&'static str> {
+    use crate::protocol::tags;
+    let field = |tag| {
+        msg.get_str(tag)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    if !msg.conflicting.is_empty() {
+        return Some("повтор поля с другим значением");
+    }
+    if matches!(field(tags::STATUS).as_deref(), Some("1" | "17")) {
+        return Some("статус 39");
+    }
+    if field(tags::RESPONSE_CODE_HOST)
+        .as_deref()
+        .is_some_and(crate::protocol::host_code_is_ok)
+    {
+        return Some("код хоста 15");
+    }
+    if field(tags::AUTHORIZATION_CODE).is_some() {
+        return Some("код авторизации 13");
+    }
+    if field(tags::REFERENCE_NUMBER).is_some() {
+        return Some("RRN 14");
+    }
+    None
 }
 
 /// Текст ответа после начального объявления XML. Допускается только одно объявление вида
@@ -346,23 +422,7 @@ pub fn parse_xml_response(raw_bytes: &[u8]) -> Result<SmartSaleMessage> {
         }
     };
 
-    if let Some(err_code) = extract_simple_tag(xml, "errorcode") {
-        let trimmed = err_code.trim();
-        if !trimmed.is_empty() && trimmed != "0" {
-            let trimmed =
-                if trimmed.len() <= 5 && trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
-                    trimmed
-                } else {
-                    "?"
-                };
-            let desc = dualconnector_error_desc(trimmed);
-            let detail = format!("INPAS DualConnector вернул ошибку (errorcode={trimmed}): {desc}");
-            return Err(OpenKkmError::AcquiringDevice {
-                code: trimmed.to_string(),
-                message: detail,
-            });
-        }
-    }
+    let err_code = response_errorcode(xml)?;
 
     let mut msg = SmartSaleMessage::new();
     let mut cursor = 0usize;
@@ -402,6 +462,26 @@ pub fn parse_xml_response(raw_bytes: &[u8]) -> Result<SmartSaleMessage> {
         }
         let (encoded, _, _) = WINDOWS_1251.encode(&value);
         msg.push_reply_field(field.id, encoded.into_owned());
+    }
+
+    if let Some(code) = err_code {
+        // Ошибка DualConnector — определённая, только если поля ответа её не опровергают:
+        // признак одобрения (статус 1/17, код хоста «одобрено», код авторизации, RRN) или
+        // противоречивый повтор поля результата означают, что банк мог провести операцию.
+        if let Some(sign) = approval_sign(&msg) {
+            return Err(OpenKkmError::Protocol {
+                protocol: "INPAS-DC-HTTP".into(),
+                message: format!(
+                    "INPAS DualConnector вернул ошибку (errorcode={code}), но ответ содержит \
+                     признак одобрения ({sign})"
+                ),
+            });
+        }
+        let desc = dualconnector_error_desc(&code);
+        return Err(OpenKkmError::AcquiringDevice {
+            message: format!("INPAS DualConnector вернул ошибку (errorcode={code}): {desc}"),
+            code,
+        });
     }
 
     if msg.fields.is_empty() {
@@ -967,6 +1047,62 @@ mod tests {
                 "{head}"
             );
         }
+        Ok(())
+    }
+
+    /// Ревью: обрабатывался только первый `errorcode` и до разбора полей — ответ
+    /// `errorcode=4` с одновременными признаками одобрения (39=1, 15=00, код авторизации,
+    /// RRN) становился определённым отказом. Противоречие и несколько разных `errorcode` —
+    /// для финансовой операции исход неизвестен.
+    #[test]
+    fn errorcode_contradicting_fields_or_repeated_is_indeterminate() -> Result<()> {
+        let base = r#"<field id="00">15050</field><field id="25">1</field>"#;
+        for body in [
+            r#"<errorcode>4</errorcode><field id="39">1</field><field id="15">00</field>"#,
+            r#"<field id="39">1</field><errorcode>4</errorcode>"#,
+            r#"<errorcode>15</errorcode><field id="15">00</field>"#,
+            r#"<errorcode>4</errorcode><field id="39">16</field><field id="13">A12345</field>"#,
+            r#"<errorcode>4</errorcode><field id="14">000123456789</field>"#,
+            r#"<errorcode>4</errorcode><errorcode>1</errorcode>"#,
+            r#"<errorcode>0</errorcode><errorcode>4</errorcode>"#,
+            r#"<errorcode>4</errorcode><errorcode>0</errorcode><field id="39">16</field>"#,
+            r#"<errorcode>4</errorcode><errorcode code="1">1</errorcode>"#,
+        ] {
+            let xml = format!("<response>{base}{body}</response>");
+            let err = parse_xml_response(xml.as_bytes())
+                .err()
+                .ok_or_else(|| OpenKkmError::Internal(format!("разобран: {body}")))?;
+            assert!(
+                matches!(
+                    escalate_for_financial(ops::SALE, err),
+                    OpenKkmError::Indeterminate(_)
+                ),
+                "{body}"
+            );
+        }
+        // Согласованный отказ: errorcode и поля говорят «не выполнено» — определённая ошибка.
+        for body in [
+            r#"<errorcode>4</errorcode>"#,
+            r#"<errorcode>4</errorcode><errorcode> 4 </errorcode>"#,
+            r#"<errorcode>4</errorcode><field id="39">16</field><field id="15">51</field>"#,
+        ] {
+            let xml = format!("<response>{base}{body}</response>");
+            let err = parse_xml_response(xml.as_bytes())
+                .err()
+                .ok_or_else(|| OpenKkmError::Internal(format!("разобран: {body}")))?;
+            assert!(
+                matches!(
+                    escalate_for_financial(ops::SALE, err),
+                    OpenKkmError::AcquiringDevice { ref code, .. } if code == "4"
+                ),
+                "{body}"
+            );
+        }
+        // Ответ без полей с одним errorcode — как прежде, ошибка устройства.
+        assert!(matches!(
+            parse_xml_response(b"<response><errorcode>4</errorcode></response>"),
+            Err(OpenKkmError::AcquiringDevice { ref code, .. }) if code == "4"
+        ));
         Ok(())
     }
 
