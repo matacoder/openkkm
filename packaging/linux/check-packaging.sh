@@ -159,6 +159,12 @@ if [ "$1" = "${FAKE_KILL_ONCE:-}" ] && [ ! -e "$FAKE_FAIL_MARK" ]; then
     kill -TERM "$PPID"
 fi
 case "$1" in
+is-enabled)
+    st=$(cat "${FAKE_ENABLED:-/dev/null}" 2>/dev/null)
+    printf '%s\n' "${st:-not-found}"
+    [ "$st" = enabled ]
+    exit
+    ;;
 show)
     n=$(cat "$FAKE_RESTARTS" 2>/dev/null || echo 0)
     [ "${FAKE_CRASH:-0}" = 1 ] && n=$((n + 1)) && printf '%s\n' "$n" >"$FAKE_RESTARTS"
@@ -170,9 +176,13 @@ is-active)
     fi
     exit "${FAKE_ACTIVE_RC:-0}"
     ;;
-start | restart | stop | enable | daemon-reload)
+start | restart | stop | enable | disable | daemon-reload)
     ver=$(sed -n 2p "${FAKE_BIN:-/dev/null}" 2>/dev/null)
     printf 'systemctl %s %s (%s)\n' "$1" "${2:-}" "$ver" >>"$FAKE_LOG"
+    case "$1" in
+    enable) printf 'enabled\n' >"$FAKE_ENABLED" ;;
+    disable) printf 'disabled\n' >"$FAKE_ENABLED" ;;
+    esac
     [ -n "${FAKE_STATE:-}" ] || exit 0
     case "$1" in
     stop)
@@ -191,6 +201,10 @@ start | restart | stop | enable | daemon-reload)
     esac
     ;;
 esac
+EOF
+cat >"$FT/bin/udevadm" <<'EOF'
+#!/bin/sh
+printf 'udevadm %s\n' "$*" >>"$FAKE_LOG"
 EOF
 # Заглушка mv: с FAKE_FAIL_ONCE=mv первый вызов завершается ошибкой.
 cat >"$FT/bin/mv" <<'EOF'
@@ -264,14 +278,17 @@ run_install_fn() {
         FAKE_RESTARTS="$FT/restarts"
         FAKE_FAIL_MARK="$FT/failmark"
         FAKE_RUNNING="$FT/running"
+        FAKE_ENABLED="$FT/enabled"
         FAKE_CURL_BODY="${FAKE_CURL_BODY:-$FT/health.json}"
-        export PATH FAKE_LOG FAKE_RESTARTS FAKE_CURL_BODY FAKE_FAIL_MARK FAKE_RUNNING
+        export PATH FAKE_LOG FAKE_RESTARTS FAKE_CURL_BODY FAKE_FAIL_MARK FAKE_RUNNING FAKE_ENABLED
         export OPENKKM_INSTALL_SOURCE_ONLY=1
         # shellcheck disable=SC1090,SC1091
         . "$INSTALL"
         export CONFIG_FILE="$FT/openkkm.toml"
-        if [ -n "${TEST_BIN_DEST:-}" ]; then
-            export BIN_DEST="$TEST_BIN_DEST"
+        if [ -n "${TEST_DEST_DIR:-}" ]; then
+            export BIN_DEST="$TEST_DEST_DIR/openkkm-server"
+            export UNIT_DEST="$TEST_DEST_DIR/openkkm.service"
+            export RULES_DEST="$TEST_DEST_DIR/99-openkkm.rules"
         fi
         export OPENKKM_VERIFY_ATTEMPTS=6
         export OPENKKM_VERIFY_SLEEP=0
@@ -357,7 +374,7 @@ reset_fakes
 FAKE_CRASH=1
 expect "служба падает и перезапускается — ошибка" fail run_install_fn verify_service_started
 update_binary() {
-    stage_binary "$1" && replace_binary_and_start
+    stage_binary "$1" && stage_unit_and_rules "$FT/src" && replace_binary_and_start
 }
 
 # --- Обновление бинарника: проверка нового до остановки, откат при сбое запуска ---
@@ -380,20 +397,69 @@ fake_bin "$FT/new-ok" 0.7.0
 fake_bin "$FT/new-broken" 0.7.1 BROKEN
 fake_bin "$FT/new-norun" 0.7.2 NORUN
 
-# run_update <новый бинарник> [old] — установка с заглушками; в $FT/dest — установленный.
+# Новые юнит и правила udev из «дистрибутива» и исходная конфигурация для обновлений.
+mkdir -p "$FT/src"
+printf 'NEW-UNIT\n' >"$FT/src/openkkm.service"
+printf 'NEW-RULES\n' >"$FT/src/99-openkkm.rules"
+cat >"$FT/config-orig" <<'EOF2'
+[server]
+bind_addr = "0.0.0.0"
+port = 6000
+auto_start = false
+
+[[devices]]
+port = 7000
+EOF2
+
+# run_update <новый бинарник> [old [enabled|disabled]] — установка с заглушками; в
+# $FT/dest — установленные бинарник, юнит и правила. С old — прежняя версия 0.6.12,
+# прежние юнит (OLD-UNIT) и правила (OLD-RULES), автозапуск юнита — третий аргумент
+# (по умолчанию disabled: установщик его включает, откат обязан вернуть).
 run_update() {
     rm -rf "$FT/dest"
     mkdir -p "$FT/dest"
+    cp "$FT/config-orig" "$FT/openkkm.toml"
+    rm -f "$FT/openkkm.toml.bak"
     if [ "${2:-}" = old ]; then
         fake_bin "$FT/dest/openkkm-server" 0.6.12
+        printf 'OLD-UNIT\n' >"$FT/dest/openkkm.service"
+        printf 'OLD-RULES\n' >"$FT/dest/99-openkkm.rules"
+        printf '%s\n' "${3:-disabled}" >"$FT/enabled"
         printf '0\n' >"$FT/state"
         sed -n 2p "$FT/dest/openkkm-server" >"$FT/running"
     else
+        printf 'not-found\n' >"$FT/enabled"
         printf '3\n' >"$FT/state"
         : >"$FT/running"
     fi
-    FAKE_STATE="$FT/state" FAKE_BIN="$FT/dest/openkkm-server" TEST_BIN_DEST="$FT/dest/openkkm-server" \
+    FAKE_STATE="$FT/state" FAKE_BIN="$FT/dest/openkkm-server" TEST_DEST_DIR="$FT/dest" \
         run_install_fn update_binary "$1"
+}
+
+# Файл $1 содержит ровно строку $2.
+file_is() {
+    if [ "$(cat "$1" 2>/dev/null)" = "$2" ]; then
+        ok "install.sh: $3"
+    else
+        err "install.sh: $3 — нет ($1: «$(cat "$1" 2>/dev/null)»)"
+    fi
+}
+
+# После отката: прежние юнит, правила, конфигурация и состояние автозапуска; *.new нет.
+state_restored() {
+    file_is "$FT/dest/openkkm.service" OLD-UNIT "$1: прежний юнит восстановлен"
+    file_is "$FT/dest/99-openkkm.rules" OLD-RULES "$1: прежние правила udev восстановлены"
+    file_is "$FT/enabled" "${2:-disabled}" "$1: прежнее состояние автозапуска юнита (${2:-disabled})"
+    if cmp -s "$FT/openkkm.toml" "$FT/config-orig"; then
+        ok "install.sh: $1: конфигурация не изменена"
+    else
+        err "install.sh: $1: конфигурация изменена: $(tr '\n' ';' <"$FT/openkkm.toml")"
+    fi
+    for leftover in "$FT/dest/openkkm.service.new" "$FT/dest/99-openkkm.rules.new" "$FT/openkkm.toml.bak"; do
+        if [ -e "$leftover" ]; then
+            err "install.sh: $1: остался $leftover"
+        fi
+    done
 }
 
 installed_is() {
@@ -435,6 +501,26 @@ if grep -q "^# 0.6.12" "$FT/dest/openkkm-server.bak" 2>/dev/null && [ ! -e "$FT/
 else
     err "install.sh: после обновления нет .bak с прежней версией или остался .new"
 fi
+# Юнит и правила заменяются только после остановки службы, прежние — в .bak.
+log_before "systemctl stop openkkm" "systemctl daemon-reload"
+log_before "systemctl stop openkkm" "systemctl enable openkkm"
+log_before "systemctl daemon-reload" "systemctl restart openkkm"
+log_has "udevadm control --reload-rules"
+file_is "$FT/dest/openkkm.service" NEW-UNIT "новый юнит установлен"
+file_is "$FT/dest/99-openkkm.rules" NEW-RULES "новые правила udev установлены"
+file_is "$FT/dest/openkkm.service.bak" OLD-UNIT "прежний юнит сохранён в .bak"
+file_is "$FT/dest/99-openkkm.rules.bak" OLD-RULES "прежние правила сохранены в .bak"
+file_is "$FT/enabled" enabled "юнит включён"
+# Юнит включён — и в конфигурации auto_start = true; прочее не тронуто.
+sed 's/^auto_start = false$/auto_start = true/' "$FT/config-orig" >"$FT/config-want"
+if cmp -s "$FT/openkkm.toml" "$FT/config-want"; then
+    ok "install.sh: в конфигурации auto_start = true, остальное без изменений"
+else
+    err "install.sh: конфигурация после обновления: $(tr '\n' ';' <"$FT/openkkm.toml")"
+fi
+if [ -e "$FT/openkkm.toml.bak" ]; then
+    err "install.sh: после успешного обновления остался openkkm.toml.bak"
+fi
 
 reset_fakes
 expect "обновление: новый бинарник не запускается — ошибка до остановки службы" fail \
@@ -446,6 +532,7 @@ else
     ok "install.sh: служба не останавливалась, .new удалён"
 fi
 service_state_is 0 "прежняя служба продолжает работать"
+file_is "$FT/dest/openkkm.service" OLD-UNIT "юнит не тронут до остановки службы"
 
 reset_fakes
 expect "обновление: новая версия не стартует — ошибка и возврат прежней" fail \
@@ -454,18 +541,46 @@ installed_is 0.6.12
 log_has "systemctl restart openkkm (# 0.7.1 BROKEN)"
 log_has "systemctl restart openkkm (# 0.6.12 )"
 service_state_is 0 "прежняя версия запущена после отката"
+state_restored "новая версия не стартует"
+log_has "systemctl disable openkkm"
+
+# Юнит был включён до обновления — после отката он снова включён.
+reset_fakes
+expect "обновление включённого юнита: новая версия не стартует — откат" fail \
+    run_update "$FT/new-broken" old enabled
+state_restored "откат включённого юнита" enabled
+if grep -q "systemctl disable" "$FT/log"; then
+    err "install.sh: откат отключил юнит, который был включён"
+fi
 
 reset_fakes
 expect "первая установка: .bak не создаётся" 0 run_update "$FT/new-ok"
 installed_is 0.7.0
-if [ -e "$FT/dest/openkkm-server.bak" ]; then
+if [ -e "$FT/dest/openkkm-server.bak" ] || [ -e "$FT/dest/openkkm.service.bak" ]; then
     err "install.sh: при первой установке создан .bak"
 else
     ok "install.sh: при первой установке .bak нет"
 fi
+file_is "$FT/enabled" enabled "первая установка: юнит включён"
+if [ "$(install_fn_out server_value "$FT/openkkm.toml" auto_start)" = true ]; then
+    ok "install.sh: первая установка: auto_start = true"
+else
+    err "install.sh: первая установка: в конфигурации не auto_start = true"
+fi
 
 reset_fakes
 expect "первая установка: служба не стартует — ошибка" fail run_update "$FT/new-broken"
+for leftover in openkkm-server openkkm.service 99-openkkm.rules; do
+    if [ -e "$FT/dest/$leftover" ]; then
+        err "install.sh: неудачная первая установка оставила $leftover"
+    fi
+done
+file_is "$FT/enabled" disabled "неудачная первая установка: юнит отключён"
+if cmp -s "$FT/openkkm.toml" "$FT/config-orig"; then
+    ok "install.sh: неудачная первая установка: конфигурация возвращена"
+else
+    err "install.sh: неудачная первая установка: конфигурация не возвращена"
+fi
 
 # Работает прежняя версия, установлена прежняя, .new не остался.
 previous_restored() {
@@ -479,6 +594,7 @@ previous_restored() {
     if [ -e "$FT/dest/openkkm-server.new" ]; then
         err "install.sh: $1: остался $FT/dest/openkkm-server.new"
     fi
+    state_restored "$1"
 }
 
 # Каждая точка отказа обновления: ошибка установки и работающая прежняя версия.
@@ -491,7 +607,7 @@ for point in daemon-reload enable stop mv restart; do
     previous_restored "сбой «$point»"
 done
 
-# Прерывание установщика (SIGTERM) после остановки службы и замены бинарника.
+# Прерывание установщика (SIGTERM) после остановки службы и замены файлов.
 reset_fakes
 FAKE_KILL_ONCE=restart
 export FAKE_KILL_ONCE
@@ -499,6 +615,32 @@ expect "обновление: прерывание после остановки
     run_update "$FT/new-ok" old
 log_has "restart KILLED"
 previous_restored "прерывание после остановки службы"
+
+# auto_start = true в [server]: остальные строки и другие секции не меняются.
+expect_auto_start() {
+    printf '%b' "$2" >"$FT/case.toml"
+    printf '%b' "$3" >"$FT/case-want.toml"
+    if install_fn_out set_auto_start_true "$FT/case.toml" && cmp -s "$FT/case.toml" "$FT/case-want.toml"; then
+        ok "install.sh: auto_start: $1"
+    else
+        err "install.sh: auto_start: $1 — получено: $(tr '\n' ';' <"$FT/case.toml")"
+    fi
+}
+expect_auto_start "false → true" \
+    '[server]\nport = 6000\nauto_start = false # XDG\n[telemetry]\nauto_start = false\n' \
+    '[server]\nport = 6000\nauto_start = true\n[telemetry]\nauto_start = false\n'
+expect_auto_start "ключа нет — добавлен в [server]" \
+    '[server]\nport = 6000\n\n[[devices]]\nport = 7000\n' \
+    '[server]\nport = 6000\n\nauto_start = true\n[[devices]]\nport = 7000\n'
+expect_auto_start "ключа нет, [server] последняя" \
+    '[telemetry]\nauto_start = false\n[server]\nport = 6000\n' \
+    '[telemetry]\nauto_start = false\n[server]\nport = 6000\nauto_start = true\n'
+expect_auto_start "секции [server] нет — добавлена" \
+    '[telemetry]\nenabled = true\n' \
+    '[telemetry]\nenabled = true\n\n[server]\nauto_start = true\n'
+expect_auto_start "уже true — без изменений" \
+    '[server]\n  auto_start=true\nport = 1\n' \
+    '[server]\nauto_start = true\nport = 1\n'
 reset_fakes
 rm -rf "$FT"
 

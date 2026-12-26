@@ -5,11 +5,13 @@
 #   sudo sh install.sh [путь-к-бинарнику]
 #
 # По умолчанию берётся ./openkkm-server-linux-x86_64 или ./openkkm-server.
-# Повторный запуск — это обновление: новый бинарник кладётся рядом
-# (openkkm-server.new) и проверяется (--version), прежний сохраняется как
-# openkkm-server.bak, затем служба останавливается, бинарник заменяется (mv)
-# и служба запускается. Любая ошибка или прерывание после остановки службы
-# возвращает прежнюю версию и запускает её. Конфигурация и данные сохраняются.
+# Повторный запуск — это обновление: новые бинарник, юнит и правила udev кладутся
+# рядом (*.new), бинарник проверяется (--version), прежние файлы сохраняются как
+# *.bak, затем служба останавливается, файлы заменяются (mv), юнит включается,
+# в конфигурации выставляется auto_start = true и служба запускается. Любая ошибка
+# или прерывание после остановки службы возвращает прежние бинарник, юнит, правила
+# udev, конфигурацию и состояние автозапуска юнита и запускает прежнюю версию.
+# Остальная конфигурация и данные сохраняются.
 set -eu
 
 SERVICE_USER=openkkm
@@ -151,33 +153,124 @@ stage_binary() {
     info "новая версия: $version"
 }
 
+# Положить юнит и правила udev рядом с установленными ($UNIT_DEST.new, $RULES_DEST.new).
+# Установленные файлы и работающая служба при этом не меняются.
+stage_unit_and_rules() {
+    rm -f "$UNIT_DEST.new" "$RULES_DEST.new"
+    install -m 0644 -o root -g root "$1/openkkm.service" "$UNIT_DEST.new" ||
+        fail_before_stop "не удалось скопировать openkkm.service в $UNIT_DEST.new"
+    install -m 0644 -o root -g root "$1/99-openkkm.rules" "$RULES_DEST.new" ||
+        fail_before_stop "не удалось скопировать 99-openkkm.rules в $RULES_DEST.new"
+}
+
+# Выставить auto_start = true в секции [server] файла $1 (юнит включается установщиком,
+# конфигурация должна это отражать). Остальные строки не меняются; ключа нет — он
+# добавляется в [server], секции нет — она добавляется в конец. Владелец и права файла
+# сохраняются (файл переписывается на месте).
+set_auto_start_true() {
+    cfg=$1
+    awk '
+        { line = $0; sub(/\r$/, "", line) }
+        line ~ /^[[:space:]]*\[/ {
+            if (s && !done) { print "auto_start = true"; done = 1 }
+            h = line; sub(/#.*/, "", h); gsub(/[[:space:]]/, "", h)
+            s = (h == "[server]")
+            if (s) seen = 1
+            print
+            next
+        }
+        s && line ~ /^[[:space:]]*auto_start[[:space:]]*=/ {
+            if (!done) { print "auto_start = true"; done = 1 }
+            next
+        }
+        { print }
+        END {
+            if (s && !done) print "auto_start = true"
+            else if (!seen) { print ""; print "[server]"; print "auto_start = true" }
+        }' "$cfg" >"$cfg.tmp" || {
+        rm -f "$cfg.tmp"
+        return 1
+    }
+    cat "$cfg.tmp" >"$cfg" || {
+        rm -f "$cfg.tmp"
+        return 1
+    }
+    rm -f "$cfg.tmp"
+    [ "$(server_value "$cfg" auto_start)" = true ]
+}
+
 # Откат обновления: 1 — с момента остановки службы до успешного запуска новой версии.
 ROLLBACK_ARMED=0
+# Были ли бинарник, юнит и правила udev до установки (их копии — в *.bak).
 HAD_OLD=0
+HAD_UNIT=0
+HAD_RULES=0
+# Был ли юнит включён (systemctl is-enabled = enabled) до установки.
+WAS_ENABLED=0
+# Сохранена ли копия конфигурации ($CONFIG_FILE.bak) после остановки службы.
+CONFIG_SAVED=0
 
-# Ошибка до остановки службы: подготовленный бинарник удаляется, установленная версия
+# Ошибка до остановки службы: подготовленные файлы удаляются, установленная версия
 # и работающая служба не меняются.
 fail_before_stop() {
-    rm -f "$BIN_DEST.new"
+    rm -f "$BIN_DEST.new" "$UNIT_DEST.new" "$RULES_DEST.new"
     fail "$* — служба не останавливалась, установленная версия не изменена"
 }
 
+# Вернуть файл $1 из $1.bak ($2 = 1) или удалить его, если до установки его не было.
+restore_file() {
+    if [ "$2" = 1 ]; then
+        cp -p "$1.bak" "$1.restore" && mv -f "$1.restore" "$1" && return 0
+        rm -f "$1.restore"
+        return 1
+    fi
+    rm -f "$1"
+}
+
+# Перечитать правила udev (если udevadm есть); сбой — только предупреждение.
+reload_udev() {
+    if command -v udevadm >/dev/null 2>&1; then
+        udevadm control --reload-rules || info "ВНИМАНИЕ: udevadm не перечитал правила"
+        udevadm trigger || true
+    fi
+}
+
 # Единый обработчик любой ошибки после остановки службы (сбой команды, неожиданное
-# завершение, прерывание сигналом): вернуть прежний бинарник из $BIN_DEST.bak, запустить
-# службу с ним и завершить установку с ошибкой.
+# завершение, прерывание сигналом): вернуть прежние бинарник, юнит, правила udev,
+# конфигурацию и состояние автозапуска юнита, запустить прежнюю версию и завершить
+# установку с ошибкой.
 rollback() {
     ROLLBACK_ARMED=0
     trap - EXIT HUP INT TERM
     report "$1"
-    rm -f "$BIN_DEST.new"
-    if [ "$HAD_OLD" != 1 ]; then
-        fail "установка не выполнена — см. systemctl status openkkm и journalctl -u openkkm -n 50"
-    fi
-    report "возвращаю прежнюю версию ($BIN_DEST.bak)"
+    rm -f "$BIN_DEST.new" "$UNIT_DEST.new" "$RULES_DEST.new"
+    report "возвращаю прежнее состояние (бинарник, юнит, правила udev, конфигурация, автозапуск)"
     systemctl stop openkkm || true
-    if ! { cp -p "$BIN_DEST.bak" "$BIN_DEST.restore" && mv -f "$BIN_DEST.restore" "$BIN_DEST"; }; then
-        rm -f "$BIN_DEST.restore"
-        fail "не удалось вернуть прежний бинарник: восстановите вручную: cp -p $BIN_DEST.bak $BIN_DEST && systemctl restart openkkm"
+    restored=1
+    # Отключать нужно до возврата файлов: без юнита systemctl disable не снимет ссылки.
+    if [ "$WAS_ENABLED" != 1 ] && [ -f "$UNIT_DEST" ]; then
+        systemctl disable openkkm || restored=0
+    fi
+    restore_file "$BIN_DEST" "$HAD_OLD" || restored=0
+    restore_file "$UNIT_DEST" "$HAD_UNIT" || restored=0
+    restore_file "$RULES_DEST" "$HAD_RULES" || restored=0
+    if [ "$CONFIG_SAVED" = 1 ]; then
+        if cat "$CONFIG_FILE.bak" >"$CONFIG_FILE"; then
+            rm -f "$CONFIG_FILE.bak"
+        else
+            restored=0
+        fi
+    fi
+    systemctl daemon-reload || restored=0
+    if [ "$WAS_ENABLED" = 1 ]; then
+        systemctl enable openkkm || restored=0
+    fi
+    reload_udev
+    if [ "$restored" != 1 ]; then
+        fail "не удалось полностью вернуть прежнее состояние: восстановите вручную из $BIN_DEST.bak, $UNIT_DEST.bak, $RULES_DEST.bak, $CONFIG_FILE.bak, затем systemctl daemon-reload и systemctl restart openkkm"
+    fi
+    if [ "$HAD_OLD" != 1 ]; then
+        fail "установка не выполнена, служба не установлена — причина выше и в journalctl -u openkkm -n 50"
     fi
     if systemctl restart openkkm && check_service_started; then
         fail "обновление не выполнено; прежняя версия восстановлена и работает. Причина — выше и в journalctl -u openkkm -n 50"
@@ -193,20 +286,37 @@ rollback_on_exit() {
     fi
 }
 
-# Заменить установленный бинарник подготовленным ($BIN_DEST.new) и запустить службу.
-# Всё, что не требует остановки (сохранение .bak, daemon-reload, enable), делается до
-# остановки: ошибка там не трогает работающую службу. Любая ошибка после остановки —
-# откат к прежнему бинарнику ($BIN_DEST.bak) и запуск службы с ним (rollback).
+# Сохранить копию файла $1 в $1.bak (ошибка — до остановки службы).
+backup_file() {
+    rm -f "$1.bak"
+    cp -p "$1" "$1.bak" || fail_before_stop "не удалось сохранить прежний $1 в $1.bak"
+}
+
+# Заменить установленные бинарник, юнит и правила udev подготовленными (*.new) и
+# запустить службу. До остановки только сохраняются копии (*.bak) и состояние
+# автозапуска — ошибка там не трогает работающую службу. Всё остальное — после
+# остановки, и любая ошибка возвращает прежнее состояние целиком (rollback).
 replace_binary_and_start() {
     HAD_OLD=0
+    HAD_UNIT=0
+    HAD_RULES=0
     if [ -f "$BIN_DEST" ]; then
-        rm -f "$BIN_DEST.bak"
-        cp -p "$BIN_DEST" "$BIN_DEST.bak" ||
-            fail_before_stop "не удалось сохранить прежний бинарник в $BIN_DEST.bak"
+        backup_file "$BIN_DEST"
         HAD_OLD=1
     fi
-    systemctl daemon-reload || fail_before_stop "не удалось перечитать юниты systemd (daemon-reload)"
-    systemctl enable openkkm || fail_before_stop "не удалось включить автозапуск службы openkkm"
+    if [ -f "$UNIT_DEST" ]; then
+        backup_file "$UNIT_DEST"
+        HAD_UNIT=1
+    fi
+    if [ -f "$RULES_DEST" ]; then
+        backup_file "$RULES_DEST"
+        HAD_RULES=1
+    fi
+    WAS_ENABLED=0
+    if [ "$(systemctl is-enabled openkkm 2>/dev/null || true)" = enabled ]; then
+        WAS_ENABLED=1
+    fi
+    CONFIG_SAVED=0
 
     ROLLBACK_ARMED=1
     trap rollback_on_exit EXIT
@@ -217,14 +327,25 @@ replace_binary_and_start() {
         info "останавливаю службу openkkm для обновления"
         systemctl stop openkkm || rollback "не удалось остановить службу openkkm"
     fi
-    info "устанавливаю $BIN_DEST"
+    # Копия конфигурации — после остановки: работающая служба могла её изменить.
+    rm -f "$CONFIG_FILE.bak"
+    cp -p "$CONFIG_FILE" "$CONFIG_FILE.bak" || rollback "не удалось сохранить $CONFIG_FILE в $CONFIG_FILE.bak"
+    CONFIG_SAVED=1
+    set_auto_start_true "$CONFIG_FILE" || rollback "не удалось выставить auto_start = true в $CONFIG_FILE"
+    info "устанавливаю $BIN_DEST, $UNIT_DEST, $RULES_DEST"
     mv -f "$BIN_DEST.new" "$BIN_DEST" || rollback "не удалось заменить $BIN_DEST"
+    mv -f "$UNIT_DEST.new" "$UNIT_DEST" || rollback "не удалось заменить $UNIT_DEST"
+    mv -f "$RULES_DEST.new" "$RULES_DEST" || rollback "не удалось заменить $RULES_DEST"
+    systemctl daemon-reload || rollback "не удалось перечитать юниты systemd (daemon-reload)"
+    systemctl enable openkkm || rollback "не удалось включить автозапуск службы openkkm"
+    reload_udev
     # restart запускает остановленную службу и перезапускает работающую.
     info "запускаю службу и проверяю, что она отвечает"
     systemctl restart openkkm || rollback "не удалось запустить службу openkkm с новой версией"
     check_service_started || rollback "новая версия не запустилась"
     ROLLBACK_ARMED=0
     trap - EXIT HUP INT TERM
+    rm -f "$CONFIG_FILE.bak"
 }
 
 # Для проверок упаковки: только определения функций, без установки.
@@ -293,38 +414,29 @@ install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR"
 
 # --- Новый бинарник: рядом с прежним, с проверкой запуска --------------------
 stage_binary "$BIN_SRC"
+stage_unit_and_rules "$SCRIPT_DIR"
 
 # --- Конфигурация -------------------------------------------------------------
 if [ ! -f "$CONFIG_FILE" ]; then
     info "создаю конфигурацию $CONFIG_FILE"
     if ! "$BIN_DEST.new" --config "$CONFIG_FILE" init-config; then
-        fail "не удалось создать конфигурацию (бинарник не запускается? для ЗПС Astra его нужно подписать)"
+        fail_before_stop "не удалось создать конфигурацию (бинарник не запускается? для ЗПС Astra его нужно подписать)"
     fi
     # Относительный data_dir указывал бы в /etc/openkkm/data — переносим в /var/lib/openkkm.
     sed -i 's|^data_dir = "data"$|data_dir = "/var/lib/openkkm"|' "$CONFIG_FILE"
-    # Автозапуск через XDG не нужен: сервером управляет systemd.
-    sed -i 's|^auto_start = true$|auto_start = false|' "$CONFIG_FILE"
     if ! grep -q '^data_dir = "/var/lib/openkkm"$' "$CONFIG_FILE"; then
         info "ВНИМАНИЕ: не удалось выставить data_dir = \"/var/lib/openkkm\" — проверьте $CONFIG_FILE вручную"
     fi
     chown "$SERVICE_USER:$SERVICE_USER" "$CONFIG_FILE"
     chmod 0600 "$CONFIG_FILE"
 else
-    info "конфигурация $CONFIG_FILE уже есть — оставляю содержимое без изменений"
+    info "конфигурация $CONFIG_FILE уже есть — меняется только auto_start = true (юнит включается)"
 fi
 # Существующий файл мог быть создан root с правами 0600 — служба его бы не прочитала.
 fix_config_access "$CONFIG_FILE"
 
-# --- Юнит systemd и правила udev ----------------------------------------------
-install -m 0644 -o root -g root "$SCRIPT_DIR/openkkm.service" "$UNIT_DEST"
-install -m 0644 -o root -g root "$SCRIPT_DIR/99-openkkm.rules" "$RULES_DEST"
-
-if command -v udevadm >/dev/null 2>&1; then
-    udevadm control --reload-rules
-    udevadm trigger || true
-fi
-
-# --- Перечитывание юнитов, остановка службы, замена бинарника, запуск с откатом ---
+# --- Остановка службы, замена бинарника, юнита и правил udev, запуск с откатом ---
+# auto_start = true выставляется после остановки службы вместе с включением юнита.
 replace_binary_and_start
 
 info "установка завершена."
