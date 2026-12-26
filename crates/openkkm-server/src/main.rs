@@ -60,6 +60,21 @@ enum Commands {
     },
     /// Run as a Windows Service (invoked by Windows SCM)
     Service,
+    /// Помощник автообновления Windows (запускается сервером, не для ручного вызова)
+    #[cfg(windows)]
+    #[command(hide = true)]
+    UpdateHelper {
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        target: PathBuf,
+        #[arg(long)]
+        new: PathBuf,
+        #[arg(long)]
+        log_dir: Option<PathBuf>,
+        #[arg(last = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 fn main() {
@@ -167,6 +182,21 @@ async fn async_main() {
                 );
             }
         },
+        #[cfg(windows)]
+        Commands::UpdateHelper {
+            pid,
+            target,
+            new,
+            log_dir,
+            args,
+        } => {
+            let code = tokio::task::spawn_blocking(move || {
+                openkkm_server::updater::run_update_helper(pid, &target, &new, log_dir, &args)
+            })
+            .await
+            .unwrap_or(1);
+            std::process::exit(code);
+        }
         Commands::Service => {
             #[cfg(windows)]
             {

@@ -98,6 +98,16 @@ impl AuditLogger {
         logger
     }
 
+    /// Журнал в заданном каталоге (`None` — без записи), например для помощника
+    /// обновления, которому сервер передал каталог своего журнала.
+    pub fn open_dir(log_dir: Option<PathBuf>) -> Self {
+        Self {
+            log_dir,
+            write_error: AtomicBool::new(false),
+            lock: Mutex::new(()),
+        }
+    }
+
     pub fn last_write_error(&self) -> bool {
         self.write_error.load(Ordering::Relaxed)
     }
@@ -500,7 +510,8 @@ mod tests {
     #[test]
     fn audit_files_are_private() -> std::result::Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("openkkm-audit-perm-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("openkkm-audit-perm-{}", uuid::Uuid::new_v4()));
         let logger = AuditLogger::open(&root.display().to_string());
         logger.log_system("INFO", "Кассир Иванов Иван");
         let dir = root.join("logs");
@@ -511,7 +522,10 @@ mod tests {
         }
         fs::remove_dir_all(&root)?;
         assert_eq!(dir_mode, 0o700);
-        assert!(!modes.is_empty() && modes.iter().all(|m| *m == 0o600), "{modes:?}");
+        assert!(
+            !modes.is_empty() && modes.iter().all(|m| *m == 0o600),
+            "{modes:?}"
+        );
         Ok(())
     }
 

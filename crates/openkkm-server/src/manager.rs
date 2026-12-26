@@ -3069,6 +3069,12 @@ impl DeviceManager {
         self.active_commands.load(Ordering::SeqCst) > 0 || self.any_in_flight()
     }
 
+    /// Устройству передана команда (любая, в том числе только чтения — например,
+    /// асинхронная проверка связи с терминалом): штатная остановка ждёт её завершения.
+    pub fn has_device_work(&self) -> bool {
+        self.busy_devices.iter().any(|e| *e.value() > 0)
+    }
+
     async fn run_discovery(&self, manual: bool) -> Vec<DiscoveredDevice> {
         let _guard = self.discovery_lock.lock().await;
         let disc_cfg = self.config.read().await.discovery.clone();
@@ -5662,6 +5668,36 @@ mod late_result_tests {
         gate.notify_one();
         let _ = task.await;
         assert!(!h.mgr.acquiring_busy());
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    /// Ревью: проверка «можно ли обновляться» не учитывала команды только чтения у
+    /// устройства — асинхронная проверка связи с терминалом (до 45 с), которой ждёт
+    /// штатная остановка; обновление в этот момент оставляло сервер остановленным.
+    #[tokio::test]
+    async fn update_safety_counts_read_only_command_on_device() -> Result<()> {
+        use crate::updater::UpdateSafety;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let h = harness(7, DeviceKind::SberbankPilot, Some(Arc::clone(&gate)))?;
+        assert!(!UpdateSafety::operation_active(h.mgr.as_ref()));
+        let mgr = Arc::clone(&h.mgr);
+        let test = request(serde_json::json!({
+            "Command":"DeviceTest","NumDevice":7,"IdCommand":"test-1"
+        }))?;
+        let task = tokio::spawn(async move { mgr.execute_command(test).await });
+        let mut active = false;
+        for _ in 0..100 {
+            if h.mgr.acquiring_busy() {
+                active = UpdateSafety::operation_active(h.mgr.as_ref());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(active, "команда у устройства не мешает обновлению");
+        gate.notify_one();
+        let _ = task.await;
+        assert!(!UpdateSafety::operation_active(h.mgr.as_ref()));
         h.mgr.shutdown_all().await;
         Ok(())
     }

@@ -369,78 +369,299 @@ pub fn cleanup_old_update_artifacts() {
     }
 }
 
-#[cfg(windows)]
-fn build_windows_update_helper_script(
-    old_pid: u32,
-    current_exe: &Path,
-    new_exe: &Path,
-    relaunch_args: &[String],
-) -> String {
-    let cur = current_exe.display().to_string().replace('%', "%%");
-    let args_str = relaunch_args
-        .iter()
-        .map(|a| {
-            if a.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-                && !a.is_empty()
-            {
-                a.clone()
-            } else {
-                format!("\"{}\"", a.replace('%', "%%").replace('"', "\"\""))
+/// Сколько помощник обновления ждёт штатного завершения прежнего процесса, прежде чем
+/// записать в журнал, что остановка затянулась. Не меньше наибольшего срока штатной
+/// остановки: ожидание принятых команд (до [`crate::manager::SHUTDOWN_DRAIN_LIMIT`],
+/// например асинхронная проверка связи с терминалом или оплата с вводом ПИН-кода), затем
+/// остановка HTTP и устройств — с запасом.
+pub const UPDATE_HELPER_EXIT_WAIT: Duration =
+    Duration::from_secs(crate::manager::SHUTDOWN_DRAIN_LIMIT.as_secs() + 120);
+/// Как часто помощник пишет в журнал, что прежний процесс всё ещё не завершился.
+pub const UPDATE_HELPER_LOG_EVERY: Duration = Duration::from_secs(600);
+/// Сколько помощник ждёт прежний процесс всего. Пока процесс жив, запускать новый
+/// экземпляр нельзя (каталог данных занят); по истечении срока помощник завершается с
+/// записью в журнал — прежний процесс при этом всё ещё работает.
+pub const UPDATE_HELPER_GIVE_UP: Duration = Duration::from_secs(24 * 3600);
+/// Период проверки прежнего процесса.
+const UPDATE_HELPER_POLL: Duration = Duration::from_secs(1);
+
+/// Сроки ожидания прежнего процесса помощником обновления.
+#[derive(Debug, Clone, Copy)]
+pub struct ExitWaitLimits {
+    /// После этого срока ожидание считается затянувшимся (запись в журнал).
+    pub warn_after: Duration,
+    /// Период повторных записей в журнал после `warn_after`.
+    pub log_every: Duration,
+    /// Предельный срок ожидания.
+    pub give_up: Duration,
+    /// Период проверки процесса.
+    pub poll: Duration,
+}
+
+impl Default for ExitWaitLimits {
+    fn default() -> Self {
+        Self {
+            warn_after: UPDATE_HELPER_EXIT_WAIT,
+            log_every: UPDATE_HELPER_LOG_EVERY,
+            give_up: UPDATE_HELPER_GIVE_UP,
+            poll: UPDATE_HELPER_POLL,
+        }
+    }
+}
+
+/// Итог ожидания прежнего процесса.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OldProcessExit {
+    /// Завершился в срок штатной остановки.
+    InTime,
+    /// Завершился позже `warn_after` (это записано в журнал).
+    Late,
+    /// Не завершился за `give_up`.
+    StillRunning,
+}
+
+/// Ожидание завершения прежнего процесса. `alive` — жив ли процесс, `elapsed` — сколько
+/// прошло с начала ожидания, `sleep` — пауза, `log(уровень, текст)` — запись в журнал.
+/// Затянувшееся ожидание не прекращается молча: оно пишется в журнал, а ожидание
+/// продолжается до `give_up`.
+pub fn wait_for_old_process(
+    limits: &ExitWaitLimits,
+    alive: &mut dyn FnMut() -> bool,
+    elapsed: &mut dyn FnMut() -> Duration,
+    sleep: &mut dyn FnMut(Duration),
+    log: &mut dyn FnMut(&str, &str),
+) -> OldProcessExit {
+    let mut late = false;
+    let mut next_log = limits.warn_after;
+    loop {
+        if !alive() {
+            if late {
+                log(
+                    "WARN",
+                    &format!(
+                        "Помощник обновления: прежний процесс OpenKKM завершился через {} с — \
+                         обновление применяется",
+                        elapsed().as_secs()
+                    ),
+                );
+                return OldProcessExit::Late;
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+            return OldProcessExit::InTime;
+        }
+        let waited = elapsed();
+        if waited >= limits.give_up {
+            log(
+                "ERROR",
+                &format!(
+                    "Помощник обновления: прежний процесс OpenKKM не завершился за {} с — \
+                     обновление не применено, прежняя версия продолжает работать. \
+                     Перезапустите OpenKKM вручную",
+                    waited.as_secs()
+                ),
+            );
+            return OldProcessExit::StillRunning;
+        }
+        if waited >= next_log {
+            late = true;
+            log(
+                "ERROR",
+                &format!(
+                    "Помощник обновления: прежний процесс OpenKKM не завершился за {} с \
+                     (штатная остановка ждёт принятые команды) — ожидание продолжается; после \
+                     его завершения будет запущена новая версия",
+                    waited.as_secs()
+                ),
+            );
+            next_log = waited + limits.log_every;
+        }
+        sleep(limits.poll);
+    }
+}
 
-    let mut script =
-        String::from("@echo off\r\nsetlocal DisableDelayedExpansion\r\nchcp 65001 >nul\r\n");
-    // Wait until the old openkkm-server.exe PID actually exits (up to ~15 seconds)
-    script.push_str("set WAIT_LEFT=30\r\n");
-    script.push_str(":wait_exit\r\n");
-    script.push_str(&format!(
-        "tasklist /FI \"PID eq {old_pid}\" /NH 2>nul | findstr /C:\"{old_pid}\" >nul\r\n"
-    ));
-    script.push_str("if errorlevel 1 goto apply_swap\r\n");
-    script.push_str("set /a WAIT_LEFT-=1\r\n");
-    script.push_str("if %WAIT_LEFT% LEQ 0 goto cleanup\r\n");
-    script.push_str("ping -n 2 127.0.0.1 >nul\r\n");
-    script.push_str("goto wait_exit\r\n");
-    script.push_str(":apply_swap\r\n");
+/// Что запустил помощник обновления после замены файла.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwapOutcome {
+    /// Запущена новая версия.
+    NewStarted,
+    /// Новая версия не установлена или не запустилась — запущена прежняя.
+    OldRestarted(String),
+    /// Восстановить рабочий файл не удалось — запущена резервная копия прежней версии.
+    RecoveryStarted(String),
+    /// Ничего запустить не удалось.
+    NothingStarted(String),
+}
 
-    let new_path = new_exe.display().to_string().replace('%', "%%");
-    let args = if args_str.is_empty() {
-        "run --silent"
-    } else {
-        &args_str
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// Замена бинарника после завершения прежнего процесса: резервная копия `current`
+/// (`.bak`), перенос `new` на место `current`, запуск. Если перенос или запуск не удались,
+/// восстанавливается и запускается прежняя версия: при любом исходе запускается
+/// хотя бы один экземпляр, если это вообще возможно.
+pub fn apply_update_swap(
+    current: &Path,
+    new: &Path,
+    launch: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> SwapOutcome {
+    let backup = with_suffix(current, ".bak");
+    let start_old = |reason: String, launch: &mut dyn FnMut(&Path) -> std::io::Result<()>| {
+        match launch(current) {
+            Ok(()) => SwapOutcome::OldRestarted(reason),
+            Err(e) => {
+                SwapOutcome::NothingStarted(format!("{reason}; прежняя версия не запустилась: {e}"))
+            }
+        }
     };
-    script.push_str(
-        &format!(
-            r#"set "CUR={cur}"
-copy /Y "%CUR%" "%CUR%.bak" >nul
-if errorlevel 1 goto restart_old
-move /Y "{new_path}" "%CUR%" >nul
-if errorlevel 1 goto move_failed
-start "" "%CUR%" {args}
-if not errorlevel 1 goto cleanup
-goto restore
-:move_failed
-if exist "%CUR%" goto restart_old
-:restore
-copy /Y "%CUR%.bak" "%CUR%" >nul
-if errorlevel 1 goto launch_backup
-:restart_old
-start "" "%CUR%" {args}
-goto cleanup
-:launch_backup
-copy /Y "%CUR%.bak" "%CUR%.recovery.exe" >nul
-if not errorlevel 1 start "" "%CUR%.recovery.exe" {args}
-"#
-        )
-        .replace('\n', "\r\n"),
+    if let Err(e) = std::fs::copy(current, &backup) {
+        return start_old(format!("не удалось сохранить резервную копию: {e}"), launch);
+    }
+    if let Err(e) = std::fs::rename(new, current) {
+        if current.is_file() {
+            return start_old(format!("не удалось заменить исполняемый файл: {e}"), launch);
+        }
+    } else {
+        match launch(current) {
+            Ok(()) => return SwapOutcome::NewStarted,
+            Err(e) => {
+                let reason = format!("новая версия не запустилась: {e}");
+                if std::fs::copy(&backup, current).is_ok() {
+                    return start_old(reason, launch);
+                }
+                return start_recovery(&backup, current, reason, launch);
+            }
+        }
+    }
+    // Файла `current` нет (перенос не удался после удаления): восстановить из копии.
+    let reason = "исполняемый файл отсутствует после неудачной замены".to_owned();
+    if std::fs::copy(&backup, current).is_ok() {
+        return start_old(reason, launch);
+    }
+    start_recovery(&backup, current, reason, launch)
+}
+
+fn start_recovery(
+    backup: &Path,
+    current: &Path,
+    reason: String,
+    launch: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> SwapOutcome {
+    let recovery = with_suffix(current, ".recovery.exe");
+    match std::fs::copy(backup, &recovery).and_then(|_| launch(&recovery)) {
+        Ok(()) => SwapOutcome::RecoveryStarted(reason),
+        Err(e) => {
+            SwapOutcome::NothingStarted(format!("{reason}; резервная копия не запустилась: {e}"))
+        }
+    }
+}
+
+/// Путь копии сервера, которая работает помощником обновления (удаляется при следующем
+/// запуске сервера как остаток обновления).
+#[cfg(windows)]
+fn update_helper_path(current_exe: &Path, pid: u32) -> PathBuf {
+    let stem = current_exe
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "openkkm-server".into());
+    current_exe.with_file_name(format!("{stem}.old.update-helper-{pid}.exe"))
+}
+
+/// Помощник обновления (Windows, подкоманда `update-helper`): ждёт завершения прежнего
+/// процесса `pid` (штатная остановка — до [`UPDATE_HELPER_EXIT_WAIT`]; затянувшееся
+/// ожидание пишется в журнал и продолжается), затем заменяет `current` на `new` и
+/// запускает сервер с `args`. Каждый исход пишется в журнал `log_dir`.
+#[cfg(windows)]
+pub fn run_update_helper(
+    pid: u32,
+    current: &Path,
+    new: &Path,
+    log_dir: Option<PathBuf>,
+    args: &[String],
+) -> i32 {
+    use std::os::windows::process::CommandExt;
+    use sysinfo::{Pid, ProcessesToUpdate, System};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let log_dir = log_dir.or_else(|| current.parent().map(|d| d.join("logs")));
+    let audit = crate::audit_log::AuditLogger::open_dir(log_dir);
+    let mut log = |level: &str, msg: &str| {
+        match level {
+            "ERROR" => tracing::error!("{msg}"),
+            _ => tracing::warn!("{msg}"),
+        }
+        audit.log_system(level, msg);
+    };
+    // Процесс узнаётся по PID и времени запуска: PID, освободившийся и занятый другим
+    // процессом, не считается прежним сервером.
+    let pid = Pid::from_u32(pid);
+    let mut sys = System::new();
+    let mut start_time = || {
+        sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+        sys.process(pid).map(|p| p.start_time())
+    };
+    let original = start_time();
+    let mut alive = || original.is_some() && start_time() == original;
+    let began = std::time::Instant::now();
+    let exit = wait_for_old_process(
+        &ExitWaitLimits::default(),
+        &mut alive,
+        &mut || began.elapsed(),
+        &mut std::thread::sleep,
+        &mut log,
     );
-    script.push_str(":cleanup\r\n");
-    script.push_str("del \"%~f0\" >nul 2>&1\r\n");
-    script
+    if exit == OldProcessExit::StillRunning {
+        log(
+            "ERROR",
+            &format!(
+                "Помощник обновления: новая версия оставлена в {} и не установлена",
+                new.display()
+            ),
+        );
+        return 1;
+    }
+    let mut launch = |exe: &Path| {
+        std::process::Command::new(exe)
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(drop)
+    };
+    match apply_update_swap(current, new, &mut launch) {
+        SwapOutcome::NewStarted => {
+            audit.log_system("INFO", "Помощник обновления: новая версия OpenKKM запущена");
+            0
+        }
+        SwapOutcome::OldRestarted(reason) => {
+            log(
+                "ERROR",
+                &format!("Обновление не применено ({reason}) — запущена прежняя версия OpenKKM"),
+            );
+            1
+        }
+        SwapOutcome::RecoveryStarted(reason) => {
+            log(
+                "ERROR",
+                &format!(
+                    "Обновление не применено ({reason}) — запущена резервная копия прежней версии \
+                     OpenKKM. Переустановите OpenKKM"
+                ),
+            );
+            1
+        }
+        SwapOutcome::NothingStarted(reason) => {
+            log(
+                "ERROR",
+                &format!(
+                    "Обновление не применено ({reason}) — OpenKKM НЕ ЗАПУЩЕН. Запустите \
+                     {} вручную",
+                    current.display()
+                ),
+            );
+            1
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -461,24 +682,40 @@ fn collect_relaunch_args() -> Vec<String> {
     raw
 }
 
+/// Запуск помощника обновления — копии текущего сервера с подкомандой `update-helper`.
 #[cfg(windows)]
-fn spawn_windows_update_helper(current_exe: &Path, new_exe: &Path) -> Result<()> {
+fn spawn_windows_update_helper(
+    current_exe: &Path,
+    new_exe: &Path,
+    log_dir: Option<PathBuf>,
+) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let pid = std::process::id();
-    let script_path = std::env::temp_dir().join(format!("openkkm-update-{pid}.cmd"));
-    let args = collect_relaunch_args();
-    let script = build_windows_update_helper_script(pid, current_exe, new_exe, &args);
-    std::fs::write(&script_path, script.as_bytes()).map_err(|e| {
-        OpenKkmError::Storage(format!("Не удалось создать скрипт автообновления: {e}"))
+    let helper = update_helper_path(current_exe, pid);
+    std::fs::copy(current_exe, &helper).map_err(|e| {
+        OpenKkmError::Storage(format!(
+            "Не удалось подготовить помощник автообновления: {e}"
+        ))
     })?;
-
-    std::process::Command::new("cmd.exe")
-        .args(["/C", &script_path.to_string_lossy()])
+    let mut cmd = std::process::Command::new(&helper);
+    cmd.arg("update-helper")
+        .arg("--pid")
+        .arg(pid.to_string())
+        .arg("--target")
+        .arg(current_exe)
+        .arg("--new")
+        .arg(new_exe);
+    if let Some(dir) = log_dir {
+        cmd.arg("--log-dir").arg(dir);
+    }
+    cmd.arg("--")
+        .args(collect_relaunch_args())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| {
+            let _ = std::fs::remove_file(&helper);
             OpenKkmError::Storage(format!("Не удалось запустить помощник автообновления: {e}"))
         })?;
     Ok(())
@@ -767,14 +1004,25 @@ pub trait UpdateSafety: Send + Sync {
     fn shift_open(&self) -> bool;
     /// Выполняется команда или фоновая операция на устройстве (оплата на PIN-pad и т. п.).
     fn operation_active(&self) -> bool;
+    /// Каталог журнала сервера (для записей помощника обновления).
+    fn log_dir(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 impl UpdateSafety for crate::manager::DeviceManager {
     fn shift_open(&self) -> bool {
         self.is_any_shift_open()
     }
+    /// Любая команда у устройства (в том числе только чтения, например асинхронная
+    /// проверка связи с терминалом) и фоновые операции: штатная остановка ждёт их до
+    /// [`crate::manager::SHUTDOWN_DRAIN_LIMIT`], и обновление в этот момент оставило бы
+    /// сервер остановленным на всё это время.
     fn operation_active(&self) -> bool {
-        self.has_active_command()
+        self.has_active_command() || self.has_device_work()
+    }
+    fn log_dir(&self) -> Option<PathBuf> {
+        self.audit().log_dir().map(Path::to_path_buf)
     }
 }
 
@@ -1247,7 +1495,7 @@ impl AutoUpdater {
         };
 
         #[cfg(windows)]
-        spawn_windows_update_helper(&current_exe, &new_exe)?;
+        spawn_windows_update_helper(&current_exe, &new_exe, safety.log_dir())?;
 
         #[cfg(not(windows))]
         {
@@ -1583,7 +1831,12 @@ mod tests {
 
     #[test]
     fn cleanup_only_matches_openkkm_files() {
-        for suffix in [".exe.new", ".exe.bak", ".old.123.exe"] {
+        for suffix in [
+            ".exe.new",
+            ".exe.bak",
+            ".old.123.exe",
+            ".old.update-helper-42.exe",
+        ] {
             assert!(is_update_artifact(&format!("OpenKKM-server{suffix}")));
             assert!(!is_update_artifact(&format!("other{suffix}")));
         }
@@ -1913,24 +2166,130 @@ mod tests {
         );
         Ok(())
     }
-    #[cfg(windows)]
-    #[test]
-    fn builds_windows_post_exit_update_script() {
-        let cur = Path::new(r"C:\Users\Cashier\OpenKKM\openkkm-server.exe");
-        let new = Path::new(r"C:\Users\Cashier\OpenKKM\openkkm-server.exe.new");
-        let s = build_windows_update_helper_script(
-            4242,
-            cur,
-            new,
-            &["run".to_string(), "--silent".to_string()],
+    /// Ожидание прежнего процесса на поддельных часах: процесс завершается на `exits_at`
+    /// (`None` — никогда). Возвращает итог, записи журнала и сколько ждали.
+    fn simulate_wait(
+        limits: &ExitWaitLimits,
+        exits_at: Option<Duration>,
+    ) -> (OldProcessExit, Vec<(String, String)>, Duration) {
+        let now = std::cell::Cell::new(Duration::ZERO);
+        let mut logs = Vec::new();
+        let exit = wait_for_old_process(
+            limits,
+            &mut || exits_at.is_none_or(|t| now.get() < t),
+            &mut || now.get(),
+            &mut |d| now.set(now.get() + d),
+            &mut |level, msg| logs.push((level.to_owned(), msg.to_owned())),
         );
-        assert!(s.contains("PID eq 4242"));
-        assert!(s.contains("move /Y"));
-        assert!(s.contains("%CUR%.bak"));
-        assert!(s.contains("if errorlevel 1 goto move_failed"));
-        assert!(s.contains("goto restore"));
-        assert!(s.contains(":restart_old"));
-        assert!(s.contains("openkkm-server.exe.new"));
-        assert!(s.contains("run --silent"));
+        (exit, logs, now.get())
+    }
+
+    /// Ревью: помощник ждал прежний процесс ~30 с и удалял себя без перезапуска, а штатная
+    /// остановка ждёт принятые команды до 300 с (асинхронная проверка связи с терминалом —
+    /// 45 с) — сервер оставался выключенным. Ожидание не короче штатной остановки с запасом.
+    #[test]
+    fn update_helper_waits_for_graceful_stop() {
+        assert!(
+            UPDATE_HELPER_EXIT_WAIT
+                >= crate::manager::SHUTDOWN_DRAIN_LIMIT + Duration::from_secs(60)
+        );
+        let limits = ExitWaitLimits::default();
+        for exits_at in [45, 299, 360] {
+            let (exit, logs, _) = simulate_wait(&limits, Some(Duration::from_secs(exits_at)));
+            assert_eq!(exit, OldProcessExit::InTime, "выход на {exits_at} с");
+            assert!(logs.is_empty(), "{logs:?}");
+        }
+    }
+
+    /// Прежний процесс завершился позже срока: это пишется в журнал, а обновление всё равно
+    /// применяется (помощник не завершается молча).
+    #[test]
+    fn update_helper_logs_late_exit_and_still_proceeds() {
+        let limits = ExitWaitLimits::default();
+        let late = UPDATE_HELPER_EXIT_WAIT + UPDATE_HELPER_LOG_EVERY * 2 + Duration::from_secs(5);
+        let (exit, logs, waited) = simulate_wait(&limits, Some(late));
+        assert_eq!(exit, OldProcessExit::Late);
+        assert!(waited >= late);
+        let errors = logs.iter().filter(|(l, _)| l == "ERROR").count();
+        assert_eq!(errors, 3, "{logs:?}");
+        assert!(logs
+            .last()
+            .is_some_and(|(l, m)| l == "WARN" && m.contains("применяется")));
+    }
+
+    /// Процесс так и не завершился: помощник сдаётся только через сутки и с записью в
+    /// журнал (прежний процесс при этом работает).
+    #[test]
+    fn update_helper_gives_up_only_with_log_entry() {
+        let limits = ExitWaitLimits {
+            warn_after: Duration::from_secs(10),
+            log_every: Duration::from_secs(10),
+            give_up: Duration::from_secs(35),
+            poll: Duration::from_secs(1),
+        };
+        let (exit, logs, waited) = simulate_wait(&limits, None);
+        assert_eq!(exit, OldProcessExit::StillRunning);
+        assert_eq!(waited, Duration::from_secs(35));
+        assert!(logs
+            .last()
+            .is_some_and(|(l, m)| l == "ERROR" && m.contains("не применено")));
+        assert!(UPDATE_HELPER_GIVE_UP >= Duration::from_secs(3600));
+    }
+
+    fn swap_dir(name: &str) -> std::io::Result<PathBuf> {
+        let dir = std::env::temp_dir().join(format!(
+            "openkkm-swap-{name}-{}-{}",
+            std::process::id(),
+            sha256_hex(name.as_bytes()).get(..8).unwrap_or_default()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    /// Замена бинарника помощником: новая версия на месте прежней и запущена; если новая
+    /// не запустилась или её файла нет — восстанавливается и запускается прежняя.
+    #[test]
+    fn update_swap_always_starts_some_version() -> TestResult {
+        let dir = swap_dir("ok")?;
+        let cur = dir.join("openkkm-server.exe");
+        let new = dir.join("openkkm-server.exe.new");
+        std::fs::write(&cur, b"old")?;
+        std::fs::write(&new, b"new")?;
+        let mut started = Vec::new();
+        let out = apply_update_swap(&cur, &new, &mut |p| {
+            started.push(std::fs::read(p)?);
+            Ok(())
+        });
+        assert_eq!(out, SwapOutcome::NewStarted);
+        assert_eq!(started, vec![b"new".to_vec()]);
+        assert_eq!(std::fs::read(dir.join("openkkm-server.exe.bak"))?, b"old");
+
+        // Новая версия не запускается — прежняя восстановлена и запущена.
+        std::fs::write(&cur, b"old")?;
+        std::fs::write(&new, b"new")?;
+        let mut started = Vec::new();
+        let out = apply_update_swap(&cur, &new, &mut |p| {
+            let body = std::fs::read(p)?;
+            if body == b"new" {
+                return Err(std::io::Error::other("не запускается"));
+            }
+            started.push(body);
+            Ok(())
+        });
+        assert!(matches!(out, SwapOutcome::OldRestarted(_)), "{out:?}");
+        assert_eq!(started, vec![b"old".to_vec()]);
+        assert_eq!(std::fs::read(&cur)?, b"old");
+
+        // Файла новой версии нет — запускается прежняя.
+        let mut started = Vec::new();
+        let out = apply_update_swap(&cur, &dir.join("missing.exe"), &mut |p| {
+            started.push(std::fs::read(p)?);
+            Ok(())
+        });
+        assert!(matches!(out, SwapOutcome::OldRestarted(_)), "{out:?}");
+        assert_eq!(started, vec![b"old".to_vec()]);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }
