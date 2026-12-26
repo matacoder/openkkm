@@ -170,7 +170,9 @@ async fn async_main() {
         Commands::Service => {
             #[cfg(windows)]
             {
-                if let Err(e) = openkkm_server::service::win_service::dispatch(config_path) {
+                if let Err(e) =
+                    openkkm_server::service::win_service::dispatch(config_path, explicit_config)
+                {
                     tracing::error!(error = %e, "Windows service error");
                     std::process::exit(1);
                 }
@@ -190,9 +192,16 @@ async fn async_main() {
             // If double-clicked in Windows Explorer, hide the attached console window cleanly
             openkkm_server::tray::hide_console_if_standalone();
 
-            let mut config = match AppConfig::load_or_default(&config_path) {
+            // Отсутствующий файл — настройки по умолчанию только для чистой установки:
+            // явный путь или найденный журнал команд дают ошибку запуска.
+            let mut config = match openkkm_core::config::load_config_for_run(
+                &config_path,
+                explicit_config,
+                &path_env,
+            ) {
                 Ok(c) => c,
                 Err(e) => {
+                    eprintln!("{e}");
                     tracing::error!(error = %e, "Failed to load configuration");
                     std::process::exit(1);
                 }

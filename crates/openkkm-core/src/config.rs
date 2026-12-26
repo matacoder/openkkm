@@ -930,6 +930,68 @@ pub fn resolve_data_dir(
     })
 }
 
+/// Каталог, где лежит журнал команд при отсутствующем файле конфигурации `config_path`.
+///
+/// Проверяются все каталоги, в которых OpenKKM мог хранить данные для этого пути: базовый
+/// каталог данных и каталог конфигурации (сами и их `data`), а на Linux — ещё системный
+/// каталог `/var/lib/openkkm` и каталог данных XDG.
+pub fn find_existing_wal_dir(config_path: &Path, env: &DefaultPathEnv) -> Option<PathBuf> {
+    let mut bases: Vec<PathBuf> = Vec::new();
+    bases.extend(data_base_dir_for_config(config_path, env));
+    bases.extend(
+        config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf),
+    );
+    if env.unix_layout {
+        bases.push(PathBuf::from(LINUX_SYSTEM_DATA_DIR));
+        bases.extend(env.xdg_data_dir());
+    }
+    let default_data = ServerConfig::default().data_dir;
+    bases
+        .iter()
+        .flat_map(|b| [b.clone(), b.join(&default_data)])
+        .find(|d| d.join(crate::idempotency::WAL_FILE_NAME).is_file())
+}
+
+/// Загрузить конфигурацию для запуска сервера.
+///
+/// Отсутствующий файл не подменяется молча настройками по умолчанию, если это может
+/// означать потерю конфигурации установленного сервера (другой каталог данных — другой
+/// журнал команд, повторное исполнение уже проведённых чеков):
+/// * путь задан явно (`--config` / `OPENKKM_CONFIG`) — ошибка;
+/// * путь по умолчанию, но рядом уже есть журнал команд — ошибка;
+/// * путь по умолчанию и данных нет — чистая установка, настройки по умолчанию.
+pub fn load_config_for_run(
+    path: &Path,
+    explicit: bool,
+    env: &DefaultPathEnv,
+) -> crate::Result<AppConfig> {
+    if path.exists() {
+        return AppConfig::load_or_default(path);
+    }
+    let hint = format!(
+        "восстановите из {}.bak.* или создайте командой init-config",
+        path.display()
+    );
+    if explicit {
+        return Err(crate::OpenKkmError::Storage(format!(
+            "файл конфигурации не найден: {} ({hint})",
+            path.display()
+        )));
+    }
+    if let Some(dir) = find_existing_wal_dir(path, env) {
+        return Err(crate::OpenKkmError::Storage(format!(
+            "файл конфигурации не найден: {}, но в {} есть журнал команд — запуск с \
+             настройками по умолчанию отменён ({hint})",
+            path.display(),
+            dir.display()
+        )));
+    }
+    Ok(AppConfig::default())
+}
+
 // Можно ли создать файл в каталоге.
 pub fn dir_is_writable(dir: &Path) -> bool {
     let probe = dir.join(format!(".openkkm-write-test-{}", std::process::id()));
@@ -1383,6 +1445,56 @@ mod data_dir_migration_tests {
         let r = resolve_data_dir(&sb.config, "data", &sb.env).ok_or("нет результата")?;
         assert_eq!(r.path, sb.new);
         assert_eq!(r.choice, DataDirChoice::Current);
+        Ok(())
+    }
+
+    // Ревью: исчезнувшая конфигурация установленной службы подменялась настройками по
+    // умолчанию — с другим каталогом данных и пустым журналом команд.
+    #[test]
+    fn missing_explicit_config_is_an_error() -> Result<(), Box<dyn std::error::Error>> {
+        let sb = sandbox("missing-explicit")?;
+        let portable = DefaultPathEnv::default();
+        let Err(e) = load_config_for_run(&sb.config, true, &portable) else {
+            return Err("явный отсутствующий путь принят как настройки по умолчанию".into());
+        };
+        let text = e.to_string();
+        assert!(text.contains("файл конфигурации не найден"), "{text}");
+        assert!(text.contains("openkkm.toml.bak.*"), "{text}");
+        assert!(text.contains("init-config"), "{text}");
+        assert!(!sb.config.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_implicit_config_without_data_uses_defaults() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let sb = sandbox("missing-fresh")?;
+        let portable = DefaultPathEnv::default();
+        let cfg = load_config_for_run(&sb.config, false, &portable)?;
+        assert_eq!(cfg.server.data_dir, ServerConfig::default().data_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_implicit_config_with_wal_anywhere_is_an_error(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let sb = sandbox("missing-wal")?;
+        // Журнал в базовом каталоге данных (как `/var/lib/openkkm/` у системной установки),
+        // в новом и в прежнем каталоге `data`.
+        let base = sb
+            .new
+            .parent()
+            .ok_or("нет базового каталога")?
+            .to_path_buf();
+        for dir in [base, sb.new.clone(), sb.legacy.clone()] {
+            write_wal(&dir)?;
+            let res = load_config_for_run(&sb.config, false, &sb.env);
+            let Err(e) = res else {
+                return Err(format!("журнал в {} не помешал пустому старту", dir.display()).into());
+            };
+            assert!(e.to_string().contains("журнал команд"), "{e}");
+            std::fs::remove_file(dir.join(crate::idempotency::WAL_FILE_NAME))?;
+        }
         Ok(())
     }
 

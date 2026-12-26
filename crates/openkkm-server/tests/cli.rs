@@ -160,3 +160,70 @@ fn autostart_cli_fails_on_unreadable_config_without_changing_autostart() -> Test
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+/// Запустить `run` и дождаться завершения (не дольше 20 с). `None` — сервер запустился.
+fn run_until_exit(mut cmd: Command) -> Result<Option<(bool, String)>, String> {
+    let mut child = cmd
+        .args(["run", "--silent", "--bind", "127.0.0.1", "--port", "0"])
+        .env("OPENKKM_SUPERVISED", "systemd")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            let mut err = String::new();
+            if let Some(mut s) = child.stderr.take() {
+                use std::io::Read;
+                let _ = s.read_to_string(&mut err);
+            }
+            return Ok(Some((st.success(), err)));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+// Ревью: при исчезновении конфигурации установленная служба запускалась с настройками по
+// умолчанию — с другим каталогом данных и пустым журналом команд. Явный путь
+// (`--config` или `OPENKKM_CONFIG`) к отсутствующему файлу — ошибка запуска.
+#[test]
+fn run_with_missing_explicit_config_fails_instead_of_using_defaults() -> TestResult {
+    let dir = temp_dir("missing")?;
+    let cfg = dir.join("openkkm.toml");
+    let mut by_arg = server();
+    by_arg.arg("--config").arg(&cfg);
+    let mut by_env = server();
+    by_env.env("OPENKKM_CONFIG", &cfg);
+    for (name, cmd) in [("--config", by_arg), ("OPENKKM_CONFIG", by_env)] {
+        let Some((ok, err)) = run_until_exit(cmd)? else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!(
+                "{name}: сервер без файла конфигурации запустился с настройками по умолчанию"
+            ));
+        };
+        assert!(!ok, "{name}: успешное завершение без конфигурации");
+        assert!(
+            err.contains("файл конфигурации не найден") && err.contains("init-config"),
+            "{name}: непонятный текст: {err}"
+        );
+        assert!(!cfg.exists(), "{name}: файл конфигурации создан");
+        assert!(!dir.join("data").exists(), "{name}: создан каталог данных");
+    }
+    // init-config по-прежнему создаёт файл.
+    let init = server()
+        .arg("--config")
+        .arg(&cfg)
+        .arg("init-config")
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(init.status.success(), "init-config: {}", text(&init));
+    assert!(cfg.is_file(), "init-config не создал файл");
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

@@ -898,7 +898,6 @@ async fn load_or_generate_tls_config(
 #[cfg(windows)]
 pub mod win_service {
     use super::run_server;
-    use openkkm_core::AppConfig;
     use std::ffi::OsString;
     use std::path::PathBuf;
     use std::sync::OnceLock;
@@ -913,11 +912,15 @@ pub mod win_service {
 
     pub const SERVICE_NAME: &str = "OpenKKM";
     static SERVICE_CFG_PATH: OnceLock<PathBuf> = OnceLock::new();
+    /// Путь конфигурации задан явно (`--config` / `OPENKKM_CONFIG`).
+    static SERVICE_CFG_EXPLICIT: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
 
     define_windows_service!(ffi_service_main, service_main);
 
-    pub fn dispatch(config_path: PathBuf) -> openkkm_core::Result<()> {
+    pub fn dispatch(config_path: PathBuf, explicit: bool) -> openkkm_core::Result<()> {
         let _ = SERVICE_CFG_PATH.set(config_path);
+        SERVICE_CFG_EXPLICIT.store(explicit, std::sync::atomic::Ordering::SeqCst);
         service_dispatcher::start(SERVICE_NAME, ffi_service_main).map_err(|e| {
             openkkm_core::OpenKkmError::Internal(format!("Windows Service dispatcher error: {e}"))
         })
@@ -980,7 +983,11 @@ pub mod win_service {
             .get()
             .cloned()
             .unwrap_or_else(|| PathBuf::from("openkkm.toml"));
-        let mut config = AppConfig::load_or_default(&cfg_path)?;
+        let mut config = openkkm_core::config::load_config_for_run(
+            &cfg_path,
+            SERVICE_CFG_EXPLICIT.load(std::sync::atomic::Ordering::SeqCst),
+            &openkkm_core::config::DefaultPathEnv::detect(),
+        )?;
         if !config.server.data_dir.is_empty() {
             if let Some(dir) = cfg_path.parent() {
                 config.server.data_dir = dir.join(&config.server.data_dir).display().to_string();
