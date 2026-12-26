@@ -51,22 +51,37 @@ pub struct IdempotencyEntry {
     /// Псевдоним: IdCommand повтора, распознанного как повтор этой команды (запрос без
     /// IdCommand, которому расширение или сервер присвоили новый идентификатор). Запись
     /// псевдонима хранит лишь ссылку и снимок ответа; по IdCommand псевдонима возвращается
-    /// актуальная запись исходной команды.
+    /// актуальная запись исходной команды. Псевдоним не занимает место в лимите журнала
+    /// и удаляется вместе с исходной записью.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias_of: Option<String>,
+    /// Время регистрации команды (у записей прежних версий отсутствует).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<DateTime<Utc>>,
+    /// Для псевдонима — время регистрации исходной команды (`created_at`); отпечаток
+    /// исходной команды хранится в `fingerprint`. По ним псевдоним сверяется с записью,
+    /// на которую ссылается: запись с тем же IdCommand, но другой операции, по псевдониму
+    /// не возвращается.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_created_at: Option<DateTime<Utc>>,
 }
 
 impl IdempotencyEntry {
-    /// Записи, которые нельзя вытеснять: незавершённые и требующие сверки. Псевдоним
-    /// вытесняется в общем порядке (исходная запись защищена сама).
+    /// Записи, которые нельзя вытеснять: незавершённые и требующие сверки.
     fn protected(&self) -> bool {
-        if self.alias_of.is_some() {
-            return false;
-        }
         let r = &self.record;
         matches!(r.status, ExecuteStatus::Run | ExecuteStatus::NotRun)
             || r.response.indeterminate
             || r.response.requires_reconciliation
+    }
+
+    /// Псевдоним ссылается именно на эту запись исходной команды: тот же отпечаток и то же
+    /// время регистрации (запись с тем же IdCommand, созданная позже, — другая операция).
+    fn alias_matches(&self, original: &IdempotencyEntry) -> bool {
+        original.alias_of.is_none()
+            && self.alias_of.as_deref() == Some(original.record.id_command.as_str())
+            && self.fingerprint == original.fingerprint
+            && self.original_created_at == original.created_at
     }
 }
 
@@ -298,17 +313,26 @@ pub struct AutoIdRecord {
 }
 
 struct Slot {
+    /// Время последнего изменения записи (порядок истории команд).
     at: DateTime<Utc>,
+    /// Время последнего обращения: изменение записи или регистрация её псевдонима
+    /// (порядок вытеснения).
+    used_at: DateTime<Utc>,
     bytes: Vec<u8>,
     protected: bool,
+    alias_of: Option<String>,
 }
 
 #[derive(Default)]
 struct Index {
-    // Только последняя строка на команду.
+    // Только последняя строка на команду (исходные команды и псевдонимы).
     entries: HashMap<String, Slot>,
+    /// Исходные команды в порядке вытеснения; псевдонимы место в лимите не занимают.
     order: BTreeSet<(DateTime<Utc>, String)>,
+    /// История команд для UI — только исходные команды.
     recent: BTreeSet<(DateTime<Utc>, String)>,
+    /// Псевдонимы каждой исходной команды: удаляются вместе с ней.
+    aliases: HashMap<String, BTreeSet<String>>,
     lines: usize,
 }
 
@@ -326,38 +350,131 @@ impl Index {
     ) {
         let rec = &entry.record;
         let id = rec.id_command.clone();
-        let slot = Slot {
-            at: rec.updated_at,
-            bytes,
-            protected: entry.protected(),
-        };
-        if let Some(old) = self.entries.insert(id.clone(), slot) {
-            self.recent.remove(&(old.at, id.clone()));
-            self.order.remove(&(old.at, id.clone()));
+        if let Some(target) = &entry.alias_of {
+            self.insert_alias(&id, target, rec.updated_at, bytes);
+            return;
         }
+        let old = self.detach(&id);
+        let used_at = old
+            .as_ref()
+            .map_or(rec.updated_at, |o| o.used_at.max(rec.updated_at));
+        self.entries.insert(
+            id.clone(),
+            Slot {
+                at: rec.updated_at,
+                used_at,
+                bytes,
+                protected: entry.protected(),
+                alias_of: None,
+            },
+        );
         self.recent.insert((rec.updated_at, id.clone()));
-        self.order.insert((rec.updated_at, id.clone()));
-        if self.recent.len() > recent_limit {
+        self.order.insert((used_at, id.clone()));
+        while self.recent.len() > recent_limit {
             self.recent.pop_first();
         }
         self.lines += 1;
         self.evict(retention, &id);
     }
 
-    /// Вытесняет самые старые завершённые записи сверх `retention`.
-    /// Незавершённые и требующие сверки записи не удаляются никогда.
+    /// Псевдоним регистрируется, только пока в журнале есть исходная команда (и не
+    /// заменяет её запись); регистрация продлевает срок хранения исходной команды.
+    fn insert_alias(&mut self, id: &str, target: &str, at: DateTime<Utc>, bytes: Vec<u8>) {
+        let target_alive = self
+            .entries
+            .get(target)
+            .is_some_and(|s| s.alias_of.is_none());
+        let id_is_original = self.entries.get(id).is_some_and(|s| s.alias_of.is_none());
+        if !target_alive || id_is_original || id == target {
+            tracing::debug!(
+                id_command = id,
+                target,
+                "Псевдоним без исходной команды в журнале не регистрируется"
+            );
+            return;
+        }
+        self.detach(id);
+        self.touch(target, at);
+        self.aliases
+            .entry(target.to_owned())
+            .or_default()
+            .insert(id.to_owned());
+        self.entries.insert(
+            id.to_owned(),
+            Slot {
+                at,
+                used_at: at,
+                bytes,
+                protected: false,
+                alias_of: Some(target.to_owned()),
+            },
+        );
+        self.lines += 1;
+    }
+
+    /// Отмечает обращение к исходной команде: она вытесняется не раньше, чем через
+    /// `retention` более поздних команд после этого обращения.
+    fn touch(&mut self, id: &str, at: DateTime<Utc>) {
+        let Some(slot) = self.entries.get_mut(id) else {
+            return;
+        };
+        if slot.alias_of.is_some() || slot.used_at >= at {
+            return;
+        }
+        self.order.remove(&(slot.used_at, id.to_owned()));
+        slot.used_at = at;
+        self.order.insert((at, id.to_owned()));
+    }
+
+    /// Убирает запись из индекса, не трогая её псевдонимы (запись будет заменена).
+    fn detach(&mut self, id: &str) -> Option<Slot> {
+        let slot = self.entries.remove(id)?;
+        match &slot.alias_of {
+            Some(target) => {
+                if let Some(set) = self.aliases.get_mut(target) {
+                    set.remove(id);
+                    if set.is_empty() {
+                        self.aliases.remove(target);
+                    }
+                }
+            }
+            None => {
+                self.order.remove(&(slot.used_at, id.to_owned()));
+                self.recent.remove(&(slot.at, id.to_owned()));
+            }
+        }
+        Some(slot)
+    }
+
+    /// Удаляет исходную команду вместе со всеми её псевдонимами.
+    fn remove(&mut self, id: &str) {
+        self.detach(id);
+        for alias in self.aliases.remove(id).unwrap_or_default() {
+            self.entries.remove(&alias);
+        }
+    }
+
+    /// Вытесняет самые старые (по последнему обращению) завершённые команды сверх
+    /// `retention` вместе с их псевдонимами. Незавершённые и требующие сверки записи не
+    /// удаляются никогда.
     fn evict(&mut self, retention: usize, keep: &str) {
-        while self.entries.len() > retention {
+        while self.order.len() > retention {
             let victim = self
                 .order
                 .iter()
                 .find(|(_, id)| id != keep && self.entries.get(id).is_some_and(|s| !s.protected))
-                .cloned();
-            let Some(key) = victim else { break };
-            self.order.remove(&key);
-            self.recent.remove(&key);
-            self.entries.remove(&key.1);
+                .map(|(_, id)| id.clone());
+            let Some(id) = victim else { break };
+            self.remove(&id);
         }
+    }
+
+    /// Строки для сжатого журнала: исходные команды в порядке обращения, затем
+    /// псевдонимы — при чтении журнала исходная команда всегда раньше своих псевдонимов.
+    fn snapshot(&self) -> Vec<Vec<u8>> {
+        let originals = self.order.iter().filter_map(|(_, id)| self.entries.get(id));
+        let aliases = self.entries.values().filter(|s| s.alias_of.is_some());
+        originals.chain(aliases).map(|s| s.bytes.clone()).collect()
     }
 
     fn lookup(&self, id: &str) -> Result<Option<IdempotencyEntry>> {
@@ -677,8 +794,8 @@ impl CommandStore {
 
     /// Регистрирует `alias` как псевдоним команды `target`: GetRezult и повтор с IdCommand
     /// псевдонима получают актуальную запись исходной команды. `snapshot` — ответ на момент
-    /// регистрации (возвращается, если исходная запись вытеснена). Уже существующая запись
-    /// с IdCommand псевдонима не заменяется.
+    /// регистрации. Псевдоним живёт, пока в журнале есть исходная команда; уже существующая
+    /// запись с IdCommand псевдонима не заменяется.
     pub async fn register_alias(
         &self,
         alias: &str,
@@ -693,12 +810,12 @@ impl CommandStore {
             .await
     }
 
-    /// Число записей в индексе дедупликации.
+    /// Число команд в индексе дедупликации (псевдонимы не учитываются).
     pub fn len(&self) -> usize {
         self.shared
             .index
             .read()
-            .map(|i| i.entries.len())
+            .map(|i| i.order.len())
             .unwrap_or_default()
     }
 
@@ -708,17 +825,23 @@ impl CommandStore {
 }
 
 impl Shared {
-    /// Запись команды; для псевдонима — запись исходной команды (если она ещё в журнале).
+    /// Запись команды; для псевдонима — запись исходной команды. Если записи исходной
+    /// команды нет или под её IdCommand записана другая операция — `None`: по псевдониму
+    /// никогда не возвращается чужой результат.
     fn get_entry(&self, id: &str) -> Result<Option<IdempotencyEntry>> {
         let index = self.index.read().map_err(storage)?;
         let entry = index.lookup(id)?;
-        let Some(target) = entry.as_ref().and_then(|e| e.alias_of.clone()) else {
-            return Ok(entry);
+        let Some(alias) = entry else {
+            return Ok(None);
         };
-        Ok(match index.lookup(&target)? {
-            Some(original) if original.alias_of.is_none() => Some(original),
-            _ => entry,
-        })
+        let Some(target) = alias.alias_of.clone() else {
+            return Ok(Some(alias));
+        };
+        let original = index.lookup(&target)?.filter(|o| alias.alias_matches(o));
+        if original.is_none() {
+            tracing::warn!(id_command = id, target, "Псевдоним IdCommand не совпадает с записью исходной команды — результат не возвращается");
+        }
+        Ok(original)
     }
 
     /// Запись с этим IdCommand без разрешения псевдонима.
@@ -732,11 +855,17 @@ impl Shared {
             return Ok(());
         }
         // Ссылка всегда на исходную команду, а не на другой псевдоним.
-        let target = match self.get_own_entry(target)?.and_then(|e| e.alias_of) {
-            Some(original) => original,
-            None => target.to_owned(),
+        let not_found = || {
+            OpenKkmError::Storage(format!(
+                "исходная команда IdCommand={target} не найдена в журнале команд"
+            ))
         };
-        if target == alias {
+        let original = match self.get_own_entry(target)? {
+            Some(e) if e.alias_of.is_some() => self.get_entry(target)?.ok_or_else(not_found)?,
+            Some(e) => e,
+            None => return Err(not_found()),
+        };
+        if original.record.id_command == alias {
             return Ok(());
         }
         self.persist(&IdempotencyEntry {
@@ -746,12 +875,14 @@ impl Shared {
                 updated_at: Utc::now(),
                 response: snapshot,
             },
-            fingerprint: None,
+            fingerprint: original.fingerprint,
             fingerprint_version: FINGERPRINT_VERSION,
             stage: None,
             target: None,
             auto_id: false,
-            alias_of: Some(target),
+            alias_of: Some(original.record.id_command),
+            created_at: None,
+            original_created_at: original.created_at,
         })
     }
 
@@ -769,6 +900,16 @@ impl Shared {
         } = opts;
         let _w = self.writer.lock().map_err(storage)?;
         let target = (command, device);
+        if self
+            .get_own_entry(id)?
+            .is_some_and(|e| e.alias_of.is_some())
+            && self.get_entry(id)?.is_none()
+        {
+            return Err(OpenKkmError::Conflict(format!(
+                "IdCommand={id} связан с повтором команды, запись которой больше не доступна. \
+                 Новая операция с этим IdCommand не выполняется — выполните сверку и передайте новый IdCommand"
+            )));
+        }
         if let Some(old) = self.get_entry(id)? {
             let response = &old.record.response;
             let previous = old
@@ -815,6 +956,8 @@ impl Shared {
             stage: None,
             auto_id,
             alias_of: None,
+            created_at: Some(Utc::now()),
+            original_created_at: None,
         })?;
         Ok(None)
     }
@@ -836,6 +979,8 @@ impl Shared {
                 target: None,
                 auto_id: false,
                 alias_of: None,
+                created_at: Some(Utc::now()),
+                original_created_at: None,
             },
         })
     }
@@ -883,13 +1028,7 @@ impl Shared {
             index.insert(entry, bytes, self.recent_limit, self.retention);
             let needs_compaction =
                 self.wal_path.is_some() && (index.lines > index.entries.len() * 2 + 1024);
-            needs_compaction.then(|| {
-                index
-                    .entries
-                    .values()
-                    .map(|s| s.bytes.clone())
-                    .collect::<Vec<_>>()
-            })
+            needs_compaction.then(|| index.snapshot())
         };
         if let (Some(lines), Some(path)) = (snapshot, &self.wal_path) {
             let count = lines.len();
@@ -2006,6 +2145,225 @@ mod tests {
         let rec = reopened.get("rep-2").ok_or("псевдоним не сохранён")?;
         assert_eq!(rec.id_command, "orig");
         assert_eq!(rec.response.check_number, Some(7));
+        drop(reopened);
+        cleanup(&path);
+        Ok(())
+    }
+
+    async fn done(store: &CommandStore, id: &str, fp: &str, auto_id: bool) -> TestResult {
+        let opts = BeginOptions {
+            fingerprint: Some(fp.into()),
+            auto_id,
+            ..Default::default()
+        };
+        store
+            .try_begin_with(id, "PayByPaymentCard", 1, opts)
+            .await?;
+        store
+            .update(id, CommandResponse::ok("PayByPaymentCard", id, 1))
+            .await?;
+        Ok(())
+    }
+
+    async fn alias(store: &CommandStore, alias: &str, target: &str) -> TestResult {
+        let snapshot = store.get(target).ok_or("нет исходной записи")?.response;
+        store.register_alias(alias, target, snapshot).await?;
+        Ok(())
+    }
+
+    /// Ревью: псевдонимы занимали места в лимите журнала и вытесняли исходную оплату —
+    /// при max_command_history = 1 два повтора вытесняли оплату A, и следующий повтор
+    /// выполнял новую оплату. Псевдоним места не занимает и удаляется вместе с исходной.
+    #[tokio::test]
+    async fn aliases_do_not_evict_original_and_die_with_it() -> TestResult {
+        let path = path();
+        let store = CommandStore::open_with_retention(Some(path.clone()), 1, 1)?;
+        done(&store, "pay-a", "fp-a", true).await?;
+        alias(&store, "rep-b", "pay-a").await?;
+        alias(&store, "rep-c", "pay-a").await?;
+        assert!(
+            store.get("pay-a").is_some(),
+            "оплата вытеснена псевдонимами"
+        );
+        assert_eq!(
+            store.get("rep-c").map(|r| r.id_command).as_deref(),
+            Some("pay-a")
+        );
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.recent(10).len(), 1);
+        // Следующая команда вытесняет оплату — и её псевдонимы вместе с ней.
+        done(&store, "pay-x", "fp-x", false).await?;
+        assert!(store.get("pay-a").is_none());
+        assert!(store.get("rep-b").is_none() && store.get("rep-c").is_none());
+        drop(store);
+        let reopened = CommandStore::open_with_retention(Some(path.clone()), 1, 1)?;
+        assert!(
+            reopened.get("rep-b").is_none(),
+            "псевдоним пережил исходную команду"
+        );
+        assert!(reopened.get("pay-x").is_some());
+        drop(reopened);
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Регистрация псевдонима — обращение к исходной команде: она хранится не меньше
+    /// `retention` команд после последнего псевдонима.
+    #[tokio::test]
+    async fn alias_extends_original_retention() -> TestResult {
+        let path = path();
+        let store = CommandStore::open_with_retention(Some(path.clone()), 10, 2)?;
+        done(&store, "pay-a", "fp-a", false).await?;
+        done(&store, "pay-y", "fp-y", false).await?;
+        alias(&store, "rep-b", "pay-a").await?;
+        done(&store, "pay-x", "fp-x", false).await?;
+        assert!(
+            store.get("pay-y").is_none(),
+            "вытесняется давно не использованная"
+        );
+        assert_eq!(
+            store.get("rep-b").map(|r| r.id_command).as_deref(),
+            Some("pay-a")
+        );
+        drop(store);
+        // После перезапуска порядок вытеснения тот же.
+        let reopened = CommandStore::open_with_retention(Some(path.clone()), 10, 2)?;
+        assert_eq!(reopened.len(), 2);
+        assert_eq!(
+            reopened.get("rep-b").map(|r| r.id_command).as_deref(),
+            Some("pay-a")
+        );
+        drop(reopened);
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Ревью: оплата A вытеснена, псевдоним B остался — новая команда с IdCommand=A
+    /// делала GetRezult(B) результатом чужой операции.
+    #[tokio::test]
+    async fn alias_never_resolves_to_reused_original_id() -> TestResult {
+        let path = path();
+        let store = CommandStore::open_with_retention(Some(path.clone()), 10, 2)?;
+        done(&store, "pay-a", "fp-a", false).await?;
+        done(&store, "pay-y", "fp-y", false).await?;
+        alias(&store, "rep-b", "pay-a").await?;
+        // IdCommand=A повторно использован для другой операции.
+        let reuse = BeginOptions {
+            fingerprint: Some("fp-other".into()),
+            ..Default::default()
+        };
+        let _ = store
+            .try_begin_with("pay-a", "PayByPaymentCard", 1, reuse)
+            .await;
+        let via_alias = store.get_entry("rep-b")?;
+        assert!(
+            via_alias
+                .as_ref()
+                .is_none_or(|e| e.fingerprint.as_deref() == Some("fp-a")),
+            "по псевдониму возвращена чужая операция: {via_alias:?}"
+        );
+        drop(store);
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Псевдоним сверяет отпечаток и время регистрации исходной команды: запись другой
+    /// операции под тем же IdCommand (например, из повреждённого или старого журнала) по
+    /// псевдониму не возвращается, а новая операция с IdCommand псевдонима — конфликт.
+    #[tokio::test]
+    async fn alias_checks_original_identity() -> TestResult {
+        let path = path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let created = Utc::now() - chrono::TimeDelta::minutes(10);
+        let record = |id: &str| -> std::result::Result<serde_json::Value, serde_json::Error> {
+            serde_json::to_value(CommandRecord {
+                id_command: id.into(),
+                status: ExecuteStatus::Ok,
+                updated_at: Utc::now(),
+                response: CommandResponse::ok("PayByPaymentCard", id, 1),
+            })
+        };
+        let mut original = record("pay-a")?;
+        let mut alias = record("rep-b")?;
+        if let (Some(o), Some(a)) = (original.as_object_mut(), alias.as_object_mut()) {
+            o.insert("fingerprint".into(), "fp-new".into());
+            o.insert("fingerprint_version".into(), FINGERPRINT_VERSION.into());
+            o.insert("created_at".into(), serde_json::to_value(Utc::now())?);
+            a.insert("fingerprint".into(), "fp-a".into());
+            a.insert("fingerprint_version".into(), FINGERPRINT_VERSION.into());
+            a.insert("alias_of".into(), "pay-a".into());
+            a.insert("original_created_at".into(), serde_json::to_value(created)?);
+        }
+        let wal = format!("{original}\n{alias}\n");
+        std::fs::write(&path, wal)?;
+        let store = CommandStore::open(Some(path.clone()), 10)?;
+        assert!(store.get("rep-b").is_none(), "{:?}", store.get("rep-b"));
+        assert!(matches!(
+            store
+                .try_begin_with_fingerprint("rep-b", "PayByPaymentCard", 1, Some("fp-a".into()))
+                .await,
+            Err(OpenKkmError::Conflict(_))
+        ));
+        drop(store);
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Псевдоним команды без IdCommand (auto_id) восстанавливается после перезапуска так
+    /// же, как исходная команда, и не вытесняет её при чтении журнала.
+    #[tokio::test]
+    async fn alias_of_auto_id_original_survives_restart() -> TestResult {
+        let path = path();
+        {
+            let store = CommandStore::open_with_retention(Some(path.clone()), 1, 1)?;
+            done(&store, "auto-a", "fp-a", true).await?;
+            alias(&store, "rep-b", "auto-a").await?;
+            alias(&store, "rep-c", "rep-b").await?;
+        }
+        let reopened = CommandStore::open_with_retention(Some(path.clone()), 1, 1)?;
+        let records = reopened.auto_id_records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records.first().map(|r| r.record.id_command.as_str()),
+            Some("auto-a")
+        );
+        for id in ["rep-b", "rep-c"] {
+            assert_eq!(
+                reopened.get(id).map(|r| r.id_command).as_deref(),
+                Some("auto-a"),
+                "{id}"
+            );
+        }
+        drop(reopened);
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Сжатый журнал: исходная команда записывается раньше псевдонимов — псевдоним
+    /// восстанавливается при чтении.
+    #[tokio::test]
+    async fn compaction_keeps_aliases_after_originals() -> TestResult {
+        let path = path();
+        {
+            let store = CommandStore::open_with_retention(Some(path.clone()), 10, 3)?;
+            done(&store, "pay-a", "fp-a", false).await?;
+            alias(&store, "rep-b", "pay-a").await?;
+            for i in 0..1100 {
+                let id = format!("pay-{}", i % 2);
+                store
+                    .update(&id, CommandResponse::ok("PayByPaymentCard", &id, 1))
+                    .await?;
+            }
+            let content = std::fs::read_to_string(&path)?;
+            assert!(content.lines().count() < 1100, "журнал не сжат");
+        }
+        let reopened = CommandStore::open_with_retention(Some(path.clone()), 10, 3)?;
+        assert_eq!(
+            reopened.get("rep-b").map(|r| r.id_command).as_deref(),
+            Some("pay-a")
+        );
         drop(reopened);
         cleanup(&path);
         Ok(())
