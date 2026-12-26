@@ -53,6 +53,67 @@ pub const MAX_COMMAND_TIMEOUT_SECS: u64 = 3600;
 pub const EXECUTE_RESPONSE_DEADLINE_SECS: u64 = MAX_COMMAND_TIMEOUT_SECS + 60;
 const _: () = assert!(EXECUTE_RESPONSE_DEADLINE_SECS > MAX_COMMAND_TIMEOUT_SECS);
 
+/// Все имена команд `/Execute`, которые обрабатывает сервер или хотя бы один драйвер
+/// (совпадает с дискриминатором `ExecuteRequest` в docs/openapi/openkkm-v1.yaml — это
+/// проверяет контрактный тест). Команда не из списка отклоняется до обращения к устройству:
+/// `Status = 2`, `ErrorKind = InvalidRequest`.
+pub const KNOWN_COMMANDS: &[&str] = &[
+    // Команды сервера.
+    "List",
+    "GetServerData",
+    "GetRezult",
+    "GetGoodCodeData",
+    "ValidationMarkingCode",
+    // Составные и обрабатываемые сервером команды устройств.
+    "CloseShiftWithSettlement",
+    "PrintSlip",
+    "PrintSbpQr",
+    "OnOffUnut",
+    // ККТ.
+    "GetDataKKT",
+    "DeviceTest",
+    "GetLineLength",
+    "PrintLineLength",
+    "GetCounters",
+    "RestartKKT",
+    "XReport",
+    "ReportX",
+    "OfdReport",
+    "OpenCashDrawer",
+    "PrintOpenCashDrawer",
+    "OpenShift",
+    "CloseShift",
+    "DepositingCash",
+    "PaymentCash",
+    "RegisterCheck",
+    "PrintDocument",
+    "GetDataCheck",
+    "KkmRegOfd",
+    "DoAdditionalAction",
+    // Эквайринг.
+    "PayByPaymentCard",
+    "AuthorisationByPaymentCard",
+    "ReturnPaymentByPaymentCard",
+    "CancelPaymentByPaymentCard",
+    "AuthConfirmationByPaymentCard",
+    "CancelAuthorisationByPaymentCard",
+    "EmergencyReversal",
+    "Settlement",
+    "TerminalReport",
+    "TransactionDetails",
+    "PrintSlipOnTerminal",
+    // Весы и сканер.
+    "GetWeight",
+    "GetDataWeight",
+    "ReadBarcode",
+    "GetBarcode",
+];
+
+/// Команду знает сервер или хотя бы один драйвер.
+pub fn is_known_command(command: &str) -> bool {
+    KNOWN_COMMANDS.contains(&command)
+}
+
 /// Ответ «запрос выполняется, исход пока неизвестен»: внешний тайм-аут ожидания ответа
 /// сработал раньше, чем завершилась команда. Status=1 с IdCommand — клиент опрашивает GetRezult
 /// и не повторяет операцию вслепую.
@@ -3377,6 +3438,20 @@ impl DeviceManager {
                 .report_error(None, &cmd_name, "device_not_found", &err_msg, 0);
             return resp;
         };
+        // Имя команды не знает ни один драйвер: отказ до обращения к устройству (раньше
+        // устройство отвечало тем же Status=2 «не поддерживается»). Проверка — после выбора
+        // устройства, чтобы при неверном адресе по-прежнему приходил Status=3.
+        if !is_known_command(&cmd_name) {
+            let mut resp = CommandResponse::from_error(
+                cmd_name.clone(),
+                id_cmd,
+                target_num,
+                &OpenKkmError::UnsupportedCommand(format!("неизвестная команда {cmd_name}")),
+            );
+            resp.error_kind = Some(openkkm_core::api::ERROR_KIND_INVALID.into());
+            self.audit.log_command("Отклонено", &req, &resp, 0);
+            return resp;
+        }
 
         let default_timeout = self.config.read().await.server.default_timeout_secs;
         let fingerprinted = serde_json::to_value(&req)
@@ -4336,7 +4411,10 @@ impl DeviceManager {
                     && match req.command.as_str() {
                         "OnOffUnut" => req.num_device > 0,
                         _ if !d.enabled => false,
-                        "DeviceTest"
+                        // Состояние устройства по явному адресу — у любого устройства
+                        // (терминалы, весы и сканер тоже отвечают на GetDataKKT); без адреса
+                        // GetDataKKT, как и прежде, выбирает ККТ.
+                        "DeviceTest" | "GetDataKKT"
                             if req.num_device > 0
                                 || req.id_device.as_ref().is_some_and(|v| !v.is_empty()) =>
                         {
@@ -4776,13 +4854,16 @@ impl DeviceManager {
 
     async fn handle_get_rezult(&self, id_cmd: &str) -> CommandResponse {
         if id_cmd.is_empty() {
-            return CommandResponse::error(
+            // Status=3 сохранён для совместимости; вид ошибки — запрос отклонён до выполнения.
+            let mut resp = CommandResponse::error(
                 "GetRezult",
                 "",
                 0,
-                ExecuteStatus::InvalidRequest_or_NotFound(),
+                ExecuteStatus::NotFound,
                 "Не указан IdCommand для GetRezult",
             );
+            resp.error_kind = Some(openkkm_core::api::ERROR_KIND_INVALID.into());
+            return resp;
         }
         match self.store.get(id_cmd) {
             Some(mut rec) => {
@@ -4958,11 +5039,6 @@ impl DeviceManager {
     }
 }
 
-trait StatusExt {
-    #[allow(non_snake_case)]
-    fn InvalidRequest_or_NotFound() -> Self;
-}
-
 /// Live operational warning for OFD queue, FN expiry/memory, or paper out.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DeviceAlert {
@@ -5042,12 +5118,6 @@ impl WizardDeviceCandidate {
             details: details_parts.join(" • "),
             config: cfg.clone(),
         }
-    }
-}
-
-impl StatusExt for ExecuteStatus {
-    fn InvalidRequest_or_NotFound() -> Self {
-        ExecuteStatus::NotFound
     }
 }
 

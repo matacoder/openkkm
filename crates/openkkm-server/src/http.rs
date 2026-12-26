@@ -402,7 +402,7 @@ async fn security_headers(
 }
 
 fn reject(status: StatusCode, message: &str) -> Response {
-    let mut resp = (
+    (
         status,
         Json(CommandResponse::error(
             "",
@@ -412,8 +412,14 @@ fn reject(status: StatusCode, message: &str) -> Response {
             message,
         )),
     )
-        .into_response();
-    if status == StatusCode::UNAUTHORIZED {
+        .into_response()
+}
+
+/// HTTP 401. `WWW-Authenticate: Basic` — только при включённой авторизации: без пароля
+/// (отказ по Origin) браузер иначе показал бы окно ввода пароля, который не поможет.
+fn reject_unauthorized(message: &str, basic_challenge: bool) -> Response {
+    let mut resp = reject(StatusCode::UNAUTHORIZED, message);
+    if basic_challenge {
         resp.headers_mut().insert(
             header::WWW_AUTHENTICATE,
             header::HeaderValue::from_static("Basic realm=\"OpenKKM\""),
@@ -452,6 +458,7 @@ async fn authorize(
     next: axum::middleware::Next,
 ) -> Response {
     let (user, pass, bind_addr, allowed_origins) = state.effective_credentials().await;
+    let auth_enabled = !(user.is_empty() && pass.is_empty());
     let guard = guard_request(
         request.method(),
         request.uri().path(),
@@ -477,21 +484,18 @@ async fn authorize(
                 "WARN",
                 "Запрос отклонён: источник (Origin) не входит в список разрешённых",
             );
-            return reject(
-                StatusCode::UNAUTHORIZED,
-                "Ошибка авторизации или недопустимый Origin",
-            );
+            return reject_unauthorized("Ошибка авторизации или недопустимый Origin", auth_enabled);
         }
         RequestGuard::BadPageOrigin => {
             state.manager.audit().log_system(
                 "WARN",
                 "Запрос расширения OpenKKM отклонён: страница не входит в список разрешённых источников",
             );
-            return reject(
-                StatusCode::UNAUTHORIZED,
+            return reject_unauthorized(
                 "Страница не входит в список разрешённых источников OpenKKM. Добавьте её в настройках \
                  безопасности; если расширение установлено старой версией — переустановите его \
                  в разделе «Браузеры»",
+                auth_enabled,
             );
         }
         RequestGuard::BadCsrf => {
@@ -528,7 +532,7 @@ async fn authorize(
         }
         return next.run(request).await;
     }
-    let auth_ok = (user.is_empty() && pass.is_empty())
+    let auth_ok = !auth_enabled
         || basic_auth_matches(
             request
                 .headers()
@@ -542,10 +546,7 @@ async fn authorize(
             "WARN",
             "Запрос отклонён при проверке авторизации или Origin",
         );
-        return reject(
-            StatusCode::UNAUTHORIZED,
-            "Ошибка авторизации или недопустимый Origin",
-        );
+        return reject_unauthorized("Ошибка авторизации или недопустимый Origin", true);
     }
     next.run(request).await
 }
@@ -651,9 +652,16 @@ async fn swagger_ui() -> Response {
     html_with_csrf(SWAGGER_HTML)
 }
 
-async fn swagger_json(State(state): State<AppState>) -> impl IntoResponse {
+async fn swagger_json(State(state): State<AppState>) -> Response {
     let port = state.manager.config_snapshot().await.server.port;
-    Json(openapi_spec(port))
+    match openapi_spec(port) {
+        Ok(spec) => Json(spec).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Встроенная спецификация повреждена: {e}"),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_drivers() -> impl IntoResponse {
@@ -998,17 +1006,10 @@ async fn execute_handler(
                 .manager
                 .telemetry()
                 .report_error(None, &cmd_hint, "json_parse", &err_msg, 0);
-            return (
-                StatusCode::OK,
-                Json(CommandResponse::error(
-                    cmd_hint,
-                    id,
-                    0,
-                    ExecuteStatus::Error,
-                    err_msg,
-                )),
-            )
-                .into_response();
+            // Status=2 сохранён для совместимости; вид ошибки — запрос отклонён до выполнения.
+            let mut resp = CommandResponse::error(cmd_hint, id, 0, ExecuteStatus::Error, err_msg);
+            resp.error_kind = Some(openkkm_core::api::ERROR_KIND_INVALID.into());
+            return (StatusCode::OK, Json(resp)).into_response();
         }
     };
 
