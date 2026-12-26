@@ -238,12 +238,14 @@ impl LegacyKey {
     /// Для чека (`receipt`) сверяются все суммы и тип чека, а отсутствие суммы с любой
     /// стороны считается нулём: сумма запроса, которую сохранённый ответ не подтверждает, —
     /// конфликт. Чек без единой сохранённой суммы сверить нельзя — тоже конфликт.
-    /// Для прочих команд сравниваются только сохранённые реквизиты.
+    /// Для прочих команд реквизит запроса (сумма), которого нет в сохранённом ответе, сверить
+    /// нельзя — конфликт (выпущенная версия не сохраняла `Amount` внесения/выплаты наличных).
     fn mismatch(&self, response: &CommandResponse, receipt: bool) -> Option<&'static str> {
         let differs = |stored: Option<i64>, requested: Option<i64>| match stored {
             Some(BAD_STORED_AMOUNT) => true,
             Some(s) => requested.unwrap_or(0) != s,
-            None => receipt && requested.unwrap_or(0) != 0,
+            None if receipt => requested.unwrap_or(0) != 0,
+            None => requested.is_some(),
         };
         let k = |v: f64| crate::money::to_kopecks(v).unwrap_or(BAD_STORED_AMOUNT);
         let check = response.check.as_ref();
@@ -2048,6 +2050,49 @@ mod tests {
             );
         }
         drop(reopened);
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Ревью: выпущенная версия не сохраняла `Amount` в ответе внесения/выплаты наличных.
+    /// Повтор старого IdCommand с другой суммой без совпадения отпечатка версии 1 получал
+    /// чужой успех (внесение на другую сумму не выполнялось) — теперь это конфликт.
+    #[tokio::test]
+    async fn legacy_cash_operation_without_stored_amount_is_conflict() -> TestResult {
+        let path = path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut wal = String::new();
+        for (id, cmd) in [("cash-in", "DepositingCash"), ("cash-out", "PaymentCash")] {
+            let mut response = CommandResponse::ok(cmd, id, 1);
+            response.check_number = Some(5);
+            assert!(response.amount.is_none());
+            wal.push_str(&legacy_line(id, &response, Utc::now(), "v1-fp"));
+            wal.push('\n');
+        }
+        std::fs::write(&path, wal)?;
+        let store = CommandStore::open(Some(path.clone()), 10)?;
+        let key = |fp_v1: &str| BeginOptions {
+            fingerprint: Some("novyi".into()),
+            auto_id: false,
+            legacy: LegacyKey {
+                fingerprint_v1: Some(fp_v1.into()),
+                amount: Some(50_000),
+                ..Default::default()
+            },
+        };
+        for (id, cmd) in [("cash-in", "DepositingCash"), ("cash-out", "PaymentCash")] {
+            let replay = store.try_begin_with(id, cmd, 1, key("drugoi")).await;
+            assert!(
+                matches!(replay, Err(OpenKkmError::Conflict(_))),
+                "{id}: {replay:?}"
+            );
+            // Тот же запрос байт в байт (совпал отпечаток версии 1) — сохранённый результат.
+            let same = store.try_begin_with(id, cmd, 1, key("v1-fp")).await?;
+            assert_eq!(same.and_then(|r| r.response.check_number), Some(5));
+        }
+        drop(store);
         cleanup(&path);
         Ok(())
     }
