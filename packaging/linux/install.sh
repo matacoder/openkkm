@@ -10,7 +10,10 @@
 # *.bak, затем служба останавливается, файлы заменяются (mv), юнит включается,
 # в конфигурации выставляется auto_start = true и служба запускается. Любая ошибка
 # или прерывание после остановки службы возвращает прежние бинарник, юнит, правила
-# udev, конфигурацию и состояние автозапуска юнита и запускает прежнюю версию.
+# udev, конфигурацию и состояния автозапуска и работы службы (остановленная до
+# установки служба после отката не запускается). Конфигурация переписывается только
+# атомарно (временный файл, sync, mv); пустая или повреждённая конфигурация до начала
+# обновления восстанавливается из .bak, и установка останавливается с ошибкой.
 # Остальная конфигурация и данные сохраняются.
 set -eu
 
@@ -163,12 +166,91 @@ stage_unit_and_rules() {
         fail_before_stop "не удалось скопировать 99-openkkm.rules в $RULES_DEST.new"
 }
 
+# Сбросить на диск файл $1 и каталог $2 (sync с аргументом — GNU coreutils; иначе
+# сбрасывается всё).
+sync_paths() {
+    sync "$@" 2>/dev/null || sync
+}
+
+# Временный файл рядом с $1 с владельцем и правами $1 (или копия $2, если $1 нет).
+# Печатает его имя.
+config_tmp_like() {
+    tmp="$1.tmp.$$"
+    rm -f "$tmp"
+    if [ -e "$1" ]; then
+        cp -p "$1" "$tmp" || {
+            rm -f "$tmp"
+            return 1
+        }
+    fi
+    printf '%s\n' "$tmp"
+}
+
+# Атомарно заменить файл $1 подготовленным временным файлом $2 (в том же каталоге):
+# sync, mv, sync каталога. При потере питания на диске остаётся либо прежний файл
+# целиком, либо новый — но не пустой и не обрезанный.
+commit_config_tmp() {
+    if [ ! -s "$2" ]; then
+        rm -f "$2"
+        return 1
+    fi
+    sync_paths "$2" || {
+        rm -f "$2"
+        return 1
+    }
+    mv -f "$2" "$1" || {
+        rm -f "$2"
+        return 1
+    }
+    sync_paths "$(dirname "$1")"
+}
+
+# Атомарно записать содержимое файла $1 в конфигурацию $2 (владелец и права $2
+# сохраняются; если $2 нет — берутся у $1).
+replace_config_atomic() {
+    tmp=$(config_tmp_like "$2") || return 1
+    if [ -e "$2" ]; then
+        cat "$1" >"$tmp" || {
+            rm -f "$tmp"
+            return 1
+        }
+    else
+        cp -p "$1" "$tmp" || {
+            rm -f "$tmp"
+            return 1
+        }
+    fi
+    commit_config_tmp "$2" "$tmp"
+}
+
+# Конфигурация $1 пригодна: непустая и разбирается сервером (check-config нового бинарника).
+config_usable() {
+    [ -s "$1" ] || return 1
+    "$BIN_DEST.new" --config "$1" check-config >/dev/null 2>&1
+}
+
+# До остановки службы: текущая конфигурация должна быть пригодной. Пустая или
+# повреждённая (например, после потери питания) — восстанавливается из $CONFIG_FILE.bak,
+# если копия пригодна, и установка останавливается с ошибкой; копия при этом не удаляется.
+ensure_config_usable() {
+    if config_usable "$CONFIG_FILE"; then
+        return 0
+    fi
+    if [ -f "$CONFIG_FILE.bak" ] && config_usable "$CONFIG_FILE.bak"; then
+        replace_config_atomic "$CONFIG_FILE.bak" "$CONFIG_FILE" ||
+            fail_before_stop "конфигурация $CONFIG_FILE пуста или повреждена, восстановить её из $CONFIG_FILE.bak не удалось — восстановите вручную"
+        fail_before_stop "конфигурация $CONFIG_FILE была пустой или повреждённой и восстановлена из $CONFIG_FILE.bak (копия сохранена). Проверьте настройки и запустите установку снова"
+    fi
+    fail_before_stop "конфигурация $CONFIG_FILE пуста или повреждена (проверка: $BIN_DEST.new --config $CONFIG_FILE check-config), пригодной копии $CONFIG_FILE.bak нет. Исправьте файл вручную или удалите его, чтобы создать конфигурацию по умолчанию, и запустите установку снова"
+}
+
 # Выставить auto_start = true в секции [server] файла $1 (юнит включается установщиком,
 # конфигурация должна это отражать). Остальные строки не меняются; ключа нет — он
 # добавляется в [server], секции нет — она добавляется в конец. Владелец и права файла
-# сохраняются (файл переписывается на месте).
+# сохраняются; файл заменяется атомарно (временный файл, sync, mv).
 set_auto_start_true() {
     cfg=$1
+    tmp=$(config_tmp_like "$cfg") || return 1
     awk '
         { line = $0; sub(/\r$/, "", line) }
         line ~ /^[[:space:]]*\[/ {
@@ -187,15 +269,11 @@ set_auto_start_true() {
         END {
             if (s && !done) print "auto_start = true"
             else if (!seen) { print ""; print "[server]"; print "auto_start = true" }
-        }' "$cfg" >"$cfg.tmp" || {
-        rm -f "$cfg.tmp"
+        }' "$cfg" >"$tmp" || {
+        rm -f "$tmp"
         return 1
     }
-    cat "$cfg.tmp" >"$cfg" || {
-        rm -f "$cfg.tmp"
-        return 1
-    }
-    rm -f "$cfg.tmp"
+    commit_config_tmp "$cfg" "$tmp" || return 1
     [ "$(server_value "$cfg" auto_start)" = true ]
 }
 
@@ -207,6 +285,9 @@ HAD_UNIT=0
 HAD_RULES=0
 # Был ли юнит включён (systemctl is-enabled = enabled) до установки.
 WAS_ENABLED=0
+# Была ли служба активна (systemctl is-active) до установки: откат возвращает именно это
+# состояние — остановленная администратором служба после отката не запускается.
+WAS_ACTIVE=0
 # Сохранена ли копия конфигурации ($CONFIG_FILE.bak) после остановки службы.
 CONFIG_SAVED=0
 
@@ -220,7 +301,8 @@ fail_before_stop() {
 # Вернуть файл $1 из $1.bak ($2 = 1) или удалить его, если до установки его не было.
 restore_file() {
     if [ "$2" = 1 ]; then
-        cp -p "$1.bak" "$1.restore" && mv -f "$1.restore" "$1" && return 0
+        cp -p "$1.bak" "$1.restore" && sync_paths "$1.restore" &&
+            mv -f "$1.restore" "$1" && sync_paths "$(dirname "$1")" && return 0
         rm -f "$1.restore"
         return 1
     fi
@@ -255,7 +337,7 @@ rollback() {
     restore_file "$UNIT_DEST" "$HAD_UNIT" || restored=0
     restore_file "$RULES_DEST" "$HAD_RULES" || restored=0
     if [ "$CONFIG_SAVED" = 1 ]; then
-        if cat "$CONFIG_FILE.bak" >"$CONFIG_FILE"; then
+        if replace_config_atomic "$CONFIG_FILE.bak" "$CONFIG_FILE"; then
             rm -f "$CONFIG_FILE.bak"
         else
             restored=0
@@ -271,6 +353,9 @@ rollback() {
     fi
     if [ "$HAD_OLD" != 1 ]; then
         fail "установка не выполнена, служба не установлена — причина выше и в journalctl -u openkkm -n 50"
+    fi
+    if [ "$WAS_ACTIVE" != 1 ]; then
+        fail "обновление не выполнено; прежняя версия восстановлена. Служба до обновления была остановлена и остаётся остановленной (запуск: systemctl start openkkm). Причина — выше и в journalctl -u openkkm -n 50"
     fi
     if systemctl restart openkkm && check_service_started; then
         fail "обновление не выполнено; прежняя версия восстановлена и работает. Причина — выше и в journalctl -u openkkm -n 50"
@@ -297,6 +382,7 @@ backup_file() {
 # автозапуска — ошибка там не трогает работающую службу. Всё остальное — после
 # остановки, и любая ошибка возвращает прежнее состояние целиком (rollback).
 replace_binary_and_start() {
+    ensure_config_usable
     HAD_OLD=0
     HAD_UNIT=0
     HAD_RULES=0
@@ -316,6 +402,10 @@ replace_binary_and_start() {
     if [ "$(systemctl is-enabled openkkm 2>/dev/null || true)" = enabled ]; then
         WAS_ENABLED=1
     fi
+    WAS_ACTIVE=0
+    if systemctl is-active --quiet openkkm 2>/dev/null; then
+        WAS_ACTIVE=1
+    fi
     CONFIG_SAVED=0
 
     ROLLBACK_ARMED=1
@@ -323,13 +413,21 @@ replace_binary_and_start() {
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    if systemctl is-active --quiet openkkm 2>/dev/null; then
+    if [ "$WAS_ACTIVE" = 1 ]; then
         info "останавливаю службу openkkm для обновления"
         systemctl stop openkkm || rollback "не удалось остановить службу openkkm"
     fi
-    # Копия конфигурации — после остановки: работающая служба могла её изменить.
-    rm -f "$CONFIG_FILE.bak"
-    cp -p "$CONFIG_FILE" "$CONFIG_FILE.bak" || rollback "не удалось сохранить $CONFIG_FILE в $CONFIG_FILE.bak"
+    # Копия конфигурации — после остановки: работающая служба могла её изменить. Прежняя
+    # копия заменяется только пригодной конфигурацией и атомарно (временный файл, sync, mv).
+    config_usable "$CONFIG_FILE" ||
+        rollback "конфигурация $CONFIG_FILE пуста или повреждена после остановки службы; $CONFIG_FILE.bak не тронут"
+    bak_tmp="$CONFIG_FILE.bak.$$"
+    rm -f "$bak_tmp"
+    if ! { cp -p "$CONFIG_FILE" "$bak_tmp" && sync_paths "$bak_tmp" && mv -f "$bak_tmp" "$CONFIG_FILE.bak"; }; then
+        rm -f "$bak_tmp"
+        rollback "не удалось сохранить $CONFIG_FILE в $CONFIG_FILE.bak"
+    fi
+    sync_paths "$(dirname "$CONFIG_FILE")"
     CONFIG_SAVED=1
     set_auto_start_true "$CONFIG_FILE" || rollback "не удалось выставить auto_start = true в $CONFIG_FILE"
     info "устанавливаю $BIN_DEST, $UNIT_DEST, $RULES_DEST"
@@ -429,6 +527,7 @@ if [ ! -f "$CONFIG_FILE" ]; then
     fi
     chown "$SERVICE_USER:$SERVICE_USER" "$CONFIG_FILE"
     chmod 0600 "$CONFIG_FILE"
+    sync_paths "$CONFIG_FILE" "$CONFIG_DIR"
 else
     info "конфигурация $CONFIG_FILE уже есть — меняется только auto_start = true (юнит включается)"
 fi

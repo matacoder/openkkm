@@ -389,6 +389,9 @@ fake_bin() {
         if [ "${3:-}" = NORUN ]; then
             printf 'exit 1\n'
         fi
+        # check-config: пустая конфигурация или с меткой INVALID_TOML_MARK — ошибка.
+        # shellcheck disable=SC2016
+        printf 'if [ "${3:-}" = check-config ]; then [ -s "$2" ] && ! grep -q INVALID_TOML_MARK "$2"; exit; fi\n'
         printf 'echo "openkkm-server %s"\n' "$2"
     } >"$1"
     chmod 0755 "$1"
@@ -418,15 +421,23 @@ EOF2
 run_update() {
     rm -rf "$FT/dest"
     mkdir -p "$FT/dest"
-    cp "$FT/config-orig" "$FT/openkkm.toml"
+    cp "${RUN_UPDATE_CONFIG:-$FT/config-orig}" "$FT/openkkm.toml"
     rm -f "$FT/openkkm.toml.bak"
+    if [ -n "${RUN_UPDATE_BAK:-}" ]; then
+        cp "$RUN_UPDATE_BAK" "$FT/openkkm.toml.bak"
+    fi
     if [ "${2:-}" = old ]; then
         fake_bin "$FT/dest/openkkm-server" 0.6.12
         printf 'OLD-UNIT\n' >"$FT/dest/openkkm.service"
         printf 'OLD-RULES\n' >"$FT/dest/99-openkkm.rules"
         printf '%s\n' "${3:-disabled}" >"$FT/enabled"
-        printf '0\n' >"$FT/state"
-        sed -n 2p "$FT/dest/openkkm-server" >"$FT/running"
+        if [ "${4:-}" = stopped ]; then
+            printf '3\n' >"$FT/state"
+            : >"$FT/running"
+        else
+            printf '0\n' >"$FT/state"
+            sed -n 2p "$FT/dest/openkkm-server" >"$FT/running"
+        fi
     else
         printf 'not-found\n' >"$FT/enabled"
         printf '3\n' >"$FT/state"
@@ -615,6 +626,100 @@ expect "обновление: прерывание после остановки
     run_update "$FT/new-ok" old
 log_has "restart KILLED"
 previous_restored "прерывание после остановки службы"
+
+# Служба была остановлена администратором: откат возвращает и это состояние — прежняя
+# версия восстанавливается, но не запускается.
+reset_fakes
+expect "обновление остановленной службы: новая версия не стартует — ошибка" fail \
+    run_update "$FT/new-broken" old enabled stopped
+installed_is 0.6.12
+service_state_is 3 "откат: остановленная до обновления служба осталась остановленной"
+if grep -qF "restart openkkm (# 0.6.12" "$FT/log" || grep -qF "start openkkm (# 0.6.12" "$FT/log"; then
+    err "install.sh: откат запустил службу, остановленную до обновления: $(tr '\n' ';' <"$FT/log")"
+else
+    ok "install.sh: откат не запускал прежнюю версию остановленной службы"
+fi
+state_restored "откат остановленной службы" enabled
+
+reset_fakes
+FAKE_FAIL_ONCE=daemon-reload
+export FAKE_FAIL_ONCE
+expect "обновление остановленной службы: сбой daemon-reload — ошибка" fail \
+    run_update "$FT/new-ok" old disabled stopped
+service_state_is 3 "сбой daemon-reload: остановленная служба осталась остановленной"
+state_restored "сбой daemon-reload у остановленной службы"
+
+# Конфигурация перед обновлением пуста (обнуление при потере питания): копия .bak
+# пригодна — конфигурация восстанавливается из неё, установка останавливается до
+# остановки службы, копия не удаляется.
+: >"$FT/config-empty"
+reset_fakes
+RUN_UPDATE_CONFIG="$FT/config-empty" RUN_UPDATE_BAK="$FT/config-orig"
+expect "пустая конфигурация и пригодная .bak — ошибка до остановки службы" fail run_update "$FT/new-ok" old
+RUN_UPDATE_CONFIG="" RUN_UPDATE_BAK=""
+installed_is 0.6.12
+service_state_is 0 "пустая конфигурация: служба не останавливалась"
+if cmp -s "$FT/openkkm.toml" "$FT/config-orig"; then
+    ok "install.sh: пустая конфигурация восстановлена из .bak"
+else
+    err "install.sh: пустая конфигурация не восстановлена из .bak: «$(cat "$FT/openkkm.toml")»"
+fi
+if cmp -s "$FT/openkkm.toml.bak" "$FT/config-orig"; then
+    ok "install.sh: копия .bak сохранена"
+else
+    err "install.sh: копия .bak удалена или изменена"
+fi
+if grep -q "systemctl stop" "$FT/log"; then
+    err "install.sh: служба остановлена при пустой конфигурации"
+fi
+
+# Пустая конфигурация и пустая (непригодная) копия: ничего не меняется, ошибка.
+reset_fakes
+RUN_UPDATE_CONFIG="$FT/config-empty" RUN_UPDATE_BAK="$FT/config-empty"
+expect "пустая конфигурация без пригодной .bak — ошибка до остановки службы" fail run_update "$FT/new-ok" old
+RUN_UPDATE_CONFIG="" RUN_UPDATE_BAK=""
+installed_is 0.6.12
+service_state_is 0 "пустая конфигурация без копии: служба не останавливалась"
+if [ -e "$FT/openkkm.toml.bak" ] && [ ! -s "$FT/openkkm.toml" ]; then
+    ok "install.sh: пустая конфигурация без копии не тронута, .bak не удалён"
+else
+    err "install.sh: пустая конфигурация без копии: изменены конфигурация или .bak"
+fi
+
+# Повреждённая (не разбирается) конфигурация — так же, как пустая.
+printf '[server\nINVALID_TOML_MARK\n' >"$FT/config-broken"
+reset_fakes
+RUN_UPDATE_CONFIG="$FT/config-broken"
+expect "повреждённая конфигурация — ошибка до остановки службы" fail run_update "$FT/new-ok" old
+RUN_UPDATE_CONFIG=""
+installed_is 0.6.12
+if cmp -s "$FT/openkkm.toml" "$FT/config-broken"; then
+    ok "install.sh: повреждённая конфигурация без копии не перезаписана"
+else
+    err "install.sh: повреждённая конфигурация перезаписана"
+fi
+
+# Конфигурация заменяется атомарно: новым файлом (rename), а не перезаписью на месте —
+# при потере питания посреди записи на диске не остаётся пустого файла.
+printf '[server]\nport = 6000\nauto_start = false\n' >"$FT/case.toml"
+rm -f "$FT/case-link.toml"
+ln "$FT/case.toml" "$FT/case-link.toml"
+inode_before=$(ls -i "$FT/case.toml" | awk '{print $1}')
+if install_fn_out set_auto_start_true "$FT/case.toml"; then
+    inode_after=$(ls -i "$FT/case.toml" | awk '{print $1}')
+    if [ "$inode_before" != "$inode_after" ] && grep -q '^auto_start = false$' "$FT/case-link.toml" &&
+        grep -q '^auto_start = true$' "$FT/case.toml"; then
+        ok "install.sh: auto_start записывается атомарно (временный файл и mv)"
+    else
+        err "install.sh: конфигурация переписана на месте (обнуление при потере питания)"
+    fi
+else
+    err "install.sh: set_auto_start_true завершилась ошибкой"
+fi
+if ls "$FT"/case.toml.tmp* >/dev/null 2>&1; then
+    err "install.sh: остался временный файл конфигурации"
+fi
+rm -f "$FT/case-link.toml"
 
 # auto_start = true в [server]: остальные строки и другие секции не меняются.
 expect_auto_start() {
