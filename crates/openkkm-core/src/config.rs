@@ -752,6 +752,108 @@ pub fn data_base_dir_for_config(config_path: &Path, env: &DefaultPathEnv) -> Opt
         .map(Path::to_path_buf)
 }
 
+/// Как выбран каталог данных при запуске.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DataDirChoice {
+    /// Каталог по текущему правилу: прежнего каталога с данными нет.
+    Current,
+    /// Прежний каталог (рядом с конфигурацией) атомарно перенесён в новый.
+    Migrated { from: PathBuf },
+    /// Используется прежний каталог: в нём есть данные (WAL), а перенести их нельзя.
+    Legacy { reason: String },
+}
+
+/// Итог выбора каталога данных.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDataDir {
+    pub path: PathBuf,
+    pub choice: DataDirChoice,
+}
+
+/// Есть ли в каталоге хоть что-то. Нечитаемый существующий каталог считается непустым:
+/// лучше явная ошибка открытия WAL, чем молчаливый старт с пустым журналом.
+fn dir_has_entries(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    match std::fs::read_dir(dir) {
+        Ok(mut it) => it.next().is_some(),
+        Err(_) => true,
+    }
+}
+
+/// Абсолютный каталог данных для относительного `server.data_dir`.
+///
+/// До v0.7.0 относительный путь всегда разрешался от каталога конфигурации (например,
+/// `/etc/openkkm/data` или `~/.config/openkkm/data`). Теперь для системной и XDG-установки
+/// используется `/var/lib/openkkm` и `~/.local/share/openkkm`. Чтобы повтор уже оплаченного
+/// чека после обновления не запустил новую операцию, прежний каталог с данными (WAL)
+/// никогда не теряется: если новый каталог пуст — прежний атомарно переносится в него,
+/// иначе (или если перенос невозможен) используется прежний каталог.
+///
+/// `None` — путь абсолютный или пустой, менять его не нужно.
+pub fn resolve_data_dir(
+    config_path: &Path,
+    data_dir: &str,
+    env: &DefaultPathEnv,
+) -> Option<ResolvedDataDir> {
+    if data_dir.is_empty() || Path::new(data_dir).is_absolute() {
+        return None;
+    }
+    let new = data_base_dir_for_config(config_path, env)?.join(data_dir);
+    let legacy = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join(data_dir));
+    let Some(legacy) = legacy.filter(|l| *l != new && dir_has_entries(l)) else {
+        return Some(ResolvedDataDir {
+            path: new,
+            choice: DataDirChoice::Current,
+        });
+    };
+    let keep_legacy = |reason: String| ResolvedDataDir {
+        path: legacy.clone(),
+        choice: DataDirChoice::Legacy { reason },
+    };
+    if dir_has_entries(&new) {
+        return Some(keep_legacy(format!(
+            "в новом каталоге {} уже есть файлы, перенос не выполнен",
+            new.display()
+        )));
+    }
+    if let Some(parent) = new.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return Some(keep_legacy(format!(
+                "не удалось создать {}: {e}",
+                parent.display()
+            )));
+        }
+    }
+    if new.is_dir() {
+        if let Err(e) = std::fs::remove_dir(&new) {
+            return Some(keep_legacy(format!(
+                "не удалось освободить пустой {}: {e}",
+                new.display()
+            )));
+        }
+    }
+    if let Err(e) = std::fs::rename(&legacy, &new) {
+        return Some(keep_legacy(format!(
+            "не удалось перенести в {}: {e}",
+            new.display()
+        )));
+    }
+    if dir_has_entries(&legacy) || !dir_has_entries(&new) {
+        return Some(keep_legacy(
+            "проверка после переноса не пройдена".to_string(),
+        ));
+    }
+    Some(ResolvedDataDir {
+        path: new,
+        choice: DataDirChoice::Migrated { from: legacy },
+    })
+}
+
 /// Можно ли создать файл в каталоге.
 pub fn dir_is_writable(dir: &Path) -> bool {
     let probe = dir.join(format!(".openkkm-write-test-{}", std::process::id()));
@@ -1019,4 +1121,127 @@ fn example_config_documents_new_settings() -> Result<(), toml::de::Error> {
         assert!(text.contains(key), "{key} не описан в openkkm.example.toml");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod data_dir_migration_tests {
+    use super::*;
+
+    struct Sandbox {
+        root: PathBuf,
+        env: DefaultPathEnv,
+        config: PathBuf,
+        legacy: PathBuf,
+        new: PathBuf,
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn sandbox(tag: &str) -> Result<Sandbox, std::io::Error> {
+        let root = std::env::temp_dir().join(format!(
+            "openkkm-datadir-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let cfg_home = root.join("config");
+        let data_home = root.join("share");
+        std::fs::create_dir_all(cfg_home.join("openkkm"))?;
+        let env = DefaultPathEnv {
+            unix_layout: true,
+            xdg_config_home: Some(cfg_home.clone()),
+            xdg_data_home: Some(data_home.clone()),
+            ..DefaultPathEnv::default()
+        };
+        Ok(Sandbox {
+            config: cfg_home.join("openkkm").join(CONFIG_FILE_NAME),
+            legacy: cfg_home.join("openkkm").join("data"),
+            new: data_home.join("openkkm").join("data"),
+            root,
+            env,
+        })
+    }
+
+    fn write_wal(dir: &Path) -> Result<(), std::io::Error> {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join("commands.wal"), b"paid-check")
+    }
+
+    #[test]
+    fn legacy_wal_is_moved_into_missing_new_dir() -> Result<(), Box<dyn std::error::Error>> {
+        let sb = sandbox("move")?;
+        write_wal(&sb.legacy)?;
+        let r = resolve_data_dir(&sb.config, "data", &sb.env).ok_or("нет результата")?;
+        assert_eq!(r.path, sb.new);
+        assert_eq!(
+            r.choice,
+            DataDirChoice::Migrated {
+                from: sb.legacy.clone()
+            }
+        );
+        assert_eq!(std::fs::read(sb.new.join("commands.wal"))?, b"paid-check");
+        assert!(!sb.legacy.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_wal_is_moved_into_empty_new_dir() -> Result<(), Box<dyn std::error::Error>> {
+        let sb = sandbox("empty")?;
+        write_wal(&sb.legacy)?;
+        std::fs::create_dir_all(&sb.new)?;
+        let r = resolve_data_dir(&sb.config, "data", &sb.env).ok_or("нет результата")?;
+        assert_eq!(r.path, sb.new);
+        assert!(matches!(r.choice, DataDirChoice::Migrated { .. }));
+        assert_eq!(std::fs::read(sb.new.join("commands.wal"))?, b"paid-check");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_dir_is_kept_when_new_dir_is_not_empty() -> Result<(), Box<dyn std::error::Error>> {
+        let sb = sandbox("both")?;
+        write_wal(&sb.legacy)?;
+        std::fs::create_dir_all(&sb.new)?;
+        std::fs::write(sb.new.join("other.log"), b"x")?;
+        let r = resolve_data_dir(&sb.config, "data", &sb.env).ok_or("нет результата")?;
+        assert_eq!(r.path, sb.legacy);
+        assert!(matches!(r.choice, DataDirChoice::Legacy { .. }));
+        assert_eq!(
+            std::fs::read(sb.legacy.join("commands.wal"))?,
+            b"paid-check"
+        );
+        assert!(sb.new.join("other.log").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn without_legacy_data_new_rule_is_used() -> Result<(), Box<dyn std::error::Error>> {
+        let sb = sandbox("fresh")?;
+        // Пустой прежний каталог данных не мешает новому правилу.
+        std::fs::create_dir_all(&sb.legacy)?;
+        let r = resolve_data_dir(&sb.config, "data", &sb.env).ok_or("нет результата")?;
+        assert_eq!(r.path, sb.new);
+        assert_eq!(r.choice, DataDirChoice::Current);
+        Ok(())
+    }
+
+    #[test]
+    fn portable_layout_and_absolute_paths_are_unchanged() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let sb = sandbox("portable")?;
+        write_wal(&sb.legacy)?;
+        let portable = DefaultPathEnv::default();
+        let r = resolve_data_dir(&sb.config, "data", &portable).ok_or("нет результата")?;
+        assert_eq!(r.path, sb.legacy);
+        assert_eq!(r.choice, DataDirChoice::Current);
+        let abs = sb.root.join("abs").display().to_string();
+        assert_eq!(resolve_data_dir(&sb.config, &abs, &sb.env), None);
+        assert_eq!(resolve_data_dir(&sb.config, "", &sb.env), None);
+        Ok(())
+    }
 }
