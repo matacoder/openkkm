@@ -725,3 +725,81 @@ async fn addin_repeat_id_is_alias_of_original_in_journal() -> TestResult {
     let _ = std::fs::remove_dir_all(restarted);
     Ok(())
 }
+
+// Ревью: повтор B без IdCommand, пришедший одновременно с исходной командой A, пока A
+// зарезервирована, но ещё не записана в журнал, получал «выполняется» с IdCommand=A, а
+// псевдоним B не регистрировался (записи A ещё нет): GetRezult(B) — «не найдено», повтор с
+// явным B после завершения A — вторая операция. Псевдоним регистрируется после записи A.
+#[tokio::test]
+async fn parallel_repeat_without_id_is_aliased_before_original_registered() -> TestResult {
+    let dir = temp_dir();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let mgr = DeviceManager::new(base_config(&dir.to_string_lossy()), None)?;
+    mgr.upsert_device(hung_atol(3, port, 500)).await?;
+    let app = router(mgr.clone());
+    let send = |name: String, id: String, auto: bool| {
+        let app = app.clone();
+        async move {
+            let body = json!({"Command":"RegisterCheck","NumDevice":3,"TaxVariant":0,"Cash":10.0,
+                "IdCommand": id,
+                "CheckStrings":[{"Register":{"Name":name,"Quantity":1,"Price":10,"Tax":22}}]});
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/Execute/async")
+                .header("Content-Type", "application/json");
+            if auto {
+                req = req.header(openkkm_core::api::AUTO_ID_HEADER, "1");
+            }
+            let req = req
+                .body(Body::from(body.to_string()))
+                .map_err(|e| e.to_string())?;
+            let Ok(resp) = app.oneshot(req).await;
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::from_slice::<CommandResponse>(&bytes).map_err(|e| e.to_string())
+        }
+    };
+    // Пары одинаковых запросов без IdCommand отправляются одновременно.
+    let pairs = 10;
+    let mut tasks = Vec::new();
+    for i in 0..pairs {
+        let name = format!("Кофе {i}");
+        for side in ["a", "b"] {
+            let id = format!("par-{i}-{side}");
+            tasks.push((i, id.clone(), tokio::spawn(send(name.clone(), id, true))));
+        }
+    }
+    let mut responses = std::collections::HashMap::new();
+    for (i, id, task) in tasks {
+        responses.insert(id, (i, task.await??));
+    }
+    for i in 0..pairs {
+        let (a_id, b_id) = (format!("par-{i}-a"), format!("par-{i}-b"));
+        let ra = &responses.get(&a_id).ok_or("нет ответа")?.1;
+        let rb = &responses.get(&b_id).ok_or("нет ответа")?.1;
+        // Одна из команд — исходная, другая — её повтор.
+        let (original, repeat_id) = if ra.id_command == a_id {
+            (a_id.clone(), b_id.clone())
+        } else {
+            (b_id.clone(), a_id.clone())
+        };
+        assert_eq!(ra.id_command, original, "{i}: {ra:?}");
+        assert_eq!(rb.id_command, original, "{i}: {rb:?}");
+        let rezult = post(
+            &app,
+            json!({"Command":"GetRezult","IdCommand": repeat_id.clone()}),
+        )
+        .await?;
+        assert_eq!(rezult.status, ExecuteStatus::Ok, "{i}: {}", rezult.error);
+        let inner = rezult.rezult.ok_or("нет Rezult")?;
+        assert_eq!(inner.id_command, original, "{i}");
+        // Повтор с явным IdCommand повтора — результат исходной команды, а не новая операция.
+        let explicit = send(format!("Кофе {i}"), repeat_id, false).await?;
+        assert_eq!(explicit.id_command, original, "{i}: {explicit:?}");
+    }
+    drop(listener);
+    mgr.shutdown_all().await;
+    Ok(())
+}

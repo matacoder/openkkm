@@ -41,6 +41,9 @@ const LATE_RESULT_STASH_LIMIT: usize = 32;
 /// Сколько держится защита от повтора команды без IdCommand, пока предыдущая выполняется
 /// или её исход неизвестен (по истечении окна `auto_id_dedup_window_secs`).
 const AUTO_ID_UNRESOLVED_RETENTION: Duration = Duration::from_secs(24 * 3600);
+/// Сколько повтор без IdCommand ждёт записи в журнал зарезервированной исходной команды,
+/// чтобы зарегистрировать свой IdCommand как её псевдоним.
+const AUTO_ID_REGISTRATION_WAIT: Duration = Duration::from_secs(10);
 /// Верхний предел `Timeout`/`WaitTimeout` запроса, с: большие значения (вплоть до u64::MAX)
 /// переполняют вычисление крайнего срока в драйверах.
 pub const MAX_COMMAND_TIMEOUT_SECS: u64 = 3600;
@@ -3016,7 +3019,7 @@ impl DeviceManager {
                 repeat_completed,
             ) {
                 Ok(warning) => auto_warning = warning,
-                Err(previous) => return self.alias_repeat(&id_cmd, *previous).await,
+                Err(previous) => return self.alias_repeat(&id_cmd, &fingerprint, *previous).await,
             }
         }
 
@@ -3261,14 +3264,27 @@ impl DeviceManager {
     /// запускалась. IdCommand повтора (его присвоили расширение или сервер, и учётная
     /// система могла получить именно его при обрыве связи) регистрируется в журнале как
     /// псевдоним исходной команды — GetRezult по нему возвращает результат исходной.
+    /// Исходная команда могла быть зарезервирована, но ещё не записана в журнал (запросы
+    /// пришли одновременно): псевдоним регистрируется после её записи.
     async fn alias_repeat(
         &self,
         repeat_id: &str,
+        fingerprint: &str,
         mut previous: CommandResponse,
     ) -> CommandResponse {
         let original = previous.id_command.clone();
         if repeat_id.is_empty() || original.is_empty() || repeat_id == original {
             return previous;
+        }
+        let deadline = std::time::Instant::now() + AUTO_ID_REGISTRATION_WAIT;
+        while self.store.get(&original).is_none()
+            && std::time::Instant::now() < deadline
+            && self
+                .auto_ids
+                .get(fingerprint)
+                .is_some_and(|slot| slot.id == original && !slot.registered)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         match self.store.register_alias(repeat_id, &original).await {
             Ok(()) => {
