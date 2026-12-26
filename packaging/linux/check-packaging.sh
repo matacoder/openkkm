@@ -1773,7 +1773,7 @@ for d in 'scripts/build-linux-packages.sh' 'openkkm_${VERSION}_amd64.deb' \
     fi
 done
 for d in 'scripts/build-linux-packages.sh' 'scripts/test-linux-packages.sh' 'lintian' \
-    'dpkg-deb --contents' 'rpm -qlp' 'ubuntu:22.04' 'debian:11' 'rockylinux:8' 'almalinux:9'; do
+    'dpkg-deb --contents' 'rpm -qlp' 'ubuntu:22.04' 'debian:12' 'rockylinux:8' 'almalinux:9'; do
     if grep -v '^[[:space:]]*#' "$CI_YML" | grep -qF -- "$d"; then
         ok "ci.yml: $d"
     else
