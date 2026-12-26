@@ -177,6 +177,12 @@ printf '[server] # основной\nhttps_port = 7443\n  port   =   6002   # HT
 expect_url "пробелы, отступ, комментарии; https_port не путается с port" "http://192.168.1.5:6002/health"
 printf "[server]\r\nbind_addr = '::1'\r\nport = 6003\r\n" >"$FT/case.toml"
 expect_url "одинарные кавычки, IPv6, CRLF" "http://[::1]:6003/health"
+printf '[server]\nbind_addr = "[::1]"\nport = 6004\n' >"$FT/case.toml"
+expect_url "IPv6 в скобках не получает вторые скобки" "http://[::1]:6004/health"
+printf '[server]\nbind_addr = "[::]"\nport = 6005\n' >"$FT/case.toml"
+expect_url "[::] — проверка через 127.0.0.1" "http://127.0.0.1:6005/health"
+printf '[server]\nbind_addr = "[127.0.0.1]"\nport = 6006\n' >"$FT/case.toml"
+expect_url "IPv4 в скобках — без скобок" "http://127.0.0.1:6006/health"
 printf '[telemetry]\nport = 9\n[server]\n# port = 1\nbind_addr = "0.0.0.0"\n' >"$FT/case.toml"
 expect_url "port из другой секции и закомментированный не берутся" "http://127.0.0.1:5893/health"
 

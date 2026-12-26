@@ -310,12 +310,23 @@ async fn serve_with_bounded_shutdown(
     }
 }
 
+/// Адрес привязки без пробелов и без одной пары квадратных скобок: `server.bind_addr`
+/// допускает IPv6 и как `::1`, и как `[::1]`. Скобки добавляются только при сборке URL
+/// (через `SocketAddr`), поэтому двойных скобок не бывает; непарные скобки не снимаются.
+pub(crate) fn normalize_bind_host(bind: &str) -> &str {
+    let b = bind.trim();
+    b.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(b)
+}
+
 pub(crate) fn server_addr(bind: &str, port: u16) -> Result<SocketAddr> {
-    bind.trim_start_matches('[')
-        .trim_end_matches(']')
+    normalize_bind_host(bind)
         .parse()
         .map(|ip| SocketAddr::new(ip, port))
-        .map_err(|e| OpenKkmError::InvalidRequest(format!("Некорректный адрес привязки: {e}")))
+        .map_err(|e| {
+            OpenKkmError::InvalidRequest(format!("Некорректный адрес привязки «{bind}»: {e}"))
+        })
 }
 
 fn desktop_addr(mut addr: SocketAddr) -> SocketAddr {
@@ -996,6 +1007,25 @@ mod tests {
         assert!(res.is_err());
         assert!(started.elapsed() < TAKEOVER_ACCEPTED_WAIT);
         assert!(owner.local_addr().is_ok());
+        Ok(())
+    }
+
+    // Ревью п.7: `bind_addr = "[::1]"` даёт адрес и URL с одной парой скобок; непарные или
+    // двойные скобки — ошибка конфигурации, а не молчаливое исправление.
+    #[test]
+    fn bracketed_ipv6_bind_addr_is_normalized() -> Result<()> {
+        for bind in ["[::1]", "::1", " [::1] "] {
+            let addr = server_addr(bind, 5893)?;
+            assert_eq!(
+                format!("http://{}/health", desktop_addr(addr)),
+                "http://[::1]:5893/health"
+            );
+        }
+        assert_eq!(server_addr("[127.0.0.1]", 1)?, server_addr("127.0.0.1", 1)?);
+        assert!(server_addr("[::]", 1)?.ip().is_unspecified());
+        for bad in ["[::1", "::1]", "[[::1]]", "[]", ""] {
+            assert!(server_addr(bad, 1).is_err(), "{bad}");
+        }
         Ok(())
     }
 

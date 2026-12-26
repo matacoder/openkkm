@@ -193,10 +193,7 @@ pub fn admin_origin_allowed(origin: &str, host: Option<&str>) -> bool {
 }
 
 fn bind_is_loopback(bind_addr: &str) -> bool {
-    let b = bind_addr
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
+    let b = crate::service::normalize_bind_host(bind_addr);
     b.eq_ignore_ascii_case("localhost")
         || b.parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())

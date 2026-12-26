@@ -76,8 +76,12 @@ health_url() {
     "" | *[!0-9]*) port="" ;;
     esac
     host=$(server_value "$1" bind_addr)
+    # Адрес IPv6 допускается и в скобках («[::1]»): снимаем их, скобки добавляются ниже.
     case "$host" in
-    "" | 0.0.0.0 | :: | "[::]") host=127.0.0.1 ;;
+    \[*\]) host=${host#\[} && host=${host%\]} ;;
+    esac
+    case "$host" in
+    "" | 0.0.0.0 | ::) host=127.0.0.1 ;;
     *:*) host="[$host]" ;;
     esac
     printf 'http://%s:%s/health\n' "$host" "${port:-5893}"
