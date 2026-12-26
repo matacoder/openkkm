@@ -1223,13 +1223,12 @@ async fn update_config(
     State(state): State<AppState>,
     Json(body): Json<UpdateConfigBody>,
 ) -> Response {
-    // Сохранение и применение — одна операция: параллельные сохранения не применятся
-    // в обратном порядке.
-    static SAVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _save = SAVE_LOCK.lock().await;
     // Изменяются только переданные поля сохранённой конфигурации: прочие (`enabled`,
     // сохранённый мастером) берутся из неё же, а не из снимка автообновления. Сначала на
     // диск, потом в память: при ошибке записи автообновление работает с прежними.
+    // Сохранённые настройки применяются к автообновлению внутри сохранения, под той же
+    // блокировкой конфигурации; повторное применение здесь, после её освобождения,
+    // могло бы затереть более новые настройки, сохранённые параллельно (мастером).
     let patched = state
         .manager
         .patch_updater_config(|cfg| {
@@ -1243,8 +1242,7 @@ async fn update_config(
         })
         .await;
     match patched {
-        Ok(cfg) => {
-            state.updater.update_config(cfg).await;
+        Ok(_) => {
             Json(json!({ "ok": true, "status": state.updater.status().await })).into_response()
         }
         Err(e) => (
@@ -1643,6 +1641,48 @@ mod tests {
         assert!(applied.auto_apply_only_when_shift_closed);
         assert!(!updater.status().await.auto_apply);
         assert!(!manager.config_snapshot().await.updater.auto_apply);
+        manager.shutdown_all().await;
+        drop(manager);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Ревью: обработчик повторно применял настройки к автообновлению после освобождения
+    /// блокировки конфигурации — параллельно сохранённые мастером настройки затирались
+    /// устаревшими. Применение — ровно одно, внутри сохранения.
+    #[tokio::test]
+    async fn update_config_is_applied_once_inside_save(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use super::*;
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = std::env::temp_dir().join(format!("openkkm-updcfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let cfg_path = dir.join("openkkm.toml");
+        let mut cfg = openkkm_core::config::AppConfig::default();
+        cfg.server.data_dir.clear();
+        cfg.telemetry.enabled = false;
+        cfg.updater.auto_apply = false;
+        let updater = crate::updater::AutoUpdater::new(cfg.updater.clone());
+        let manager = DeviceManager::new(cfg, Some(cfg_path))?;
+        manager.attach_updater(updater.clone());
+        let state = AppState {
+            manager: manager.clone(),
+            updater: updater.clone(),
+            auth_user: String::new(),
+            auth_password: String::new(),
+            shutdown_tx: None,
+        };
+        let body = UpdateConfigBody {
+            auto_apply: true,
+            auto_apply_only_when_shift_closed: Some(false),
+            check_interval_hours: Some(5),
+        };
+        let resp = update_config(State(state), Json(body)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(updater.config_applies.load(SeqCst), 1);
+        let applied = updater.config_snapshot().await;
+        assert!(applied.auto_apply && !applied.auto_apply_only_when_shift_closed);
+        assert_eq!(applied.check_interval_hours, 5);
         manager.shutdown_all().await;
         drop(manager);
         let _ = std::fs::remove_dir_all(dir);

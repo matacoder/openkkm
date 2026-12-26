@@ -845,6 +845,9 @@ pub struct AutoUpdater {
     install_running: Arc<std::sync::atomic::AtomicBool>,
     /// Адрес API релизов (в тестах — локальный сервер).
     releases_api: String,
+    /// Сколько раз применялись настройки (проверка, что применение — одно на сохранение).
+    #[cfg(test)]
+    pub(crate) config_applies: std::sync::atomic::AtomicUsize,
 }
 
 /// Право на единственную установку обновления; освобождается при уничтожении.
@@ -998,6 +1001,8 @@ impl AutoUpdater {
             held: Mutex::new(None),
             install_running: Arc::default(),
             releases_api,
+            #[cfg(test)]
+            config_applies: Default::default(),
         })
     }
 
@@ -1014,6 +1019,9 @@ impl AutoUpdater {
     }
 
     pub async fn update_config(&self, cfg: UpdateConfig) {
+        #[cfg(test)]
+        self.config_applies
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         {
             let mut st = self.status.write().await;
             st.auto_apply = cfg.auto_apply;
