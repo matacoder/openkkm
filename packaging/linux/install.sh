@@ -336,6 +336,7 @@ ensure_config_usable() {
         return 0
     fi
     if bak=$(latest_usable_config_backup); then
+        check_backup_wal "$bak"
         replace_config_atomic "$bak" "$CONFIG_FILE" ||
             fail_before_stop "конфигурация $CONFIG_FILE пуста или повреждена, восстановить её из $bak не удалось — восстановите вручную"
         fail_before_stop "конфигурация $CONFIG_FILE была пустой или повреждённой и восстановлена из $bak (копия сохранена). Проверьте настройки и запустите установку снова"
@@ -356,6 +357,52 @@ find_existing_wal() {
     return 1
 }
 
+# Каталоги данных, в которых сервер с конфигурацией $1 возьмёт журнал команд (как
+# resolve_data_dir в config.rs для /etc/openkkm): абсолютный data_dir — он сам;
+# относительный (ключа нет — "data") — $DATA_DIR/<путь> и прежний $CONFIG_DIR/<путь>
+# (сервер выбирает тот, где есть данные); пустой — журнал только в памяти, ничего не
+# печатается.
+config_data_dirs() {
+    # Метка «x» отличает отсутствующий ключ (вывода нет) от пустого значения (пустая строка).
+    dd=$(server_value "$1" data_dir && printf x)
+    if [ "$dd" = x ]; then
+        dd=data
+    else
+        dd=${dd%x}
+        dd=${dd%"
+"}
+    fi
+    case "$dd" in
+    "") ;;
+    /*) printf '%s\n' "$dd" ;;
+    *) printf '%s\n%s\n' "$DATA_DIR/$dd" "$CONFIG_DIR/$dd" ;;
+    esac
+}
+
+# Перед восстановлением конфигурации из копии $1: журнал команд прежней установки должен
+# лежать в каталоге данных копии. Иначе сервер начал бы новый журнал, и повтор уже
+# выполненной команды прошёл бы на кассе ещё раз — ошибка до любых изменений.
+check_backup_wal() {
+    dirs=$(config_data_dirs "$1")
+    old_ifs=$IFS
+    IFS='
+'
+    for d in $dirs; do
+        if [ -e "$d/commands_wal.jsonl" ] || [ -L "$d/commands_wal.jsonl" ]; then
+            IFS=$old_ifs
+            return 0
+        fi
+    done
+    IFS=$old_ifs
+    wal=$(find_existing_wal) || return 0
+    if [ -z "$dirs" ]; then
+        where="пустой data_dir (журнал только в памяти)"
+    else
+        where="data_dir = $(printf '%s\n' "$dirs" | sed -n 1p)"
+    fi
+    fail_before_stop "резервная копия конфигурации $1 указывает $where, а журнал команд найден в $wal. Восстановление отменено, ничего не изменено. Исправьте в $1 строку на data_dir = \"$(dirname "$wal")\" (или восстановите $CONFIG_FILE вручную) и запустите установку снова"
+}
+
 # Конфигурация перед установкой. Есть — не меняется (кроме auto_start позже). Нет, но
 # есть пригодная резервная копия — конфигурация восстанавливается из самой новой копии
 # (а не создаётся по умолчанию, иначе настройки потеряются). Копий нет — создаётся
@@ -366,6 +413,7 @@ prepare_config() {
         return 0
     fi
     if bak=$(latest_usable_config_backup); then
+        check_backup_wal "$bak"
         info "ВНИМАНИЕ: конфигурации $CONFIG_FILE нет — восстанавливаю её из резервной копии $bak (копия сохраняется)"
         replace_config_atomic "$bak" "$CONFIG_FILE" ||
             fail_before_stop "не удалось восстановить $CONFIG_FILE из $bak — восстановите вручную"

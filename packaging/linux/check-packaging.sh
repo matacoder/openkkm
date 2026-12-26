@@ -1101,6 +1101,93 @@ for WAL_DIR in "$FT/varlib" "$FT/varlib/data" "$FT/data" "$FT"; do
         fi
     done
 done
+
+# Восстановление из копии: журнал команд должен лежать в каталоге данных копии (как его
+# вычислит сервер). Совпадает — восстановление и установка; не совпадает — ошибка до
+# любых изменений с путями обоих.
+bak_with_data_dir() {
+    printf '[server]\nport = 6000\nauto_start = false\ndata_dir = "%s"\n' "$1" >"$2"
+}
+bak_wal_ok() {
+    # bak_wal_ok <описание> <data_dir копии> <каталог журнала>
+    bak_with_data_dir "$2" "$FT/config-bak-dd"
+    WAL_DIR=$3
+    reset_fakes
+    RUN_UPDATE_CONFIG=none RUN_UPDATE_BAK="$FT/config-bak-dd" RUN_UPDATE_SETUP=wal_setup
+    expect "нет конфигурации, $1 — восстановление из копии, установка" 0 \
+        run_update "$FT/new-ok" old enabled
+    RUN_UPDATE_CONFIG="" RUN_UPDATE_BAK="" RUN_UPDATE_SETUP=""
+    installed_is 0.7.0
+    if grep -qF "data_dir = \"$2\"" "$FT/openkkm.toml" 2>/dev/null; then
+        ok "install.sh: $1: конфигурация восстановлена из копии"
+    else
+        err "install.sh: $1: конфигурация не восстановлена: $(tr '\n' ';' <"$FT/openkkm.toml" 2>/dev/null)"
+    fi
+}
+bak_wal_ok "data_dir копии совпадает с журналом" "$FT/varlib" "$FT/varlib"
+bak_wal_ok "data_dir копии с завершающим /" "$FT/varlib/" "$FT/varlib"
+bak_wal_ok "относительный data_dir копии, журнал в прежнем каталоге" "data" "$FT/data"
+bak_wal_ok "относительный data_dir копии, журнал в новом каталоге" "data" "$FT/varlib/data"
+
+# bak_wal_mismatch <описание> <data_dir копии> <каталог журнала> [повреждённая]
+bak_wal_mismatch() {
+    bak_with_data_dir "$2" "$FT/config-bak-dd"
+    WAL_DIR=$3
+    reset_fakes
+    if [ "${4:-}" = broken ]; then
+        RUN_UPDATE_CONFIG="$FT/config-broken"
+    else
+        RUN_UPDATE_CONFIG=none
+    fi
+    RUN_UPDATE_BAK="$FT/config-bak-dd" RUN_UPDATE_SETUP=wal_setup
+    expect "$1 — ошибка до изменений" fail run_update "$FT/new-ok" old enabled
+    RUN_UPDATE_CONFIG="" RUN_UPDATE_BAK="" RUN_UPDATE_SETUP=""
+    installed_is 0.6.12
+    service_state_is 0 "$1: служба не останавливалась"
+    if grep -q "systemctl stop" "$FT/log" || [ -e "$FT/dest/openkkm-server.new" ]; then
+        err "install.sh: $1: установка что-то изменила: $(tr '\n' ';' <"$FT/log")"
+    fi
+    if [ "${4:-}" = broken ]; then
+        if cmp -s "$FT/openkkm.toml" "$FT/config-broken"; then
+            ok "install.sh: $1: конфигурация не заменена копией"
+        else
+            err "install.sh: $1: конфигурация заменена копией"
+        fi
+    elif [ -e "$FT/openkkm.toml" ]; then
+        err "install.sh: $1: конфигурация создана: $(tr '\n' ';' <"$FT/openkkm.toml")"
+    else
+        ok "install.sh: $1: конфигурация не восстановлена"
+    fi
+    if cmp -s "$FT/openkkm.toml.bak" "$FT/config-bak-dd" && [ -s "$WAL_DIR/commands_wal.jsonl" ]; then
+        ok "install.sh: $1: копия и журнал не тронуты"
+    else
+        err "install.sh: $1: копия или журнал изменены"
+    fi
+    if grep -qF "указывает data_dir = $2" "$FT/stderr" &&
+        grep -qF "журнал команд найден в $WAL_DIR/commands_wal.jsonl" "$FT/stderr" &&
+        grep -qF "data_dir = \"$WAL_DIR\"" "$FT/stderr"; then
+        ok "install.sh: $1: сообщение с путями копии и журнала"
+    else
+        err "install.sh: $1: нет сообщения о расхождении: $(tr '\n' ';' <"$FT/stderr")"
+    fi
+}
+bak_wal_mismatch "нет конфигурации, data_dir копии $FT/varlib/data, журнал в $FT/varlib" \
+    "$FT/varlib/data" "$FT/varlib"
+bak_wal_mismatch "повреждённая конфигурация, data_dir копии $FT/varlib/data, журнал в $FT/varlib" \
+    "$FT/varlib/data" "$FT/varlib" broken
+# Пустой data_dir копии — журнал только в памяти, а журнал на диске есть.
+bak_with_data_dir "" "$FT/config-bak-dd"
+WAL_DIR="$FT/varlib"
+reset_fakes
+RUN_UPDATE_CONFIG=none RUN_UPDATE_BAK="$FT/config-bak-dd" RUN_UPDATE_SETUP=wal_setup
+expect "нет конфигурации, пустой data_dir копии, журнал на диске — ошибка" fail \
+    run_update "$FT/new-ok" old enabled
+RUN_UPDATE_CONFIG="" RUN_UPDATE_BAK="" RUN_UPDATE_SETUP=""
+if [ ! -e "$FT/openkkm.toml" ] && grep -qF "пустой data_dir" "$FT/stderr"; then
+    ok "install.sh: пустой data_dir копии: конфигурация не восстановлена, сообщение есть"
+else
+    err "install.sh: пустой data_dir копии: $(tr '\n' ';' <"$FT/stderr")"
+fi
 unset RUN_INSTALL_ERR
 rm -rf "$FT/varlib" "$FT/data" "$FT/commands_wal.jsonl"
 
