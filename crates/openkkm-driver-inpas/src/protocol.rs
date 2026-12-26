@@ -181,12 +181,14 @@ pub fn crc16_inpas(data: &[u8]) -> u16 {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SmartSaleMessage {
     pub fields: BTreeMap<u8, Vec<u8>>,
-    /// Поля результата (39, 15, 67), встретившиеся в ответе несколько раз с разными
-    /// значениями. Такой ответ не классифицируется: исход финансовой операции неизвестен.
+    /// Поля, встретившиеся в ответе несколько раз с разными значениями (кроме фрагментов
+    /// слипа, тег 90). В ответе финансовой операции любое такое поле (сумма, код операции,
+    /// TerminalID, RRN, код авторизации, поля результата) делает исход неизвестным.
     pub conflicting: BTreeSet<u8>,
 }
 
-/// Поля результата операции: повтор с другим значением делает исход неизвестным.
+/// Поля результата операции: повтор с другим значением делает исход неизвестным и для
+/// нефинансовых операций.
 pub const RESULT_TAGS: [u8; 3] = [tags::STATUS, tags::RESPONSE_CODE_HOST, tags::COMMAND_RESULT];
 
 impl SmartSaleMessage {
@@ -194,10 +196,10 @@ impl SmartSaleMessage {
         Self::default()
     }
 
-    /// Добавляет поле разобранного ответа. Повтор поля результата с другим значением
-    /// отмечается как противоречие (первое значение не перезаписывается последним молча).
+    /// Добавляет поле разобранного ответа. Повтор поля с другим значением отмечается как
+    /// противоречие (первое значение не перезаписывается последним молча).
     pub fn push_reply_field(&mut self, tag: u8, val: Vec<u8>) {
-        if RESULT_TAGS.contains(&tag) {
+        if tag != tags::RECEIPT_DATA_90 {
             if let Some(prev) = self.fields.get(&tag) {
                 if prev.trim_ascii() != val.trim_ascii() {
                     self.conflicting.insert(tag);
@@ -205,6 +207,16 @@ impl SmartSaleMessage {
             }
         }
         self.fields.insert(tag, val);
+    }
+
+    /// Противоречивые поля, значимые для операции: для финансовой — любые, для
+    /// нефинансовой — только поля результата.
+    pub fn conflicts_for(&self, financial: bool) -> BTreeSet<u8> {
+        self.conflicting
+            .iter()
+            .copied()
+            .filter(|tag| financial || RESULT_TAGS.contains(tag))
+            .collect()
     }
 
     pub fn set_str(&mut self, tag: u8, val: &str) {
@@ -508,16 +520,15 @@ pub(crate) fn validate_reply(request: &SmartSaleMessage, reply: &SmartSaleMessag
     let op = request.get_str(tags::OPERATION_CODE).unwrap_or_default();
     let actual = reply.get_str(tags::OPERATION_CODE);
     let financial = !matches!(op.as_str(), ops::SERVICE | ops::TEST_LINK);
-    if !reply.conflicting.is_empty() {
-        let list = reply
-            .conflicting
+    let conflicts = reply.conflicts_for(financial);
+    if !conflicts.is_empty() {
+        let list = conflicts
             .iter()
             .map(u8::to_string)
             .collect::<Vec<_>>()
             .join(", ");
-        let text = format!(
-            "в ответе INPAS поле результата ({list}) встречается несколько раз с разными значениями"
-        );
+        let text =
+            format!("в ответе INPAS поле ({list}) встречается несколько раз с разными значениями");
         return Err(if financial {
             OpenKkmError::Indeterminate(format!(
                 "{text} — исход операции неизвестен, сверьте операцию на терминале"
@@ -679,6 +690,56 @@ mod tests {
         payload.extend(tlv(tags::AMOUNT, "100"));
         payload.extend(tlv(tags::STATUS, "1"));
         payload.extend(tlv(tags::STATUS, "1"));
+        let reply = SmartSaleMessage::decode_tlv(&payload)?;
+        assert!(validate_reply(&sale, &reply).is_ok());
+        Ok(())
+    }
+
+    /// Ревью: противоречивый повтор любого тега (не только 39/15/67) в ответе финансовой
+    /// операции — исход неизвестен; для нефинансовой операции значимы только поля результата.
+    #[test]
+    fn sa_any_repeated_field_is_indeterminate_for_financial_op() -> Result<()> {
+        let tlv = |tag: u8, v: &str| {
+            let mut out = vec![tag, v.len() as u8, 0];
+            out.extend_from_slice(v.as_bytes());
+            out
+        };
+        let mut sale = SmartSaleMessage::new();
+        sale.set_str(tags::OPERATION_CODE, ops::SALE);
+        sale.set_str(tags::AMOUNT, "100");
+        for (tag, first, second) in [
+            (tags::CURRENCY_CODE, "840", "643"),
+            (tags::REFERENCE_NUMBER, "000000000001", "123456789012"),
+            (tags::AUTHORIZATION_CODE, "999999", "A1B2C3"),
+        ] {
+            let mut payload = Vec::new();
+            payload.extend(tlv(tags::OPERATION_CODE, ops::SALE));
+            payload.extend(tlv(tags::AMOUNT, "100"));
+            payload.extend(tlv(tags::STATUS, "1"));
+            payload.extend(tlv(tag, first));
+            payload.extend(tlv(tag, second));
+            let reply = SmartSaleMessage::decode_tlv(&payload)?;
+            assert!(reply.conflicting.contains(&tag), "tag={tag}");
+            assert!(
+                matches!(validate_reply(&sale, &reply), Err(OpenKkmError::Indeterminate(m)) if m.contains(&format!("({tag})"))),
+                "tag={tag}"
+            );
+        }
+        // Нефинансовая операция: повтор поля, не являющегося полем результата, — не ошибка.
+        let mut service = SmartSaleMessage::new();
+        service.set_str(tags::OPERATION_CODE, ops::SERVICE);
+        let mut payload = Vec::new();
+        payload.extend(tlv(tags::OPERATION_CODE, ops::SERVICE));
+        payload.extend(tlv(tags::TEXT_RESPONSE, "1"));
+        payload.extend(tlv(tags::TEXT_RESPONSE, "2"));
+        let reply = SmartSaleMessage::decode_tlv(&payload)?;
+        assert!(validate_reply(&service, &reply).is_ok());
+        // Фрагменты слипа (тег 90) противоречием не считаются.
+        let mut payload = Vec::new();
+        payload.extend(tlv(tags::OPERATION_CODE, ops::SALE));
+        payload.extend(tlv(tags::AMOUNT, "100"));
+        payload.extend(tlv(tags::RECEIPT_DATA_90, "a"));
+        payload.extend(tlv(tags::RECEIPT_DATA_90, "b"));
         let reply = SmartSaleMessage::decode_tlv(&payload)?;
         assert!(validate_reply(&sale, &reply).is_ok());
         Ok(())

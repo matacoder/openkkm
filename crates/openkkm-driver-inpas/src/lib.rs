@@ -571,7 +571,7 @@ impl InpasDriver {
                         .collect::<Vec<_>>()
                         .join(", ");
                     return Err(OpenKkmError::Indeterminate(format!(
-                        "в ответе INPAS поле результата ({list}) встречалось несколько раз с \
+                        "в ответе INPAS поле ({list}) встречалось несколько раз с \
                          разными значениями — исход операции неизвестен, сверьте операцию на \
                          терминале"
                     )));
@@ -2016,6 +2016,81 @@ mod tests {
             matches!(&res, Err(OpenKkmError::Indeterminate(m)) if m.contains("(39)")),
             "{res:?}"
         );
+    }
+
+    /// Ревью: противоречивые повторы обнаруживались только для полей результата (39/15/67);
+    /// для суммы, валюты, кода операции, TerminalID, RRN и кода авторизации молча бралось
+    /// последнее значение. Теперь любой тег, повторённый с другим значением в ответе
+    /// финансовой операции, делает исход неизвестным.
+    #[tokio::test]
+    async fn any_repeated_tag_with_other_value_is_indeterminate() {
+        let tlv = |tag: u8, v: &str| {
+            let mut out = vec![tag, v.len() as u8, 0];
+            out.extend_from_slice(v.as_bytes());
+            out
+        };
+        let frame = |payload: Vec<u8>| {
+            let mut f = vec![
+                protocol::STX,
+                payload.len() as u8,
+                (payload.len() >> 8) as u8,
+            ];
+            f.extend_from_slice(&payload);
+            let crc = protocol::crc16_inpas(&f);
+            f.push((crc & 0xFF) as u8);
+            f.push((crc >> 8) as u8);
+            f
+        };
+        // Первое значение отличается, последнее — «правильное» (совпадает с запросом).
+        for (tag, first) in [
+            (tags::AMOUNT, "1"),
+            (tags::CURRENCY_CODE, "840"),
+            (tags::OPERATION_CODE, ops::CANCEL),
+            (tags::TERMINAL_ID, "11111111"),
+            (tags::REFERENCE_NUMBER, "000000000001"),
+            (tags::AUTHORIZATION_CODE, "999999"),
+        ] {
+            let fields: [(u8, &str); 8] = [
+                (tags::OPERATION_CODE, ops::SALE),
+                (tags::AMOUNT, "1000"),
+                (tags::CURRENCY_CODE, "643"),
+                (tags::STATUS, "1"),
+                (tags::RESPONSE_CODE_HOST, "00"),
+                (tags::TERMINAL_ID, "95039854"),
+                (tags::REFERENCE_NUMBER, "123456789012"),
+                (tags::AUTHORIZATION_CODE, "A1B2C3"),
+            ];
+            let mut payload = tlv(tag, first);
+            for (t, v) in fields {
+                payload.extend(tlv(t, v));
+            }
+            payload.extend(tlv(tags::RECEIPT_DATA_90, "ОДОБРЕНО"));
+            let mut bytes = vec![protocol::ACK];
+            bytes.extend(frame(payload));
+            let mock = MockTransport::with_responder("inpas-dup-tag", move |written| {
+                if written.len() == 1 && written[0] == protocol::ACK {
+                    return vec![];
+                }
+                vec![MockAction::Bytes(bytes.clone())]
+            });
+            let mut drv = InpasDriver::new(test_inpas_cfg("95039854"), Box::new(mock));
+            let res = drv
+                .execute(&CommandRequest {
+                    command: "PayByPaymentCard".to_string(),
+                    num_device: 2,
+                    amount: Some(10.0),
+                    ..Default::default()
+                })
+                .await;
+            // Сумма, код операции и TerminalID в повторе отклоняются ещё при разборе кадра,
+            // остальные теги — как противоречие поля ответа.
+            let named = matches!(tag, tags::AMOUNT | tags::OPERATION_CODE | tags::TERMINAL_ID);
+            assert!(
+                matches!(&res, Err(OpenKkmError::Indeterminate(m))
+                    if named || m.contains(&format!("({tag})"))),
+                "tag={tag}: {res:?}"
+            );
+        }
     }
 
     /// Фактический тайм-аут учитывает тайм-аут транспорта DualConnector.dll (а не только
