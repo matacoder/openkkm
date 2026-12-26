@@ -76,6 +76,12 @@ pub struct IdempotencyEntry {
     /// не возвращается.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_created_at: Option<DateTime<Utc>>,
+    /// Порядковый номер записи в журнале: растёт при каждой записи и задаёт порядок
+    /// истории и вытеснения. Системные часы порядок не определяют — после перевода часов
+    /// назад новая команда не становится «самой старой». У строк прежних версий поля нет:
+    /// номер присваивается при чтении журнала в порядке строк.
+    #[serde(default)]
+    seq: u64,
 }
 
 impl IdempotencyEntry {
@@ -327,11 +333,11 @@ pub struct AutoIdRecord {
 }
 
 struct Slot {
-    /// Время последнего изменения записи (порядок истории команд).
-    at: DateTime<Utc>,
-    /// Время последнего обращения: изменение записи или регистрация её псевдонима
-    /// (порядок вытеснения).
-    used_at: DateTime<Utc>,
+    /// Порядковый номер последнего изменения записи (порядок истории команд).
+    at: u64,
+    /// Порядковый номер последнего обращения: изменение записи или регистрация её
+    /// псевдонима (порядок вытеснения).
+    used_at: u64,
     bytes: Vec<u8>,
     alias_of: Option<String>,
 }
@@ -341,18 +347,20 @@ struct Index {
     // Только последняя строка на команду (исходные команды и псевдонимы).
     entries: HashMap<String, Slot>,
     /// Исходные команды в порядке обращения; псевдонимы место в лимите не занимают.
-    order: BTreeSet<(DateTime<Utc>, String)>,
+    order: BTreeSet<(u64, String)>,
     /// Завершённые (не защищённые) исходные команды в порядке вытеснения: только они
     /// учитываются в лимите `retention`. Незавершённые и требующие сверки записи в лимите
     /// не учитываются и не вытесняют завершённые внутри окна дедупликации.
-    evictable: BTreeSet<(DateTime<Utc>, String)>,
+    evictable: BTreeSet<(u64, String)>,
     /// История команд для UI — только исходные команды.
-    recent: BTreeSet<(DateTime<Utc>, String)>,
+    recent: BTreeSet<(u64, String)>,
     /// Псевдонимы каждой исходной команды: удаляются вместе с ней.
     aliases: HashMap<String, BTreeSet<String>>,
     /// Все псевдонимы в порядке регистрации (для общего лимита псевдонимов).
-    alias_order: BTreeSet<(DateTime<Utc>, String)>,
+    alias_order: BTreeSet<(u64, String)>,
     lines: usize,
+    /// Наибольший порядковый номер записи в журнале ([`IdempotencyEntry::seq`]).
+    last_seq: u64,
 }
 
 fn storage(err: impl std::fmt::Display) -> OpenKkmError {
@@ -367,27 +375,26 @@ impl Index {
         recent_limit: usize,
         retention: usize,
     ) {
-        let rec = &entry.record;
-        let id = rec.id_command.clone();
+        let id = entry.record.id_command.clone();
+        let seq = entry.seq;
+        self.last_seq = self.last_seq.max(seq);
         if let Some(target) = &entry.alias_of {
-            self.insert_alias(&id, target, rec.updated_at, bytes, retention);
+            self.insert_alias(&id, target, seq, bytes, retention);
             return;
         }
         let old = self.detach(&id);
-        let used_at = old
-            .as_ref()
-            .map_or(rec.updated_at, |o| o.used_at.max(rec.updated_at));
+        let used_at = old.as_ref().map_or(seq, |o| o.used_at.max(seq));
         let protected = entry.protected();
         self.entries.insert(
             id.clone(),
             Slot {
-                at: rec.updated_at,
+                at: seq,
                 used_at,
                 bytes,
                 alias_of: None,
             },
         );
-        self.recent.insert((rec.updated_at, id.clone()));
+        self.recent.insert((seq, id.clone()));
         self.order.insert((used_at, id.clone()));
         if !protected {
             self.evictable.insert((used_at, id.clone()));
@@ -403,14 +410,7 @@ impl Index {
     /// заменяет её запись); регистрация продлевает срок хранения исходной команды. Сверх
     /// [`MAX_ALIASES_PER_COMMAND`] у команды и `ALIAS_RETENTION_FACTOR` × `retention` всего
     /// вытесняются самые старые псевдонимы.
-    fn insert_alias(
-        &mut self,
-        id: &str,
-        target: &str,
-        at: DateTime<Utc>,
-        bytes: Vec<u8>,
-        retention: usize,
-    ) {
+    fn insert_alias(&mut self, id: &str, target: &str, at: u64, bytes: Vec<u8>, retention: usize) {
         let target_alive = self
             .entries
             .get(target)
@@ -464,7 +464,7 @@ impl Index {
 
     /// Отмечает обращение к исходной команде: она вытесняется не раньше, чем через
     /// `retention` более поздних команд после этого обращения.
-    fn touch(&mut self, id: &str, at: DateTime<Utc>) {
+    fn touch(&mut self, id: &str, at: u64) {
         let Some(slot) = self.entries.get_mut(id) else {
             return;
         };
@@ -477,6 +477,11 @@ impl Index {
         }
         slot.used_at = at;
         self.order.insert((at, id.to_owned()));
+    }
+
+    /// Порядковый номер для следующей записи журнала.
+    fn next_seq(&self) -> u64 {
+        self.last_seq.saturating_add(1)
     }
 
     /// Число защищённых от вытеснения исходных команд (незавершённых и требующих сверки).
@@ -1130,6 +1135,9 @@ impl CommandStore {
                         }
                     };
                     recover_interrupted(&mut entry);
+                    if entry.seq == 0 {
+                        entry.seq = index.next_seq();
+                    }
                     let bytes = serde_json::to_vec(&entry).map_err(storage)?;
                     index.insert(&entry, bytes, recent_limit, retention);
                 }
@@ -1247,7 +1255,7 @@ impl CommandStore {
         let id = id.to_owned();
         self.blocking(move |s| {
             let _w = s.writer.lock().map_err(storage)?;
-            let entry = s.merged(&id, response)?;
+            let entry = s.stamped(s.merged(&id, response)?)?;
             let bytes = serde_json::to_vec(&entry).map_err(storage)?;
             s.index
                 .write()
@@ -1371,6 +1379,7 @@ impl Shared {
             alias_of: Some(original.record.id_command),
             created_at: None,
             original_created_at: original.created_at,
+            seq: 0,
         })
     }
 
@@ -1461,6 +1470,7 @@ impl Shared {
             alias_of: None,
             created_at: Some(Utc::now()),
             original_created_at: None,
+            seq: 0,
         })?;
         Ok(None)
     }
@@ -1484,6 +1494,7 @@ impl Shared {
                 alias_of: None,
                 created_at: Some(Utc::now()),
                 original_created_at: None,
+                seq: 0,
             },
         })
     }
@@ -1516,9 +1527,17 @@ impl Shared {
         self.persist(&entry)
     }
 
+    /// Присваивает записи следующий порядковый номер. Вызывается под writer: номер
+    /// занимается только вставкой в индекс, неудачная запись на диск его не тратит.
+    fn stamped(&self, mut entry: IdempotencyEntry) -> Result<IdempotencyEntry> {
+        entry.seq = self.index.read().map_err(storage)?.next_seq();
+        Ok(entry)
+    }
+
     // Вызывается под writer. Сначала синхронизация на диск, затем публикация в памяти.
     // Блокировка индекса на время fsync не удерживается.
     fn persist(&self, entry: &IdempotencyEntry) -> Result<()> {
+        let entry = &self.stamped(entry.clone())?;
         let bytes = serde_json::to_vec(entry).map_err(storage)?;
         if let Some(path) = &self.wal_path {
             append_line(path, &bytes).map_err(|err| {
@@ -3209,6 +3228,61 @@ mod tests {
             Err(OpenKkmError::Conflict(_))
         ));
         drop(store);
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Часы переведены назад: записи журнала датированы «будущим» (часы спешили), новые
+    /// команды — текущим временем. Порядок вытеснения — по порядку записи в журнал, а не по
+    /// времени: новая оплата не становится «самой старой» и не вытесняется раньше прежних,
+    /// в том числе после перезапуска (номер восстанавливается из журнала).
+    #[tokio::test]
+    async fn eviction_order_ignores_clock_set_back() -> TestResult {
+        let path = path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let ahead = Utc::now() + chrono::TimeDelta::days(1);
+        let lines: Vec<String> = ["old-1", "old-2"]
+            .into_iter()
+            .map(|id| {
+                let r = CommandResponse::ok("RegisterCheck", id, 1);
+                legacy_line(id, &r, ahead, "djE=")
+            })
+            .collect();
+        std::fs::write(&path, lines.join("\n") + "\n")?;
+        let store = CommandStore::open_with_retention(Some(path.clone()), 10, 2)?;
+        for id in ["pay-new-1", "pay-new-2"] {
+            store.try_begin(id, "PayByPaymentCard", 1).await?;
+            store
+                .update(id, CommandResponse::ok("PayByPaymentCard", id, 1))
+                .await?;
+        }
+        assert!(store.get("pay-new-1").is_some(), "новая оплата вытеснена");
+        assert!(store.get("pay-new-2").is_some());
+        assert!(store.get("old-1").is_none());
+        assert!(store.get("old-2").is_none());
+        drop(store);
+        let reopened = CommandStore::open_with_retention(Some(path.clone()), 10, 2)?;
+        reopened
+            .try_begin("pay-new-3", "PayByPaymentCard", 1)
+            .await?;
+        reopened
+            .update(
+                "pay-new-3",
+                CommandResponse::ok("PayByPaymentCard", "pay-new-3", 1),
+            )
+            .await?;
+        assert!(reopened.get("pay-new-1").is_none());
+        assert!(reopened.get("pay-new-2").is_some(), "после перезапуска");
+        assert!(reopened.get("pay-new-3").is_some());
+        let recent: Vec<String> = reopened
+            .recent(10)
+            .into_iter()
+            .map(|r| r.id_command)
+            .collect();
+        assert_eq!(recent.first().map(String::as_str), Some("pay-new-3"));
+        drop(reopened);
         cleanup(&path);
         Ok(())
     }
