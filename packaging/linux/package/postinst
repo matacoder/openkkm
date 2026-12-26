@@ -1,0 +1,14 @@
+#!/bin/sh
+# Скрипт сопровождения пакета OpenKKM: deb — postinst, rpm — %post.
+# Установку и обновление выполняет install.sh в режиме пакета — те же шаги и гарантии,
+# что и при ручной установке (см. «Пакеты .deb и .rpm» в docs/LINUX.md).
+set -e
+
+case "${1:-}" in
+# deb: configure; rpm: 1 — установка, 2 и больше — обновление.
+configure | [0-9]*)
+    exec /bin/sh /usr/lib/openkkm/install.sh --package-configure
+    ;;
+esac
+# deb: abort-upgrade, abort-remove, abort-deconfigure — установленная служба не менялась.
+exit 0

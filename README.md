@@ -67,8 +67,10 @@ sc.exe failure OpenKKM reset= 60 actions= restart/5000/restart/5000/restart/1000
 sc.exe start OpenKKM
 ```
 
-### Linux: служба systemd (Ubuntu, Debian, Astra Linux SE)
-Скачайте `openkkm-server-linux-x86_64`, `openkkm-linux-x86_64-packaging.tar.gz` и `SHA256SUMS.txt` из [Releases](https://github.com/matacoder/openkkm/releases/latest), затем:
+### Linux: служба systemd (Ubuntu, Debian, Astra Linux SE, RHEL-совместимые, ALT)
+**Пакетом:** `sudo apt install ./openkkm_<версия>_amd64.deb` (Debian, Ubuntu, Astra Linux) или `sudo dnf install ./openkkm-<версия>-1.x86_64.rpm` (RHEL, AlmaLinux, Rocky Linux, РЕД ОС, ALT) — служба, пользователь и правила udev ставятся сами, обновление и удаление — штатными `apt`/`dnf`, конфигурация и журнал команд при удалении сохраняются. Подробности — «Установка пакетом» в [`docs/LINUX.md`](docs/LINUX.md).
+
+**Без пакетного менеджера** — скриптом `install.sh`. Скачайте `openkkm-server-linux-x86_64`, `openkkm-linux-x86_64-packaging.tar.gz` и `SHA256SUMS.txt` из [Releases](https://github.com/matacoder/openkkm/releases/latest), затем:
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
 tar -xzf openkkm-linux-x86_64-packaging.tar.gz
@@ -106,9 +108,9 @@ curl -X POST http://127.0.0.1:5893/Execute \
 
 ## Обновления и релизы
 
-- Релиз выпускается тегом `vX.Y.Z`: GitHub Actions собирает `openkkm-server-windows-x86_64.exe` и `openkkm-server-linux-x86_64`, публикует `SHA256SUMS.txt` и подпись `SHA256SUMS.txt.sig`.
+- Релиз выпускается тегом `vX.Y.Z`: GitHub Actions собирает `openkkm-server-windows-x86_64.exe` и `openkkm-server-linux-x86_64`, пакеты `openkkm_<версия>_amd64.deb` и `openkkm-<версия>-1.x86_64.rpm`, публикует `SHA256SUMS.txt` и подпись `SHA256SUMS.txt.sig`.
 - Программа устанавливает обновление только после проверки SHA-256: без `SHA256SUMS.txt`, при ошибке загрузки или несовпадении суммы обновление отклоняется.
-- `[updater] self_install = false` — только уведомлять о новой версии. При установке службой systemd на Linux и в режиме ЗПС Astra Linux программа только уведомляет, а обновление выполняется повторным запуском `install.sh`.
+- `[updater] self_install = false` — только уведомлять о новой версии. При установке службой systemd на Linux и в режиме ЗПС Astra Linux программа только уведомляет, а обновление выполняется пакетом новой версии или повторным запуском `install.sh`.
 - Порядок выпуска, ключ подписи и его ротация — [`docs/RELEASE.md`](docs/RELEASE.md).
 
 ---

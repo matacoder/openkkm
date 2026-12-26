@@ -604,7 +604,7 @@ run_update() {
         : >"$FT/running"
     fi
     FAKE_STATE="$FT/state" FAKE_BIN="$FT/dest/openkkm-server" TEST_DEST_DIR="$FT/dest" \
-        run_install_fn update_binary "$1"
+        run_install_fn "${RUN_UPDATE_FN:-update_binary}" "$1"
 }
 
 # Файл $1 содержит ровно строку $2.
@@ -789,7 +789,7 @@ previous_restored() {
     if [ -e "$FT/dest/openkkm-server.new" ]; then
         err "install.sh: $1: остался $FT/dest/openkkm-server.new"
     fi
-    state_restored "$1"
+    state_restored "$1" "${2:-}"
 }
 
 # Каждая точка отказа обновления: ошибка установки и работающая прежняя версия.
@@ -1352,6 +1352,208 @@ FAKE_ENABLED_TEXT=""
 export FAKE_ENABLED_TEXT
 expect "первая установка, is-enabled без вывода (прежний systemd) — успех" 0 run_update "$FT/new-ok"
 installed_is 0.7.0
+
+# --- Режим пакета (.deb/.rpm): install.sh --package-configure и --package-remove ---
+# Тот же путь установки, что и вручную; отличия: при обновлении состояние службы и
+# конфигурация остаются как были, без работающего systemd служба не трогается.
+# $FT/run-systemd — «работающий systemd» (каталог есть), $FT/no-systemd — нет.
+mkdir -p "$FT/run-systemd"
+package_update() {
+    # shellcheck disable=SC2034 # переменные install.sh (загружен в run_install_fn)
+    PACKAGE_MODE=1
+    SYSTEMD_RUN_DIR=${TEST_SYSTEMD_RUN_DIR:-$FT/run-systemd}
+    detect_systemd
+    detect_previous_install
+    update_binary "$1"
+}
+run_package_update() {
+    RUN_UPDATE_FN=package_update run_update "$@"
+}
+config_unchanged() {
+    if cmp -s "$FT/openkkm.toml" "$FT/config-orig"; then
+        ok "install.sh: $1: конфигурация не изменена (auto_start тоже)"
+    else
+        err "install.sh: $1: конфигурация изменена: $(tr '\n' ';' <"$FT/openkkm.toml")"
+    fi
+}
+log_lacks() {
+    if grep -qF -- "$1" "$FT/log"; then
+        err "install.sh: $2: в журнале «$1»: $(tr '\n' ';' <"$FT/log")"
+    else
+        ok "install.sh: $2"
+    fi
+}
+
+reset_fakes
+expect "пакет: обновление работающей включённой службы — успех" 0 \
+    run_package_update "$FT/new-ok" old enabled
+installed_is 0.7.0
+log_before "version 0.7.0" "systemctl stop openkkm"
+log_has "systemctl restart openkkm (# 0.7.0 )"
+service_state_is 0 "пакет: служба работает с новой версией"
+file_is "$FT/enabled" enabled "пакет: автозапуск остался включённым"
+config_unchanged "пакет: обновление"
+if [ "$(stamped_backups)" = 1 ]; then
+    ok "install.sh: пакет: копия конфигурации openkkm.toml.bak.<дата-время> сохранена"
+else
+    err "install.sh: пакет: копий конфигурации $(stamped_backups), ожидалась 1"
+fi
+
+reset_fakes
+printf 'inactive\n' >"$FT/active-queue"
+expect "пакет: обновление остановленной службы с выключенным автозапуском — успех" 0 \
+    run_package_update "$FT/new-ok" old disabled stopped
+installed_is 0.7.0
+log_has "systemctl stop openkkm"
+log_lacks "systemctl restart" "пакет: остановленная служба не запускалась"
+log_lacks "systemctl enable" "пакет: выключенный автозапуск не включался"
+service_state_is 3 "пакет: служба осталась остановленной"
+file_is "$FT/enabled" disabled "пакет: автозапуск остался выключенным"
+config_unchanged "пакет: остановленная служба"
+
+reset_fakes
+printf 'inactive\n' >"$FT/active-queue"
+expect "пакет: обновление остановленной службы с включённым автозапуском — успех" 0 \
+    run_package_update "$FT/new-ok" old enabled stopped
+log_lacks "systemctl restart" "пакет: остановленная служба с автозапуском не запускалась"
+service_state_is 3 "пакет: служба с автозапуском осталась остановленной"
+file_is "$FT/enabled" enabled "пакет: автозапуск остался включённым"
+
+reset_fakes
+expect "пакет: первая установка — автозапуск, запуск и auto_start = true, как у install.sh" 0 \
+    run_package_update "$FT/new-ok"
+installed_is 0.7.0
+file_is "$FT/enabled" enabled "пакет: первая установка: юнит включён"
+service_state_is 0 "пакет: первая установка: служба работает"
+if [ "$(install_fn_out server_value "$FT/openkkm.toml" auto_start)" = true ]; then
+    ok "install.sh: пакет: первая установка: auto_start = true"
+else
+    err "install.sh: пакет: первая установка: в конфигурации не auto_start = true"
+fi
+
+reset_fakes
+expect "пакет: новая версия не стартует — откат, прежняя версия работает" fail \
+    run_package_update "$FT/new-broken" old enabled
+previous_restored "пакет: новая версия не стартует" enabled
+file_is "$FT/enabled" enabled "пакет: после отката автозапуск включён"
+
+reset_fakes
+expect "пакет: новый бинарник не запускается — ошибка до остановки службы" fail \
+    run_package_update "$FT/new-norun" old enabled
+installed_is 0.6.12
+log_lacks "systemctl stop" "пакет: служба не останавливалась"
+
+# Без работающего systemd (контейнер, chroot): файлы ставятся, служба не трогается.
+reset_fakes
+TEST_SYSTEMD_RUN_DIR="$FT/no-systemd"
+export TEST_SYSTEMD_RUN_DIR
+expect "пакет без systemd: первая установка — успех" 0 run_package_update "$FT/new-ok"
+installed_is 0.7.0
+file_is "$FT/dest/openkkm.service" NEW-UNIT "пакет без systemd: юнит установлен"
+file_is "$FT/enabled" enabled "пакет без systemd: автозапуск включён (ссылки юнита)"
+for c in "systemctl stop" "systemctl restart" "systemctl daemon-reload" "udevadm"; do
+    log_lacks "$c" "пакет без systemd: нет «$c»"
+done
+reset_fakes
+expect "пакет без systemd: обновление — успех, конфигурация не меняется" 0 \
+    run_package_update "$FT/new-ok" old enabled stopped
+installed_is 0.7.0
+config_unchanged "пакет без systemd: обновление"
+log_lacks "systemctl stop" "пакет без systemd: обновление без systemctl stop"
+reset_fakes
+FAKE_FAIL_ONCE=enable
+export FAKE_FAIL_ONCE
+expect "пакет без systemd: сбой systemctl enable — предупреждение, не откат" 0 \
+    run_package_update "$FT/new-ok"
+installed_is 0.7.0
+reset_fakes
+FAKE_FAIL_ONCE="mv"
+export FAKE_FAIL_ONCE
+expect "пакет без systemd: сбой mv — ошибка и возврат прежних файлов" fail \
+    run_package_update "$FT/new-ok" old enabled stopped
+installed_is 0.6.12
+state_restored "пакет без systemd: сбой mv" enabled
+unset TEST_SYSTEMD_RUN_DIR
+
+# Журнал команд без конфигурации — и в режиме пакета конфигурация по умолчанию не создаётся.
+reset_fakes
+WAL_DIR="$FT/varlib"
+RUN_UPDATE_CONFIG=none RUN_UPDATE_SETUP=wal_setup
+expect "пакет: нет конфигурации, есть журнал команд — ошибка" fail run_package_update "$FT/new-ok"
+RUN_UPDATE_CONFIG="" RUN_UPDATE_SETUP=""
+if [ -e "$FT/openkkm.toml" ] || [ -e "$FT/dest/openkkm-server" ]; then
+    err "install.sh: пакет: при журнале без конфигурации что-то установлено"
+else
+    ok "install.sh: пакет: при журнале без конфигурации ничего не установлено"
+fi
+rm -rf "$FT/varlib"
+
+# Удаление пакета: служба остановлена, автозапуск выключен, файлы удалены; конфигурация,
+# копии и данные остаются. Служба не останавливается — ошибка, файлы не тронуты.
+package_remove_case() {
+    # shellcheck disable=SC2034 # переменная install.sh
+    SYSTEMD_RUN_DIR=${TEST_SYSTEMD_RUN_DIR:-$FT/run-systemd}
+    package_remove
+}
+run_package_remove() {
+    rm -rf "$FT/dest"
+    mkdir -p "$FT/dest" "$FT/varlib"
+    cp "$FT/config-orig" "$FT/openkkm.toml"
+    cp "$FT/config-orig" "$FT/openkkm.toml.bak.20260101-000000"
+    printf '%s\n' '{"id":"cmd-1"}' >"$FT/varlib/commands_wal.jsonl"
+    fake_bin "$FT/dest/openkkm-server" 0.7.0
+    for f in openkkm-server.bak openkkm-server.new openkkm.service openkkm.service.bak 99-openkkm.rules 99-openkkm.rules.bak; do
+        printf 'X\n' >"$FT/dest/$f"
+    done
+    printf 'enabled\n' >"$FT/enabled"
+    printf '0\n' >"$FT/state"
+    FAKE_STATE="$FT/state" FAKE_BIN="$FT/dest/openkkm-server" TEST_DEST_DIR="$FT/dest" \
+        run_install_fn package_remove_case
+}
+remove_kept_data() {
+    config_unchanged "$1"
+    if [ -e "$FT/openkkm.toml.bak.20260101-000000" ] && [ -e "$FT/varlib/commands_wal.jsonl" ]; then
+        ok "install.sh: $1: копия конфигурации и журнал команд сохранены"
+    else
+        err "install.sh: $1: удалены копия конфигурации или журнал команд"
+    fi
+}
+reset_fakes
+expect "пакет: удаление — успех" 0 run_package_remove
+log_before "systemctl stop openkkm" "systemctl disable openkkm"
+log_has "systemctl daemon-reload"
+service_state_is 3 "пакет: удаление: служба остановлена"
+file_is "$FT/enabled" disabled "пакет: удаление: автозапуск выключен"
+left=$(ls -A "$FT/dest")
+if [ -z "$left" ]; then
+    ok "install.sh: пакет: удаление: бинарник, юнит, правила и их копии удалены"
+else
+    err "install.sh: пакет: удаление: остались файлы: $left"
+fi
+remove_kept_data "пакет: удаление"
+
+reset_fakes
+: >"$FT/stuck"
+expect "пакет: удаление, служба не останавливается — ошибка" fail run_package_remove
+rm -f "$FT/stuck"
+installed_is 0.7.0
+file_is "$FT/dest/openkkm.service" X "пакет: служба не остановилась: юнит не удалён"
+file_is "$FT/enabled" enabled "пакет: служба не остановилась: автозапуск не тронут"
+remove_kept_data "пакет: удаление прервано"
+
+reset_fakes
+TEST_SYSTEMD_RUN_DIR="$FT/no-systemd"
+export TEST_SYSTEMD_RUN_DIR
+expect "пакет без systemd: удаление — успех" 0 run_package_remove
+unset TEST_SYSTEMD_RUN_DIR
+log_lacks "systemctl stop" "пакет без systemd: удаление без systemctl stop"
+log_has "systemctl disable openkkm"
+if [ -z "$(ls -A "$FT/dest")" ]; then
+    ok "install.sh: пакет без systemd: удаление: файлы удалены"
+else
+    err "install.sh: пакет без systemd: удаление: остались файлы"
+fi
+remove_kept_data "пакет без systemd: удаление"
 reset_fakes
 rm -rf "$FT"
 
@@ -1397,6 +1599,168 @@ else
     err "release.yml: задача verify не зависит от сверки версии (needs: version)"
 fi
 
+# --- Пакеты .deb и .rpm: описание nfpm и скрипты сопровождения ---------------------
+PKG_DIR=$DIR/package
+NFPM_YAML=$DIR/nfpm.yaml
+BUILD_PKG=$DIR/../../scripts/build-linux-packages.sh
+TEST_PKG=$DIR/../../scripts/test-linux-packages.sh
+echo "Пакеты: $NFPM_YAML, $PKG_DIR"
+for f in "$NFPM_YAML" "$PKG_DIR/postinst" "$PKG_DIR/prerm" "$PKG_DIR/postrm" "$PKG_DIR/copyright" \
+    "$BUILD_PKG" "$TEST_PKG"; do
+    [ -f "$f" ] || err "нет файла $f"
+done
+for f in "$PKG_DIR/postinst" "$PKG_DIR/prerm" "$PKG_DIR/postrm" "$BUILD_PKG" "$TEST_PKG"; do
+    if sh -n "$f"; then
+        ok "$(basename "$f"): синтаксис POSIX sh"
+    else
+        err "$(basename "$f"): синтаксическая ошибка"
+    fi
+done
+# Пакет кладёт файлы туда, где их ждут скрипты: install.sh в режиме пакета берёт бинарник
+# рядом с собой (openkkm-server), юнит и правила — из того же каталога.
+for d in 'dst: /usr/lib/openkkm/openkkm-server' 'dst: /usr/lib/openkkm/install.sh' \
+    'dst: /usr/lib/openkkm/openkkm.service' 'dst: /usr/lib/openkkm/99-openkkm.rules' \
+    'dst: /usr/share/doc/openkkm/copyright' 'postinstall: packaging/linux/package/postinst' \
+    'preremove: packaging/linux/package/prerm' 'postremove: packaging/linux/package/postrm' \
+    '- libc6 (>= 2.28)' '- libc.so.6(GLIBC_2.28)(64bit)' '- systemd'; do
+    require_line "$NFPM_YAML" "$d"
+done
+# Пакет не владеет файлами в /etc, /usr/local и /var: конфигурацию и данные пакетный
+# менеджер не перезаписывает и не удаляет, а живые файлы ставит install.sh.
+if grep -v '^[[:space:]]*#' "$NFPM_YAML" | grep -E '^[[:space:]]*dst:' | grep -qE 'dst: /(etc|var|usr/local)/'; then
+    err "nfpm.yaml: пакет владеет файлом в /etc, /var или /usr/local"
+else
+    ok "nfpm.yaml: в /etc, /var и /usr/local пакет файлов не ставит"
+fi
+# shellcheck disable=SC2016 # ищется буквальный текст
+if grep -qF 'BIN_SRC=$SCRIPT_DIR/openkkm-server' "$INSTALL"; then
+    ok "install.sh: в режиме пакета бинарник — рядом со скриптом (openkkm-server)"
+else
+    err "install.sh: в режиме пакета бинарник не берётся из \$SCRIPT_DIR/openkkm-server"
+fi
+# postrm выполняется после удаления файлов пакета и не может подключить install.sh: пути
+# конфигурации, данных и каталоги поиска журнала команд должны совпадать.
+for v in CONFIG_DIR CONFIG_FILE DATA_DIR; do
+    a=$(sed -n "s/^$v=//p" "$INSTALL" | head -n 1)
+    b=$(sed -n "s/^$v=//p" "$PKG_DIR/postrm" | head -n 1)
+    if [ -n "$a" ] && [ "$a" = "$b" ]; then
+        ok "postrm: $v=$a — как в install.sh"
+    else
+        err "postrm: $v=«$b», в install.sh «$a»"
+    fi
+done
+wal_dirs() {
+    # shellcheck disable=SC2016 # ищется буквальный текст
+    grep -F 'for d in "$DATA_DIR" ' "$1" | head -n 1 | sed 's/^[[:space:]]*//'
+}
+if [ -n "$(wal_dirs "$INSTALL")" ] && [ "$(wal_dirs "$INSTALL")" = "$(wal_dirs "$PKG_DIR/postrm")" ]; then
+    ok "postrm: каталоги журнала команд — как в install.sh"
+else
+    err "postrm: каталоги журнала команд расходятся с install.sh: «$(wal_dirs "$PKG_DIR/postrm")» и «$(wal_dirs "$INSTALL")»"
+fi
+
+# Скрипты сопровождения: какой режим install.sh вызывается при каждом аргументе deb и rpm.
+PT=$(mktemp -d)
+cat >"$PT/install.sh" <<'EOF2'
+printf '%s\n' "$*" >>"$PKG_LOG"
+EOF2
+for s in postinst prerm; do
+    sed "s|/usr/lib/openkkm/install.sh|$PT/install.sh|" "$PKG_DIR/$s" >"$PT/$s"
+done
+# hook <скрипт> <аргумент> <ожидаемый вызов install.sh или пусто>
+hook() {
+    : >"$PT/log"
+    if ! PKG_LOG="$PT/log" sh "$PT/$1" "$2" 1.0 >/dev/null 2>&1; then
+        err "$1 $2: ненулевой код"
+        return
+    fi
+    got=$(cat "$PT/log")
+    if [ "$got" = "$3" ]; then
+        ok "$1 $2: ${3:-install.sh не вызывается}"
+    else
+        err "$1 $2: ожидалось «$3», вызвано «$got»"
+    fi
+}
+for a in configure 1 2; do
+    hook postinst "$a" --package-configure
+done
+for a in abort-upgrade abort-remove abort-deconfigure; do
+    hook postinst "$a" ""
+done
+for a in remove 0; do
+    hook prerm "$a" --package-remove
+done
+for a in upgrade 1 2 deconfigure failed-upgrade; do
+    hook prerm "$a" ""
+done
+# postrm purge: конфигурация, копии и блокировка удаляются; журнал команд и данные — нет.
+mkdir -p "$PT/etc/data" "$PT/var"
+sed -e "s|^CONFIG_DIR=.*|CONFIG_DIR=$PT/etc|" -e "s|^CONFIG_FILE=.*|CONFIG_FILE=$PT/etc/openkkm.toml|" \
+    -e "s|^DATA_DIR=.*|DATA_DIR=$PT/var|" "$PKG_DIR/postrm" >"$PT/postrm"
+postrm_setup() {
+    for f in openkkm.toml openkkm.toml.lock openkkm.toml.bak openkkm.toml.bak.20260101-000000; do
+        printf 'x\n' >"$PT/etc/$f"
+    done
+    printf '{}\n' >"$PT/var/commands_wal.jsonl"
+    printf '{}\n' >"$PT/etc/data/commands_wal.jsonl"
+}
+for a in remove upgrade 0 1 failed-upgrade; do
+    postrm_setup
+    if sh "$PT/postrm" "$a" >/dev/null 2>&1 && [ -e "$PT/etc/openkkm.toml" ] &&
+        [ -e "$PT/etc/openkkm.toml.bak.20260101-000000" ]; then
+        ok "postrm $a: конфигурация не тронута"
+    else
+        err "postrm $a: удалена конфигурация или ненулевой код"
+    fi
+done
+postrm_setup
+if sh "$PT/postrm" purge >/dev/null 2>"$PT/purge.err"; then
+    ok "postrm purge: код 0"
+else
+    err "postrm purge: ненулевой код"
+fi
+left=""
+for f in openkkm.toml openkkm.toml.lock openkkm.toml.bak openkkm.toml.bak.20260101-000000; do
+    [ ! -e "$PT/etc/$f" ] || left="$left $f"
+done
+if [ -z "$left" ]; then
+    ok "postrm purge: конфигурация, копии и файл блокировки удалены"
+else
+    err "postrm purge: остались$left"
+fi
+if [ -e "$PT/var/commands_wal.jsonl" ] && [ -e "$PT/etc/data/commands_wal.jsonl" ]; then
+    ok "postrm purge: журналы команд не удалены"
+else
+    err "postrm purge: удалён журнал команд"
+fi
+if grep -qF "журнал команд $PT/var/commands_wal.jsonl НЕ удалён" "$PT/purge.err" &&
+    grep -qF "журнал команд $PT/etc/data/commands_wal.jsonl НЕ удалён" "$PT/purge.err"; then
+    ok "postrm purge: предупреждение о каждом оставленном журнале команд"
+else
+    err "postrm purge: нет предупреждения о журнале команд: $(tr '\n' ';' <"$PT/purge.err")"
+fi
+rm -rf "$PT"
+
+# release.yml и ci.yml: пакеты собираются, проверяются и публикуются с прежними ассетами.
+CI_YML=$DIR/../../.github/workflows/ci.yml
+# shellcheck disable=SC2016 # ищется буквальный текст
+for d in 'scripts/build-linux-packages.sh' 'openkkm_${VERSION}_amd64.deb' \
+    'openkkm-${VERSION}-1.x86_64.rpm' 'openkkm-server-linux-x86_64' 'SHA256SUMS.txt'; do
+    if grep -v '^[[:space:]]*#' "$RELEASE_YML" | grep -qF -- "$d"; then
+        ok "release.yml: $d"
+    else
+        err "release.yml: нет «$d»"
+    fi
+done
+for d in 'scripts/build-linux-packages.sh' 'scripts/test-linux-packages.sh' 'lintian' \
+    'dpkg-deb --contents' 'rpm -qlp' 'ubuntu:22.04' 'debian:11' 'rockylinux:8' 'almalinux:9'; do
+    if grep -v '^[[:space:]]*#' "$CI_YML" | grep -qF -- "$d"; then
+        ok "ci.yml: $d"
+    else
+        err "ci.yml: нет «$d»"
+    fi
+done
+
 # Проверка юнита средствами systemd (если доступно). Бинарника в CI нет, поэтому
 # ExecStart подменяется на /bin/true — проверяется синтаксис остальных директив.
 if command -v systemd-analyze >/dev/null 2>&1; then
@@ -1434,7 +1798,8 @@ if command -v udevadm >/dev/null 2>&1 && udevadm verify --help >/dev/null 2>&1; 
 fi
 
 if command -v shellcheck >/dev/null 2>&1; then
-    if shellcheck -s sh "$INSTALL" "$SELF" "$RELEASE_CHECK"; then
+    if shellcheck -s sh "$INSTALL" "$SELF" "$RELEASE_CHECK" "$PKG_DIR/postinst" "$PKG_DIR/prerm" \
+        "$PKG_DIR/postrm" "$BUILD_PKG" "$TEST_PKG"; then
         ok "shellcheck"
     else
         err "shellcheck нашёл замечания"

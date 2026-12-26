@@ -1,3 +1,4 @@
 # Скрипты и файлы упаковки Linux всегда с переводом строки LF (иначе sh и systemd их не прочтут).
 *.sh text eol=lf
 packaging/linux/* text eol=lf
+packaging/linux/package/* text eol=lf

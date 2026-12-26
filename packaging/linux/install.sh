@@ -31,6 +31,18 @@
 # deactivating, reloading) — ожидание до 30 с, затем ошибка без изменений. Перед заменой
 # файлов служба останавливается (systemctl stop) и проверяется, что она остановлена и не
 # запустилась снова. Остальная конфигурация и данные сохраняются.
+#
+# Пакеты .deb и .rpm (packaging/linux/nfpm.yaml) кладут бинарник, юнит, правила udev и
+# этот скрипт в /usr/lib/openkkm, а скрипты сопровождения пакета вызывают его:
+#   install.sh --package-configure — установка или обновление теми же шагами и с теми же
+#     гарантиями (транзакция, откат, проверка конфигурации и журнала команд). Отличия от
+#     ручного запуска: при обновлении (уже установленные бинарник или юнит — пакетом или
+#     этим скриптом) автозапуск и работа службы остаются как были, auto_start в
+#     конфигурации не меняется; без работающего systemd (контейнер, chroot) файлы
+#     устанавливаются, служба не останавливается и не запускается.
+#   install.sh --package-remove — удаление пакета: служба останавливается, автозапуск
+#     отключается, бинарник, юнит и правила udev удаляются; конфигурация /etc/openkkm и
+#     данные /var/lib/openkkm (журнал команд, журналы, сертификаты) сохраняются.
 set -eu
 
 SERVICE_USER=openkkm
@@ -41,6 +53,17 @@ BIN_DEST=/usr/local/bin/openkkm-server
 UNIT_DEST=/etc/systemd/system/openkkm.service
 RULES_DEST=/etc/udev/rules.d/99-openkkm.rules
 DIGSIG_CONF=/etc/digsig/digsig_initramfs.conf
+
+# Вызов из скриптов сопровождения пакета (--package-configure, --package-remove).
+PACKAGE_MODE=0
+# Каталог, который есть только при работающем systemd (так проверяет sd_booted()).
+SYSTEMD_RUN_DIR=/run/systemd/system
+# 1 — systemd не запущен (контейнер, chroot; только в режиме пакета): служба не
+# останавливается и не запускается, daemon-reload не выполняется.
+SYSTEMD_OFFLINE=0
+# 1 — обновление пакетом (бинарник или юнит уже установлены): автозапуск и работа
+# службы остаются как до обновления, auto_start в конфигурации не меняется.
+KEEP_SERVICE_STATE=0
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 
@@ -408,6 +431,10 @@ check_backup_wal() {
 # (а не создаётся по умолчанию, иначе настройки потеряются). Копий нет — создаётся
 # конфигурация по умолчанию (init-config нового бинарника).
 prepare_config() {
+    if [ -f "$CONFIG_FILE" ] && [ "$KEEP_SERVICE_STATE" = 1 ]; then
+        info "конфигурация $CONFIG_FILE уже есть и не меняется"
+        return 0
+    fi
     if [ -f "$CONFIG_FILE" ]; then
         info "конфигурация $CONFIG_FILE уже есть — меняется только auto_start = true (юнит включается)"
         return 0
@@ -447,6 +474,16 @@ prepare_config() {
 # deactivating, reloading, refreshing, maintenance) — ожидание стабильного до
 # $OPENKKM_STATE_WAIT секунд (по умолчанию 30), затем ошибка без изменений.
 query_service_state() {
+    if [ "$SYSTEMD_OFFLINE" = 1 ]; then
+        # systemd не запущен: служба работать не может; автозапуск — по ссылкам юнита
+        # (is-enabled работает и без systemd).
+        enabled=$(systemctl is-enabled openkkm 2>/dev/null || true)
+        WAS_ENABLED=0
+        [ "$enabled" != enabled ] || WAS_ENABLED=1
+        WAS_ACTIVE=0
+        SERVICE_STATE_KNOWN=1
+        return 0
+    fi
     enabled=$(systemctl is-enabled openkkm 2>/dev/null || true)
     case "$enabled" in
     enabled) WAS_ENABLED=1 ;;
@@ -491,6 +528,8 @@ query_service_state() {
 # Служба остановлена: is-active = inactive или failed, и через паузу — по-прежнему (служба
 # с Restart=always или активацией по сокету не запустилась снова сама). Код 1 — иначе.
 service_stays_stopped() {
+    # Без работающего systemd служба запущена быть не может.
+    [ "$SYSTEMD_OFFLINE" != 1 ] || return 0
     for check in 1 2; do
         [ "$check" = 1 ] || sleep "${OPENKKM_STATE_SLEEP:-1}"
         st=$(systemctl is-active openkkm 2>/dev/null || true)
@@ -509,6 +548,7 @@ service_stays_stopped() {
 # снова systemctl stop (отменяет перезапуск по Restart=always) и проверка. Код 1 — служба
 # так и работает.
 rollback_stop_service() {
+    [ "$SYSTEMD_OFFLINE" != 1 ] || return 0
     systemctl stop openkkm || report "systemctl stop openkkm завершился с ошибкой"
     service_stays_stopped && return 0
     report "служба openkkm не остановилась — принудительно завершаю её процессы (systemctl kill --signal=SIGKILL openkkm)"
@@ -586,10 +626,13 @@ restore_file() {
 }
 
 # Перечитать правила udev (если udevadm есть); сбой — только предупреждение.
+# Без работающего systemd (контейнер, chroot) службы udev нет — пропуск. Правила
+# применяются повторно только к последовательным портам и USB-устройствам.
 reload_udev() {
+    [ "$SYSTEMD_OFFLINE" != 1 ] || return 0
     if command -v udevadm >/dev/null 2>&1; then
         udevadm control --reload-rules || info "ВНИМАНИЕ: udevadm не перечитал правила"
-        udevadm trigger || true
+        udevadm trigger --action=change --subsystem-match=tty --subsystem-match=usb || true
     fi
 }
 
@@ -620,7 +663,9 @@ rollback() {
     if [ "$CONFIG_SAVED" = 1 ]; then
         replace_config_atomic "$CONFIG_BAK" "$CONFIG_FILE" || restored=0
     fi
-    systemctl daemon-reload || restored=0
+    if [ "$SYSTEMD_OFFLINE" != 1 ]; then
+        systemctl daemon-reload || restored=0
+    fi
     if [ "$WAS_ENABLED" = 1 ]; then
         systemctl enable openkkm || restored=0
     fi
@@ -687,7 +732,9 @@ replace_binary_and_start() {
     # Установленный юнит останавливается всегда, даже если служба была остановлена: с
     # Restart=always она могла запуститься сама. Файлы заменяются, только если служба
     # остановлена (inactive/failed) и не запустилась снова.
-    if [ "$WAS_ACTIVE" = 1 ] || [ "$HAD_UNIT" = 1 ]; then
+    if [ "$SYSTEMD_OFFLINE" = 1 ]; then
+        info "systemd не запущен (контейнер или chroot) — служба не останавливается и не запускается"
+    elif [ "$WAS_ACTIVE" = 1 ] || [ "$HAD_UNIT" = 1 ]; then
         info "останавливаю службу openkkm для обновления"
         systemctl stop openkkm || rollback "не удалось остановить службу openkkm"
     fi
@@ -707,22 +754,87 @@ replace_binary_and_start() {
     fi
     sync_paths "$(dirname "$CONFIG_FILE")"
     CONFIG_SAVED=1
-    set_auto_start_true "$CONFIG_FILE" || rollback "не удалось выставить auto_start = true в $CONFIG_FILE"
+    # Обновление пакетом сохраняет конфигурацию как есть: auto_start отражает выбор
+    # администратора, и автозапуск юнита не меняется.
+    if [ "$KEEP_SERVICE_STATE" != 1 ]; then
+        set_auto_start_true "$CONFIG_FILE" || rollback "не удалось выставить auto_start = true в $CONFIG_FILE"
+    fi
     info "устанавливаю $BIN_DEST, $UNIT_DEST, $RULES_DEST"
     mv -f "$BIN_DEST.new" "$BIN_DEST" || rollback "не удалось заменить $BIN_DEST"
     mv -f "$UNIT_DEST.new" "$UNIT_DEST" || rollback "не удалось заменить $UNIT_DEST"
     mv -f "$RULES_DEST.new" "$RULES_DEST" || rollback "не удалось заменить $RULES_DEST"
-    systemctl daemon-reload || rollback "не удалось перечитать юниты systemd (daemon-reload)"
-    systemctl enable openkkm || rollback "не удалось включить автозапуск службы openkkm"
+    if [ "$SYSTEMD_OFFLINE" != 1 ]; then
+        systemctl daemon-reload || rollback "не удалось перечитать юниты systemd (daemon-reload)"
+    fi
+    if [ "$KEEP_SERVICE_STATE" = 1 ] && [ "$WAS_ENABLED" != 1 ]; then
+        info "автозапуск службы до обновления был выключен — не включаю (включение: systemctl enable openkkm)"
+    elif [ "$SYSTEMD_OFFLINE" = 1 ]; then
+        # Без systemd включение — только ссылки юнита; сбой не откатывает установку.
+        systemctl enable openkkm ||
+            info "ВНИМАНИЕ: не удалось включить автозапуск без работающего systemd — после загрузки системы выполните systemctl enable --now openkkm"
+    else
+        systemctl enable openkkm || rollback "не удалось включить автозапуск службы openkkm"
+    fi
     reload_udev
-    # restart запускает остановленную службу и перезапускает работающую.
-    info "запускаю службу и проверяю, что она отвечает"
-    systemctl restart openkkm || rollback "не удалось запустить службу openkkm с новой версией"
-    check_service_started || rollback "новая версия не запустилась"
+    if [ "$SYSTEMD_OFFLINE" = 1 ]; then
+        info "служба не запущена: systemd не работает. После загрузки системы: systemctl start openkkm"
+    elif [ "$KEEP_SERVICE_STATE" = 1 ] && [ "$WAS_ACTIVE" != 1 ]; then
+        info "служба до обновления была остановлена — не запускаю (запуск: systemctl start openkkm)"
+    else
+        # restart запускает остановленную службу и перезапускает работающую.
+        info "запускаю службу и проверяю, что она отвечает"
+        systemctl restart openkkm || rollback "не удалось запустить службу openkkm с новой версией"
+        check_service_started || rollback "новая версия не запустилась"
+    fi
     ROLLBACK_ARMED=0
     trap - EXIT HUP INT TERM
     info "резервная копия конфигурации: $CONFIG_BAK"
     prune_config_backups
+}
+
+# Режим пакета: работает ли systemd ($SYSTEMD_RUN_DIR есть и systemctl найден). Нет —
+# SYSTEMD_OFFLINE=1 (контейнер, chroot): файлы ставятся, служба не трогается.
+detect_systemd() {
+    if [ -d "$SYSTEMD_RUN_DIR" ] && command -v systemctl >/dev/null 2>&1; then
+        SYSTEMD_OFFLINE=0
+    else
+        SYSTEMD_OFFLINE=1
+    fi
+}
+
+# Режим пакета: юнит уже установлен (прежней версией пакета или install.sh) — это
+# обновление, состояние службы сохраняется (KEEP_SERVICE_STATE=1).
+detect_previous_install() {
+    KEEP_SERVICE_STATE=0
+    if [ -e "$UNIT_DEST" ] || [ -L "$UNIT_DEST" ]; then
+        KEEP_SERVICE_STATE=1
+    fi
+}
+
+# Удаление пакета (prerm remove, %preun при удалении): остановить службу (не
+# остановилась — ошибка, удаление прерывается, файлы не тронуты), отключить автозапуск,
+# удалить бинарник, юнит, правила udev и их копии *.bak/*.new. Конфигурация, её копии,
+# каталог данных (журнал команд, журналы, сертификаты) и пользователь остаются.
+package_remove() {
+    detect_systemd
+    if [ "$SYSTEMD_OFFLINE" != 1 ] && { [ -e "$UNIT_DEST" ] || [ -L "$UNIT_DEST" ]; }; then
+        info "останавливаю службу openkkm"
+        systemctl stop openkkm || report "systemctl stop openkkm завершился с ошибкой"
+        service_stays_stopped ||
+            fail "служба openkkm не остановилась — удаление прервано, файлы не тронуты. Остановите службу (systemctl stop openkkm) и повторите удаление"
+    fi
+    if [ -e "$UNIT_DEST" ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl disable openkkm || info "ВНИМАНИЕ: не удалось отключить автозапуск службы openkkm"
+    fi
+    for f in "$BIN_DEST" "$UNIT_DEST" "$RULES_DEST"; do
+        rm -f "$f" "$f.new" "$f.bak" "$f.restore" || fail "не удалось удалить $f"
+    done
+    if [ "$SYSTEMD_OFFLINE" != 1 ]; then
+        systemctl daemon-reload || info "ВНИМАНИЕ: systemctl daemon-reload завершился с ошибкой"
+        systemctl reset-failed openkkm >/dev/null 2>&1 || true
+    fi
+    reload_udev
+    info "служба удалена. Конфигурация $CONFIG_DIR и данные $DATA_DIR (журнал команд, журналы, сертификаты) сохранены, пользователь $SERVICE_USER не удалён — см. «Удаление» в docs/LINUX.md"
 }
 
 # Для проверок упаковки: только определения функций, без установки.
@@ -735,12 +847,32 @@ if [ "$(id -u)" -ne 0 ]; then
     fail "скрипт нужно запускать от root: sudo sh $0 [путь-к-бинарнику]"
 fi
 
-command -v systemctl >/dev/null 2>&1 || fail "не найден systemctl — нужна система с systemd"
+# --- Режим: ручная установка или скрипт сопровождения пакета -------------------
+case "${1:-}" in
+--package-remove)
+    PACKAGE_MODE=1
+    package_remove
+    exit 0
+    ;;
+--package-configure)
+    PACKAGE_MODE=1
+    shift
+    detect_systemd
+    detect_previous_install
+    ;;
+--*) fail "неизвестный ключ $1. Использование: sudo sh $0 [путь-к-бинарнику]" ;;
+*)
+    command -v systemctl >/dev/null 2>&1 || fail "не найден systemctl — нужна система с systemd"
+    ;;
+esac
 # Состояние службы — до любых изменений: неизвестный ответ systemctl прекращает установку.
 query_service_state
 
 # --- Бинарник -----------------------------------------------------------------
-if [ "$#" -ge 1 ]; then
+if [ "$PACKAGE_MODE" = 1 ]; then
+    # Пакет кладёт бинарник рядом с этим скриптом (/usr/lib/openkkm/openkkm-server).
+    BIN_SRC=$SCRIPT_DIR/openkkm-server
+elif [ "$#" -ge 1 ]; then
     BIN_SRC=$1
 elif [ -f ./openkkm-server-linux-x86_64 ]; then
     BIN_SRC=./openkkm-server-linux-x86_64
@@ -808,4 +940,8 @@ replace_binary_and_start
 info "установка завершена."
 info "Веб-интерфейс: http://127.0.0.1:5893/"
 info "Состояние: systemctl status openkkm; журнал: journalctl -u openkkm -f"
-info "Обновление: скачайте новую версию и снова выполните sudo sh install.sh <бинарник>."
+if [ "$PACKAGE_MODE" = 1 ]; then
+    info "Обновление: установите пакет новой версии (sudo apt install ./openkkm_<версия>_amd64.deb или sudo dnf install ./openkkm-<версия>-1.x86_64.rpm)."
+else
+    info "Обновление: скачайте новую версию и снова выполните sudo sh install.sh <бинарник>."
+fi
