@@ -141,6 +141,8 @@ if [ "${FAKE_HTTP_404:-0}" = 1 ]; then
 fi
 cat "$FAKE_CURL_BODY"
 EOF
+# Заглушка systemctl. С FAKE_STATE (файл с кодом is-active) моделирует службу:
+# start/restart запускают бинарник FAKE_BIN — бинарник с меткой BROKEN не стартует.
 cat >"$FT/bin/systemctl" <<'EOF'
 #!/bin/sh
 case "$1" in
@@ -149,8 +151,39 @@ show)
     [ "${FAKE_CRASH:-0}" = 1 ] && n=$((n + 1)) && printf '%s\n' "$n" >"$FAKE_RESTARTS"
     printf '%s\n' "$n"
     ;;
-is-active) exit "${FAKE_ACTIVE_RC:-0}" ;;
+is-active)
+    if [ -n "${FAKE_STATE:-}" ] && [ -f "$FAKE_STATE" ]; then
+        exit "$(cat "$FAKE_STATE")"
+    fi
+    exit "${FAKE_ACTIVE_RC:-0}"
+    ;;
+start | restart | stop | enable)
+    ver=$(sed -n 2p "${FAKE_BIN:-/dev/null}" 2>/dev/null)
+    printf 'systemctl %s %s (%s)\n' "$1" "$2" "$ver" >>"$FAKE_LOG"
+    [ -n "${FAKE_STATE:-}" ] || exit 0
+    case "$1" in
+    stop) printf '3\n' >"$FAKE_STATE" ;;
+    start | restart)
+        if grep -q BROKEN "$FAKE_BIN"; then
+            printf '3\n' >"$FAKE_STATE"
+        else
+            printf '0\n' >"$FAKE_STATE"
+        fi
+        ;;
+    esac
+    ;;
 esac
+EOF
+# Заглушка install: копирует файл (владелец и права в проверке не важны).
+cat >"$FT/bin/install" <<'EOF'
+#!/bin/sh
+src=
+dst=
+for a in "$@"; do
+    src=$dst
+    dst=$a
+done
+cp "$src" "$dst" && chmod 0755 "$dst"
 EOF
 chmod +x "$FT/bin/"*
 cat >"$FT/openkkm.toml" <<'EOF'
@@ -207,6 +240,9 @@ run_install_fn() {
         # shellcheck disable=SC1090,SC1091
         . "$INSTALL"
         export CONFIG_FILE="$FT/openkkm.toml"
+        if [ -n "${TEST_BIN_DEST:-}" ]; then
+            export BIN_DEST="$TEST_BIN_DEST"
+        fi
         export OPENKKM_VERIFY_ATTEMPTS=6
         export OPENKKM_VERIFY_SLEEP=0
         "$@"
@@ -289,6 +325,114 @@ expect "служба не отвечает по HTTP — ошибка" fail run_
 reset_fakes
 FAKE_CRASH=1
 expect "служба падает и перезапускается — ошибка" fail run_install_fn verify_service_started
+update_binary() {
+    stage_binary "$1" && replace_binary_and_start
+}
+
+# --- Обновление бинарника: проверка нового до остановки, откат при сбое запуска ---
+# Бинарники-заглушки: рабочая версия, версия, которую служба не может запустить
+# (BROKEN), и бинарник, который не запускается вовсе (NORUN: --version с ошибкой).
+fake_bin() {
+    # fake_bin <файл> <версия> [BROKEN|NORUN]
+    {
+        printf '#!/bin/sh\n# %s %s\n' "$2" "${3:-}"
+        # shellcheck disable=SC2016
+        printf 'printf "%%s\\n" "version %s" >>"$FAKE_LOG"\n' "$2"
+        if [ "${3:-}" = NORUN ]; then
+            printf 'exit 1\n'
+        fi
+        printf 'echo "openkkm-server %s"\n' "$2"
+    } >"$1"
+    chmod 0755 "$1"
+}
+fake_bin "$FT/new-ok" 0.7.0
+fake_bin "$FT/new-broken" 0.7.1 BROKEN
+fake_bin "$FT/new-norun" 0.7.2 NORUN
+
+# run_update <новый бинарник> [old] — установка с заглушками; в $FT/dest — установленный.
+run_update() {
+    rm -rf "$FT/dest"
+    mkdir -p "$FT/dest"
+    if [ "${2:-}" = old ]; then
+        fake_bin "$FT/dest/openkkm-server" 0.6.12
+        printf '0\n' >"$FT/state"
+    else
+        printf '3\n' >"$FT/state"
+    fi
+    FAKE_STATE="$FT/state" FAKE_BIN="$FT/dest/openkkm-server" TEST_BIN_DEST="$FT/dest/openkkm-server" \
+        run_install_fn update_binary "$1"
+}
+
+installed_is() {
+    if grep -q "^# $1" "$FT/dest/openkkm-server" 2>/dev/null; then
+        ok "install.sh: установлена версия $1"
+    else
+        err "install.sh: ожидалась установленная версия $1, сейчас: $(sed -n 2p "$FT/dest/openkkm-server" 2>/dev/null)"
+    fi
+}
+
+# Строка журнала $1 встречается раньше строки $2.
+log_before() {
+    a=$(grep -nF -- "$1" "$FT/log" | head -n 1 | cut -d: -f1)
+    b=$(grep -nF -- "$2" "$FT/log" | head -n 1 | cut -d: -f1)
+    if [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]; then
+        ok "install.sh: «$1» раньше «$2»"
+    else
+        err "install.sh: «$1» должно быть раньше «$2»: $(tr '\n' ';' <"$FT/log")"
+    fi
+}
+
+service_state_is() {
+    if [ "$(cat "$FT/state")" = "$1" ]; then
+        ok "install.sh: $2"
+    else
+        err "install.sh: $2 — нет (состояние службы $(cat "$FT/state"))"
+    fi
+}
+
+reset_fakes
+expect "обновление: новая версия проверена до остановки, служба запущена с ней" 0 \
+    run_update "$FT/new-ok" old
+installed_is 0.7.0
+log_before "version 0.7.0" "systemctl stop openkkm"
+log_has "systemctl restart openkkm (# 0.7.0 )"
+service_state_is 0 "служба работает с новой версией"
+if grep -q "^# 0.6.12" "$FT/dest/openkkm-server.bak" 2>/dev/null && [ ! -e "$FT/dest/openkkm-server.new" ]; then
+    ok "install.sh: прежняя версия сохранена в .bak, .new не остался"
+else
+    err "install.sh: после обновления нет .bak с прежней версией или остался .new"
+fi
+
+reset_fakes
+expect "обновление: новый бинарник не запускается — ошибка до остановки службы" fail \
+    run_update "$FT/new-norun" old
+installed_is 0.6.12
+if grep -q "systemctl stop" "$FT/log" || [ -e "$FT/dest/openkkm-server.new" ]; then
+    err "install.sh: служба остановлена или остался .new при неработающем новом бинарнике"
+else
+    ok "install.sh: служба не останавливалась, .new удалён"
+fi
+service_state_is 0 "прежняя служба продолжает работать"
+
+reset_fakes
+expect "обновление: новая версия не стартует — ошибка и возврат прежней" fail \
+    run_update "$FT/new-broken" old
+installed_is 0.6.12
+log_has "systemctl restart openkkm (# 0.7.1 BROKEN)"
+log_has "systemctl restart openkkm (# 0.6.12 )"
+service_state_is 0 "прежняя версия запущена после отката"
+
+reset_fakes
+expect "первая установка: .bak не создаётся" 0 run_update "$FT/new-ok"
+installed_is 0.7.0
+if [ -e "$FT/dest/openkkm-server.bak" ]; then
+    err "install.sh: при первой установке создан .bak"
+else
+    ok "install.sh: при первой установке .bak нет"
+fi
+
+reset_fakes
+expect "первая установка: служба не стартует — ошибка" fail run_update "$FT/new-broken"
 rm -rf "$FT"
 
 # Сверка тега релиза с версией workspace: скрипт и его вызов в release.yml.

@@ -5,8 +5,11 @@
 #   sudo sh install.sh [путь-к-бинарнику]
 #
 # По умолчанию берётся ./openkkm-server-linux-x86_64 или ./openkkm-server.
-# Повторный запуск — это обновление: служба останавливается, бинарник
-# заменяется, служба запускается снова. Конфигурация и данные сохраняются.
+# Повторный запуск — это обновление: новый бинарник кладётся рядом
+# (openkkm-server.new) и проверяется (--version), прежний сохраняется как
+# openkkm-server.bak, затем служба останавливается, бинарник заменяется (mv)
+# и служба запускается. Если новая версия не запустилась, возвращается
+# прежняя. Конфигурация и данные сохраняются.
 set -eu
 
 SERVICE_USER=openkkm
@@ -25,8 +28,12 @@ info() {
 }
 
 fail() {
-    printf '%s\n' "OpenKKM: ошибка: $*" >&2
+    report "$*"
     exit 1
+}
+
+report() {
+    printf '%s\n' "OpenKKM: ошибка: $*" >&2
 }
 
 # Служба работает от $SERVICE_USER и должна читать конфигурацию. Файл, созданный
@@ -88,8 +95,8 @@ health_url() {
 }
 
 # Служба должна быть активна, не перезапускаться после сбоя и отвечать по HTTP
-# (без curl — продержаться активной несколько секунд).
-verify_service_started() {
+# (без curl — продержаться активной несколько секунд). Ошибка — код 1 и сообщение.
+check_service_started() {
     attempts=${OPENKKM_VERIFY_ATTEMPTS:-30}
     url=$(health_url "$CONFIG_FILE")
     restarts_before=$(systemctl show -p NRestarts --value openkkm 2>/dev/null || true)
@@ -100,7 +107,8 @@ verify_service_started() {
         sleep "${OPENKKM_VERIFY_SLEEP:-1}"
         restarts=$(systemctl show -p NRestarts --value openkkm 2>/dev/null || true)
         if [ "$restarts" != "$restarts_before" ]; then
-            fail "служба openkkm падает и перезапускается — см. journalctl -u openkkm -n 50"
+            report "служба openkkm падает и перезапускается — см. journalctl -u openkkm -n 50"
+            return 1
         fi
         systemctl is-active --quiet openkkm || continue
         if command -v curl >/dev/null 2>&1; then
@@ -119,9 +127,68 @@ verify_service_started() {
         return 0
     done
     if [ "$foreign" = 1 ]; then
-        fail "на $url отвечает не OpenKKM — порт занят другой программой; укажите другой port в $CONFIG_FILE"
+        report "на $url отвечает не OpenKKM — порт занят другой программой; укажите другой port в $CONFIG_FILE"
+        return 1
     fi
-    fail "служба openkkm не запустилась или не отвечает на $url — см. systemctl status openkkm и journalctl -u openkkm -n 50"
+    report "служба openkkm не запустилась или не отвечает на $url — см. systemctl status openkkm и journalctl -u openkkm -n 50"
+    return 1
+}
+
+verify_service_started() {
+    check_service_started || exit 1
+}
+
+# Положить новый бинарник рядом с установленным ($BIN_DEST.new) и проверить, что он
+# запускается (--version). Работающая служба при этом не останавливается.
+stage_binary() {
+    rm -f "$BIN_DEST.new"
+    install -m 0755 -o root -g root "$1" "$BIN_DEST.new" ||
+        fail "не удалось скопировать $1 в $BIN_DEST.new"
+    if ! version=$("$BIN_DEST.new" --version 2>&1); then
+        rm -f "$BIN_DEST.new"
+        fail "новый бинарник $1 не запускается ($version). Служба не останавливалась, установленная версия не изменена. Для ЗПС Astra бинарник нужно подписать"
+    fi
+    info "новая версия: $version"
+}
+
+# Заменить установленный бинарник подготовленным ($BIN_DEST.new) и запустить службу.
+# Прежний бинарник сохраняется как $BIN_DEST.bak; если новая версия не запустилась,
+# возвращается прежняя и служба запускается с ней.
+replace_binary_and_start() {
+    had_old=0
+    if [ -f "$BIN_DEST" ]; then
+        rm -f "$BIN_DEST.bak"
+        cp -p "$BIN_DEST" "$BIN_DEST.bak" ||
+            fail "не удалось сохранить прежний бинарник в $BIN_DEST.bak — служба не останавливалась"
+        had_old=1
+    fi
+    if systemctl is-active --quiet openkkm 2>/dev/null; then
+        info "останавливаю службу openkkm для обновления"
+        systemctl stop openkkm || fail "не удалось остановить службу openkkm"
+    fi
+    info "устанавливаю $BIN_DEST"
+    if ! mv -f "$BIN_DEST.new" "$BIN_DEST"; then
+        systemctl start openkkm || true
+        fail "не удалось заменить $BIN_DEST — запущена прежняя версия"
+    fi
+    systemctl enable openkkm || fail "не удалось включить автозапуск службы openkkm"
+    # restart запускает остановленную службу и перезапускает работающую.
+    info "запускаю службу и проверяю, что она отвечает"
+    if systemctl restart openkkm && check_service_started; then
+        return 0
+    fi
+    if [ "$had_old" != 1 ]; then
+        fail "служба не запустилась — см. systemctl status openkkm и journalctl -u openkkm -n 50"
+    fi
+    report "новая версия не запустилась — возвращаю прежнюю ($BIN_DEST.bak)"
+    systemctl stop openkkm || true
+    if ! { cp -p "$BIN_DEST.bak" "$BIN_DEST.restore" && mv -f "$BIN_DEST.restore" "$BIN_DEST"; }; then
+        fail "не удалось вернуть прежний бинарник: восстановите вручную: mv $BIN_DEST.bak $BIN_DEST"
+    fi
+    if systemctl restart openkkm && check_service_started; then
+        fail "новая версия не запустилась; прежняя версия восстановлена и работает. Причина — в journalctl -u openkkm -n 50"
+    fi
+    fail "новая версия не запустилась, прежняя после восстановления тоже не отвечает — см. systemctl status openkkm и journalctl -u openkkm -n 50"
 }
 
 # Для проверок упаковки: только определения функций, без установки.
@@ -188,19 +255,13 @@ usermod -aG dialout "$SERVICE_USER"
 install -d -m 0770 -o root -g "$SERVICE_USER" "$CONFIG_DIR"
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR"
 
-# --- Остановка службы и замена бинарника --------------------------------------
-if systemctl is-active --quiet openkkm 2>/dev/null; then
-    info "останавливаю службу openkkm для обновления"
-    systemctl stop openkkm
-fi
-
-info "устанавливаю $BIN_DEST"
-install -m 0755 -o root -g root "$BIN_SRC" "$BIN_DEST"
+# --- Новый бинарник: рядом с прежним, с проверкой запуска --------------------
+stage_binary "$BIN_SRC"
 
 # --- Конфигурация -------------------------------------------------------------
 if [ ! -f "$CONFIG_FILE" ]; then
     info "создаю конфигурацию $CONFIG_FILE"
-    if ! "$BIN_DEST" --config "$CONFIG_FILE" init-config; then
+    if ! "$BIN_DEST.new" --config "$CONFIG_FILE" init-config; then
         fail "не удалось создать конфигурацию (бинарник не запускается? для ЗПС Astra его нужно подписать)"
     fi
     # Относительный data_dir указывал бы в /etc/openkkm/data — переносим в /var/lib/openkkm.
@@ -228,11 +289,9 @@ if command -v udevadm >/dev/null 2>&1; then
 fi
 
 systemctl daemon-reload
-systemctl enable openkkm
-# restart запускает остановленную службу и перезапускает работающую.
-systemctl restart openkkm || fail "не удалось запустить службу — см. systemctl status openkkm и journalctl -u openkkm -n 50"
-info "проверяю, что служба запустилась и отвечает"
-verify_service_started
+
+# --- Остановка службы, замена бинарника, запуск с откатом ---------------------
+replace_binary_and_start
 
 info "установка завершена."
 info "Веб-интерфейс: http://127.0.0.1:5893/"
