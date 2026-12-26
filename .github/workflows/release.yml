@@ -128,7 +128,21 @@ jobs:
         run: |
           cp "target/$TARGET/release/openkkm-server" openkkm-server-linux-x86_64
           chmod 0755 openkkm-server-linux-x86_64
-          tar -czf openkkm-linux-x86_64-packaging.tar.gz -C packaging/linux .
+          # Архив для install.sh — без описания и скриптов пакетов .deb/.rpm.
+          tar -czf openkkm-linux-x86_64-packaging.tar.gz --exclude=./package --exclude=./nfpm.yaml \
+            -C packaging/linux .
+
+      # Пакеты .deb и .rpm (nfpm фиксированной версии, сумма архива проверяется в скрипте).
+      - name: Пакеты .deb и .rpm
+        run: |
+          sudo apt-get install -y --no-install-recommends rpm lintian
+          VERSION=${GITHUB_REF_NAME#v}
+          sh scripts/build-linux-packages.sh openkkm-server-linux-x86_64 "$VERSION" .
+          dpkg-deb --info "openkkm_${VERSION}_amd64.deb"
+          dpkg-deb --contents "openkkm_${VERSION}_amd64.deb"
+          lintian --fail-on error --tag-display-limit 0 "openkkm_${VERSION}_amd64.deb"
+          rpm -qip "openkkm-${VERSION}-1.x86_64.rpm"
+          rpm -qlp "openkkm-${VERSION}-1.x86_64.rpm"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -136,6 +150,8 @@ jobs:
           path: |
             openkkm-server-linux-x86_64
             openkkm-linux-x86_64-packaging.tar.gz
+            openkkm_*_amd64.deb
+            openkkm-*-1.x86_64.rpm
           if-no-files-found: error
 
   publish:
@@ -151,10 +167,15 @@ jobs:
       - name: SHA256SUMS.txt
         run: |
           cd dist
-          for f in openkkm-server-windows-x86_64.exe openkkm-server-linux-x86_64 openkkm-linux-x86_64-packaging.tar.gz; do
+          VERSION=${GITHUB_REF_NAME#v}
+          # Имена openkkm-server-linux-x86_64 и SHA256SUMS.txt ищет самообновление v0.6.12+:
+          # не переименовывать.
+          FILES="openkkm-server-windows-x86_64.exe openkkm-server-linux-x86_64 openkkm-linux-x86_64-packaging.tar.gz openkkm_${VERSION}_amd64.deb openkkm-${VERSION}-1.x86_64.rpm"
+          for f in $FILES; do
             [ -f "$f" ] || { echo "Нет файла релиза: $f" >&2; exit 1; }
           done
-          sha256sum openkkm-server-windows-x86_64.exe openkkm-server-linux-x86_64 openkkm-linux-x86_64-packaging.tar.gz > SHA256SUMS.txt
+          # shellcheck disable=SC2086
+          sha256sum $FILES > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Подпись Ed25519 (SHA256SUMS.txt.sig)

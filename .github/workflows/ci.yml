@@ -109,3 +109,89 @@ jobs:
           name: openkkm-server-linux-x86_64
           path: openkkm-server-linux-x86_64
           retention-days: 14
+
+  # Пакеты .deb и .rpm из бинарника glibc 2.28: сборка, разбор и lintian. Пакет «прежней
+  # версии» (0.0.1) собирается из того же бинарника — для проверки обновления.
+  linux-packages:
+    name: Пакеты .deb и .rpm
+    needs: linux-glibc228
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: openkkm-server-linux-x86_64
+
+      - name: Инструменты (rpm, lintian)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm lintian binutils
+
+      - name: Сборка пакетов
+        run: |
+          chmod 0755 openkkm-server-linux-x86_64
+          VERSION=$(./openkkm-server-linux-x86_64 --version | awk '{ print $2 }')
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          sh scripts/build-linux-packages.sh openkkm-server-linux-x86_64 "$VERSION" pkg/new
+          sh scripts/build-linux-packages.sh openkkm-server-linux-x86_64 0.0.1 pkg/old
+
+      - name: Разбор .deb (dpkg-deb, lintian)
+        run: |
+          DEB="pkg/new/openkkm_${VERSION}_amd64.deb"
+          dpkg-deb --info "$DEB"
+          dpkg-deb --contents "$DEB"
+          # Предупреждения допустимы, ошибки — нет.
+          lintian --fail-on error --tag-display-limit 0 "$DEB"
+
+      - name: Разбор .rpm
+        run: |
+          RPM="pkg/new/openkkm-${VERSION}-1.x86_64.rpm"
+          rpm -qip "$RPM"
+          rpm -qlp "$RPM"
+          rpm -qp --requires "$RPM"
+          rpm -qp --scripts "$RPM"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openkkm-linux-packages
+          path: pkg
+          retention-days: 14
+
+  # Настоящая установка в контейнерах: первая установка, обновление поверх прежней сборки с
+  # изменённой конфигурацией, удаление с сохранением данных, purge (deb), отказ при журнале
+  # команд без конфигурации. systemd в контейнере не запущен — проверяется, что скрипты
+  # пакета это обрабатывают (файлы ставятся, служба не трогается).
+  linux-packages-install:
+    name: Установка пакета (${{ matrix.image }})
+    needs: linux-packages
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: ubuntu:22.04
+            kind: deb
+          - image: debian:11
+            kind: deb
+          - image: rockylinux:8
+            kind: rpm
+          - image: almalinux:9
+            kind: rpm
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: openkkm-linux-packages
+          path: pkg
+
+      - name: Установка, обновление и удаление в контейнере
+        env:
+          IMAGE: ${{ matrix.image }}
+          KIND: ${{ matrix.kind }}
+        run: |
+          if [ "$KIND" = deb ]; then
+            OLD=$(ls pkg/old/*.deb) NEW=$(ls pkg/new/*.deb)
+          else
+            OLD=$(ls pkg/old/*.rpm) NEW=$(ls pkg/new/*.rpm)
+          fi
+          docker run --rm -v "$PWD:/w" -w /w "$IMAGE" sh scripts/test-linux-packages.sh "$OLD" "$NEW"
