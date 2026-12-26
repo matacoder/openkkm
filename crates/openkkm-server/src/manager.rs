@@ -3266,8 +3266,13 @@ impl DeviceManager {
     /// псевдоним исходной команды — GetRezult по нему возвращает результат исходной.
     /// Исходная команда могла быть зарезервирована, но ещё не записана в журнал (запросы
     /// пришли одновременно): псевдоним регистрируется после её записи.
+    ///
+    /// Ожидание и регистрация идут в отдельной задаче: обрыв HTTP-соединения повтора
+    /// (отмена future обработчика) не отменяет регистрацию псевдонима — иначе GetRezult по
+    /// IdCommand повтора вернул бы «не найдено», а повтор с этим IdCommand запустил бы
+    /// вторую операцию.
     async fn alias_repeat(
-        &self,
+        self: &Arc<Self>,
         repeat_id: &str,
         fingerprint: &str,
         mut previous: CommandResponse,
@@ -3276,17 +3281,31 @@ impl DeviceManager {
         if repeat_id.is_empty() || original.is_empty() || repeat_id == original {
             return previous;
         }
-        let deadline = std::time::Instant::now() + AUTO_ID_REGISTRATION_WAIT;
-        while self.store.get(&original).is_none()
-            && std::time::Instant::now() < deadline
-            && self
-                .auto_ids
-                .get(fingerprint)
-                .is_some_and(|slot| slot.id == original && !slot.registered)
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        match self.store.register_alias(repeat_id, &original).await {
+        let mgr = Arc::clone(self);
+        let (alias, target, fp) = (
+            repeat_id.to_owned(),
+            original.clone(),
+            fingerprint.to_owned(),
+        );
+        let registration = tokio::spawn(async move {
+            let deadline = std::time::Instant::now() + AUTO_ID_REGISTRATION_WAIT;
+            while mgr.store.get(&target).is_none()
+                && std::time::Instant::now() < deadline
+                && mgr
+                    .auto_ids
+                    .get(&fp)
+                    .is_some_and(|slot| slot.id == target && !slot.registered)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            mgr.store.register_alias(&alias, &target).await
+        });
+        let registered = registration.await.unwrap_or_else(|e| {
+            Err(OpenKkmError::Internal(format!(
+                "Сбой задачи регистрации псевдонима IdCommand: {e}"
+            )))
+        });
+        match registered {
             Ok(()) => {
                 previous.warning = format!(
                     "{}. IdCommand повтора ({repeat_id}) связан с исходной командой: \
@@ -7181,6 +7200,78 @@ mod late_result_tests {
             "поток событий не завершился по сигналу остановки"
         );
         h.mgr.shutdown_all().await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod alias_repeat_tests {
+    use super::*;
+
+    // Ревью: ожидание записи исходной команды A и регистрация псевдонима повтора B шли в
+    // future HTTP-обработчика; обрыв соединения повтора отменял их до регистрации —
+    // GetRezult(B) возвращал «не найдено», повтор с явным B запускал вторую операцию.
+    #[tokio::test]
+    async fn alias_registration_survives_handler_cancellation() -> Result<()> {
+        let mut cfg = AppConfig::default();
+        cfg.server.allow_emulator = true;
+        cfg.server.data_dir.clear();
+        let mgr = DeviceManager::new(cfg, None)?;
+        let fp = "fp-cancel".to_string();
+        mgr.auto_ids.insert(
+            fp.clone(),
+            AutoIdSlot {
+                id: "cmd-a".into(),
+                at: std::time::Instant::now(),
+                registered: false,
+            },
+        );
+        let previous = CommandResponse::error(
+            "RegisterCheck",
+            "cmd-a",
+            1,
+            ExecuteStatus::Error,
+            "Команда выполняется",
+        );
+        // Обработчик повтора отменяется, пока исходная команда ещё не записана в журнал.
+        let handler = mgr.alias_repeat("cmd-b", &fp, previous);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), handler)
+                .await
+                .is_err(),
+            "обработчик должен ждать записи исходной команды"
+        );
+        // Исходная команда записывается в журнал.
+        let opts = BeginOptions {
+            fingerprint: Some(fp.clone()),
+            auto_id: true,
+            legacy: Default::default(),
+        };
+        let begin = mgr
+            .store
+            .try_begin_with("cmd-a", "RegisterCheck", 1, opts.clone())
+            .await?;
+        assert!(begin.is_none());
+        mgr.finish_auto_id_registration(&fp, "cmd-a", true);
+        // Псевдоним регистрируется отвязанной задачей и после отмены обработчика.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while mgr.store.get("cmd-b").is_none() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let rec = mgr.store.get("cmd-b").ok_or_else(|| {
+            OpenKkmError::Internal("GetRezult(B) не находит исходную команду".into())
+        })?;
+        assert_eq!(rec.response.id_command, "cmd-a");
+        // Повтор с явным IdCommand повтора — запись исходной команды, а не новая операция.
+        let explicit = mgr
+            .store
+            .try_begin_with("cmd-b", "RegisterCheck", 1, opts)
+            .await?;
+        assert_eq!(
+            explicit.map(|r| r.response.id_command).as_deref(),
+            Some("cmd-a")
+        );
+        mgr.shutdown_all().await;
         Ok(())
     }
 }
