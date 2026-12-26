@@ -709,11 +709,25 @@ async fn open_browser_page(State(_): State<AppState>, Path(id): Path<String>) ->
 
 async fn wizard_status(State(state): State<AppState>) -> impl IntoResponse {
     let cfg = state.manager.config_snapshot().await;
+    // Автозапуск — фактическое состояние ОС (флаг конфигурации может с ним расходиться,
+    // например юнит systemd включён установщиком). Не удалось прочитать — флаг конфигурации.
+    let mgr = Arc::clone(&state.manager);
+    let auto_start = match tokio::task::spawn_blocking(move || mgr.autostart_actual()).await {
+        Ok(Ok(enabled)) => enabled,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "Не удалось определить состояние автозапуска");
+            cfg.server.auto_start
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "Проверка автозапуска прервана");
+            cfg.server.auto_start
+        }
+    };
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "port": cfg.server.port,
         "onboarding_completed": cfg.server.onboarding_completed,
-        "auto_start": cfg.server.auto_start,
+        "auto_start": auto_start,
         "updater_enabled": cfg.updater.enabled,
         "telemetry_enabled": state.manager.telemetry().is_enabled(),
     }))

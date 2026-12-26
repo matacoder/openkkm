@@ -1047,6 +1047,17 @@ async fn stash_late_results(
     pending
 }
 
+/// Включён ли автозапуск по записи, прочитанной из ОС (как в `autostart::check_autostart`):
+/// включённый юнит systemd; на Windows — значение HKCU Run, на Linux — файл XDG Autostart.
+fn autostart_active(s: &crate::autostart::AutostartSnapshot) -> bool {
+    s.systemd_enabled == Some(true)
+        || if cfg!(windows) {
+            s.entry.is_some()
+        } else {
+            s.file.is_some()
+        }
+}
+
 /// Central supervisor coordinating per-device actors, idempotency journal,
 /// Permit Mode (Честный ЗНАК), and dynamic configuration persistence.
 pub struct DeviceManager {
@@ -1831,6 +1842,13 @@ impl DeviceManager {
         Ok(())
     }
 
+    /// Фактическое состояние автозапуска в ОС (а не флаг `auto_start` конфигурации).
+    pub fn autostart_actual(&self) -> Result<bool> {
+        self.autostart_ops()
+            .snapshot()
+            .map(|s| autostart_active(&s))
+    }
+
     pub async fn set_autostart_enabled(
         &self,
         enabled: bool,
@@ -1843,6 +1861,11 @@ impl DeviceManager {
     /// изменения (без неё откат невозможен — ничего не меняется). Отказ ОС изменить
     /// автозапуск — ошибка, конфигурация не сохраняется; ошибка сохранения — автозапуск
     /// возвращается к исходной записи (флаг и цель запуска).
+    ///
+    /// Автозапуск в ОС меняется, только если запрошенное состояние отличается от
+    /// фактического: сохранение мастера без изменений не трогает автозапуск (на Linux
+    /// непривилегированная служба не может выполнить `systemctl disable`, и из-за этого не
+    /// сохранились бы остальные настройки).
     async fn change_autostart_and_save<F>(
         &self,
         enabled: bool,
@@ -1857,6 +1880,18 @@ impl DeviceManager {
                 "Не удалось прочитать текущую запись автозапуска, настройки не изменены: {e}"
             ))
         })?;
+        if autostart_active(&original) == enabled {
+            self.save_config_with(|cfg| {
+                cfg.server.auto_start = enabled;
+                patch(cfg);
+            })
+            .await?;
+            return Ok(crate::autostart::AutostartStatus {
+                enabled,
+                method: "Автозапуск уже в запрошенном состоянии — система не изменялась".into(),
+                target: original.entry.unwrap_or_default(),
+            });
+        }
         let restore = |reason: &str| {
             if let Err(e) = ops.restore(&original) {
                 tracing::error!(error = %e, reason, "Не удалось вернуть исходную запись автозапуска");
@@ -7973,6 +8008,76 @@ mod late_result_tests {
                 original
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    fn autostart_test_config(tag: &str) -> Result<(std::path::PathBuf, AppConfig)> {
+        let dir = std::env::temp_dir().join(format!("openkkm-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir.clear();
+        cfg.server.auto_start = false;
+        cfg.telemetry.enabled = false;
+        cfg.updater.enabled = false;
+        cfg.devices.clear();
+        Ok((dir, cfg))
+    }
+
+    // Ревью: на Linux штатная установка включает юнит systemd, а в конфигурации
+    // `auto_start = false`. Мастер показывал флаг конфигурации и при сохранении без
+    // изменений выполнял `systemctl disable` от непривилегированной службы — отказ ОС, и
+    // остальные настройки шага не сохранялись. Теперь мастер показывает состояние ОС и
+    // меняет автозапуск, только если запрошено не то, что уже есть.
+    #[tokio::test]
+    async fn wizard_shows_os_autostart_and_does_not_touch_it_without_change() -> Result<()> {
+        use tower::ServiceExt;
+        let (dir, cfg) = autostart_test_config("autostart-same")?;
+        let cfg_path = dir.join("openkkm.toml");
+        cfg.save(&cfg_path)?;
+        // Автозапуск в ОС включён, изменить его служба не может.
+        let fake = FakeAutostart::refusing(true);
+        let before = fake.state();
+        let mgr = DeviceManager::new(cfg.clone(), Some(cfg_path.clone()))?;
+        mgr.set_autostart_ops(fake.clone());
+        let app = crate::http::build_router(crate::http::AppState {
+            manager: Arc::clone(&mgr),
+            updater: crate::updater::AutoUpdater::new(cfg.updater.clone()),
+            auth_user: String::new(),
+            auth_password: String::new(),
+            shutdown_tx: None,
+        });
+        let req = axum::http::Request::builder()
+            .uri("/api/wizard/status")
+            .body(axum::body::Body::empty())
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let resp = match app.oneshot(req).await {
+            Ok(r) => r,
+            Err(never) => match never {},
+        };
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let status: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        assert_eq!(
+            status["auto_start"], true,
+            "мастер показал флаг конфигурации"
+        );
+
+        mgr.apply_wizard_system(true, true, false).await?;
+        assert!(
+            fake.calls.lock().map(|c| c.is_empty()).unwrap_or(false),
+            "автозапуск в ОС изменялся без запроса"
+        );
+        assert_eq!(fake.state(), before);
+        let saved = AppConfig::load_or_default(&cfg_path)?;
+        assert!(
+            saved.server.auto_start && saved.updater.enabled,
+            "настройки не сохранены"
+        );
+        mgr.set_autostart_enabled(true).await?;
+        assert!(fake.calls.lock().map(|c| c.is_empty()).unwrap_or(false));
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }
