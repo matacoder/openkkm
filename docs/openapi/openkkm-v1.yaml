@@ -1,0 +1,2472 @@
+# Стабильный контракт HTTP API OpenKKM, версия v1.
+#
+# Правила версионирования и запуск контрактных тестов — docs/API.md.
+# Файл проверяется тестом crates/openkkm-server/tests/contract.rs: все маршруты
+# HTTP-сервера должны быть описаны здесь, а ответы /Execute эмулятора — проходить
+# валидацию по схемам этого файла.
+openapi: 3.1.0
+info:
+  title: OpenKKM HTTP API
+  version: 1.0.0
+  summary: Локальный кассовый сервер OpenKKM — контракт v1
+  description: |-
+    Контракт v1 локального HTTP API OpenKKM.
+
+    **Публичная часть** (операции без `x-internal`) — стабильный контракт для учётных систем,
+    веб-касс и мониторинга: `POST /Execute` и его псевдонимы, `GET /health`, `GET /api/alerts`,
+    `GET /api/events/stream`. Её изменения подчиняются правилам версионирования v1 (docs/API.md):
+    поля не удаляются и не переименовываются, типы и смысл значений не меняются.
+
+    **Служебная часть** (`x-internal: true`) — API встроенного веб-интерфейса настройки (Web UI).
+    Описана для полноты, может меняться в любом выпуске и не предназначена для учётных систем.
+
+    **Ответ /Execute.** Результат команды всегда приходит с HTTP 200, итог — в поле `Status`.
+    HTTP-коды, отличные от 200, означают, что команда не принималась к выполнению
+    (авторизация, проверка Origin/Host, тайм-аут обработки HTTP-запроса).
+
+    **Неизвестный исход.** Если связь с ККТ или терминалом оборвалась после отправки команды,
+    ответ приходит со `Status = 1`, `Indeterminate = true`, `RequiresReconciliation = true`
+    и `ErrorKind = Indeterminate`. Не повторяйте операцию с новым `IdCommand`: опрашивайте
+    `GetRezult` с тем же `IdCommand` и выполните сверку с ККТ/терминалом.
+
+    **Безопасность браузерных запросов.** Запросы без заголовка `Origin` (учётные системы, 1С,
+    службы) по источнику не ограничиваются. С заголовком `Origin` принимаются только источники
+    этого компьютера (`localhost`, `127.0.0.1`, `[::1]`), страница самого сервера, расширение
+    OpenKKM и адреса из `server.allowed_origins`; иначе — HTTP 401. Заголовок `Host` проверяется
+    (защита от DNS rebinding); недопустимый `Host` — HTTP 403. Изменяющие запросы `/api/*`
+    из браузера требуют источник этого компьютера и заголовок `X-OpenKKM-CSRF` с токеном
+    из `<meta name="openkkm-csrf">` страницы Web UI; иначе — HTTP 403 (401 для чужого `Origin`).
+    Если в настройках задан пароль, все маршруты, кроме `/health`, требуют HTTP Basic Auth.
+  license:
+    name: MIT OR Apache-2.0
+servers:
+  - url: http://127.0.0.1:5893
+    description: Локальный сервер OpenKKM (порт по умолчанию)
+  - url: https://localhost:5894
+    description: Локальный HTTPS (если включён в настройках)
+security:
+  - {}
+  - basicAuth: []
+tags:
+  - name: execute
+    description: Команды ККТ, маркировки, эквайринга и периферии (публичный контракт v1)
+  - name: monitoring
+    description: Доступность и предупреждения (публичный контракт v1)
+  - name: webui
+    description: Служебный API встроенного веб-интерфейса (не входит в контракт v1)
+
+paths:
+  /Execute:
+    post:
+      tags: [execute]
+      operationId: execute
+      summary: Выполнить команду
+      description: |-
+        Единая точка выполнения команд. Команда задаётся полем `Command`; остальные поля зависят
+        от команды (см. схему `ExecuteRequest` и её варианты). Неизвестные поля игнорируются.
+
+        Команды сервера (`List`, `GetServerData`, `GetRezult`, `GetGoodCodeData`,
+        `ValidationMarkingCode`) не адресуются устройству. Остальные выполняются на устройстве,
+        выбранном по `NumDevice` / `IdDevice` / `InnKkm` / `KktNumber`; при `NumDevice = 0`
+        выбирается подходящее включённое устройство с наименьшим номером (ККТ — для фискальных
+        команд, терминал — для эквайринга, весы и сканер — для своих команд).
+
+        Для каждой денежной операции передавайте уникальный `IdCommand`: повтор запроса с тем же
+        `IdCommand` и тем же телом не выполняет операцию повторно и возвращает сохранённый ответ;
+        тот же `IdCommand` с другим телом — `Status = 2`, `ErrorKind = IdCommandConflict`.
+        Запрос без `IdCommand` получает автоматический `IdCommand` (кроме команд сервера).
+      parameters:
+        - $ref: '#/components/parameters/AutoIdHeader'
+      requestBody:
+        $ref: '#/components/requestBodies/Execute'
+      responses:
+        '200':
+          $ref: '#/components/responses/ExecuteResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/RequestTimeout'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+  /execute:
+    post:
+      tags: [execute]
+      operationId: executeLowercase
+      summary: Выполнить команду (псевдоним /Execute в нижнем регистре)
+      description: Полностью совпадает с `POST /Execute`.
+      parameters:
+        - $ref: '#/components/parameters/AutoIdHeader'
+      requestBody:
+        $ref: '#/components/requestBodies/Execute'
+      responses:
+        '200':
+          $ref: '#/components/responses/ExecuteResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/RequestTimeout'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+  /Execute/sync:
+    post:
+      tags: [execute]
+      operationId: executeSync
+      summary: Выполнить команду синхронно (псевдоним /Execute)
+      description: Полностью совпадает с `POST /Execute`.
+      parameters:
+        - $ref: '#/components/parameters/AutoIdHeader'
+      requestBody:
+        $ref: '#/components/requestBodies/Execute'
+      responses:
+        '200':
+          $ref: '#/components/responses/ExecuteResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/RequestTimeout'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+  /Execute/async:
+    post:
+      tags: [execute]
+      operationId: executeAsync
+      summary: Запустить команду асинхронно
+      description: |-
+        Как `POST /Execute`, но с `WaitTimeout = 0`: команда устройства запускается в фоне,
+        ответ приходит сразу со `Status = 1`. Результат запрашивается командой `GetRezult`
+        с тем же `IdCommand` (передайте его в запросе). Команды сервера выполняются сразу.
+      parameters:
+        - $ref: '#/components/parameters/AutoIdHeader'
+      requestBody:
+        $ref: '#/components/requestBodies/Execute'
+      responses:
+        '200':
+          $ref: '#/components/responses/ExecuteResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/RequestTimeout'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+
+  /health:
+    get:
+      tags: [monitoring]
+      operationId: health
+      summary: Доступность и версия сервера
+      description: Не требует авторизации и не проверяет Origin/Host. Подходит для healthcheck.
+      security: []
+      responses:
+        '200':
+          description: Сервер работает
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+  /api/alerts:
+    get:
+      tags: [monitoring]
+      operationId: listAlerts
+      summary: Предупреждения по ОФД, сроку и памяти ФН, чековой ленте
+      description: Текущие предупреждения по всем устройствам. Пустой список — предупреждений нет.
+      responses:
+        '200':
+          description: Список предупреждений
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlertList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/events/stream:
+    get:
+      tags: [monitoring]
+      operationId: eventsStream
+      summary: Поток событий сервера (Server-Sent Events)
+      description: |-
+        Поток SSE. Каждое событие имеет имя `openkkm`, в поле `data` — JSON по схеме `LiveEvent`
+        (штрихкод со сканера, изменение состояния устройства, доступность обновления).
+        Каждые 15 с приходит комментарий `ping`. Поток закрывается при остановке сервера.
+      responses:
+        '200':
+          description: Поток событий
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              x-event-data-schema:
+                $ref: '#/components/schemas/LiveEvent'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  # ---------------------------------------------------------------------------
+  # Служебный API веб-интерфейса (x-internal: true) — не входит в контракт v1.
+  # ---------------------------------------------------------------------------
+  /:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: uiIndex
+      summary: Веб-интерфейс настройки
+      responses:
+        '200':
+          $ref: '#/components/responses/Html'
+  /setup:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: uiSetup
+      summary: Мастер первичной настройки (та же страница Web UI)
+      responses:
+        '200':
+          $ref: '#/components/responses/Html'
+  /swagger:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: swaggerUi
+      summary: Встроенный справочник команд
+      responses:
+        '200':
+          $ref: '#/components/responses/Html'
+  /openapi.json:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: openapiJson
+      summary: Справочная спецификация для встроенного справочника
+      description: Формируется сервером для страницы /swagger. Контракт v1 — этот файл (docs/openapi/openkkm-v1.yaml).
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/devices:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: listDevices
+      summary: Настроенные устройства и их состояние
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: upsertDevice
+      summary: Добавить устройство или изменить его настройки
+      requestBody:
+        $ref: '#/components/requestBodies/InternalJson'
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalOk'
+        '400':
+          $ref: '#/components/responses/InternalError'
+  /api/devices/{num}:
+    delete:
+      x-internal: true
+      tags: [webui]
+      operationId: deleteDevice
+      summary: Удалить устройство по номеру
+      parameters:
+        - name: num
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 0
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalOk'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/discover:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: discover
+      summary: Поиск касс и терминалов (USB и локальная сеть)
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/diagnostics:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: diagnostics
+      summary: Проверка служб, процессов и портов
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/diagnostics/fix:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: diagnosticsFix
+      summary: Выполнить исправление и получить новый отчёт
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action:
+                  type: string
+                target:
+                  type: [string, 'null']
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/drivers:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: drivers
+      summary: Проверка драйверов ККТ и терминалов
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/browsers:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: browsers
+      summary: Состояние браузеров и расширения OpenKKM
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/browsers/install:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: browsersInstall
+      summary: Установить расширение и Native Messaging хост
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalOk'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/browsers/open-folder:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: browsersOpenFolder
+      summary: Открыть папку расширения
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalOk'
+        '400':
+          $ref: '#/components/responses/InternalError'
+  /api/browsers/open-page/{id}:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: browsersOpenPage
+      summary: Открыть страницу расширений браузера
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalOk'
+        '400':
+          $ref: '#/components/responses/InternalError'
+  /api/wizard/status:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: wizardStatus
+      summary: Состояние мастера первичной настройки
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/wizard/scan:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: wizardScan
+      summary: Найти устройства для настройки
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/wizard/apply-devices:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: wizardApplyDevices
+      summary: Сохранить выбранные устройства
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [devices]
+              properties:
+                devices:
+                  type: array
+                  items:
+                    type: object
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/wizard/apply-system:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: wizardApplySystem
+      summary: Сохранить системные параметры мастера
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [auto_start, updater_enabled, telemetry_enabled]
+              properties:
+                auto_start:
+                  type: boolean
+                updater_enabled:
+                  type: boolean
+                telemetry_enabled:
+                  type: boolean
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/wizard/complete:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: wizardComplete
+      summary: Завершить первичную настройку
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/ports:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: ports
+      summary: Последовательные порты компьютера
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/history:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: history
+      summary: История команд
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/logs:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: logs
+      summary: Журнал с фильтром
+      parameters:
+        - name: file
+          in: query
+          schema:
+            type: string
+        - name: filter
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/logs/download/{file}:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: logsDownload
+      summary: Скачать файл журнала
+      parameters:
+        - name: file
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Файл журнала
+          content:
+            text/plain:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/InternalError'
+        '404':
+          $ref: '#/components/responses/InternalError'
+  /api/logs/open-folder:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: logsOpenFolder
+      summary: Открыть папку журналов
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalOk'
+  /api/permit-regim:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: permitRegimGet
+      summary: Настройки Разрешительного режима (ключи маскируются)
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: permitRegimSet
+      summary: Изменить настройки Разрешительного режима без перезапуска
+      requestBody:
+        $ref: '#/components/requestBodies/InternalJson'
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalOk'
+  /api/permit-regim/init-lm:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: permitRegimInitLm
+      summary: Инициализировать локальный модуль
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/security:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: securityGet
+      summary: Настройки авторизации, разрешённых источников и HTTPS
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: securitySet
+      summary: Изменить пароль, разрешённые источники и HTTPS-порт
+      requestBody:
+        $ref: '#/components/requestBodies/InternalJson'
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalOk'
+  /api/tls/install-cert:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: tlsInstallCert
+      summary: Создать и установить локальный сертификат HTTPS
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalOk'
+  /api/telemetry:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: telemetryGet
+      summary: Состояние отправки обезличенных ошибок
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: telemetrySet
+      summary: Включить или выключить отправку обезличенных ошибок
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled:
+                  type: boolean
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalOk'
+  /api/autostart:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: autostartGet
+      summary: Состояние автозапуска
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: autostartSet
+      summary: Включить или выключить автозапуск
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled:
+                  type: boolean
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalOk'
+  /api/shortcuts:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: shortcutsGet
+      summary: Проверить ярлыки
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: shortcutsCreate
+      summary: Создать или обновить ярлыки
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalOk'
+  /api/update/status:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: updateStatus
+      summary: Состояние автообновления
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/update/config:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: updateConfig
+      summary: Изменить параметры автообновления
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                auto_apply:
+                  type: boolean
+                auto_apply_only_when_shift_closed:
+                  type: boolean
+                check_interval_hours:
+                  type: integer
+                  minimum: 0
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/update/check:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: updateCheck
+      summary: Проверить наличие обновлений
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/update/apply:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: updateApply
+      summary: Установить обновление
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/shutdown:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: shutdown
+      summary: Остановить сервер
+      description: |-
+        Только локальный запрос без заголовка `Origin`. Новый экземпляр сервера, захватывающий
+        порт, передаёт токен захвата в заголовке `X-OpenKKM-Takeover`.
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+        '403':
+          description: Запрос из браузера (с заголовком `Origin`) или отклонённый захват порта
+        '409':
+          description: Выполняется фискальная или банковская операция — остановка отклонена
+          content:
+            application/json:
+              schema:
+                type: object
+
+components:
+  securitySchemes:
+    basicAuth:
+      type: http
+      scheme: basic
+      description: Логин и пароль, если авторизация включена в настройках сервера (`server.auth_user`, `server.auth_password`).
+
+  parameters:
+    AutoIdHeader:
+      name: X-OpenKKM-Auto-Id
+      in: header
+      required: false
+      description: |-
+        Служебный заголовок посредника (Native Messaging хоста OpenKKM): `1` — `IdCommand`
+        сгенерирован посредником, а не учётной системой. К такому запросу применяется защита
+        от повтора по отпечатку тела, как к запросу без `IdCommand`.
+      schema:
+        type: string
+        enum: ['1']
+
+  requestBodies:
+    Execute:
+      required: true
+      description: |-
+        JSON-объект команды. Допускаются начальные UTF-8 BOM. Поля со значением `null`
+        игнорируются. Для совместимости сервер также принимает строковую запись чисел
+        и логических значений (`"1"`, `"10,5"`, `"true"`); новые клиенты передают канонические типы.
+        Заголовок `Content-Type` не проверяется.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ExecuteRequest'
+          examples:
+            List:
+              summary: Список устройств
+              value: {Command: List}
+            GetDataKKT:
+              summary: Состояние ККТ, ФН и смены
+              value: {Command: GetDataKKT, NumDevice: 1}
+            OpenShift:
+              summary: Открытие смены
+              value: {Command: OpenShift, NumDevice: 1, IdCommand: shift-open-001, CashierName: Иванова А.С., CashierVATIN: '770708389300'}
+            RegisterCheckSale:
+              summary: Чек прихода с оплатой картой и маркировкой
+              value:
+                Command: RegisterCheck
+                NumDevice: 1
+                IdCommand: check-0001
+                IsFiscalCheck: true
+                TypeCheck: 0
+                CashierName: Иванова А.С.
+                ElectronicPayment: 189.9
+                PayByProcessing: true
+                NumDeviceByProcessing: 2
+                CheckStrings:
+                  - Register:
+                      Name: Молоко 3,2% 1 л
+                      Quantity: 1
+                      Price: 189.9
+                      Amount: 189.9
+                      Tax: 10
+                      SignMethodCalculation: 4
+                      SignCalculationObject: 33
+                      MeasureOfQuantity: 0
+                      GoodCodeData:
+                        BarCode: "010463010678999621VI3)2oZSN_nXf\x1D91EE06\x1D92qb+DR9KnvMyxLaK+lTQweY+e2rWD85W+QrauD1pVzTk="
+            RegisterCheckReturn:
+              summary: Чек возврата прихода наличными
+              value:
+                Command: RegisterCheck
+                NumDevice: 1
+                IdCommand: return-0001
+                TypeCheck: 1
+                Cash: 100
+                CheckStrings:
+                  - Register: {Name: Хлеб, Quantity: 1, Price: 100, Amount: 100, Tax: 10, SignMethodCalculation: 4, SignCalculationObject: 1}
+            RegisterCheckCorrection:
+              summary: Чек коррекции прихода
+              value:
+                Command: RegisterCheck
+                NumDevice: 1
+                IdCommand: correction-0001
+                TypeCheck: 2
+                CorrectionType: 0
+                CorrectionBaseDate: '2026-12-01T00:00:00'
+                CorrectionBaseNumber: '1'
+                Cash: 100
+                CheckStrings:
+                  - Register: {Name: Хлеб, Quantity: 1, Price: 100, Amount: 100, Tax: 10, SignMethodCalculation: 4, SignCalculationObject: 1}
+            CloseShift:
+              summary: Закрытие смены (Z-отчёт)
+              value: {Command: CloseShift, NumDevice: 1, IdCommand: shift-close-001, CashierName: Иванова А.С.}
+            PayByPaymentCard:
+              summary: Оплата картой
+              value: {Command: PayByPaymentCard, NumDevice: 2, IdCommand: pay-0001, Amount: 250}
+            ReturnPaymentByPaymentCard:
+              summary: Возврат оплаты на карту
+              value: {Command: ReturnPaymentByPaymentCard, NumDevice: 2, IdCommand: refund-0001, Amount: 250, UniversalID: '000000001001;A01001;1001'}
+            Settlement:
+              summary: Сверка итогов на терминале
+              value: {Command: Settlement, NumDevice: 2, IdCommand: settle-0001}
+            GetRezult:
+              summary: Результат команды по IdCommand
+              value: {Command: GetRezult, IdCommand: pay-0001}
+            ConfirmFiscalReconciled:
+              summary: Снять блокировку АТОЛ после ручной сверки
+              value: {Command: DoAdditionalAction, NumDevice: 1, AdditionalActions: ConfirmFiscalReconciled}
+    InternalJson:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+
+  responses:
+    ExecuteResult:
+      description: |-
+        Команда принята; итог — в поле `Status` (0 — выполнено, 1 — выполняется или исход
+        неизвестен, 2 — ошибка, 3 — устройство или запись не найдены).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ExecuteResponse'
+    Unauthorized:
+      description: |-
+        Неверный логин/пароль Basic Auth (с заголовком `WWW-Authenticate: Basic realm="OpenKKM"`),
+        недопустимый `Origin` или страница, не входящая в разрешённые источники.
+        Команда не выполнялась.
+      headers:
+        WWW-Authenticate:
+          description: Передаётся при ошибке Basic Auth и проверки Origin
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ExecuteResponse'
+    Forbidden:
+      description: |-
+        Недопустимый заголовок `Host` (защита от DNS rebinding), неверный CSRF-токен Web UI
+        или отклонённый захват порта. Команда не выполнялась.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ExecuteResponse'
+    RequestTimeout:
+      description: Превышено предельное время обработки HTTP-запроса. Исход команды запросите через `GetRezult`.
+      content:
+        text/plain:
+          schema:
+            type: string
+    PayloadTooLarge:
+      description: Тело запроса больше допустимого размера (2 МиБ).
+      content:
+        text/plain:
+          schema:
+            type: string
+    Html:
+      description: HTML-страница со встроенным CSRF-токеном
+      content:
+        text/html:
+          schema:
+            type: string
+    InternalJson:
+      description: Результат (формат не входит в контракт v1)
+      content:
+        application/json:
+          schema:
+            type: object
+    InternalOk:
+      description: Результат операции (`ok = true`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/InternalResult'
+    InternalError:
+      description: Ошибка операции (`ok = false`, текст в `error`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/InternalResult'
+
+  schemas:
+    # ------------------------------------------------------------------
+    # Общие типы
+    # ------------------------------------------------------------------
+    ExecuteStatus:
+      type: integer
+      enum: [0, 1, 2, 3, 4, 5, 6]
+      description: |-
+        Итог команды.
+        * `0` — выполнено (Ok);
+        * `1` — выполняется или исход неизвестен (Run): при `Indeterminate = true` чек/оплата
+          могли пройти; опрашивайте `GetRezult` с тем же `IdCommand`;
+        * `2` — ошибка, операция не выполнена (Error);
+        * `3` — устройство или запись не найдены (NotFound);
+        * `4` — команда не выполнялась (NotRun) — зарезервировано;
+        * `5` — выполнено ранее (AlreadyDone) — зарезервировано: повтор `IdCommand` возвращает
+          сохранённый ответ с его исходным `Status`;
+        * `6` — ошибка ЕГАИС — зарезервировано.
+        Значения 4–6 текущая версия сервера не возвращает, но клиент должен их допускать.
+      x-enum-varnames: [Ok, Run, Error, NotFound, NotRun, AlreadyDone, EgaisError]
+    ErrorKind:
+      type: string
+      description: |-
+        Машиночитаемый вид ошибки (передаётся, только если определён).
+        * `Indeterminate` — исход неизвестен (вместе со `Status = 1`, `Indeterminate = true`);
+        * `IdCommandConflict` — `IdCommand` уже использован для другого запроса;
+        * `DeviceBusy` — устройство занято (для терминала — предыдущей операцией; выполните
+          сверку итогов) или сервер устанавливает обновление/останавливается;
+        * `InvalidRequest` — запрос отклонён до выполнения;
+        * `ReconciliationRequired` — терминал не начнёт новую операцию до сверки итогов.
+        Список может расширяться в v1: неизвестное значение обрабатывайте как ошибку без особых признаков.
+      enum: [Indeterminate, IdCommandConflict, DeviceBusy, InvalidRequest, ReconciliationRequired]
+      x-extensible-enum: true
+    IdCommand:
+      type: [string, integer]
+      description: |-
+        Идентификатор операции, заданный учётной системой (рекомендуется UUID). Целое число
+        принимается как его десятичная запись. Повтор с тем же `IdCommand` не выполняет
+        операцию повторно.
+
+    # ------------------------------------------------------------------
+    # Запрос /Execute
+    # ------------------------------------------------------------------
+    ExecuteRequest:
+      description: Запрос команды. Вариант определяется полем `Command`.
+      oneOf:
+        - $ref: '#/components/schemas/ListRequest'
+        - $ref: '#/components/schemas/GetServerDataRequest'
+        - $ref: '#/components/schemas/GetRezultRequest'
+        - $ref: '#/components/schemas/GetGoodCodeDataRequest'
+        - $ref: '#/components/schemas/ValidationMarkingCodeRequest'
+        - $ref: '#/components/schemas/KktInfoRequest'
+        - $ref: '#/components/schemas/KktReportRequest'
+        - $ref: '#/components/schemas/ShiftRequest'
+        - $ref: '#/components/schemas/CloseShiftWithSettlementRequest'
+        - $ref: '#/components/schemas/CashInOutRequest'
+        - $ref: '#/components/schemas/RegisterCheckRequest'
+        - $ref: '#/components/schemas/GetDataCheckRequest'
+        - $ref: '#/components/schemas/KkmRegOfdRequest'
+        - $ref: '#/components/schemas/DoAdditionalActionRequest'
+        - $ref: '#/components/schemas/PrintSlipRequest'
+        - $ref: '#/components/schemas/PrintSbpQrRequest'
+        - $ref: '#/components/schemas/OnOffUnutRequest'
+        - $ref: '#/components/schemas/CardPaymentRequest'
+        - $ref: '#/components/schemas/CardReferenceRequest'
+        - $ref: '#/components/schemas/TerminalServiceRequest'
+        - $ref: '#/components/schemas/PeripheralRequest'
+      discriminator:
+        propertyName: Command
+        mapping:
+          List: '#/components/schemas/ListRequest'
+          GetServerData: '#/components/schemas/GetServerDataRequest'
+          GetRezult: '#/components/schemas/GetRezultRequest'
+          GetGoodCodeData: '#/components/schemas/GetGoodCodeDataRequest'
+          ValidationMarkingCode: '#/components/schemas/ValidationMarkingCodeRequest'
+          GetDataKKT: '#/components/schemas/KktInfoRequest'
+          DeviceTest: '#/components/schemas/KktInfoRequest'
+          GetLineLength: '#/components/schemas/KktInfoRequest'
+          PrintLineLength: '#/components/schemas/KktInfoRequest'
+          GetCounters: '#/components/schemas/KktInfoRequest'
+          RestartKKT: '#/components/schemas/KktInfoRequest'
+          XReport: '#/components/schemas/KktReportRequest'
+          ReportX: '#/components/schemas/KktReportRequest'
+          OfdReport: '#/components/schemas/KktReportRequest'
+          OpenCashDrawer: '#/components/schemas/KktReportRequest'
+          PrintOpenCashDrawer: '#/components/schemas/KktReportRequest'
+          OpenShift: '#/components/schemas/ShiftRequest'
+          CloseShift: '#/components/schemas/ShiftRequest'
+          CloseShiftWithSettlement: '#/components/schemas/CloseShiftWithSettlementRequest'
+          DepositingCash: '#/components/schemas/CashInOutRequest'
+          PaymentCash: '#/components/schemas/CashInOutRequest'
+          RegisterCheck: '#/components/schemas/RegisterCheckRequest'
+          PrintDocument: '#/components/schemas/RegisterCheckRequest'
+          GetDataCheck: '#/components/schemas/GetDataCheckRequest'
+          KkmRegOfd: '#/components/schemas/KkmRegOfdRequest'
+          DoAdditionalAction: '#/components/schemas/DoAdditionalActionRequest'
+          PrintSlip: '#/components/schemas/PrintSlipRequest'
+          PrintSbpQr: '#/components/schemas/PrintSbpQrRequest'
+          OnOffUnut: '#/components/schemas/OnOffUnutRequest'
+          PayByPaymentCard: '#/components/schemas/CardPaymentRequest'
+          AuthorisationByPaymentCard: '#/components/schemas/CardPaymentRequest'
+          ReturnPaymentByPaymentCard: '#/components/schemas/CardReferenceRequest'
+          CancelPaymentByPaymentCard: '#/components/schemas/CardReferenceRequest'
+          AuthConfirmationByPaymentCard: '#/components/schemas/CardReferenceRequest'
+          CancelAuthorisationByPaymentCard: '#/components/schemas/CardReferenceRequest'
+          EmergencyReversal: '#/components/schemas/TerminalServiceRequest'
+          Settlement: '#/components/schemas/TerminalServiceRequest'
+          TerminalReport: '#/components/schemas/TerminalServiceRequest'
+          TransactionDetails: '#/components/schemas/TerminalServiceRequest'
+          PrintSlipOnTerminal: '#/components/schemas/TerminalServiceRequest'
+          GetWeight: '#/components/schemas/PeripheralRequest'
+          GetDataWeight: '#/components/schemas/PeripheralRequest'
+          ReadBarcode: '#/components/schemas/PeripheralRequest'
+          GetBarcode: '#/components/schemas/PeripheralRequest'
+
+    ExecuteRequestBase:
+      type: object
+      description: Поля, общие для всех команд. Неизвестные поля игнорируются.
+      required: [Command]
+      properties:
+        Command:
+          type: string
+          description: Имя команды
+        NumDevice:
+          type: integer
+          minimum: 0
+          description: Номер устройства из настроек; 0 или отсутствие — выбрать подходящее устройство автоматически
+        IdDevice:
+          type: string
+          description: Идентификатор устройства (альтернатива NumDevice)
+        InnKkm:
+          type: string
+          description: ИНН организации, на которую зарегистрирована ККТ (выбор устройства)
+        KktNumber:
+          type: string
+          description: Заводской номер ККТ (выбор устройства)
+        IdCommand:
+          $ref: '#/components/schemas/IdCommand'
+        Timeout:
+          type: integer
+          minimum: 0
+          description: Тайм-аут выполнения на устройстве, с (0 или отсутствие — из настроек устройства)
+        WaitTimeout:
+          type: integer
+          minimum: 0
+          description: Сколько ждать результата до ответа, с; 0 — ответить сразу со `Status = 1` и выполнять в фоне
+        RunAsAddIn:
+          type: boolean
+        UnitPassword:
+          type: string
+          description: Пароль доступа к устройству (если задан в ККТ)
+      additionalProperties: true
+
+    ListRequest:
+      description: Список устройств (команда сервера). Фильтры необязательны.
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          properties:
+            Command:
+              const: List
+            Active:
+              type: boolean
+            OnOff:
+              type: boolean
+            FN_IsFiscal:
+              type: boolean
+            FN_MemOverflowl:
+              type: boolean
+    GetServerDataRequest:
+      description: Сведения о сервере (команда сервера).
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          properties:
+            Command:
+              const: GetServerData
+    GetRezultRequest:
+      description: |-
+        Результат ранее запущенной команды по `IdCommand` (команда сервера). Ответ — конверт
+        `Command = GetRezult`, `Status = 0`, исходный ответ — в поле `Rezult`. Команда не найдена —
+        `Status = 3`. Доступна и во время остановки сервера.
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          required: [IdCommand]
+          properties:
+            Command:
+              const: GetRezult
+    GetGoodCodeDataRequest:
+      description: Разбор кода маркировки и проверка в Разрешительном режиме (команда сервера).
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          required: [BarCode]
+          properties:
+            Command:
+              const: GetGoodCodeData
+            BarCode:
+              type: string
+              description: Код маркировки (GS1 DataMatrix; разделитель GS — 0x1D)
+    ValidationMarkingCodeRequest:
+      description: Предварительная проверка списка кодов маркировки до открытия чека (команда сервера).
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          properties:
+            Command:
+              const: ValidationMarkingCode
+            TypeCheck:
+              type: integer
+              description: Тип чека, для которого проверяются коды (1, 3, 11, 13 — возврат)
+            GoodCodeDatas:
+              type: array
+              items:
+                $ref: '#/components/schemas/GoodCodeDataInput'
+    KktInfoRequest:
+      description: |-
+        Запросы состояния и сервисные команды ККТ: `GetDataKKT` (состояние ККТ, ФН и смены),
+        `DeviceTest` (проверка связи с любым устройством), `GetLineLength`/`PrintLineLength`
+        (ширина ленты), `GetCounters` (счётчики смены), `RestartKKT` (перезагрузка ККТ).
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          properties:
+            Command:
+              enum: [GetDataKKT, DeviceTest, GetLineLength, PrintLineLength, GetCounters, RestartKKT]
+    KktReportRequest:
+      description: |-
+        `XReport`/`ReportX` — X-отчёт без гашения; `OfdReport` — отчёт о состоянии обмена с ОФД;
+        `OpenCashDrawer`/`PrintOpenCashDrawer` — открыть денежный ящик.
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          properties:
+            Command:
+              enum: [XReport, ReportX, OfdReport, OpenCashDrawer, PrintOpenCashDrawer]
+            CashierName:
+              type: string
+            CashierVATIN:
+              type: string
+    ShiftRequest:
+      description: '`OpenShift` — открытие смены; `CloseShift` — закрытие смены (Z-отчёт).'
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          properties:
+            Command:
+              enum: [OpenShift, CloseShift]
+            CashierName:
+              type: string
+              description: ФИО кассира (тег 1021)
+            CashierVATIN:
+              type: string
+              description: ИНН кассира (тег 1203), 12 цифр
+            NotPrint:
+              type: boolean
+    CloseShiftWithSettlementRequest:
+      description: Закрытие смены на ККТ и сверка итогов на терминале одной командой.
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          properties:
+            Command:
+              const: CloseShiftWithSettlement
+            CashierName:
+              type: string
+            CashierVATIN:
+              type: string
+            NotPrint:
+              type: boolean
+            NumDeviceByProcessing:
+              type: integer
+              minimum: 0
+              description: Номер терминала для сверки (по умолчанию — первый включённый терминал)
+            Detailed:
+              type: boolean
+              description: Подробная сверка
+    CashInOutRequest:
+      description: '`DepositingCash` — внесение наличных; `PaymentCash` — выплата (инкассация).'
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          required: [Amount]
+          properties:
+            Command:
+              enum: [DepositingCash, PaymentCash]
+            Amount:
+              type: number
+              minimum: 0
+            CashierName:
+              type: string
+            CashierVATIN:
+              type: string
+    RegisterCheckRequest:
+      description: |-
+        Фискальный чек (`RegisterCheck`) или нефискальный документ (`PrintDocument`,
+        либо `RegisterCheck` с `IsFiscalCheck = false`).
+
+        Тип чека `TypeCheck`: `0` — приход, `1` — возврат прихода, `2` — коррекция прихода,
+        `3` — коррекция возврата прихода, `10` — расход, `11` — возврат расхода,
+        `12` — коррекция расхода, `13` — коррекция возврата расхода. Для коррекции передаются
+        `CorrectionType`, `CorrectionBaseDate`, `CorrectionBaseNumber`.
+
+        При `PayByProcessing = true` и `ElectronicPayment > 0` сервер сначала проводит оплату
+        (для `TypeCheck` 0 и 11) или возврат (для `TypeCheck` 1) на терминале
+        `NumDeviceByProcessing`, затем пробивает чек; ответ терминала — в `RezultProcessing`.
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          properties:
+            Command:
+              enum: [RegisterCheck, PrintDocument]
+            IsFiscalCheck:
+              type: boolean
+              description: false — нефискальный документ
+            TypeCheck:
+              type: integer
+              enum: [0, 1, 2, 3, 10, 11, 12, 13]
+            NotPrint:
+              type: boolean
+              description: Не печатать чек (электронный чек)
+            NumberCopies:
+              type: integer
+              minimum: 0
+            CancelOpenedCheck:
+              type: boolean
+              description: Аннулировать открытый на ККТ чек перед регистрацией
+            CashierName:
+              type: string
+            CashierVATIN:
+              type: string
+            ClientAddress:
+              type: string
+              description: Телефон или e-mail покупателя (тег 1008)
+            ClientInfo:
+              type: string
+              description: Наименование покупателя (тег 1227)
+            ClientINN:
+              type: string
+              description: ИНН покупателя (тег 1228)
+            SenderEmail:
+              type: string
+            AddressSettle:
+              type: string
+            PlaceMarket:
+              type: string
+            InternetMode:
+              type: boolean
+              description: Расчёт в сети Интернет (тег 1125); требует PlaceMarket и ClientAddress
+            TimeZone:
+              type: integer
+              minimum: 1
+              maximum: 11
+              description: Часовая зона места расчёта (тег 1011)
+            FiscalDocNumberRef:
+              type: integer
+              minimum: 0
+              description: Номер исходного фискального документа (тег 2040)
+            TaxVariant:
+              type: [string, integer]
+              description: Система налогообложения (тег 1055)
+            AgentSign:
+              type: integer
+            AgentData:
+              $ref: '#/components/schemas/AgentData'
+            PurveyorData:
+              $ref: '#/components/schemas/PurveyorData'
+            UserAttribute:
+              $ref: '#/components/schemas/UserAttribute'
+            AdditionalAttribute:
+              type: string
+            Cash:
+              type: number
+              description: Оплата наличными
+            ElectronicPayment:
+              type: number
+              description: Безналичная оплата
+            AdvancePayment:
+              type: number
+              description: Предоплата (зачёт аванса)
+            Credit:
+              type: number
+              description: Постоплата (кредит)
+            CashProvision:
+              type: number
+              description: Встречное предоставление
+            CashLessType1:
+              type: number
+            CashLessType2:
+              type: number
+            CashLessType3:
+              type: number
+            NonCashPayments:
+              type: array
+              description: Сведения о безналичных оплатах (тег 1234)
+              items:
+                $ref: '#/components/schemas/NonCashPaymentDetail'
+            PayByProcessing:
+              type: boolean
+              description: Провести ElectronicPayment на терминале перед чеком
+            NumDeviceByProcessing:
+              type: integer
+              minimum: 0
+            PrintSlipAfterCheck:
+              type: boolean
+            PrintSlipForCashier:
+              type: boolean
+            OnSBP:
+              type: boolean
+              description: Оплата через СБП на терминале
+            Department:
+              type: integer
+            CorrectionType:
+              type: integer
+              description: Тип коррекции (тег 1173) — 0 самостоятельно, 1 по предписанию
+            CorrectionBaseDate:
+              type: string
+              description: Дата документа основания коррекции (тег 1178)
+            CorrectionBaseNumber:
+              type: string
+              description: Номер документа основания коррекции (тег 1179)
+            CorrectionDescription:
+              type: string
+            SumTaxNone:
+              type: number
+            SumTax22:
+              type: number
+            SumTax20:
+              type: number
+            SumTax18:
+              type: number
+            SumTax10:
+              type: number
+            SumTax5:
+              type: number
+            SumTax7:
+              type: number
+            SumTax0:
+              type: number
+            SumTax122:
+              type: number
+            SumTax120:
+              type: number
+            SumTax118:
+              type: number
+            SumTax110:
+              type: number
+            SumTax105:
+              type: number
+            SumTax107:
+              type: number
+            CheckProps:
+              type: array
+              items:
+                $ref: '#/components/schemas/CheckProp'
+            AdditionalProps:
+              type: array
+              items:
+                $ref: '#/components/schemas/AdditionalProp'
+            CheckStrings:
+              type: array
+              items:
+                $ref: '#/components/schemas/CheckString'
+    GetDataCheckRequest:
+      description: Чтение фискального документа из ФН.
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          properties:
+            Command:
+              const: GetDataCheck
+            FiscalNumber:
+              type: integer
+              minimum: 0
+              description: Номер ФД; 0 — последний документ
+    KkmRegOfdRequest:
+      description: Регистрация, перерегистрация ККТ или закрытие ФН.
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          required: [RegKkmOfd]
+          properties:
+            Command:
+              const: KkmRegOfd
+            RegKkmOfd:
+              $ref: '#/components/schemas/RegKkmOfd'
+    DoAdditionalActionRequest:
+      description: |-
+        Дополнительное действие на ККТ. Для АТОЛ: `ConfirmFiscalReconciled` — подтверждение
+        оператора после ручной сверки последнего документа в ФН (снимает блокировку новых
+        фискальных операций после неизвестного исхода); `CancelOpenedCheck`/`ClearCheck` —
+        аннулировать открытый чек; `RestartKKT` — перезагрузка ККТ.
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          required: [AdditionalActions]
+          properties:
+            Command:
+              const: DoAdditionalAction
+            AdditionalActions:
+              type: string
+              enum: [ConfirmFiscalReconciled, CancelOpenedCheck, ClearCheck, RestartKKT]
+    PrintSlipRequest:
+      description: Печать текста банковского слипа на ленте ККТ.
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          properties:
+            Command:
+              const: PrintSlip
+            TopString:
+              type: string
+              description: Текст слипа (или строки PrintText в CheckStrings)
+            NumberCopies:
+              type: integer
+              minimum: 1
+              maximum: 3
+            CheckStrings:
+              type: array
+              items:
+                $ref: '#/components/schemas/CheckString'
+    PrintSbpQrRequest:
+      description: Печать QR-кода оплаты СБП на ленте ККТ.
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          required: [CodeQR]
+          properties:
+            Command:
+              const: PrintSbpQr
+            CodeQR:
+              type: string
+              description: Ссылка на оплату СБП
+            Amount:
+              type: number
+    OnOffUnutRequest:
+      description: Включить или выключить устройство (имя команды сохранено для совместимости).
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          required: [NumDevice]
+          properties:
+            Command:
+              const: OnOffUnut
+            OnOff:
+              type: boolean
+    CardPaymentRequest:
+      description: '`PayByPaymentCard` — оплата картой; `AuthorisationByPaymentCard` — предавторизация.'
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          required: [Amount]
+          properties:
+            Command:
+              enum: [PayByPaymentCard, AuthorisationByPaymentCard]
+            Amount:
+              type: number
+              exclusiveMinimum: 0
+            CardNumber:
+              type: string
+            ReceiptNumber:
+              type: string
+            Department:
+              type: integer
+            OnSBP:
+              type: boolean
+              description: Оплата через СБП (QR на экране терминала)
+            IdProcessing:
+              type: string
+    CardReferenceRequest:
+      description: |-
+        Операции над исходной операцией (поиск по `UniversalID`, иначе по `RRNCode`):
+        `ReturnPaymentByPaymentCard` — возврат, `CancelPaymentByPaymentCard` — отмена,
+        `AuthConfirmationByPaymentCard` — подтверждение предавторизации,
+        `CancelAuthorisationByPaymentCard` — отмена предавторизации.
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          properties:
+            Command:
+              enum: [ReturnPaymentByPaymentCard, CancelPaymentByPaymentCard, AuthConfirmationByPaymentCard, CancelAuthorisationByPaymentCard]
+            Amount:
+              type: number
+              description: Сумма; по умолчанию — сумма исходной операции
+            UniversalID:
+              type: string
+              description: Идентификатор исходной операции из ответа оплаты
+            RRNCode:
+              type: string
+            AuthorizationCode:
+              type: string
+            CardNumber:
+              type: string
+            ReceiptNumber:
+              type: string
+            OnSBP:
+              type: boolean
+            IdProcessing:
+              type: string
+    TerminalServiceRequest:
+      description: |-
+        Сервисные операции терминала: `EmergencyReversal` — аварийная отмена последней операции,
+        `Settlement` — сверка итогов, `TerminalReport` — отчёт без закрытия дня,
+        `TransactionDetails` — сведения об операции по `UniversalID`, `PrintSlipOnTerminal` —
+        печать копии слипа на терминале.
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          properties:
+            Command:
+              enum: [EmergencyReversal, Settlement, TerminalReport, TransactionDetails, PrintSlipOnTerminal]
+            Detailed:
+              type: boolean
+            UniversalID:
+              type: string
+    PeripheralRequest:
+      description: '`GetWeight`/`GetDataWeight` — вес с весов; `ReadBarcode`/`GetBarcode` — штрихкод со сканера.'
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          properties:
+            Command:
+              enum: [GetWeight, GetDataWeight, ReadBarcode, GetBarcode]
+            TareWeight:
+              type: number
+
+    CheckString:
+      type: object
+      description: Строка чека — одно из полей.
+      properties:
+        Register:
+          $ref: '#/components/schemas/RegisterItem'
+        PrintText:
+          type: object
+          required: [Text]
+          properties:
+            Text:
+              type: string
+            Font:
+              type: integer
+            Intensity:
+              type: integer
+        BarCode:
+          type: object
+          properties:
+            BarcodeType:
+              type: string
+            Barcode:
+              type: string
+        PrintImage:
+          type: object
+          properties:
+            Image:
+              type: string
+              description: Изображение в Base64
+        EndPage:
+          type: boolean
+    RegisterItem:
+      type: object
+      description: Позиция чека (предмет расчёта).
+      required: [Name, Quantity, Price, Amount]
+      properties:
+        Name:
+          type: string
+        Quantity:
+          type: number
+        Price:
+          type: number
+        Amount:
+          type: number
+        Department:
+          type: integer
+        Tax:
+          type: integer
+          description: 'Ставка НДС: -1 — без НДС, 0, 5, 7, 10, 20, 22; 105, 107, 110, 120, 122 — расчётные'
+        EAN13:
+          type: string
+        SignMethodCalculation:
+          type: integer
+          description: Признак способа расчёта (тег 1214)
+        SignCalculationObject:
+          type: integer
+          description: Признак предмета расчёта (тег 1212)
+        MeasurementUnit:
+          type: string
+        MeasureOfQuantity:
+          type: integer
+          description: Мера количества (тег 2108)
+        PackageQuantity:
+          type: integer
+          description: Количество единиц в упаковке при частичном выбытии
+        GoodCodeData:
+          $ref: '#/components/schemas/GoodCodeData'
+        AgentSign:
+          type: integer
+        AgentData:
+          $ref: '#/components/schemas/AgentData'
+        PurveyorData:
+          $ref: '#/components/schemas/PurveyorData'
+        AdditionalAttribute:
+          type: string
+        CountryOfOrigin:
+          type: string
+        CustomsDeclaration:
+          type: string
+        ExciseAmount:
+          type: number
+        StSkidka:
+          type: string
+        Skidka:
+          type: number
+    GoodCodeData:
+      type: object
+      description: Код маркировки позиции.
+      properties:
+        BarCode:
+          type: string
+        AcceptOnBad:
+          type: boolean
+        ContainsSerialNumber:
+          type: boolean
+        MarkingCodeBase64:
+          type: string
+        TryBarCode:
+          type: string
+        Cis:
+          type: string
+        StampType:
+          type: string
+        GTIN:
+          type: string
+        SerialNumber:
+          type: string
+        IndustryProps:
+          type: string
+          description: Отраслевой реквизит (тег 1265)
+        AddIndustryProps:
+          type: string
+        Props1262:
+          type: string
+        Props1263:
+          type: string
+        Props1264:
+          type: string
+    GoodCodeDataInput:
+      type: object
+      properties:
+        Name:
+          type: string
+        BarCode:
+          type: string
+        MarkingCodeBase64:
+          type: string
+        TryBarCode:
+          type: string
+        Cis:
+          type: string
+        AcceptOnBad:
+          type: boolean
+        WaitForResult:
+          type: boolean
+        MeasureOfQuantity:
+          type: integer
+        Quantity:
+          type: number
+        PackageQuantity:
+          type: integer
+        Price:
+          type: number
+        IndustryProps:
+          type: string
+    NonCashPaymentDetail:
+      type: object
+      properties:
+        Sum:
+          type: number
+          description: Сумма (тег 1082)
+        Method:
+          type: integer
+          description: Способ оплаты (тег 1236)
+        Id:
+          type: string
+          description: Идентификатор операции (тег 1237)
+        AdditionalInfo:
+          type: string
+          description: Дополнительные сведения (тег 1238)
+    AgentData:
+      type: object
+      properties:
+        PayingAgentOperation:
+          type: string
+        PayingAgentPhone:
+          type: string
+        ReceivePaymentsOperatorPhone:
+          type: string
+        MoneyTransferOperatorPhone:
+          type: string
+        MoneyTransferOperatorName:
+          type: string
+        MoneyTransferOperatorAddress:
+          type: string
+        MoneyTransferOperatorVATIN:
+          type: string
+    PurveyorData:
+      type: object
+      properties:
+        PurveyorPhone:
+          type: string
+        PurveyorName:
+          type: string
+        PurveyorVATIN:
+          type: string
+    UserAttribute:
+      type: object
+      properties:
+        Name:
+          type: string
+        Value:
+          type: string
+    CheckProp:
+      type: object
+      required: [Teg, Prop]
+      properties:
+        Print:
+          type: boolean
+        PrintInHeader:
+          type: boolean
+        Teg:
+          type: integer
+        Prop:
+          type: string
+    AdditionalProp:
+      type: object
+      properties:
+        Print:
+          type: boolean
+        PrintInHeader:
+          type: boolean
+        NameProp:
+          type: string
+        Prop:
+          type: string
+    RegKkmOfd:
+      type: object
+      required: [Command]
+      properties:
+        Command:
+          type: string
+          description: Вид операции регистрации
+        SetFfdVersion:
+          type: integer
+        UrlServerOfd:
+          type: string
+        PortServerOfd:
+          type: string
+        NameOFD:
+          type: string
+        UrlOfd:
+          type: string
+        InnOfd:
+          type: string
+        NameOrganization:
+          type: string
+        InnOrganization:
+          type: string
+        RegNumber:
+          type: string
+        AddressSettle:
+          type: string
+        PlaceSettle:
+          type: string
+        SenderEmail:
+          type: string
+        TaxVariant:
+          type: [string, integer]
+        EncryptionMode:
+          type: boolean
+        OfflineMode:
+          type: boolean
+        AutomaticMode:
+          type: boolean
+        InternetMode:
+          type: boolean
+        BSOMode:
+          type: boolean
+        ServiceMode:
+          type: boolean
+        PrinterAutomatic:
+          type: boolean
+        AutomaticNumber:
+          type: string
+        SaleExcisableGoods:
+          type: boolean
+        SignOfGambling:
+          type: boolean
+        SignOfLottery:
+          type: boolean
+        SignOfAgent:
+          type: string
+
+    # ------------------------------------------------------------------
+    # Ответ /Execute
+    # ------------------------------------------------------------------
+    ExecuteResponse:
+      type: object
+      description: |-
+        Ответ на команду. Поля из `required` присутствуют всегда; остальные — только когда
+        относятся к команде. Новые необязательные поля могут добавляться в v1 — клиент должен
+        игнорировать незнакомые поля.
+      required: [Command, Error, Warning, Message, Status, IdCommand, NumDevice]
+      properties:
+        Command:
+          type: string
+          description: Имя выполненной команды (для GetRezult — `GetRezult`, исходная — в `Rezult.Command`)
+        Error:
+          type: string
+          description: Текст ошибки или причина неизвестного исхода; пустая строка — ошибки нет
+        Warning:
+          type: string
+          description: Предупреждение для кассира (возможный дубль без IdCommand, оплата прошла без чека и т. п.)
+        Message:
+          type: string
+          description: Пояснение, что делать дальше
+        Status:
+          $ref: '#/components/schemas/ExecuteStatus'
+        IdCommand:
+          type: string
+          description: IdCommand запроса или присвоенный сервером
+        NumDevice:
+          type: integer
+          minimum: 0
+          description: Номер устройства, выполнившего команду (0 — команда сервера)
+        UnitName:
+          type: string
+        Indeterminate:
+          type: boolean
+          const: true
+          description: |-
+            Исход неизвестен — чек или оплата могли пройти. Передаётся только со значением true.
+            Вместе с `RequiresReconciliation` и `ErrorKind = Indeterminate` — связь оборвалась после
+            отправки команды; без них — команда ещё выполняется после предельного времени ответа
+            (опрашивайте `GetRezult`).
+        RequiresReconciliation:
+          type: boolean
+          const: true
+          description: Перед повтором нужна сверка с ККТ/терминалом. Передаётся только со значением true
+        ErrorKind:
+          $ref: '#/components/schemas/ErrorKind'
+        CheckNumber:
+          type: integer
+          minimum: 0
+          description: Номер фискального документа
+        SessionNumber:
+          type: integer
+          minimum: 0
+          description: Номер смены
+        SessionCheckNumber:
+          type: integer
+          minimum: 0
+          description: Номер чека в смене
+        LineLength:
+          type: integer
+          description: Ширина чековой ленты, символов
+        URL:
+          type: string
+          description: Ссылка на чек на сайте ОФД
+        QRCode:
+          type: string
+          description: Содержимое QR-кода чека (или ссылка СБП для PrintSbpQr)
+        Info:
+          $ref: '#/components/schemas/KktInfo'
+        Cash:
+          type: number
+          description: Сумма наличных в чеке; для DepositingCash/PaymentCash — остаток наличных в ящике
+        ElectronicPayment:
+          type: number
+        AdvancePayment:
+          type: number
+        Credit:
+          type: number
+        CashProvision:
+          type: number
+        MarkingCodeValidation:
+          type: array
+          items:
+            $ref: '#/components/schemas/MarkingCodeValidationItem'
+        RezultProcessing:
+          $ref: '#/components/schemas/ProcessingResult'
+        Counters:
+          type: array
+          items:
+            $ref: '#/components/schemas/CounterEntry'
+        Check:
+          $ref: '#/components/schemas/StoredCheck'
+        UniversalID:
+          type: string
+          description: Идентификатор банковской операции (для возврата и отмены)
+        Amount:
+          type: number
+        CardNumber:
+          type: string
+          description: Маскированный номер карты
+        ReceiptNumber:
+          type: string
+        RRNCode:
+          type: string
+        AuthorizationCode:
+          type: string
+        IdProcessing:
+          type: string
+        Slip:
+          type: string
+          description: Текст банковского слипа
+        PrintSlipOnTerminal:
+          type: boolean
+        TerminalID:
+          type: string
+        TransDate:
+          type: string
+        VersionProg:
+          type: string
+          description: Версия сервера (для List)
+        ListUnit:
+          type: array
+          items:
+            $ref: '#/components/schemas/UnitListItem'
+        ServerData:
+          $ref: '#/components/schemas/ServerData'
+        DataProductCode:
+          $ref: '#/components/schemas/DataProductCode'
+        ValidationPR:
+          $ref: '#/components/schemas/ValidationPrResult'
+        ValidationKKT:
+          $ref: '#/components/schemas/ValidationKktResult'
+        Weight:
+          type: number
+          description: Вес, кг
+        DeviceColumns:
+          type: integer
+        DeviceRows:
+          type: integer
+        Event:
+          $ref: '#/components/schemas/BarcodeEvent'
+        Rezult:
+          $ref: '#/components/schemas/ExecuteResponse'
+          description: Для GetRezult — ответ исходной команды (в том числе Indeterminate и поздний результат терминала)
+    KktInfo:
+      type: object
+      required: [UrlServerOfd, PortServerOfd, NameOFD, UrlOfd, InnOfd, NameOrganization, TaxVariant, AddressSettle, PlaceSettle, SenderEmail, EncryptionMode, OfflineMode, AutomaticMode, InternetMode, BSOMode, ServiceMode, InnOrganization, KktNumber, FnNumber, RegNumber, Command, FN_IsFiscal, OFD_Error, OFD_NumErrorDoc, OFD_DateErrorDoc, FN_DateEnd, FN_MemOverflowl, SessionState, FFDVersion, FFDVersionFN, FFDVersionKKT, BalanceCash, PaperOver, FirmwareVersion]
+      properties:
+        UrlServerOfd:
+          type: string
+        PortServerOfd:
+          type: string
+        NameOFD:
+          type: string
+        UrlOfd:
+          type: string
+        InnOfd:
+          type: string
+        NameOrganization:
+          type: string
+        TaxVariant:
+          type: string
+          description: Системы налогообложения через запятую
+        AddressSettle:
+          type: string
+        PlaceSettle:
+          type: string
+        SenderEmail:
+          type: string
+        EncryptionMode:
+          type: boolean
+        OfflineMode:
+          type: boolean
+        AutomaticMode:
+          type: boolean
+        InternetMode:
+          type: boolean
+        BSOMode:
+          type: boolean
+        ServiceMode:
+          type: boolean
+        InnOrganization:
+          type: string
+        KktNumber:
+          type: string
+        FnNumber:
+          type: string
+        RegNumber:
+          type: string
+        Command:
+          type: string
+        FN_IsFiscal:
+          type: boolean
+        OFD_Error:
+          type: string
+        OFD_NumErrorDoc:
+          type: integer
+          minimum: 0
+        OFD_DateErrorDoc:
+          type: string
+        FN_DateEnd:
+          type: string
+        FN_MemOverflowl:
+          type: boolean
+        SessionState:
+          type: integer
+          enum: [1, 2, 3]
+          description: 1 — смена закрыта, 2 — открыта, 3 — открыта и истекли 24 часа
+        FFDVersion:
+          type: string
+        FFDVersionFN:
+          type: string
+        FFDVersionKKT:
+          type: string
+        BalanceCash:
+          type: number
+        PaperOver:
+          type: boolean
+        FirmwareVersion:
+          type: string
+    ProcessingResult:
+      type: object
+      description: Результат операции на терминале в составе чека (PayByProcessing).
+      required: [Status, UniversalID, Amount, CardNumber, ReceiptNumber, RRNCode, AuthorizationCode, IdProcessing, Slip, PrintSlipOnTerminal, TerminalID, TransDate]
+      properties:
+        Command:
+          type: string
+        Status:
+          $ref: '#/components/schemas/ExecuteStatus'
+        Error:
+          type: string
+        UniversalID:
+          type: string
+        Amount:
+          type: number
+        CardNumber:
+          type: string
+        ReceiptNumber:
+          type: string
+        RRNCode:
+          type: string
+        AuthorizationCode:
+          type: string
+        IdProcessing:
+          type: string
+        Slip:
+          type: string
+        PrintSlipOnTerminal:
+          type: boolean
+        TerminalID:
+          type: string
+        TransDate:
+          type: string
+    CounterEntry:
+      type: object
+      required: [CountersType, ReceiptType, Count, Sum, Cash, ElectronicPayment, AdvancePayment, Credit, CashProvision, Tax22, Tax20, Tax10, Tax0, TaxNo, Tax122, Tax120, Tax110, CorrectionsCount, CorrectionsSum]
+      properties:
+        CountersType:
+          type: string
+        ReceiptType:
+          type: string
+        Count:
+          type: integer
+          minimum: 0
+        Sum:
+          type: number
+        Cash:
+          type: number
+        ElectronicPayment:
+          type: number
+        AdvancePayment:
+          type: number
+        Credit:
+          type: number
+        CashProvision:
+          type: number
+        Tax22:
+          type: number
+        Tax20:
+          type: number
+        Tax10:
+          type: number
+        Tax0:
+          type: number
+        TaxNo:
+          type: number
+        Tax122:
+          type: number
+        Tax120:
+          type: number
+        Tax110:
+          type: number
+        CorrectionsCount:
+          type: integer
+          minimum: 0
+        CorrectionsSum:
+          type: number
+    StoredCheck:
+      type: object
+      required: [FiscalNumber, FiscalSign, DateTime, TypeCheck, Amount, Cash, ElectronicPayment, AdvancePayment, Credit, CashProvision, CashierName, Items]
+      properties:
+        FiscalNumber:
+          type: integer
+          minimum: 0
+        FiscalSign:
+          type: string
+        DateTime:
+          type: string
+        TypeCheck:
+          type: integer
+        Amount:
+          type: number
+        Cash:
+          type: number
+        ElectronicPayment:
+          type: number
+        AdvancePayment:
+          type: number
+        Credit:
+          type: number
+        CashProvision:
+          type: number
+        CashierName:
+          type: string
+        Items:
+          type: array
+          items:
+            type: object
+            required: [Name, Quantity, Amount, Tax, GoodCodeData]
+            properties:
+              Name:
+                type: string
+              Quantity:
+                type: number
+              Amount:
+                type: number
+              Tax:
+                type: integer
+              GoodCodeData:
+                type: [string, 'null']
+    UnitListItem:
+      type: object
+      required: [NumDevice, IdDevice, OnOff, Active, TypeDevice, IdTypeDevice, FirmwareVersion, IP, Port, NameDevice, UnitName, KktNumber, INN, RegNumber, FnNumber, InnOfd, NameOrganization, AddressSettle, TaxVariant, AddDate, BSOMode, ServiceMode, OFD_Error, OFD_NumErrorDoc, OFD_DateErrorDoc, FN_DateEnd, FN_MemOverflowl, FN_IsFiscal, PaperOver, FFDVersion, FFDVersionFN, FFDVersionKKT, IsRegisterCheck]
+      properties:
+        NumDevice:
+          type: integer
+          minimum: 0
+        IdDevice:
+          type: string
+        OnOff:
+          type: boolean
+          description: Устройство включено в настройках
+        Active:
+          type: boolean
+          description: Связь с устройством установлена
+        TypeDevice:
+          type: string
+        IdTypeDevice:
+          type: string
+        FirmwareVersion:
+          type: string
+        IP:
+          type: string
+        Port:
+          type: string
+        NameDevice:
+          type: string
+        UnitName:
+          type: string
+        KktNumber:
+          type: string
+        INN:
+          type: string
+        InnKkm:
+          type: string
+          description: Передаётся, если известен ИНН
+        RegNumber:
+          type: string
+        FnNumber:
+          type: string
+        InnOfd:
+          type: string
+        NameOrganization:
+          type: string
+        AddressSettle:
+          type: string
+        TaxVariant:
+          type: string
+        AddDate:
+          type: string
+        BSOMode:
+          type: boolean
+        ServiceMode:
+          type: boolean
+        OFD_Error:
+          type: string
+        OFD_NumErrorDoc:
+          type: integer
+          minimum: 0
+        OFD_DateErrorDoc:
+          type: string
+        FN_DateEnd:
+          type: string
+        FN_MemOverflowl:
+          type: boolean
+        FN_IsFiscal:
+          type: boolean
+        PaperOver:
+          type: boolean
+        FFDVersion:
+          type: string
+        FFDVersionFN:
+          type: string
+        FFDVersionKKT:
+          type: string
+        IsRegisterCheck:
+          type: boolean
+          description: Устройство пробивает чеки (ККТ)
+    ServerData:
+      type: object
+      required: [ServerName, ServerVersion, ServerDateStart, ServerUpTime, OSVersion, OSPlatform, OSName, OSCurDateTime, PCServerName, PCPhysicalMemory, PCFreePhysicalMemory, PCNumberOfCores]
+      properties:
+        ServerName:
+          type: string
+        ServerVersion:
+          type: string
+        ServerDateStart:
+          type: string
+        ServerUpTime:
+          type: string
+        OSVersion:
+          type: string
+        OSPlatform:
+          type: string
+        OSName:
+          type: string
+        OSCurDateTime:
+          type: string
+        PCServerName:
+          type: string
+        PCPhysicalMemory:
+          type: integer
+          minimum: 0
+        PCFreePhysicalMemory:
+          type: integer
+          minimum: 0
+        PCNumberOfCores:
+          type: integer
+          minimum: 0
+    DataProductCode:
+      type: object
+      required: [BarCode, isParsed, RepresentationBarCode, EAN, GTIN, SerialNumber, ContainsSerialNumber, MarkingCodeBase64, Cis, TryBarCode, DataBarCode, ProductCodeType, Errors]
+      properties:
+        BarCode:
+          type: string
+        isParsed:
+          type: boolean
+        RepresentationBarCode:
+          type: string
+        EAN:
+          type: string
+        GTIN:
+          type: string
+        SerialNumber:
+          type: string
+        ContainsSerialNumber:
+          type: boolean
+        MarkingCodeBase64:
+          type: string
+        Tag1162Base64:
+          type: string
+          description: Код товара (тег 1162) в Base64, если вычислен
+        Cis:
+          type: string
+        TryBarCode:
+          type: string
+        DataBarCode:
+          type: object
+          description: Идентификаторы применения GS1 и их значения
+          additionalProperties:
+            type: string
+        ProductCodeType:
+          type: string
+        Errors:
+          type: string
+    MarkingCodeValidationItem:
+      type: object
+      required: [Name, BarCode, TryBarCode, Cis, IndustryProps, ValidationPR, ValidationKKT]
+      properties:
+        Name:
+          type: string
+        BarCode:
+          type: string
+        TryBarCode:
+          type: string
+        Cis:
+          type: string
+        IndustryProps:
+          type: [string, 'null']
+        ValidationPR:
+          oneOf:
+            - $ref: '#/components/schemas/ValidationPrResult'
+            - type: 'null'
+        ValidationKKT:
+          oneOf:
+            - $ref: '#/components/schemas/ValidationKktResult'
+            - type: 'null'
+    ValidationPrResult:
+      type: object
+      description: Результат проверки в Разрешительном режиме.
+      required: [ValidationResult, ValidationDisabled, DecryptionResult, Cis, Log]
+      properties:
+        ValidationResult:
+          type: boolean
+        ValidationDisabled:
+          type: boolean
+        DecryptionResult:
+          type: string
+        Cis:
+          type: string
+        ReqId:
+          type: string
+        ReqTimestamp:
+          type: integer
+          minimum: 0
+        IndustryProps:
+          type: string
+        Log:
+          type: [string, 'null']
+    ValidationKktResult:
+      type: object
+      description: Результат проверки кода маркировки в ФН.
+      required: [ValidationResult, DecryptionResult]
+      properties:
+        ValidationResult:
+          type: integer
+          minimum: 0
+        DecryptionResult:
+          type: string
+    BarcodeEvent:
+      type: object
+      required: [Data, Source, Message]
+      properties:
+        Data:
+          type: string
+        Source:
+          type: string
+        Message:
+          type: string
+
+    # ------------------------------------------------------------------
+    # Мониторинг
+    # ------------------------------------------------------------------
+    Health:
+      type: object
+      required: [status, server, version]
+      properties:
+        status:
+          type: string
+          const: ok
+        server:
+          type: string
+          const: OpenKKM
+        version:
+          type: string
+          description: Версия сервера
+    AlertList:
+      type: object
+      required: [alerts]
+      properties:
+        alerts:
+          type: array
+          items:
+            $ref: '#/components/schemas/DeviceAlert'
+    DeviceAlert:
+      type: object
+      required: [num_device, device_name, severity, kind, message]
+      properties:
+        num_device:
+          type: integer
+          minimum: 0
+        device_name:
+          type: string
+        severity:
+          type: string
+          enum: [warn, error]
+        kind:
+          type: string
+          description: 'ofd — очередь ОФД, fn_expiry — срок ФН, fn_memory — память ФН, paper — бумага (список может расширяться)'
+        message:
+          type: string
+    LiveEvent:
+      description: Событие потока /api/events/stream.
+      oneOf:
+        - $ref: '#/components/schemas/LiveBarcodeEvent'
+        - $ref: '#/components/schemas/LiveDeviceStatusEvent'
+        - $ref: '#/components/schemas/LiveUpdateStatusEvent'
+      discriminator:
+        propertyName: type
+        mapping:
+          barcode: '#/components/schemas/LiveBarcodeEvent'
+          device_status: '#/components/schemas/LiveDeviceStatusEvent'
+          update_status: '#/components/schemas/LiveUpdateStatusEvent'
+    LiveBarcodeEvent:
+      type: object
+      required: [type, num_device, device_name, bar_code, timestamp]
+      properties:
+        type:
+          const: barcode
+        num_device:
+          type: integer
+          minimum: 0
+        device_name:
+          type: string
+        bar_code:
+          type: string
+        timestamp:
+          type: string
+    LiveDeviceStatusEvent:
+      type: object
+      required: [type, num_device, device_name, health, last_error, timestamp]
+      properties:
+        type:
+          const: device_status
+        num_device:
+          type: integer
+          minimum: 0
+        device_name:
+          type: string
+        health:
+          type: string
+        last_error:
+          type: [string, 'null']
+        timestamp:
+          type: string
+    LiveUpdateStatusEvent:
+      type: object
+      required: [type, update_available, latest_version, deferred_until_shift_closed]
+      properties:
+        type:
+          const: update_status
+        update_available:
+          type: boolean
+        latest_version:
+          type: [string, 'null']
+        deferred_until_shift_closed:
+          type: boolean
+
+    InternalResult:
+      type: object
+      description: Результат служебной операции Web UI.
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+        error:
+          type: string
