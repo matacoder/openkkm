@@ -126,44 +126,27 @@ async fn async_main() {
             }
         }
         Commands::Autostart { action } => match action.to_ascii_lowercase().as_str() {
+            // Тот же порядок, что у веб-интерфейса: конфигурация и исходная запись читаются
+            // до изменения, ошибка сохранения возвращает прежний автозапуск; любая ошибка —
+            // ненулевой код завершения.
             "on" | "enable" | "install" => {
-                match openkkm_server::autostart::enable_autostart(Some(&config_path)) {
-                    Ok(st) => {
-                        if let Ok(mut cfg) = AppConfig::load_or_default(&config_path) {
-                            cfg.server.auto_start = true;
-                            if let Err(e) = cfg.save(&config_path) {
-                                eprintln!(
-                                    "Не удалось сохранить настройку автозапуска в {}: {e}",
-                                    config_path.display()
-                                );
-                            }
-                        }
-                        println!("Автозапуск включён ({}): {}", st.method, st.target);
-                    }
+                match openkkm_server::autostart::set_autostart_and_save(&config_path, true) {
+                    Ok(st) => println!("Автозапуск включён ({}): {}", st.method, st.target),
                     Err(e) => {
                         eprintln!("Ошибка включения автозапуска: {e}");
                         std::process::exit(1);
                     }
                 }
             }
-            "off" | "disable" | "remove" => match openkkm_server::autostart::disable_autostart() {
-                Ok(st) => {
-                    if let Ok(mut cfg) = AppConfig::load_or_default(&config_path) {
-                        cfg.server.auto_start = false;
-                        if let Err(e) = cfg.save(&config_path) {
-                            eprintln!(
-                                "Не удалось сохранить настройку автозапуска в {}: {e}",
-                                config_path.display()
-                            );
-                        }
+            "off" | "disable" | "remove" => {
+                match openkkm_server::autostart::set_autostart_and_save(&config_path, false) {
+                    Ok(st) => println!("Автозапуск отключён ({})", st.method),
+                    Err(e) => {
+                        eprintln!("Ошибка отключения автозапуска: {e}");
+                        std::process::exit(1);
                     }
-                    println!("Автозапуск отключён ({})", st.method);
                 }
-                Err(e) => {
-                    eprintln!("Ошибка отключения автозапуска: {e}");
-                    std::process::exit(1);
-                }
-            },
+            }
             _ => {
                 let st = match openkkm_server::autostart::check_autostart() {
                     Ok(st) => st,

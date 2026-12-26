@@ -117,3 +117,46 @@ fn run_with_empty_config_fails_instead_of_using_defaults() -> TestResult {
         None => Err("сервер с пустой конфигурацией запустился с настройками по умолчанию".into()),
     }
 }
+
+// Ревью: `autostart on|off` пропускал ошибку чтения конфигурации и завершался успехом.
+// Теперь повреждённая конфигурация — ненулевой код и сообщение, автозапуск не меняется.
+// Только Unix: на Windows ошибка в коде изменила бы автозапуск (HKCU Run) машины, на
+// которой идут тесты; там тот же путь проверяется модульным тестом с заглушкой.
+#[cfg(unix)]
+#[test]
+fn autostart_cli_fails_on_unreadable_config_without_changing_autostart() -> TestResult {
+    let dir = temp_dir("autostart")?;
+    let cfg = dir.join("openkkm.toml");
+    std::fs::write(&cfg, "[server\nport = ").map_err(|e| e.to_string())?;
+    for action in ["on", "off"] {
+        let out = server()
+            .env("HOME", &dir)
+            .arg("--config")
+            .arg(&cfg)
+            .arg("autostart")
+            .arg(action)
+            .output()
+            .map_err(|e| e.to_string())?;
+        assert!(
+            !out.status.success(),
+            "autostart {action}: успех при повреждённой конфигурации: {}",
+            text(&out)
+        );
+        assert!(
+            text(&out).contains("не изменён"),
+            "autostart {action}: непонятный текст: {}",
+            text(&out)
+        );
+        assert!(
+            !dir.join(".config/autostart/openkkm.desktop").exists(),
+            "autostart {action}: автозапуск изменён при ошибке чтения конфигурации"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg).map_err(|e| e.to_string())?,
+            "[server\nport = ",
+            "конфигурация перезаписана"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

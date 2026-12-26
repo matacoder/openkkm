@@ -822,6 +822,60 @@ impl AutostartOps for SystemAutostart {
     }
 }
 
+/// Команда `autostart on|off`: тот же порядок, что у веб-интерфейса — прочитать
+/// конфигурацию и исходную запись автозапуска (ошибка — ничего не меняется), изменить
+/// автозапуск, сохранить `auto_start` в конфигурации; ошибка изменения или сохранения —
+/// автозапуск возвращается к исходной записи, результат — ошибка.
+pub fn set_autostart_and_save(config_path: &Path, enabled: bool) -> Result<AutostartStatus> {
+    change_autostart_in_config(&SystemAutostart, config_path, enabled)
+}
+
+pub(crate) fn change_autostart_in_config(
+    ops: &dyn AutostartOps,
+    config_path: &Path,
+    enabled: bool,
+) -> Result<AutostartStatus> {
+    let mut cfg = openkkm_core::AppConfig::load_or_default(config_path).map_err(|e| {
+        OpenKkmError::Storage(format!(
+            "Не удалось прочитать конфигурацию, автозапуск не изменён: {e}"
+        ))
+    })?;
+    let original = ops.snapshot().map_err(|e| {
+        OpenKkmError::Storage(format!(
+            "Не удалось прочитать текущую запись автозапуска, автозапуск не изменён: {e}"
+        ))
+    })?;
+    let restore = |reason: String| -> OpenKkmError {
+        match ops.restore(&original) {
+            Ok(()) => OpenKkmError::Storage(format!(
+                "{reason}. Автозапуск возвращён к прежнему состоянию"
+            )),
+            Err(e) => OpenKkmError::Storage(format!(
+                "{reason}. Вернуть прежнее состояние автозапуска не удалось: {e}"
+            )),
+        }
+    };
+    let action = if enabled {
+        "включить"
+    } else {
+        "отключить"
+    };
+    let changed = if enabled {
+        ops.enable(Some(config_path))
+    } else {
+        ops.disable()
+    };
+    let status = changed.map_err(|e| restore(format!("Не удалось {action} автозапуск: {e}")))?;
+    cfg.server.auto_start = enabled;
+    cfg.save(config_path).map_err(|e| {
+        restore(format!(
+            "Не удалось сохранить настройку автозапуска в {}: {e}",
+            config_path.display()
+        ))
+    })?;
+    Ok(status)
+}
+
 /// Содержимое файла (`None` — файла нет; прочие ошибки чтения — ошибка).
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
@@ -2619,6 +2673,109 @@ mod tests {
                 wait_fails,
             }) as Box<dyn InstalledChild>)
         }
+    }
+
+    /// Автозапуск в памяти для `change_autostart_in_config`: журнал вызовов.
+    struct MemAutostart {
+        state: std::sync::Mutex<AutostartSnapshot>,
+        calls: std::sync::Mutex<Vec<&'static str>>,
+    }
+
+    impl MemAutostart {
+        fn state(&self) -> AutostartSnapshot {
+            self.state.lock().map(|s| s.clone()).unwrap_or_default()
+        }
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.lock().map(|c| c.clone()).unwrap_or_default()
+        }
+        fn set(&self, call: &'static str, entry: Option<String>) -> Result<AutostartStatus> {
+            if let Ok(mut c) = self.calls.lock() {
+                c.push(call);
+            }
+            if let Ok(mut s) = self.state.lock() {
+                s.launches = entry.is_some();
+                s.entry = entry;
+            }
+            Ok(AutostartStatus {
+                enabled: self.state().entry.is_some(),
+                method: "тест".into(),
+                target: String::new(),
+            })
+        }
+    }
+
+    impl AutostartOps for MemAutostart {
+        fn enable(&self, _config_path: Option<&Path>) -> Result<AutostartStatus> {
+            self.set("enable", Some("новая запись".into()))
+        }
+        fn disable(&self) -> Result<AutostartStatus> {
+            self.set("disable", None)
+        }
+        fn snapshot(&self) -> Result<AutostartSnapshot> {
+            Ok(self.state())
+        }
+        fn restore(&self, snapshot: &AutostartSnapshot) -> Result<()> {
+            if let Ok(mut c) = self.calls.lock() {
+                c.push("restore");
+            }
+            if let Ok(mut s) = self.state.lock() {
+                *s = snapshot.clone();
+            }
+            Ok(())
+        }
+    }
+
+    /// Ревью: CLI `autostart on|off` завершался успехом при ошибке сохранения конфигурации и
+    /// пропускал ошибку её чтения. Теперь: ошибка чтения — ошибка без изменения автозапуска;
+    /// ошибка сохранения — откат к исходной записи и ошибка; успех — автозапуск и
+    /// `auto_start` в конфигурации согласованы.
+    #[test]
+    fn cli_autostart_change_reads_saves_and_rolls_back() -> std::result::Result<(), String> {
+        let dir =
+            std::env::temp_dir().join(format!("openkkm-cli-autostart-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let cfg = dir.join("openkkm.toml");
+        let mem = || MemAutostart {
+            state: std::sync::Mutex::new(AutostartSnapshot::default()),
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+
+        // Повреждённая конфигурация: автозапуск не трогается.
+        std::fs::write(&cfg, "[server\nport = ").map_err(|e| e.to_string())?;
+        let ops = mem();
+        let err = change_autostart_in_config(&ops, &cfg, true).err();
+        assert!(
+            err.as_ref()
+                .is_some_and(|e| e.to_string().contains("не изменён")),
+            "{err:?}"
+        );
+        assert!(ops.calls().is_empty(), "{:?}", ops.calls());
+
+        // Сохранение невозможно (на месте временного файла — каталог): откат и ошибка.
+        openkkm_core::AppConfig::default()
+            .save(&cfg)
+            .map_err(|e| e.to_string())?;
+        let blocker = cfg.with_extension("toml.tmp");
+        std::fs::create_dir_all(blocker.join("x")).map_err(|e| e.to_string())?;
+        let ops = mem();
+        let err = change_autostart_in_config(&ops, &cfg, true).err();
+        assert!(
+            err.as_ref()
+                .is_some_and(|e| e.to_string().contains("возвращён к прежнему")),
+            "{err:?}"
+        );
+        assert_eq!(ops.calls(), vec!["enable", "restore"]);
+        assert_eq!(ops.state(), AutostartSnapshot::default());
+        std::fs::remove_dir_all(&blocker).map_err(|e| e.to_string())?;
+
+        // Успех: автозапуск включён, в конфигурации auto_start = true.
+        let ops = mem();
+        assert!(change_autostart_in_config(&ops, &cfg, true).is_ok());
+        assert!(ops.state().entry.is_some());
+        let saved = openkkm_core::AppConfig::load_or_default(&cfg).map_err(|e| e.to_string())?;
+        assert!(saved.server.auto_start);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     /// Установленная копия для проверки готовности: `exited` — уже завершилась.
