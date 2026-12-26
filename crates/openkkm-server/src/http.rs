@@ -551,6 +551,8 @@ async fn authorize(
 }
 
 pub fn build_router(state: AppState) -> Router {
+    // Настройки автообновления, сохранённые любой страницей, применяются к этому экземпляру.
+    state.manager.attach_updater(state.updater.clone());
     let cors_mgr = state.manager.clone();
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::async_predicate(
@@ -1225,18 +1227,23 @@ async fn update_config(
     // в обратном порядке.
     static SAVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _save = SAVE_LOCK.lock().await;
-    let mut cfg = state.updater.config_snapshot().await;
-    cfg.auto_apply = body.auto_apply;
-    if let Some(only_closed) = body.auto_apply_only_when_shift_closed {
-        cfg.auto_apply_only_when_shift_closed = only_closed;
-    }
-    if let Some(hours) = body.check_interval_hours {
-        cfg.check_interval_hours = hours.clamp(1, 168);
-    }
-    // Сначала на диск, потом в память: при ошибке записи автообновление работает
-    // с прежними настройками.
-    match state.manager.update_updater_config(cfg.clone()).await {
-        Ok(()) => {
+    // Изменяются только переданные поля сохранённой конфигурации: прочие (`enabled`,
+    // сохранённый мастером) берутся из неё же, а не из снимка автообновления. Сначала на
+    // диск, потом в память: при ошибке записи автообновление работает с прежними.
+    let patched = state
+        .manager
+        .patch_updater_config(|cfg| {
+            cfg.auto_apply = body.auto_apply;
+            if let Some(only_closed) = body.auto_apply_only_when_shift_closed {
+                cfg.auto_apply_only_when_shift_closed = only_closed;
+            }
+            if let Some(hours) = body.check_interval_hours {
+                cfg.check_interval_hours = hours.clamp(1, 168);
+            }
+        })
+        .await;
+    match patched {
+        Ok(cfg) => {
             state.updater.update_config(cfg).await;
             Json(json!({ "ok": true, "status": state.updater.status().await })).into_response()
         }

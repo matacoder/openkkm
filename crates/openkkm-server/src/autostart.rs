@@ -545,6 +545,29 @@ impl InstallTxn {
     }
 }
 
+/// Операции с автозапуском текущего пользователя (в тестах подменяются, чтобы не менять
+/// реестр и автозапуск системы).
+pub(crate) trait AutostartOps: Send + Sync {
+    fn check(&self) -> Result<AutostartStatus>;
+    fn enable(&self, config_path: Option<&Path>) -> Result<AutostartStatus>;
+    fn disable(&self) -> Result<AutostartStatus>;
+}
+
+/// Автозапуск операционной системы (HKCU Run, XDG Autostart, systemd).
+pub(crate) struct SystemAutostart;
+
+impl AutostartOps for SystemAutostart {
+    fn check(&self) -> Result<AutostartStatus> {
+        check_autostart()
+    }
+    fn enable(&self, config_path: Option<&Path>) -> Result<AutostartStatus> {
+        enable_autostart(config_path)
+    }
+    fn disable(&self) -> Result<AutostartStatus> {
+        disable_autostart()
+    }
+}
+
 /// Токен захвата порта для переноса скачанного EXE в каталог установки. Порт обычно
 /// держит уже установленная копия, а её токен лежит в её каталоге данных (конфигурация
 /// `install_dir/openkkm.toml`), а не рядом со скачанным файлом. Если установленной копии

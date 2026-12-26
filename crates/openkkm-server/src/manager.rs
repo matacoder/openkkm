@@ -1023,6 +1023,11 @@ pub struct DeviceManager {
     started_at: DateTime<Utc>,
     /// Токен, которым новый экземпляр просит этот освободить порт (`X-OpenKKM-Takeover`).
     takeover_token: std::sync::OnceLock<crate::service::TakeoverToken>,
+    /// Работающее автообновление: сохранённые настройки `[updater]` применяются к нему
+    /// сразу после записи конфигурации (единый источник истины — конфигурация).
+    updater: std::sync::OnceLock<Arc<crate::updater::AutoUpdater>>,
+    /// Подмена операций автозапуска (тесты); не задана — автозапуск системы.
+    autostart_ops: std::sync::OnceLock<Arc<dyn crate::autostart::AutostartOps>>,
     /// Ссылка на себя: изменение набора устройств выполняется в отдельной задаче
     /// (см. [`DeviceManager::run_detached`]).
     self_ref: std::sync::Weak<DeviceManager>,
@@ -1076,6 +1081,8 @@ impl DeviceManager {
             security_updated: std::sync::atomic::AtomicBool::new(false),
             started_at: Utc::now(),
             takeover_token: std::sync::OnceLock::new(),
+            updater: std::sync::OnceLock::new(),
+            autostart_ops: std::sync::OnceLock::new(),
         });
 
         for dev in config.devices {
@@ -1721,7 +1728,30 @@ impl DeviceManager {
             candidate.save(path)?;
         }
         *app_cfg = candidate.clone();
+        // Сохранённые настройки автообновления сразу действуют в работающем экземпляре:
+        // иначе мастер или другая страница сохранили бы `enabled`, а автообновление
+        // продолжило бы работать по прежнему.
+        if let Some(updater) = self.updater.get() {
+            updater.update_config(candidate.updater.clone()).await;
+        }
         Ok(candidate)
+    }
+
+    /// Связать менеджер с работающим автообновлением (один раз при запуске сервера).
+    pub fn attach_updater(&self, updater: Arc<crate::updater::AutoUpdater>) {
+        let _ = self.updater.set(updater);
+    }
+
+    fn autostart_ops(&self) -> &dyn crate::autostart::AutostartOps {
+        match self.autostart_ops.get() {
+            Some(ops) => ops.as_ref(),
+            None => &crate::autostart::SystemAutostart,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_autostart_ops(&self, ops: Arc<dyn crate::autostart::AutostartOps>) {
+        let _ = self.autostart_ops.set(ops);
     }
 
     pub async fn set_telemetry_enabled(&self, enabled: bool) -> Result<()> {
@@ -1739,23 +1769,29 @@ impl DeviceManager {
         &self,
         enabled: bool,
     ) -> Result<crate::autostart::AutostartStatus> {
+        let ops = self.autostart_ops();
+        // Исходное состояние запоминается до изменения: при ошибке сохранения возвращается
+        // именно оно (запрос мог совпадать с текущим состоянием).
+        let original = ops.check().map(|s| s.enabled);
         let status = if enabled {
-            crate::autostart::enable_autostart(self.config_path.as_deref())?
+            ops.enable(self.config_path.as_deref())?
         } else {
-            crate::autostart::disable_autostart()?
+            ops.disable()?
         };
         if let Err(e) = self
             .save_config_with(|cfg| cfg.server.auto_start = enabled)
             .await
         {
-            // Настройка не сохранена — автозапуск в системе возвращается к прежнему.
-            let revert = if enabled {
-                crate::autostart::disable_autostart().map(|_| ())
-            } else {
-                crate::autostart::enable_autostart(self.config_path.as_deref()).map(|_| ())
+            // Настройка не сохранена — автозапуск в системе возвращается к исходному.
+            let revert = match original {
+                Ok(true) => ops.enable(self.config_path.as_deref()).map(|_| ()),
+                Ok(false) => ops.disable().map(|_| ()),
+                Err(check) => Err(OpenKkmError::Internal(format!(
+                    "исходное состояние автозапуска не удалось прочитать: {check}"
+                ))),
             };
             if let Err(revert) = revert {
-                tracing::error!(error = %revert, "Не удалось вернуть прежнее состояние автозапуска");
+                tracing::error!(error = %revert, "Не удалось вернуть исходное состояние автозапуска");
             }
             return Err(e);
         }
@@ -1873,10 +1909,14 @@ impl DeviceManager {
             cfg.telemetry.instance_id = Some(instance_id);
         })
         .await?;
-        if auto_start {
-            let _ = crate::autostart::enable_autostart(self.config_path.as_deref());
+        let ops = self.autostart_ops();
+        let applied = if auto_start {
+            ops.enable(self.config_path.as_deref()).map(|_| ())
         } else {
-            let _ = crate::autostart::disable_autostart();
+            ops.disable().map(|_| ())
+        };
+        if let Err(e) = applied {
+            tracing::warn!(error = %e, "Не удалось применить настройку автозапуска из мастера");
         }
         self.telemetry.set_enabled(telemetry_enabled);
         Ok(())
@@ -2995,6 +3035,18 @@ impl DeviceManager {
     pub async fn update_updater_config(&self, next: UpdateConfig) -> Result<()> {
         self.save_config_with(|cfg| cfg.updater = next).await?;
         Ok(())
+    }
+
+    /// Изменить настройки автообновления относительно сохранённой конфигурации (а не
+    /// снимка работающего автообновления) и сохранить; возвращает сохранённые настройки.
+    pub async fn patch_updater_config<F>(&self, patch: F) -> Result<UpdateConfig>
+    where
+        F: FnOnce(&mut UpdateConfig),
+    {
+        Ok(self
+            .save_config_with(|cfg| patch(&mut cfg.updater))
+            .await?
+            .updater)
     }
 
     /// Main entry point for `POST /Execute` and Native Messaging AddIn commands.
@@ -7556,6 +7608,152 @@ mod late_result_tests {
             "конфигурация не соответствует запущенному устройству"
         );
         h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    /// Автозапуск в памяти: состояние и журнал вызовов.
+    struct FakeAutostart {
+        enabled: std::sync::Mutex<bool>,
+        calls: std::sync::Mutex<Vec<&'static str>>,
+    }
+
+    impl FakeAutostart {
+        fn new(enabled: bool) -> Arc<Self> {
+            Arc::new(Self {
+                enabled: std::sync::Mutex::new(enabled),
+                calls: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+        fn set(
+            &self,
+            call: &'static str,
+            value: bool,
+        ) -> Result<crate::autostart::AutostartStatus> {
+            if let Ok(mut c) = self.calls.lock() {
+                c.push(call);
+            }
+            if let Ok(mut e) = self.enabled.lock() {
+                *e = value;
+            }
+            crate::autostart::AutostartOps::check(self)
+        }
+        fn is_enabled(&self) -> bool {
+            self.enabled.lock().map(|e| *e).unwrap_or_default()
+        }
+    }
+
+    impl crate::autostart::AutostartOps for FakeAutostart {
+        fn check(&self) -> Result<crate::autostart::AutostartStatus> {
+            Ok(crate::autostart::AutostartStatus {
+                enabled: self.is_enabled(),
+                method: "тест".into(),
+                target: String::new(),
+            })
+        }
+        fn enable(&self, _: Option<&std::path::Path>) -> Result<crate::autostart::AutostartStatus> {
+            self.set("enable", true)
+        }
+        fn disable(&self) -> Result<crate::autostart::AutostartStatus> {
+            self.set("disable", false)
+        }
+    }
+
+    // Ревью: при ошибке сохранения откат автозапуска ставил состояние, противоположное
+    // запрошенному, а не исходное: включённый автозапуск после повторного «включить» и
+    // сбоя записи конфигурации оказывался выключен.
+    #[tokio::test]
+    async fn autostart_revert_restores_original_state() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openkkm-autostart-{}", uuid::Uuid::new_v4()));
+        let cfg_path = dir.join("openkkm.toml");
+        // Путь конфигурации — каталог: сохранение завершится ошибкой.
+        std::fs::create_dir_all(&cfg_path).map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir.clear();
+        cfg.telemetry.enabled = false;
+        cfg.devices.clear();
+        for (original, requested) in [(true, true), (false, false), (true, false), (false, true)] {
+            let fake = FakeAutostart::new(original);
+            let mgr = DeviceManager::new(cfg.clone(), Some(cfg_path.clone()))?;
+            mgr.set_autostart_ops(fake.clone());
+            assert!(mgr.set_autostart_enabled(requested).await.is_err());
+            assert_eq!(
+                fake.is_enabled(),
+                original,
+                "исходное {original}, запрошено {requested}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    // Ревью: мастер сохранял updater.enabled, но работающее автообновление об этом не знало,
+    // а последующее изменение интервала через API записывало прежнее enabled из снимка
+    // автообновления. Конфигурация — единый источник истины для обоих путей.
+    #[tokio::test]
+    async fn wizard_updater_setting_reaches_running_updater_and_survives_interval_change(
+    ) -> Result<()> {
+        use tower::ServiceExt;
+        let dir = std::env::temp_dir().join(format!("openkkm-upd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let cfg_path = dir.join("openkkm.toml");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir.clear();
+        cfg.telemetry.enabled = false;
+        cfg.updater.enabled = true;
+        cfg.devices.clear();
+        let mgr = DeviceManager::new(cfg.clone(), Some(cfg_path.clone()))?;
+        mgr.set_autostart_ops(FakeAutostart::new(false));
+        let updater = crate::updater::AutoUpdater::new(cfg.updater.clone());
+        let app = crate::http::build_router(crate::http::AppState {
+            manager: Arc::clone(&mgr),
+            updater: Arc::clone(&updater),
+            auth_user: String::new(),
+            auth_password: String::new(),
+            shutdown_tx: None,
+        });
+        let post = |uri: &str, body: serde_json::Value| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .map_err(|e| OpenKkmError::Internal(e.to_string()))
+        };
+        let resp = match app
+            .clone()
+            .oneshot(post(
+                "/api/wizard/apply-system",
+                serde_json::json!({"auto_start": false, "updater_enabled": false, "telemetry_enabled": false}),
+            )?)
+            .await
+        {
+            Ok(r) => r,
+            Err(never) => match never {},
+        };
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert!(!mgr.config_snapshot().await.updater.enabled);
+        assert!(
+            !updater.config_snapshot().await.enabled,
+            "работающее автообновление не получило настройку мастера"
+        );
+        let resp = match app
+            .oneshot(post(
+                "/api/update/config",
+                serde_json::json!({"auto_apply": false, "check_interval_hours": 12}),
+            )?)
+            .await
+        {
+            Ok(r) => r,
+            Err(never) => match never {},
+        };
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let saved = AppConfig::load_or_default(&cfg_path)?;
+        assert!(!saved.updater.enabled, "интервал записал прежнее enabled");
+        assert_eq!(saved.updater.check_interval_hours, 12);
+        let running = updater.config_snapshot().await;
+        assert!(!running.enabled);
+        assert_eq!(running.check_interval_hours, 12);
+        let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }
 

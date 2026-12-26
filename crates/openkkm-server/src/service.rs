@@ -111,6 +111,7 @@ pub(crate) async fn run_server_inner(
     manager.spawn_plug_and_play_watcher(shutdown_rx.clone());
     manager.telemetry().spawn_heartbeat(shutdown_rx.clone());
     let updater = AutoUpdater::new(config.updater.clone());
+    manager.attach_updater(updater.clone());
     let safety: std::sync::Arc<dyn crate::updater::UpdateSafety> = manager.clone();
     updater.spawn_background_checker(shutdown_rx.clone(), safety, tray_shutdown_tx.clone());
     let state = AppState {
