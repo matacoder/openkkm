@@ -96,6 +96,32 @@ pub fn is_financial_op(op: &str) -> bool {
     )
 }
 
+/// Операции, неизвестный исход которых после отправки запроса — `Indeterminate`: все
+/// финансовые операции и сверка итогов (Settlement). Сверка закрывает банковскую смену на
+/// терминале: при обрыве связи после отправки она могла пройти, и её повтор или
+/// «закрытие смены без сверки» дают расхождение итогов.
+pub fn is_outcome_sensitive_op(op: &str) -> bool {
+    is_financial_op(op) || op == ops::SETTLEMENT
+}
+
+/// Противоречие полей результата ответа на сверку: среди статуса (39), кода хоста (15) и
+/// результата команды (67) одни говорят «успешно», другие — «ошибка» (например, 39 = 1 и
+/// 15 = 00, но 67 = 16). Такой ответ не подтверждает ни успех, ни отказ сверки.
+pub fn settlement_reply_is_contradictory(reply: &SmartSaleMessage) -> bool {
+    let field = |tag| {
+        reply
+            .get_str(tag)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let signals = [
+        field(tags::STATUS).map(|s| matches!(s.as_str(), "1" | "17")),
+        field(tags::RESPONSE_CODE_HOST).map(|h| host_code_is_ok(&h)),
+        field(tags::COMMAND_RESULT).map(|c| c == "0"),
+    ];
+    signals.contains(&Some(true)) && signals.contains(&Some(false))
+}
+
 pub use openkkm_core::acquiring::{host_code_is_ok, FinancialOutcome};
 
 /// Единая классификация ответа на финансовую операцию для всех вариантов подключения

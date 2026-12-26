@@ -235,9 +235,10 @@ fn is_definite_dualconnector_error(code: &str) -> bool {
 /// Для операций, меняющих деньги, ошибки с неизвестным исходом (TIMEOUT=1, SYSTEM_ERROR=3,
 /// ERROR_CONNECT=13, неизвестные коды, неразобранный XML, тайм-аут HTTP) превращаются в
 /// `Indeterminate`: операция могла пройти в банке, повтор без сверки — двойное списание.
-/// Для информационных операций ошибка возвращается как есть.
+/// То же для сверки итогов: она могла пройти на терминале. Для информационных операций
+/// ошибка возвращается как есть.
 pub(crate) fn escalate_for_financial(op_code: &str, err: OpenKkmError) -> OpenKkmError {
-    if !crate::protocol::is_financial_op(op_code) {
+    if !crate::protocol::is_outcome_sensitive_op(op_code) {
         return err;
     }
     let tail = "исход операции неизвестен, не повторяйте её до сверки с терминалом";
@@ -783,17 +784,23 @@ impl DualConnectorHttpClient {
 /// «одобрено», отказом — согласованный отказ. Ответ без статуса или с противоречием
 /// (39 = 1 и 15 = 51, 39 = 16 и 15 = 00 и т. п.) — `Indeterminate`: банк мог провести
 /// операцию. Логика та же, что и в варианте через DualConnector.dll.
+///
+/// Для сверки итогов (Settlement) ответ может не содержать статуса (только итоги или
+/// результат команды), поэтому `Indeterminate` — только при противоречии полей результата
+/// (39 = 1 и 15 = 00, но 67 = 16 и т. п.): сверка могла пройти, а могла и нет.
 pub(crate) fn require_explicit_outcome(
     req: &SmartSaleMessage,
     reply: &SmartSaleMessage,
 ) -> Result<()> {
     use crate::protocol::tags;
     let op = req.get_str(tags::OPERATION_CODE).unwrap_or_default();
-    if !crate::protocol::is_financial_op(&op) {
-        return Ok(());
-    }
-    if crate::protocol::classify_financial_reply(reply)
-        != crate::protocol::FinancialOutcome::Ambiguous
+    if op == crate::protocol::ops::SETTLEMENT {
+        if !crate::protocol::settlement_reply_is_contradictory(reply) {
+            return Ok(());
+        }
+    } else if !crate::protocol::is_financial_op(&op)
+        || crate::protocol::classify_financial_reply(reply)
+            != crate::protocol::FinancialOutcome::Ambiguous
     {
         return Ok(());
     }

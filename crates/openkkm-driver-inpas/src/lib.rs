@@ -273,6 +273,15 @@ impl InpasDriver {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let host_is_ok = |h: &str| matches!(h, "00" | "000" | "R00" | "r00");
+        let is_service = matches!(op_code, ops::TEST_LINK | ops::SERVICE);
+        // Ненулевой результат команды (67) при «успешных» статусе и коде хоста — не успех.
+        if !is_service
+            && reply
+                .get_str(tags::COMMAND_RESULT)
+                .is_some_and(|c| !c.trim().is_empty() && c.trim() != "0")
+        {
+            return false;
+        }
 
         if let Some(st) = reply
             .get_str(tags::STATUS)
@@ -290,7 +299,6 @@ impl InpasDriver {
         if let Some(ref h) = host {
             return host_is_ok(h);
         }
-        let is_service = matches!(op_code, ops::TEST_LINK | ops::SERVICE);
         if is_service {
             if let Some(cr) = reply.get_str(tags::COMMAND_RESULT) {
                 return cr.trim() == "0";
@@ -370,6 +378,8 @@ impl InpasDriver {
     ) -> Result<SmartSaleMessage> {
         let req_op = msg.get_str(tags::OPERATION_CODE).unwrap_or_default();
         let is_financial = protocol::is_financial_op(&req_op);
+        // Сверка итогов тоже: после отправки её исход неизвестен, повтор — только после проверки.
+        let outcome_sensitive = protocol::is_outcome_sensitive_op(&req_op);
 
         match &mut self.backend {
             InpasBackend::DualConnectorHttp(client) => {
@@ -437,7 +447,7 @@ impl InpasDriver {
         for _step in 0..64 {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
-                if is_financial {
+                if outcome_sensitive {
                     return Err(OpenKkmError::Indeterminate(
                         "INPAS: истекло время ожидания подтверждения, требуется сверка".into(),
                     ));
@@ -468,7 +478,7 @@ impl InpasDriver {
                     if e.is_retryable_transport() {
                         transport.disconnect().await;
                     }
-                    if is_financial {
+                    if outcome_sensitive {
                         return Err(OpenKkmError::Indeterminate(format!("INPAS: нет подтверждённого ответа, не повторяйте операцию до сверки ({e})")));
                     }
                     if let (
@@ -509,7 +519,7 @@ impl InpasDriver {
             // Противоречие поля результата в любом кадре ответа финансовой операции (не
             // только в финальном) делает исход неизвестным: кадр, где 39 сначала «1», а затем
             // пустое, не должен пропускаться как промежуточный ради следующего отказа.
-            if is_financial && conflict.is_empty() {
+            if outcome_sensitive && conflict.is_empty() {
                 conflict.clone_from(&reply.conflicting);
             }
 
@@ -596,7 +606,7 @@ impl InpasDriver {
                     let text = format!(
                         "Терминал INPAS работает в режиме хост-прокси через ПК (запрашивает связь с банком {host_display} по USB-COM). Запустите службу INPAS DualConnector 2.0 (DC Service) и подключите терминал через http://127.0.0.1:9015, либо переведите терминал на прямой Ethernet."
                     );
-                    if is_financial {
+                    if outcome_sensitive {
                         return Err(OpenKkmError::Indeterminate(format!(
                             "{text} Операция прервана после начала обмена с банком — исход неизвестен, требуется сверка."
                         )));
@@ -626,7 +636,7 @@ impl InpasDriver {
                 first_inter_diag.as_deref().unwrap_or("пусто"),
                 last_inter_diag
             );
-            if is_financial {
+            if outcome_sensitive {
                 OpenKkmError::Indeterminate(format!(
                     "{text}; исход операции неизвестен, требуется сверка"
                 ))
@@ -638,7 +648,7 @@ impl InpasDriver {
             }
         })?;
 
-        if is_financial {
+        if outcome_sensitive {
             dualconnector::require_explicit_outcome(msg, &reply)?;
         }
 
@@ -2388,5 +2398,198 @@ mod tests {
             .await
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(resp.status, ExecuteStatus::Ok);
+    }
+
+    fn settlement_req() -> CommandRequest {
+        CommandRequest {
+            command: "Settlement".to_string(),
+            num_device: 2,
+            ..Default::default()
+        }
+    }
+
+    /// Ревью: сверка, после отправки которой терминал замолчал, — исход неизвестен
+    /// (`Indeterminate`), а не обычная ошибка тайм-аута.
+    #[tokio::test]
+    async fn settlement_without_reply_after_send_is_indeterminate() {
+        let mock = MockTransport::with_responder("inpas-settle-silent", |written| {
+            if written.len() == 1 {
+                return vec![];
+            }
+            vec![MockAction::Bytes(vec![protocol::ACK])]
+        });
+        let mut cfg = test_inpas_cfg("95039854");
+        if let Some(ref mut s) = cfg.inpas {
+            s.command_timeout_ms = 300;
+        }
+        let mut drv = InpasDriver::new(cfg, Box::new(mock));
+        let res = drv.execute(&settlement_req()).await;
+        assert!(
+            matches!(res, Err(OpenKkmError::Indeterminate(_))),
+            "{res:?}"
+        );
+    }
+
+    fn settlement_frame(status: &str, host: &str, cmd_res: Option<&str>) -> Vec<u8> {
+        let mut resp = SmartSaleMessage::new();
+        resp.set_str(tags::OPERATION_CODE, ops::SETTLEMENT);
+        resp.set_str(tags::TERMINAL_ID, "95039854");
+        resp.set_str(tags::STATUS, status);
+        resp.set_str(tags::RESPONSE_CODE_HOST, host);
+        if let Some(c) = cmd_res {
+            resp.set_str(tags::COMMAND_RESULT, c);
+        }
+        let mut bytes = vec![protocol::ACK];
+        bytes.extend_from_slice(&resp.encode_frame().unwrap_or_default());
+        bytes
+    }
+
+    /// Ревью: ответ на сверку с успешными статусом и кодом хоста, но ненулевым результатом
+    /// команды (67) — противоречие: `Indeterminate`, блокировка денежных операций не снимается.
+    /// Согласованный ответ (67 = 0) снимает её.
+    #[tokio::test]
+    async fn contradictory_settlement_reply_is_indeterminate_and_keeps_reconcile_block() {
+        // 0 — продажа без ответа, 1 — противоречивая сверка, 2 — согласованная сверка.
+        let stage = Arc::new(AtomicUsize::new(0));
+        let st = Arc::clone(&stage);
+        let mock = MockTransport::with_responder("inpas-settle-conflict", move |written| {
+            if written.len() == 1 {
+                return vec![];
+            }
+            match st.load(Ordering::SeqCst) {
+                0 => vec![MockAction::Bytes(vec![protocol::ACK])],
+                1 => vec![MockAction::Bytes(settlement_frame("1", "00", Some("16")))],
+                _ => vec![MockAction::Bytes(settlement_frame("1", "00", Some("0")))],
+            }
+        });
+        let mut cfg = test_inpas_cfg("95039854");
+        if let Some(ref mut s) = cfg.inpas {
+            s.command_timeout_ms = 300;
+        }
+        let mut drv = InpasDriver::new(cfg, Box::new(mock));
+        let pay = drv
+            .execute(&CommandRequest {
+                command: "PayByPaymentCard".to_string(),
+                num_device: 2,
+                amount: Some(15.0),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(pay, Err(OpenKkmError::Indeterminate(_))),
+            "{pay:?}"
+        );
+        assert!(drv.reconcile_required().is_some());
+
+        stage.store(1, Ordering::SeqCst);
+        let res = drv.execute(&settlement_req()).await;
+        assert!(
+            matches!(res, Err(OpenKkmError::Indeterminate(_))),
+            "{res:?}"
+        );
+        assert!(drv.reconcile_required().is_some());
+
+        stage.store(2, Ordering::SeqCst);
+        let res = drv.execute(&settlement_req()).await;
+        assert!(
+            matches!(&res, Ok(r) if r.status == ExecuteStatus::Ok),
+            "{res:?}"
+        );
+        assert!(drv.reconcile_required().is_none());
+    }
+
+    #[test]
+    fn settlement_contradiction_and_approval_rules() {
+        let msg = |st: Option<&str>, host: Option<&str>, cr: Option<&str>| {
+            let mut m = SmartSaleMessage::new();
+            m.set_str(tags::OPERATION_CODE, ops::SETTLEMENT);
+            for (tag, v) in [
+                (tags::STATUS, st),
+                (tags::RESPONSE_CODE_HOST, host),
+                (tags::COMMAND_RESULT, cr),
+            ] {
+                if let Some(v) = v {
+                    m.set_str(tag, v);
+                }
+            }
+            m
+        };
+        for (st, host, cr, contradictory) in [
+            (Some("1"), Some("00"), Some("16"), true),
+            (Some("1"), Some("51"), None, true),
+            (Some("16"), Some("00"), None, true),
+            (None, Some("00"), Some("3"), true),
+            (Some("1"), Some("00"), Some("0"), false),
+            (Some("1"), Some("00"), None, false),
+            (Some("16"), Some("51"), Some("16"), false),
+            (None, None, Some("0"), false),
+        ] {
+            let m = msg(st, host, cr);
+            assert_eq!(
+                protocol::settlement_reply_is_contradictory(&m),
+                contradictory,
+                "{st:?}/{host:?}/{cr:?}"
+            );
+        }
+        assert!(!InpasDriver::is_reply_approved(
+            ops::SETTLEMENT,
+            &msg(Some("1"), Some("00"), Some("16"))
+        ));
+        assert!(InpasDriver::is_reply_approved(
+            ops::SETTLEMENT,
+            &msg(Some("1"), Some("00"), Some("0"))
+        ));
+    }
+
+    /// Ревью: DualConnector HTTP — ошибка после отправки сверки (обрыв без ответа, errorcode
+    /// SYSTEM_ERROR, противоречивый ответ) — `Indeterminate`.
+    #[tokio::test]
+    async fn dualconnector_settlement_errors_after_send_are_indeterminate() {
+        for body in [
+            "<response><errorcode>3</errorcode></response>",
+            "<response><errorcode>1</errorcode></response>",
+            "<response><garbage/></response>",
+            "<response><field id=\"15\">00</field><field id=\"25\">59</field><field id=\"27\">95039854</field><field id=\"39\">1</field><field id=\"67\">16</field></response>",
+        ] {
+            let mut drv = dc_driver(dc_http_server(body, 1).await);
+            let res = drv.execute(&settlement_req()).await;
+            assert!(
+                matches!(res, Err(OpenKkmError::Indeterminate(_))),
+                "{body}: {res:?}"
+            );
+        }
+        // Служба приняла запрос и закрыла соединение без ответа.
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let addr = listener
+            .local_addr()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+            }
+        });
+        let mut drv = dc_driver(format!("http://{addr}"));
+        let res = drv.execute(&settlement_req()).await;
+        assert!(
+            matches!(res, Err(OpenKkmError::Indeterminate(_))),
+            "{res:?}"
+        );
+        // Согласованный успешный ответ — успех.
+        let mut drv = dc_driver(
+            dc_http_server(
+                "<response><field id=\"15\">00</field><field id=\"25\">59</field><field id=\"27\">95039854</field><field id=\"39\">1</field><field id=\"67\">0</field></response>",
+                1,
+            )
+            .await,
+        );
+        let res = drv.execute(&settlement_req()).await;
+        assert!(
+            matches!(&res, Ok(r) if r.status == ExecuteStatus::Ok),
+            "{res:?}"
+        );
     }
 }
