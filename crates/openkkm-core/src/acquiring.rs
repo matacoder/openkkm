@@ -57,8 +57,11 @@ pub fn classify_financial_codes(
 /// - одни признаки говорят «успешно», другие — «ошибка» (39 = 16, 15 = 51, но 67 = 0;
 ///   39 = 1, 15 = 00, но 67 = 16) — `Ambiguous`: сверка могла пройти, а могла и нет;
 /// - есть хотя бы один признак ошибки и нет признаков успеха — `Declined`;
-/// - признаков ошибки нет — `Approved` (успех сверки подтверждает ли ответ, решает
-///   разбор итогов; исход здесь не неизвестен).
+/// - признаков ошибки нет и есть подтверждение успеха статусом (39 = 1/17) или кодом хоста
+///   (15 = 00) — `Approved`;
+/// - признаков ошибки нет, но нет и статуса/кода хоста (только 67 = 0, только итоги или
+///   пустой ответ) — `Ambiguous`: спецификация не определяет результат команды (67) как
+///   признак успешной сверки, поэтому такой ответ успех не подтверждает.
 ///
 /// Пустые значения считаются отсутствующими.
 pub fn classify_settlement_codes(
@@ -69,18 +72,18 @@ pub fn classify_settlement_codes(
     fn norm(v: Option<&str>) -> Option<&str> {
         v.map(str::trim).filter(|v| !v.is_empty())
     }
-    let signals = [
-        norm(status).map(|s| matches!(s, "1" | "17")),
-        norm(host).map(host_code_is_ok),
-        norm(cmd_res).map(|c| c == "0"),
-    ];
+    let status = norm(status).map(|s| matches!(s, "1" | "17"));
+    let host = norm(host).map(host_code_is_ok);
+    let signals = [status, host, norm(cmd_res).map(|c| c == "0")];
+    let confirmed = status == Some(true) || host == Some(true);
     match (
         signals.contains(&Some(true)),
         signals.contains(&Some(false)),
     ) {
         (true, true) => FinancialOutcome::Ambiguous,
         (_, true) => FinancialOutcome::Declined,
-        _ => FinancialOutcome::Approved,
+        _ if confirmed => FinancialOutcome::Approved,
+        _ => FinancialOutcome::Ambiguous,
     }
 }
 
@@ -124,8 +127,12 @@ mod tests {
             (Some("16"), None, None, Declined),
             (Some("1"), Some("00"), Some("0"), Approved),
             (Some("17"), None, None, Approved),
-            (None, None, Some("0"), Approved),
-            (None, Some(" "), None, Approved),
+            (None, Some("00"), Some("0"), Approved),
+            (None, None, Some("16"), Declined),
+            // Нет статуса и кода хоста — успех сверки не подтверждён.
+            (None, None, Some("0"), Ambiguous),
+            (None, Some(" "), None, Ambiguous),
+            (None, None, None, Ambiguous),
         ] {
             assert_eq!(
                 classify_settlement_codes(st, host, cr),
