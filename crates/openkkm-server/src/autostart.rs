@@ -835,7 +835,7 @@ pub(crate) fn change_autostart_in_config(
     config_path: &Path,
     enabled: bool,
 ) -> Result<AutostartStatus> {
-    let mut cfg = openkkm_core::AppConfig::load_or_default(config_path).map_err(|e| {
+    let cfg = openkkm_core::AppConfig::load_or_default(config_path).map_err(|e| {
         OpenKkmError::Storage(format!(
             "Не удалось прочитать конфигурацию, автозапуск не изменён: {e}"
         ))
@@ -866,13 +866,15 @@ pub(crate) fn change_autostart_in_config(
         ops.disable()
     };
     let status = changed.map_err(|e| restore(format!("Не удалось {action} автозапуск: {e}")))?;
-    cfg.server.auto_start = enabled;
-    cfg.save(config_path).map_err(|e| {
-        restore(format!(
-            "Не удалось сохранить настройку автозапуска в {}: {e}",
-            config_path.display()
-        ))
-    })?;
+    // Меняется только auto_start — в конфигурации, прочитанной с диска под блокировкой:
+    // параллельные сохранения работающего сервера (устройства, пароль) не затираются.
+    openkkm_core::AppConfig::save_with(config_path, &cfg, |c| c.server.auto_start = enabled)
+        .map_err(|e| {
+            restore(format!(
+                "Не удалось сохранить настройку автозапуска в {}: {e}",
+                config_path.display()
+            ))
+        })?;
     Ok(status)
 }
 
@@ -2714,6 +2716,8 @@ mod tests {
     struct MemAutostart {
         state: std::sync::Mutex<AutostartSnapshot>,
         calls: std::sync::Mutex<Vec<&'static str>>,
+        /// Выполняется во время изменения автозапуска (параллельное сохранение сервером).
+        during_change: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl MemAutostart {
@@ -2726,6 +2730,9 @@ mod tests {
         fn set(&self, call: &'static str, entry: Option<String>) -> Result<AutostartStatus> {
             if let Ok(mut c) = self.calls.lock() {
                 c.push(call);
+            }
+            if let Some(hook) = &self.during_change {
+                hook();
             }
             if let Ok(mut s) = self.state.lock() {
                 s.launches = entry.is_some();
@@ -2773,6 +2780,7 @@ mod tests {
         let mem = || MemAutostart {
             state: std::sync::Mutex::new(AutostartSnapshot::default()),
             calls: std::sync::Mutex::new(Vec::new()),
+            during_change: None,
         };
 
         // Повреждённая конфигурация: автозапуск не трогается.
@@ -2786,11 +2794,12 @@ mod tests {
         );
         assert!(ops.calls().is_empty(), "{:?}", ops.calls());
 
-        // Сохранение невозможно (на месте временного файла — каталог): откат и ошибка.
+        // Сохранение невозможно (на месте файла блокировки — каталог): откат и ошибка.
         openkkm_core::AppConfig::default()
             .save(&cfg)
             .map_err(|e| e.to_string())?;
-        let blocker = cfg.with_extension("toml.tmp");
+        let blocker = cfg.with_added_extension("lock");
+        let _ = std::fs::remove_file(&blocker);
         std::fs::create_dir_all(blocker.join("x")).map_err(|e| e.to_string())?;
         let ops = mem();
         let err = change_autostart_in_config(&ops, &cfg, true).err();
@@ -2810,6 +2819,42 @@ mod tests {
         let saved = openkkm_core::AppConfig::load_or_default(&cfg).map_err(|e| e.to_string())?;
         assert!(saved.server.auto_start);
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Ревью: CLI читал конфигурацию до изменения автозапуска и сохранял её целиком —
+    /// устройства и пароль, сохранённые работающим сервером в это время, затирались.
+    /// Теперь CLI меняет только `auto_start` в конфигурации, прочитанной с диска при записи.
+    #[test]
+    fn cli_autostart_keeps_concurrent_server_save() -> std::result::Result<(), String> {
+        let dir =
+            std::env::temp_dir().join(format!("openkkm-cli-concurrent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let cfg = dir.join("openkkm.toml");
+        let mut initial = AppConfig::default();
+        initial.server.auto_start = false;
+        initial.save(&cfg).map_err(|e| e.to_string())?;
+        let server_cfg = cfg.clone();
+        let ops = MemAutostart {
+            state: std::sync::Mutex::new(AutostartSnapshot::default()),
+            calls: std::sync::Mutex::new(Vec::new()),
+            // Работающий сервер сохраняет пароль, пока CLI меняет автозапуск.
+            during_change: Some(Box::new(move || {
+                let _ = AppConfig::save_with(&server_cfg, &AppConfig::default(), |c| {
+                    c.server.auth_password = "новый-пароль".into();
+                });
+            })),
+        };
+        let res = change_autostart_in_config(&ops, &cfg, true).map(|_| ());
+        let saved = AppConfig::load_or_default(&cfg).map_err(|e| e.to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+        res.map_err(|e| e.to_string())?;
+        let saved = saved?;
+        assert!(saved.server.auto_start, "auto_start из CLI не сохранён");
+        assert_eq!(
+            saved.server.auth_password, "новый-пароль",
+            "CLI затёр пароль, сохранённый сервером"
+        );
         Ok(())
     }
 

@@ -1802,18 +1802,14 @@ impl DeviceManager {
         &self.telemetry
     }
 
-    /// Сохраняет кандидата конфигурации на диск и только после успешной записи применяет
-    /// его в памяти: при ошибке записи настройки не меняются (ни в памяти, ни на диске).
+    /// Сохраняет изменение `patch` на диск и только после успешной записи применяет его в
+    /// памяти: при ошибке записи настройки не меняются (ни в памяти, ни на диске).
     async fn save_config_with<F>(&self, patch: F) -> Result<AppConfig>
     where
-        F: FnOnce(&mut AppConfig),
+        F: Fn(&mut AppConfig),
     {
         let mut app_cfg = self.config.write().await;
-        let mut candidate = app_cfg.clone();
-        patch(&mut candidate);
-        if let Some(ref path) = self.config_path {
-            candidate.save_changes(&app_cfg, path)?;
-        }
+        let candidate = self.patch_and_save(&app_cfg, patch)?;
         *app_cfg = candidate.clone();
         // Сохранённые настройки автообновления сразу действуют в работающем экземпляре:
         // иначе мастер или другая страница сохранили бы `enabled`, а автообновление
@@ -1821,6 +1817,24 @@ impl DeviceManager {
         if let Some(updater) = self.updater.get() {
             updater.update_config(candidate.updater.clone()).await;
         }
+        Ok(candidate)
+    }
+
+    /// Применить `patch` к конфигурации с диска (чтение-изменение-запись под блокировкой
+    /// файла, [`AppConfig::save_with`]) и к снимку `current` из памяти; возвращает новый
+    /// снимок для памяти. Поля, которые задаёт `patch`, записываются всегда, остальные на
+    /// диске остаются как есть (их могли изменить в обход сервера, например CLI). Память
+    /// обновляется применением того же `patch`: в ней есть параметры запуска (`--port`,
+    /// вычисленный каталог данных), которых нет в файле.
+    fn patch_and_save<F>(&self, current: &AppConfig, patch: F) -> Result<AppConfig>
+    where
+        F: Fn(&mut AppConfig),
+    {
+        if let Some(ref path) = self.config_path {
+            AppConfig::save_with(path, current, &patch)?;
+        }
+        let mut candidate = current.clone();
+        patch(&mut candidate);
         Ok(candidate)
     }
 
@@ -1845,7 +1859,7 @@ impl DeviceManager {
         let instance_id = self.telemetry.instance_id().to_string();
         self.save_config_with(|cfg| {
             cfg.telemetry.enabled = enabled;
-            cfg.telemetry.instance_id = Some(instance_id);
+            cfg.telemetry.instance_id = Some(instance_id.clone());
         })
         .await?;
         self.telemetry.set_enabled(enabled);
@@ -1887,7 +1901,7 @@ impl DeviceManager {
         patch: F,
     ) -> Result<crate::autostart::AutostartStatus>
     where
-        F: FnOnce(&mut AppConfig) + Send + 'static,
+        F: Fn(&mut AppConfig) + Send + Sync + 'static,
     {
         self.run_detached(move |mgr| async move {
             mgr.change_autostart_and_save_inner(enabled, patch).await
@@ -1901,7 +1915,7 @@ impl DeviceManager {
         patch: F,
     ) -> Result<crate::autostart::AutostartStatus>
     where
-        F: FnOnce(&mut AppConfig),
+        F: Fn(&mut AppConfig),
     {
         let _autostart = self.autostart_lock.lock().await;
         let ops = self.autostart_ops();
@@ -2071,7 +2085,7 @@ impl DeviceManager {
         self.change_autostart_and_save(auto_start, move |cfg| {
             cfg.updater.enabled = updater_enabled;
             cfg.telemetry.enabled = telemetry_enabled;
-            cfg.telemetry.instance_id = Some(instance_id);
+            cfg.telemetry.instance_id = Some(instance_id.clone());
         })
         .await?;
         self.telemetry.set_enabled(telemetry_enabled);
@@ -2112,12 +2126,7 @@ impl DeviceManager {
         let next = patch(&current);
         // Сначала на диск, потом в память: при ошибке записи настройки не меняются.
         let mut app_cfg = self.config.write().await;
-        let mut candidate = app_cfg.clone();
-        candidate.permit_regim = next.clone();
-        if let Some(ref path) = self.config_path {
-            candidate.save_changes(&app_cfg, path)?;
-        }
-        *app_cfg = candidate;
+        *app_cfg = self.patch_and_save(&app_cfg, |c| c.permit_regim = next.clone())?;
         drop(app_cfg);
         self.permit_client.update_config(next).await;
         Ok(())
@@ -2147,15 +2156,12 @@ impl DeviceManager {
         // Сначала запись на диск, затем применение: при ошибке записи сервер продолжает
         // работать со старыми логином/паролем, а не остаётся без защиты.
         let mut app_cfg = self.config.write().await;
-        let mut next = app_cfg.clone();
-        next.server.auth_user = auth_user;
-        next.server.auth_password = auth_password;
-        next.server.allowed_origins = allowed_origins;
-        next.server.https_port = https_port;
-        if let Some(ref path) = self.config_path {
-            next.save_changes(&app_cfg, path)?;
-        }
-        *app_cfg = next;
+        *app_cfg = self.patch_and_save(&app_cfg, |c| {
+            c.server.auth_user = auth_user.clone();
+            c.server.auth_password = auth_password.clone();
+            c.server.allowed_origins = allowed_origins.clone();
+            c.server.https_port = https_port;
+        })?;
         self.security_updated.store(true, Ordering::Release);
         Ok(())
     }
@@ -2477,14 +2483,11 @@ impl DeviceManager {
                 }
             }
             let mut config = self.config.write().await;
-            let mut next = config.clone();
-            next.devices.retain(|d| !affected(d.num_device));
-            next.devices.extend(devices.iter().cloned());
-            next.devices.sort_by_key(|d| d.num_device);
-            if let Some(path) = &self.config_path {
-                next.save_changes(&config, path)?;
-            }
-            *config = next;
+            *config = self.patch_and_save(&config, |next| {
+                next.devices.retain(|d| !affected(d.num_device));
+                next.devices.extend(devices.iter().cloned());
+                next.devices.sort_by_key(|d| d.num_device);
+            })?;
             Ok(())
         }
         .await;
@@ -3202,7 +3205,8 @@ impl DeviceManager {
     /// Сохраняет настройки автообновления (сначала на диск, затем в память). Применять их
     /// к модулю обновления можно только после успешного сохранения.
     pub async fn update_updater_config(&self, next: UpdateConfig) -> Result<()> {
-        self.save_config_with(|cfg| cfg.updater = next).await?;
+        self.save_config_with(|cfg| cfg.updater = next.clone())
+            .await?;
         Ok(())
     }
 
@@ -3210,7 +3214,7 @@ impl DeviceManager {
     /// снимка работающего автообновления) и сохранить; возвращает сохранённые настройки.
     pub async fn patch_updater_config<F>(&self, patch: F) -> Result<UpdateConfig>
     where
-        F: FnOnce(&mut UpdateConfig),
+        F: Fn(&mut UpdateConfig),
     {
         Ok(self
             .save_config_with(|cfg| patch(&mut cfg.updater))
@@ -4927,13 +4931,15 @@ impl DeviceManager {
         let mut saved = Ok(());
         {
             let mut app_cfg = self.config.write().await;
-            let base = app_cfg.clone();
-            if let Some(d) = app_cfg.devices.iter_mut().find(|d| d.num_device == num) {
-                d.enabled = enabled;
-            }
+            let set_enabled = |cfg: &mut AppConfig| {
+                if let Some(d) = cfg.devices.iter_mut().find(|d| d.num_device == num) {
+                    d.enabled = enabled;
+                }
+            };
             if let Some(ref path) = self.config_path {
-                saved = app_cfg.save_changes(&base, path).map(|_| ());
+                saved = AppConfig::save_with(path, &app_cfg, set_enabled).map(|_| ());
             }
+            set_enabled(&mut app_cfg);
         }
         let mut resp = CommandResponse::ok("OnOffUnut", id_cmd, num);
         if let Err(e) = saved {
@@ -8079,6 +8085,46 @@ mod late_result_tests {
             !saved.server.auto_start,
             "сервер перезаписал auto_start, изменённый из командной строки"
         );
+        Ok(())
+    }
+
+    // Ревью: сохранение сравнивало кандидата со снимком в памяти. CLI включил auto_start
+    // в файле, а сервер (в памяти auto_start = false) выставляет false: значение совпадало
+    // со снимком, поле пропускалось, и на диске оставалось true. Явно заданное операцией
+    // поле теперь записывается всегда.
+    #[tokio::test]
+    async fn explicit_autostart_off_overrides_external_on() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("openkkm-cfg-explicit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let cfg_path = dir.join("openkkm.toml");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir.clear();
+        cfg.server.auto_start = false;
+        cfg.telemetry.enabled = false;
+        cfg.devices.clear();
+        cfg.save(&cfg_path)?;
+        let fake = FakeAutostart::new(false);
+        let mgr = DeviceManager::new(cfg, Some(cfg_path.clone()))?;
+        mgr.set_autostart_ops(fake.clone());
+        // CLI включил auto_start в файле в обход сервера (автозапуск в ОС не включён).
+        let mut external = AppConfig::load_or_default(&cfg_path)?;
+        external.server.auto_start = true;
+        external.server.auth_user = "из-cli".into();
+        external.save(&cfg_path)?;
+
+        mgr.set_autostart_enabled(false).await?;
+        let saved = AppConfig::load_or_default(&cfg_path)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !saved.server.auto_start,
+            "auto_start = false не записан: на диске осталось значение из CLI"
+        );
+        assert_eq!(
+            saved.server.auth_user, "из-cli",
+            "внешнее изменение затёрто"
+        );
+        assert!(!mgr.config.read().await.server.auto_start);
         Ok(())
     }
 

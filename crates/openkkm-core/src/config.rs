@@ -584,55 +584,71 @@ impl AppConfig {
         })
     }
 
-    /// Сохранить только изменения `self` относительно `base` (снимка до изменения) поверх
-    /// текущего файла на диске; возвращает записанную конфигурацию.
+    /// Чтение-изменение-запись файла конфигурации под межпроцессной блокировкой: `change`
+    /// применяется к конфигурации, прочитанной с диска (а не к снимку в памяти), результат
+    /// записывается и возвращается.
     ///
-    /// Файл мог измениться в обход работающего сервера (например, `autostart off` из
-    /// командной строки): запись целиком снимка из памяти вернула бы прежние значения.
-    /// Поля, которые изменение не затрагивает, остаются такими, как в файле. Если файла
-    /// нет или он не читается, записывается `self` целиком.
-    pub fn save_changes(&self, base: &AppConfig, path: &Path) -> crate::Result<AppConfig> {
-        let on_disk = if path.is_file() {
+    /// Файл мог измениться в обход вызывающего (`autostart on/off` из командной строки
+    /// параллельно с работающим сервером): поля, которые `change` не трогает, остаются
+    /// такими, как в файле, а поля, которые `change` задаёт, записываются всегда — даже
+    /// если значение совпадает со снимком в памяти вызывающего. Если файла нет или он не
+    /// читается, `change` применяется к `fallback`.
+    pub fn save_with<F>(path: &Path, fallback: &AppConfig, change: F) -> crate::Result<AppConfig>
+    where
+        F: FnOnce(&mut AppConfig),
+    {
+        let _lock = ConfigLock::acquire(path)?;
+        let mut cfg = if path.is_file() {
             match AppConfig::load_or_default(path) {
-                Ok(c) => Some(c),
+                Ok(c) => c,
                 Err(e) => {
-                    tracing::warn!(error = %e, "Конфигурация на диске не читается — записывается конфигурация работающего сервера");
-                    None
+                    tracing::warn!(error = %e, "Конфигурация на диске не читается — изменение применяется к конфигурации в памяти");
+                    fallback.clone()
                 }
             }
         } else {
-            None
+            fallback.clone()
         };
-        let Some(on_disk) = on_disk else {
-            self.save(path)?;
-            return Ok(self.clone());
-        };
-        let to_value = |c: &AppConfig| {
-            serde_json::to_value(c).map_err(|e| {
-                crate::OpenKkmError::Storage(format!("Ошибка сериализации конфига: {e}"))
-            })
-        };
-        let mut merged = to_value(&on_disk)?;
-        merge_changes(&mut merged, &to_value(base)?, &to_value(self)?);
-        let merged: AppConfig = serde_json::from_value(merged).map_err(|e| {
-            crate::OpenKkmError::Storage(format!("Ошибка объединения конфига: {e}"))
-        })?;
-        merged.save(path)?;
-        Ok(merged)
+        change(&mut cfg);
+        cfg.write_unlocked(path)?;
+        Ok(cfg)
     }
 
-    pub fn save(&self, path: &Path) -> crate::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    crate::OpenKkmError::Storage(format!("Не удалось создать каталог конфига: {e}"))
-                })?;
-            }
+    /// Создать файл конфигурации с настройками по умолчанию, если его нет (чистая
+    /// установка): автозапуск регистрируется с явным `--config`, и без файла следующий
+    /// запуск завершился бы ошибкой «файл не найден». Возвращает `true`, если файл создан.
+    pub fn create_default_if_missing(path: &Path) -> crate::Result<bool> {
+        if path.try_exists().map_err(|e| {
+            crate::OpenKkmError::Storage(format!(
+                "Не удалось проверить файл конфигурации {}: {e}",
+                path.display()
+            ))
+        })? {
+            return Ok(false);
         }
+        let _lock = ConfigLock::acquire(path)?;
+        if path.exists() {
+            return Ok(false);
+        }
+        AppConfig::default().write_unlocked(path)?;
+        tracing::info!(path = %path.display(), "Создан файл конфигурации по умолчанию");
+        Ok(true)
+    }
+
+    /// Записать конфигурацию целиком (под межпроцессной блокировкой файла конфигурации).
+    pub fn save(&self, path: &Path) -> crate::Result<()> {
+        let _lock = ConfigLock::acquire(path)?;
+        self.write_unlocked(path)
+    }
+
+    /// Атомарная запись: уникальный временный файл рядом, затем переименование. Вызывающий
+    /// держит [`ConfigLock`].
+    fn write_unlocked(&self, path: &Path) -> crate::Result<()> {
         let body = toml::to_string_pretty(self).map_err(|e| {
             crate::OpenKkmError::Storage(format!("Ошибка сериализации конфига: {e}"))
         })?;
-        let tmp_path = path.with_extension("toml.tmp");
+        // Своё имя временного файла у каждой записи: процессы и потоки не пишут в один файл.
+        let tmp_path = path.with_added_extension(unique_tmp_suffix());
         if let Err(e) = write_replacement_file(&tmp_path, path, body.as_bytes()) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(crate::OpenKkmError::Storage(format!(
@@ -647,36 +663,89 @@ impl AppConfig {
     }
 }
 
-/// Перенести в `target` изменения `ours` относительно `base`: изменённые поля объектов —
-/// рекурсивно, прочие значения (числа, строки, списки) — целиком.
-fn merge_changes(
-    target: &mut serde_json::Value,
-    base: &serde_json::Value,
-    ours: &serde_json::Value,
-) {
-    use serde_json::Value;
-    let (Value::Object(t), Value::Object(b), Value::Object(o)) = (&mut *target, base, ours) else {
-        if base != ours {
-            *target = ours.clone();
-        }
-        return;
-    };
-    for (k, ov) in o {
-        match (b.get(k), t.get_mut(k)) {
-            (Some(bv), _) if bv == ov => {}
-            (Some(bv @ Value::Object(_)), Some(tv @ Value::Object(_))) if ov.is_object() => {
-                merge_changes(tv, bv, ov)
+/// Сколько ждать межпроцессную блокировку файла конфигурации.
+const CONFIG_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Межпроцессная блокировка файла конфигурации: отдельный файл `<конфиг>.lock` рядом с
+/// ним (сам конфиг заменяется переименованием, блокировка на нём не держалась бы).
+/// Файл блокировки не удаляется: иначе два процесса могли бы заблокировать разные файлы.
+/// Снимается при освобождении значения и при завершении процесса.
+pub struct ConfigLock {
+    _file: std::fs::File,
+}
+
+impl ConfigLock {
+    pub fn acquire(config: &Path) -> crate::Result<Self> {
+        Self::acquire_with_timeout(config, CONFIG_LOCK_TIMEOUT)
+    }
+
+    fn acquire_with_timeout(config: &Path, timeout: std::time::Duration) -> crate::Result<Self> {
+        if let Some(parent) = config.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    crate::OpenKkmError::Storage(format!("Не удалось создать каталог конфига: {e}"))
+                })?;
             }
-            _ => {
-                t.insert(k.clone(), ov.clone());
+        }
+        let lock_path = config.with_added_extension("lock");
+        let file = open_lock_file(&lock_path).map_err(|e| {
+            crate::OpenKkmError::Storage(format!(
+                "Не удалось открыть файл блокировки конфигурации {}: {e}",
+                lock_path.display()
+            ))
+        })?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(crate::OpenKkmError::Storage(format!(
+                        "Конфигурация {} занята другим процессом OpenKKM дольше {} с — \
+                         настройки не сохранены, повторите попытку",
+                        config.display(),
+                        timeout.as_secs()
+                    )))
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(crate::OpenKkmError::Storage(format!(
+                        "Не удалось заблокировать конфигурацию {}: {e}",
+                        lock_path.display()
+                    )))
+                }
             }
         }
     }
-    for k in b.keys() {
-        if !o.contains_key(k) {
-            t.remove(k);
-        }
+}
+
+/// Файл блокировки пустой (секретов в нём нет) — `0644`: служба и администратор (`sudo`)
+/// блокируют один и тот же файл; без права записи он открывается только для чтения.
+fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o644);
     }
+    match opts.open(path) {
+        Ok(f) => Ok(f),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => std::fs::File::open(path),
+        Err(e) => Err(e),
+    }
+}
+
+/// Уникальное расширение временного файла записи: PID, время и счётчик в процессе.
+fn unique_tmp_suffix() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or_default();
+    format!("{}-{nanos:x}-{n}.tmp", std::process::id())
 }
 
 /// Записать `tmp` — замену файла `original` (затем `tmp` переименовывается в `original`).
@@ -1277,12 +1346,15 @@ mod path_tests {
         cfg.save(&path)?;
         let saved = std::fs::metadata(&path)?;
         let text = std::fs::read_to_string(&path)?;
-        let leftovers = std::fs::read_dir(&dir)?.count();
+        let leftovers = std::fs::read_dir(&dir)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
         std::fs::remove_dir_all(&dir)?;
         assert_eq!(saved.mode() & 0o777, 0o640, "права исходного файла");
         assert_eq!((saved.uid(), saved.gid()), (uid, gid), "владелец и группа");
         assert!(text.contains("auto_start = true"));
-        assert_eq!(leftovers, 1, "временный файл не остаётся");
+        assert_eq!(leftovers, 0, "временный файл не остаётся");
         Ok(())
     }
 
@@ -1581,6 +1653,27 @@ mod data_dir_migration_tests {
         assert_eq!(resolve_data_dir(&sb.config, "", &sb.env), None);
         Ok(())
     }
+
+    // Ревью: на чистой установке сервер стартовал без файла конфигурации, а автозапуск
+    // регистрировался с явным `--config`. Если закрыть сервер до мастера, следующий запуск
+    // по автозапуску завершался ошибкой «файл конфигурации не найден».
+    #[test]
+    fn clean_install_writes_default_config_for_explicit_autostart_path(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let sb = sandbox("fresh-create")?;
+        let portable = DefaultPathEnv::default();
+        load_config_for_run(&sb.config, false, &portable)?;
+        assert!(AppConfig::create_default_if_missing(&sb.config)?);
+        assert!(sb.config.is_file(), "файл конфигурации не создан");
+        // Запуск по автозапуску — с явным путём.
+        let cfg = load_config_for_run(&sb.config, true, &portable)?;
+        assert_eq!(cfg.server.port, ServerConfig::default().port);
+        // Существующий файл не перезаписывается.
+        AppConfig::save_with(&sb.config, &cfg, |c| c.server.port = 1234)?;
+        assert!(!AppConfig::create_default_if_missing(&sb.config)?);
+        assert_eq!(AppConfig::load_or_default(&sb.config)?.server.port, 1234);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1609,6 +1702,119 @@ mod empty_config_tests {
         std::fs::remove_file(&path).map_err(|e| e.to_string())?;
         assert!(AppConfig::load_or_default(&path).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod save_with_tests {
+    use super::*;
+
+    fn temp_config(tag: &str) -> Result<PathBuf, std::io::Error> {
+        let dir = std::env::temp_dir().join(format!(
+            "openkkm-save-with-{tag}-{}-{}",
+            std::process::id(),
+            unique_tmp_suffix()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir.join(CONFIG_FILE_NAME))
+    }
+
+    fn cleanup(path: &Path) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    // Ревью: сохранение сравнивало кандидата со снимком в памяти; если поле на диске
+    // изменено извне (CLI включил auto_start), а сервер выставляет то же значение, что
+    // было в памяти (false), поле пропускалось и на диске оставалось true.
+    #[test]
+    fn explicitly_set_field_is_written_even_if_memory_had_same_value(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_config("explicit")?;
+        let mut memory = AppConfig::default();
+        memory.server.auto_start = false;
+        let mut external = memory.clone();
+        external.server.auto_start = true;
+        external.server.auth_user = "из-cli".into();
+        external.save(&path)?;
+
+        let saved = AppConfig::save_with(&path, &memory, |c| c.server.auto_start = false)?;
+        let on_disk = AppConfig::load_or_default(&path)?;
+        cleanup(&path);
+        assert!(!saved.server.auto_start);
+        assert!(!on_disk.server.auto_start, "явно заданное поле не записано");
+        assert_eq!(
+            on_disk.server.auth_user, "из-cli",
+            "внешнее изменение затёрто"
+        );
+        Ok(())
+    }
+
+    // Ревью: CLI и сервер сохраняли конфигурацию целиком из своих снимков и через общий
+    // временный файл — параллельные изменения терялись. Чтение-изменение-запись под
+    // межпроцессной блокировкой: сохраняются оба потока изменений.
+    #[test]
+    fn concurrent_writers_keep_both_changes() -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_config("concurrent")?;
+        AppConfig::default().save(&path)?;
+        const N: usize = 40;
+        let writer = |tag: &'static str| {
+            let path = path.clone();
+            std::thread::spawn(move || -> crate::Result<()> {
+                for i in 0..N {
+                    AppConfig::save_with(&path, &AppConfig::default(), |c| {
+                        c.server.allowed_origins.push(format!("{tag}-{i}"));
+                    })?;
+                }
+                Ok(())
+            })
+        };
+        let a = writer("сервер");
+        let b = writer("cli");
+        let ra = a.join().map_err(|_| "поток сервера завершился аварийно")?;
+        let rb = b.join().map_err(|_| "поток CLI завершился аварийно")?;
+        let on_disk = AppConfig::load_or_default(&path);
+        let leftovers = path
+            .parent()
+            .map(|d| {
+                std::fs::read_dir(d)
+                    .map(|it| {
+                        it.filter_map(|e| e.ok())
+                            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                            .count()
+                    })
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        cleanup(&path);
+        ra?;
+        rb?;
+        let origins = on_disk?.server.allowed_origins;
+        for tag in ["сервер", "cli"] {
+            for i in 0..N {
+                let item = format!("{tag}-{i}");
+                assert!(origins.contains(&item), "потеряно изменение {item}");
+            }
+        }
+        assert_eq!(leftovers, 0, "временные файлы остались");
+        Ok(())
+    }
+
+    #[test]
+    fn busy_lock_times_out_with_error() -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_config("busy")?;
+        let held = ConfigLock::acquire(&path)?;
+        let res = ConfigLock::acquire_with_timeout(&path, std::time::Duration::from_millis(100));
+        drop(held);
+        let again = ConfigLock::acquire(&path).map(drop);
+        cleanup(&path);
+        let Err(e) = res else {
+            return Err("вторая блокировка получена, пока первая удерживается".into());
+        };
+        assert!(e.to_string().contains("занята другим процессом"), "{e}");
+        again?;
         Ok(())
     }
 }
