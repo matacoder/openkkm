@@ -118,6 +118,11 @@ pub fn openapi_spec(port: u16) -> Value {
         ("/api/shortcuts", "post", "Создать или обновить ярлыки"),
         ("/api/logs", "get", "Просмотреть журнал с фильтром"),
         ("/api/logs/download/{file}", "get", "Скачать файл журнала"),
+        (
+            "/api/diag/archive",
+            "get",
+            "Скачать диагностический архив (ZIP) для поддержки: секреты скрыты, журналы обезличены. Из браузера — только со страницы OpenKKM этого компьютера и с X-OpenKKM-CSRF",
+        ),
         ("/api/logs/open-folder", "post", "Открыть папку журналов"),
         (
             "/api/events/stream",
@@ -206,6 +211,7 @@ pub fn openapi_spec(port: u16) -> Value {
     for (path, mime) in [
         ("/api/events/stream", "text/event-stream"),
         ("/api/logs/download/{file}", "text/plain"),
+        ("/api/diag/archive", "application/zip"),
     ] {
         paths[path]["get"]["responses"]["200"]["content"][mime] =
             json!({"schema":{"type":"string"}});

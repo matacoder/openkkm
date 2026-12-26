@@ -637,6 +637,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button class="btn primary" id="btn-diag-fix-all" disabled onclick="runDiagnosticFix('fix_all', null)">Починить всё автоматически</button>
             <button class="btn" id="btn-diag-scan" onclick="loadDiagnosticsPanel()">Проверить снова</button>
+            <button class="btn" id="btn-diag-archive" onclick="downloadDiagArchive(this)" title="ZIP для поддержки: версия, конфигурация без паролей и ключей, состояние устройств, обезличенные журналы">Собрать диагностический архив</button>
           </div>
         </div>
         <div id="diag-summary-box" style="margin-bottom:12px;"></div>
@@ -884,6 +885,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             <button class="btn sm" onclick="loadLogsPanel()">Обновить</button>
             <button class="btn sm primary" id="btn-log-download" onclick="downloadActiveLog()">Скачать .log</button>
             <button class="btn sm" onclick="openLogsFolder()">Папка логов</button>
+            <button class="btn sm" id="btn-log-diag-archive" onclick="downloadDiagArchive(this)" title="ZIP для поддержки с обезличенными журналами">Диагностический архив</button>
           </div>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">
@@ -2661,6 +2663,36 @@ async function openLogsFolder() {
     const d = await (await apiFetch("/api/logs/open-folder", { method: "POST" })).json();
     if (!d.ok) toast("Ошибка: " + (d.error || ""));
   } catch (e) { showFailure(e); }
+}
+
+function diagFileName(disposition) {
+  const m = /filename="([^"]+)"/.exec(disposition || "");
+  return m ? m[1] : "openkkm-diag.zip";
+}
+// Диагностический архив: GET с CSRF-токеном (apiFetch), сохранение через ссылку на Blob.
+async function downloadDiagArchive(btn) {
+  const caption = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "Собираем архив…"; }
+  try {
+    const opts = { cache: "no-store" };
+    if (typeof AbortSignal !== "undefined" && AbortSignal.timeout) opts.signal = AbortSignal.timeout(180000);
+    const r = await apiFetch("/api/diag/archive", opts);
+    const blob = await r.blob();
+    const name = diagFileName(r.headers.get("Content-Disposition"));
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    toast("Архив " + name + " (" + fmtSize(blob.size) + ") сохранён в «Загрузки». Пароли и персональные данные в нём скрыты — отправьте файл в поддержку");
+  } catch (e) {
+    showFailure(e);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = caption; }
+  }
 }
 
 async function bootstrap() {

@@ -60,6 +60,16 @@ enum Commands {
     },
     /// Run as a Windows Service (invoked by Windows SCM)
     Service,
+    /// Собрать диагностический архив (ZIP) для поддержки: с работающего сервера, а если он
+    /// не запущен — из конфигурации и файлов каталога данных
+    Diag {
+        /// Файл или каталог для архива (по умолчанию — текущий каталог)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Не обращаться к работающему серверу
+        #[arg(long, default_value_t = false)]
+        offline: bool,
+    },
 }
 
 fn main() {
@@ -121,6 +131,39 @@ async fn async_main() {
                 Ok(_) => println!("Конфигурация {} в порядке", config_path.display()),
                 Err(e) => {
                     eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Diag { output, offline } => {
+            let cfg = match AppConfig::load_or_default(&config_path) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            };
+            let data_dir = openkkm_core::config::resolve_data_dir(
+                &config_path,
+                &cfg.server.data_dir,
+                &path_env,
+            )
+            .map(|r| r.path)
+            .or_else(|| {
+                let d = cfg.server.data_dir.trim();
+                (!d.is_empty()).then(|| PathBuf::from(d))
+            });
+            match openkkm_server::diag_archive::run_cli(&cfg, data_dir, output.as_deref(), offline)
+                .await
+            {
+                Ok((path, source)) => {
+                    println!(
+                        "Диагностический архив: {} (источник: {source})",
+                        path.display()
+                    )
+                }
+                Err(e) => {
+                    eprintln!("Не удалось собрать диагностический архив: {e}");
                     std::process::exit(1);
                 }
             }

@@ -36,6 +36,9 @@ sysinfo.workspace = true
 encoding_rs.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 async-trait.workspace = true
+# Диагностический архив (UX-01): только запись/чтение ZIP со сжатием deflate (miniz_oxide).
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"

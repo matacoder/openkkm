@@ -78,7 +78,7 @@ pub fn still_running_response(
 }
 
 /// Исход команды ещё не определён: выполняется, не подтверждён или требует сверки.
-fn is_unresolved(r: &CommandRecord) -> bool {
+pub(crate) fn is_unresolved(r: &CommandRecord) -> bool {
     matches!(r.status, ExecuteStatus::Run | ExecuteStatus::NotRun)
         || r.response.indeterminate
         || r.response.requires_reconciliation
@@ -2306,6 +2306,16 @@ impl DeviceManager {
 
     pub fn recent_commands(&self, limit: usize) -> Vec<CommandRecord> {
         self.store.recent(limit)
+    }
+
+    /// Журнал команд — для сводки диагностического архива (только чтение).
+    pub fn command_store(&self) -> Arc<CommandStore> {
+        Arc::clone(&self.store)
+    }
+
+    /// Время запуска сервера (аптайм в диагностическом архиве).
+    pub fn started_at(&self) -> DateTime<Utc> {
+        self.started_at
     }
 
     async fn lock_devices(&self) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>> {
