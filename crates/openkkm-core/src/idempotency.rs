@@ -1,3 +1,4 @@
+use crate::acquiring::{classify_financial_codes, host_code_is_decline, FinancialOutcome};
 use crate::api::{CommandResponse, ExecuteStatus, ProcessingResult};
 use crate::error::{OpenKkmError, Result};
 use chrono::{DateTime, Utc};
@@ -706,6 +707,38 @@ fn legacy_read_only_command(command: &str) -> bool {
     )
 }
 
+/// Фискальные и денежные команды ККТ: повтор после неизвестного исхода даёт второй
+/// фискальный документ (чек, внесение, выплату, открытие/закрытие смены, регистрацию).
+fn legacy_fiscal_command(command: &str) -> bool {
+    matches!(
+        command,
+        "RegisterCheck"
+            | "DepositingCash"
+            | "PaymentCash"
+            | "OpenShift"
+            | "CloseShift"
+            | "KkmRegOfd"
+    )
+}
+
+/// Ошибки выпущенных версий, после которых исход отправленной устройству команды не
+/// известен: `Transport` (в том числе ввод-вывод порта и разрыв соединения), `Protocol`
+/// (ошибка LRC/CRC, неожиданный кадр), `Timeout`, `Internal` (сбой задачи драйвера),
+/// `Storage`. Ищутся в любом месте текста: ошибка могла быть обёрнута префиксом.
+const LEGACY_EXCHANGE_FAILURE_MARKERS: &[&str] = &[
+    "Ошибка транспорта (",
+    "Ошибка протокола (",
+    "Тайм-аут операции (",
+    "Внутренняя ошибка:",
+    "Ошибка хранения данных:",
+];
+
+fn legacy_exchange_failure(text: &str) -> bool {
+    LEGACY_EXCHANGE_FAILURE_MARKERS
+        .iter()
+        .any(|m| text.contains(m))
+}
+
 /// Денежные операции на банковском терминале.
 fn legacy_card_money_command(command: &str) -> bool {
     matches!(
@@ -759,30 +792,56 @@ fn legacy_not_started(text: &str) -> bool {
         .any(|p| text.starts_with(p))
 }
 
-/// Код ответа хоста банка, означающий отказ: 2–3 буквы/цифры, не код одобрения.
-fn host_decline_code(code: &str) -> bool {
-    let code = code.trim();
-    matches!(code.len(), 2 | 3)
-        && code.bytes().all(|b| b.is_ascii_alphanumeric())
-        && !matches!(code, "00" | "000" | "R00" | "r00")
-}
-
-/// Однозначный отказ банка в тексте ошибки драйвера INPAS выпущенных версий: код ответа
-/// хоста отказа в «INPAS отказ (код H/S)», «… (host=H)» или «…, host=H)».
-fn legacy_bank_declined(text: &str) -> bool {
-    let code_before = |rest: &str, end: char| {
-        rest.split_once(end)
-            .is_some_and(|(code, _)| host_decline_code(code))
-    };
-    let tail = |marker: &str| {
+/// Статус и код хоста из текста ошибки драйвера INPAS выпущенных версий:
+/// «INPAS отказ (код H/S)», «Ошибка проведения транзакции: S - … (host=H)»,
+/// «INPAS операция отклонена (status=S, host=H)». Формат не распознан — `None`.
+fn legacy_inpas_codes(text: &str) -> Vec<Option<(String, String)>> {
+    let tails = |marker: &str| -> Vec<&str> {
         text.match_indices(marker)
             .map(|(i, m)| &text[i + m.len()..])
-            .collect::<Vec<_>>()
+            .collect()
     };
-    tail("INPAS отказ (код ")
-        .into_iter()
-        .any(|rest| code_before(rest, '/'))
-        || tail("host=").into_iter().any(|rest| code_before(rest, ')'))
+    let pair = |s: &str, h: &str| Some((s.trim().to_owned(), h.trim().to_owned()));
+    let mut found = Vec::new();
+    for rest in tails("INPAS отказ (код ") {
+        found.push(
+            rest.split_once(')')
+                .and_then(|(codes, _)| codes.split_once('/'))
+                .and_then(|(h, s)| pair(s, h)),
+        );
+    }
+    for rest in tails("Ошибка проведения транзакции: ") {
+        found.push(rest.split_once(" - ").and_then(|(s, tail)| {
+            tail.split_once("(host=")
+                .and_then(|(_, h)| h.split_once(')'))
+                .and_then(|(h, _)| pair(s, h))
+        }));
+    }
+    for rest in tails("INPAS операция отклонена (status=") {
+        found.push(
+            rest.split_once(')')
+                .and_then(|(codes, _)| codes.split_once(", host="))
+                .and_then(|(s, h)| pair(s, h)),
+        );
+    }
+    found
+}
+
+/// Однозначный отказ банка в тексте ошибки драйвера INPAS выпущенных версий: каждая
+/// найденная пара «статус (39) / код хоста (15)» — согласованный отказ по правилам
+/// драйвера ([`classify_financial_codes`]), и код хоста отказа присутствует. Противоречивая
+/// пара (39=1 и 15=51, 39=16 и 15=00), неизвестный или пустой статус, отсутствие кода хоста
+/// или нераспознанный формат — исход не подтверждён.
+fn legacy_bank_declined(text: &str) -> bool {
+    let found = legacy_inpas_codes(text);
+    !found.is_empty()
+        && found.iter().all(|codes| {
+            codes.as_ref().is_some_and(|(status, host)| {
+                host_code_is_decline(host)
+                    && classify_financial_codes(Some(status), Some(host), None)
+                        == FinancialOutcome::Declined
+            })
+        })
 }
 
 /// Запись прежней версии журнала (`fingerprint_version` 1) с `Status=2` по денежной или
@@ -819,6 +878,12 @@ fn legacy_unknown_outcome(entry: &IdempotencyEntry) -> bool {
         processing_error,
     ];
     if texts.iter().any(|t| has_legacy_unknown_marker(t)) {
+        return true;
+    }
+    // Сбой обмена с устройством (транспорт, протокол, тайм-аут, сбой задачи драйвера) мог
+    // произойти после отправки команды: чек, внесение или смена могли быть проведены.
+    let money = legacy_fiscal_command(command) || legacy_card_money_command(command);
+    if money && texts.iter().any(|t| legacy_exchange_failure(t)) {
         return true;
     }
     // Операция по карте (или чек с оплатой картой, где не прошла оплата): ошибкой остаётся
@@ -2479,6 +2544,202 @@ mod tests {
             }
             drop(store);
         }
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Строка журнала v0.6.12 (без fingerprint_version) с ответом `CommandResponse::error`.
+    fn released_error_line(id: &str, command: &str, error: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id_command": id, "status": 2, "updated_at": Utc::now(),
+            "response": {
+                "Command": command, "Error": error, "Warning": "", "Message": "",
+                "Status": 2, "IdCommand": id, "NumDevice": 1,
+            },
+            "fingerprint": format!("fp-{id}"), "stage": null, "target": [command, 1],
+        })
+    }
+
+    fn assert_recovered(path: &Path, indeterminate: &[&str], error: &[&str]) -> TestResult {
+        for _ in 0..2 {
+            let store = CommandStore::open(Some(path.to_path_buf()), 50)?;
+            for id in indeterminate {
+                let rec = store.get(id).ok_or("нет записи")?;
+                let r = &rec.response;
+                assert_eq!(rec.status, ExecuteStatus::Run, "{id}: {}", r.error);
+                assert!(r.indeterminate && r.requires_reconciliation, "{id}: {r:?}");
+                assert!(r.error.contains("Исходная ошибка:"), "{id}: {}", r.error);
+            }
+            for id in error {
+                let rec = store.get(id).ok_or("нет записи")?;
+                assert_eq!(rec.status, ExecuteStatus::Error, "{id}");
+                assert!(!rec.response.indeterminate, "{id}");
+            }
+            drop(store);
+        }
+        Ok(())
+    }
+
+    /// Ревью: v0.6.12 записывала противоречивый ответ INPAS (39=1 и 15=51, 39=16 и 15=00)
+    /// как «INPAS отказ (код 51/1)». Это не подтверждённый отказ: по правилам драйвера
+    /// исход неизвестен. Отказом остаётся только пара, где и статус, и код хоста — отказ.
+    #[tokio::test]
+    async fn released_contradictory_inpas_reply_is_indeterminate() -> TestResult {
+        let path = path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let lines = [
+            released_error_line(
+                "c-1-51",
+                "PayByPaymentCard",
+                "INPAS отказ (код 51/1): НЕДОСТАТОЧНО СРЕДСТВ [39=1, 15=51, 25=1]",
+            ),
+            released_error_line(
+                "c-16-00",
+                "PayByPaymentCard",
+                "Ошибка проведения транзакции: 16 - Отказано (host=00) [39=16, 15=00, 25=1]",
+            ),
+            released_error_line(
+                "c-17-05",
+                "ReturnPaymentByPaymentCard",
+                "INPAS отказ (код 05/17): ОТКАЗ [39=17, 15=05, 25=29]",
+            ),
+            released_error_line(
+                "c-unknown-status",
+                "PayByPaymentCard",
+                "INPAS операция отклонена (status=99, host=51) [39=99, 15=51, 25=1]",
+            ),
+            released_error_line(
+                "c-no-status",
+                "PayByPaymentCard",
+                "INPAS отказ (код 51/): ОТКАЗ [15=51, 25=1]",
+            ),
+            released_error_line(
+                "c-check",
+                "RegisterCheck",
+                "Эквайринг перед печатью чека: INPAS отказ (код 51/1): ОТКАЗ [39=1, 15=51, 25=1]",
+            ),
+            released_error_line(
+                "d-16-51",
+                "PayByPaymentCard",
+                "INPAS отказ (код 51/16): НЕДОСТАТОЧНО СРЕДСТВ [39=16, 15=51, 25=1]",
+            ),
+            released_error_line(
+                "c-53-nohost",
+                "PayByPaymentCard",
+                "INPAS отказ (код /53): ОПЕРАЦИЯ ПРЕРВАНА [39=53, 25=1]",
+            ),
+            released_error_line(
+                "c-34-nohost",
+                "PayByPaymentCard",
+                "Ошибка проведения транзакции: 34 - Нет соединения с хостом банка (host=) \
+                 [39=34, 25=1]",
+            ),
+            released_error_line(
+                "d-16-05",
+                "PayByPaymentCard",
+                "Ошибка проведения транзакции: 16 - Отказано (host=05) [39=16, 15=05, 25=1]",
+            ),
+            released_error_line(
+                "d-check",
+                "RegisterCheck",
+                "Эквайринг перед печатью чека: INPAS отказ (код 05/16): ОТКАЗ [39=16, 15=05, 25=1]",
+            ),
+        ];
+        // У чека с оплатой ошибка эквайринга дублируется в RezultProcessing.
+        let mut lines = lines.to_vec();
+        for line in &mut lines {
+            let Some(r) = line.get_mut("response").and_then(|r| r.as_object_mut()) else {
+                continue;
+            };
+            if r.get("Command").and_then(|c| c.as_str()) == Some("RegisterCheck") {
+                let error = r.get("Error").cloned().unwrap_or_default();
+                r.insert(
+                    "RezultProcessing".into(),
+                    serde_json::json!({
+                        "Command": "PayByPaymentCard", "Status": 2, "Error": error,
+                        "UniversalID": "", "Amount": 150.0, "CardNumber": "",
+                        "ReceiptNumber": "", "RRNCode": "", "AuthorizationCode": "",
+                        "IdProcessing": "", "Slip": "", "PrintSlipOnTerminal": false,
+                        "TerminalID": "", "TransDate": ""
+                    }),
+                );
+            }
+        }
+        let wal: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&path, wal)?;
+        assert_recovered(
+            &path,
+            &[
+                "c-1-51",
+                "c-16-00",
+                "c-17-05",
+                "c-unknown-status",
+                "c-no-status",
+                "c-check",
+                "c-53-nohost",
+                "c-34-nohost",
+            ],
+            &["d-16-51", "d-16-05", "d-check"],
+        )?;
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Ревью: v0.6.12 сохраняла сбой обмена с ККТ после отправки фискальной команды
+    /// (ошибка LRC Штрих-М, разрыв соединения, тайм-аут, сбой задачи драйвера) как обычную
+    /// ошибку — учётная система повторила бы чек или внесение с новым IdCommand. Для
+    /// фискальных и денежных команд такой исход неизвестен; ошибкой остаются отклонение
+    /// до отправки и явный код ошибки ККТ, а у команд только для чтения — любая ошибка.
+    #[tokio::test]
+    async fn released_transport_errors_of_fiscal_commands_are_indeterminate() -> TestResult {
+        let path = path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let lrc = "Ошибка протокола (ShtrihM): Ошибка LRC кадра Штрих-М: получено 0x1A, \
+                   ожидалось 0x2B";
+        let eof = "Ошибка транспорта (COM3@115200): Соединение разорвано удаленной стороной \
+                   (EOF после 0/1 байт)";
+        let timeout = "Тайм-аут операции (10000 мс): ответ ККТ";
+        let internal = "Внутренняя ошибка: Сбой задачи АТОЛ DTO10: task panicked";
+        let lines = [
+            released_error_line("lrc-check", "RegisterCheck", lrc),
+            released_error_line("eof-deposit", "DepositingCash", eof),
+            released_error_line("timeout-payment", "PaymentCash", timeout),
+            released_error_line("lrc-open", "OpenShift", lrc),
+            released_error_line("eof-close", "CloseShift", eof),
+            released_error_line("internal-reg", "KkmRegOfd", internal),
+            released_error_line("eof-card", "PayByPaymentCard", eof),
+            released_error_line(
+                "kkt-code",
+                "RegisterCheck",
+                "Ошибка ККТ (код 68): нет бумаги",
+            ),
+            released_error_line(
+                "invalid",
+                "DepositingCash",
+                "Некорректные параметры команды: Amount должен быть больше нуля",
+            ),
+            released_error_line("read-only", "GetDataKKT", lrc),
+            released_error_line("x-report", "XReport", eof),
+        ];
+        let wal: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&path, wal)?;
+        assert_recovered(
+            &path,
+            &[
+                "lrc-check",
+                "eof-deposit",
+                "timeout-payment",
+                "lrc-open",
+                "eof-close",
+                "internal-reg",
+                "eof-card",
+            ],
+            &["kkt-code", "invalid", "read-only", "x-report"],
+        )?;
         cleanup(&path);
         Ok(())
     }

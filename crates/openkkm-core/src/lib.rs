@@ -1,3 +1,4 @@
+pub mod acquiring;
 pub mod api;
 pub mod config;
 pub mod driver;

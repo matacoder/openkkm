@@ -1,0 +1,81 @@
+//! Классификация исхода финансовой операции банковского терминала по кодам ответа.
+//!
+//! Единые правила для драйвера INPAS (SA-протокол, DualConnector HTTP, DualConnector.dll)
+//! и для восстановления записей журнала команд прежних версий по тексту ошибки.
+
+/// Исход финансовой операции по ответу терминала.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinancialOutcome {
+    /// Статус (39) = 1/17, код хоста (15) отсутствует или «одобрено», результат команды (67)
+    /// отсутствует или 0 — все признаки согласованно говорят «одобрено».
+    Approved,
+    /// Статус (39) = 16/34/53 (отказ, нет связи с хостом, прервано), код хоста отсутствует
+    /// или является кодом отказа — согласованный отказ, деньги не списаны.
+    Declined,
+    /// Нет статуса, неизвестный статус или противоречие статуса и кода хоста
+    /// (например, 39 = 1 и 15 = 51, или 39 = 16 и 15 = 00): исход неизвестен.
+    Ambiguous,
+}
+
+/// Код ответа хоста банка «одобрено».
+pub fn host_code_is_ok(h: &str) -> bool {
+    matches!(h, "00" | "000" | "R00" | "r00")
+}
+
+/// Код ответа хоста банка «отказ»: 2–3 буквы/цифры, не код одобрения.
+pub fn host_code_is_decline(h: &str) -> bool {
+    matches!(h.len(), 2 | 3) && h.bytes().all(|b| b.is_ascii_alphanumeric()) && !host_code_is_ok(h)
+}
+
+/// Исход по статусу (тег 39), коду хоста (тег 15) и результату команды (тег 67). Пустые
+/// значения считаются отсутствующими.
+pub fn classify_financial_codes(
+    status: Option<&str>,
+    host: Option<&str>,
+    cmd_res: Option<&str>,
+) -> FinancialOutcome {
+    fn norm(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|v| !v.is_empty())
+    }
+    let (status, host, cmd_res) = (norm(status), norm(host), norm(cmd_res));
+    match status {
+        Some("1" | "17")
+            if host.is_none_or(host_code_is_ok) && cmd_res.is_none_or(|c| c == "0") =>
+        {
+            FinancialOutcome::Approved
+        }
+        Some("16" | "34" | "53") if host.is_none_or(host_code_is_decline) => {
+            FinancialOutcome::Declined
+        }
+        _ => FinancialOutcome::Ambiguous,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consistent_codes_give_definite_outcome_and_conflicts_are_ambiguous() {
+        use FinancialOutcome::*;
+        for (st, host, cr, expected) in [
+            (Some("1"), Some("00"), None, Approved),
+            (Some("17"), None, Some("0"), Approved),
+            (Some("16"), Some("51"), None, Declined),
+            (Some("53"), Some(""), None, Declined),
+            (Some("34"), None, None, Declined),
+            (Some("1"), Some("51"), None, Ambiguous),
+            (Some("16"), Some("00"), None, Ambiguous),
+            (Some("1"), Some("00"), Some("16"), Ambiguous),
+            (Some("0"), Some("51"), None, Ambiguous),
+            (None, Some("51"), None, Ambiguous),
+            (Some(" "), None, None, Ambiguous),
+        ] {
+            assert_eq!(
+                classify_financial_codes(st, host, cr),
+                expected,
+                "{st:?}/{host:?}/{cr:?}"
+            );
+        }
+    }
+}
