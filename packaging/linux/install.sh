@@ -29,6 +29,66 @@ fail() {
     exit 1
 }
 
+# Служба работает от $SERVICE_USER и должна читать конфигурацию. Файл, созданный
+# службой или веб-интерфейсом, принадлежит $SERVICE_USER (0600); любой другой
+# (например, созданный root вручную) получает владельца root:$SERVICE_USER и 0640.
+fix_config_access() {
+    cfg=$1
+    owner=$(stat -c %U "$cfg" 2>/dev/null || true)
+    if [ "$owner" = "$SERVICE_USER" ]; then
+        chmod 0600 "$cfg" || fail "не удалось выставить права 0600 на $cfg"
+    else
+        chown "root:$SERVICE_USER" "$cfg" || fail "не удалось сменить владельца $cfg на root:$SERVICE_USER"
+        chmod 0640 "$cfg" || fail "не удалось выставить права 0640 на $cfg"
+    fi
+    if command -v runuser >/dev/null 2>&1; then
+        runuser -u "$SERVICE_USER" -- test -r "$cfg" ||
+            fail "служба ($SERVICE_USER) не может прочитать $cfg — проверьте владельца, права и каталог $CONFIG_DIR"
+    fi
+}
+
+# Адрес проверки доступности из секции [server] конфигурации.
+health_url() {
+    port=$(awk '/^\[/ { s = ($0 == "[server]") } s && /^port = [0-9]+$/ { print $3; exit }' "$1" 2>/dev/null || true)
+    host=$(awk -F'"' '/^\[/ { s = ($0 == "[server]") } s && /^bind_addr = / { print $2; exit }' "$1" 2>/dev/null || true)
+    case "$host" in
+    "" | 0.0.0.0 | :: | "[::]") host=127.0.0.1 ;;
+    *:*) host="[$host]" ;;
+    esac
+    printf 'http://%s:%s/health\n' "$host" "${port:-5893}"
+}
+
+# Служба должна быть активна, не перезапускаться после сбоя и отвечать по HTTP
+# (без curl — продержаться активной несколько секунд).
+verify_service_started() {
+    attempts=${OPENKKM_VERIFY_ATTEMPTS:-30}
+    url=$(health_url "$CONFIG_FILE")
+    restarts_before=$(systemctl show -p NRestarts --value openkkm 2>/dev/null || true)
+    i=0
+    while [ "$i" -lt "$attempts" ]; do
+        i=$((i + 1))
+        sleep "${OPENKKM_VERIFY_SLEEP:-1}"
+        restarts=$(systemctl show -p NRestarts --value openkkm 2>/dev/null || true)
+        if [ "$restarts" != "$restarts_before" ]; then
+            fail "служба openkkm падает и перезапускается — см. journalctl -u openkkm -n 50"
+        fi
+        systemctl is-active --quiet openkkm || continue
+        if command -v curl >/dev/null 2>&1; then
+            curl -s -o /dev/null -m 2 "$url" || continue
+        elif [ "$i" -lt 5 ]; then
+            continue
+        fi
+        return 0
+    done
+    fail "служба openkkm не запустилась или не отвечает на $url — см. systemctl status openkkm и journalctl -u openkkm -n 50"
+}
+
+# Для проверок упаковки: только определения функций, без установки.
+if [ "${OPENKKM_INSTALL_SOURCE_ONLY:-}" = 1 ]; then
+    # shellcheck disable=SC2317
+    return 0 2>/dev/null || exit 0
+fi
+
 if [ "$(id -u)" -ne 0 ]; then
     fail "скрипт нужно запускать от root: sudo sh $0 [путь-к-бинарнику]"
 fi
@@ -112,8 +172,10 @@ if [ ! -f "$CONFIG_FILE" ]; then
     chown "$SERVICE_USER:$SERVICE_USER" "$CONFIG_FILE"
     chmod 0600 "$CONFIG_FILE"
 else
-    info "конфигурация $CONFIG_FILE уже есть — оставляю без изменений"
+    info "конфигурация $CONFIG_FILE уже есть — оставляю содержимое без изменений"
 fi
+# Существующий файл мог быть создан root с правами 0600 — служба его бы не прочитала.
+fix_config_access "$CONFIG_FILE"
 
 # --- Юнит systemd и правила udev ----------------------------------------------
 install -m 0644 -o root -g root "$SCRIPT_DIR/openkkm.service" "$UNIT_DEST"
@@ -127,7 +189,9 @@ fi
 systemctl daemon-reload
 systemctl enable openkkm
 # restart запускает остановленную службу и перезапускает работающую.
-systemctl restart openkkm
+systemctl restart openkkm || fail "не удалось запустить службу — см. systemctl status openkkm и journalctl -u openkkm -n 50"
+info "проверяю, что служба запустилась и отвечает"
+verify_service_started
 
 info "установка завершена."
 info "Веб-интерфейс: http://127.0.0.1:5893/"

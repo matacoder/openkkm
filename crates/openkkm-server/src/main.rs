@@ -217,16 +217,27 @@ async fn async_main() {
                 }
             }
 
-            // Keep relative `data_dir` anchored to the config/exe folder so autostart never loses WAL/logs/TLS
-            if !config.server.data_dir.is_empty()
-                && !std::path::Path::new(&config.server.data_dir).is_absolute()
-            {
-                if let Some(base) =
-                    openkkm_core::config::data_base_dir_for_config(&config_path, &path_env)
-                {
-                    config.server.data_dir =
-                        base.join(&config.server.data_dir).display().to_string();
+            // Прежний каталог данных (рядом с конфигурацией) с WAL никогда не теряется.
+            if let Some(resolved) = openkkm_core::config::resolve_data_dir(
+                &config_path,
+                &config.server.data_dir,
+                &path_env,
+            ) {
+                use openkkm_core::config::DataDirChoice;
+                match &resolved.choice {
+                    DataDirChoice::Current => {}
+                    DataDirChoice::Migrated { from } => tracing::warn!(
+                        from = %from.display(),
+                        to = %resolved.path.display(),
+                        "Каталог данных (WAL, журналы, TLS) перенесён на новое место"
+                    ),
+                    DataDirChoice::Legacy { reason } => tracing::warn!(
+                        path = %resolved.path.display(),
+                        reason = %reason,
+                        "Используется прежний каталог данных: в нём есть журнал команд"
+                    ),
                 }
+                config.server.data_dir = resolved.path.display().to_string();
             }
             if let Some(b) = bind {
                 config.server.bind_addr = b;

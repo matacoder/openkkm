@@ -89,13 +89,185 @@ else
     err "install.sh: синтаксическая ошибка"
 fi
 for d in 'openkkm.service' '99-openkkm.rules' 'init-config' 'data_dir = "/var/lib/openkkm"' \
-    'DIGSIG_ELF_MODE' 'systemctl daemon-reload' 'chmod 0600'; do
+    'DIGSIG_ELF_MODE' 'systemctl daemon-reload' 'chmod 0600' 'fix_config_access ' \
+    'verify_service_started'; do
     if grep -qF -- "$d" "$INSTALL"; then
         ok "install.sh: $d"
     else
         err "install.sh: нет «$d»"
     fi
 done
+
+# Функциональная проверка функций install.sh: права конфигурации и проверка запуска
+# службы. Команды системы подменяются заглушками во временном каталоге.
+echo "Функции install.sh (заглушки команд во временном каталоге)"
+FT=$(mktemp -d)
+mkdir -p "$FT/bin"
+cat >"$FT/bin/stat" <<'EOF'
+#!/bin/sh
+printf '%s\n' "${FAKE_OWNER:-root}"
+EOF
+for c in chown chmod; do
+    cat >"$FT/bin/$c" <<'EOF'
+#!/bin/sh
+printf '%s %s\n' "$(basename "$0")" "$*" >>"$FAKE_LOG"
+EOF
+done
+cat >"$FT/bin/runuser" <<'EOF'
+#!/bin/sh
+exit "${FAKE_READ_FAIL:-0}"
+EOF
+cat >"$FT/bin/curl" <<'EOF'
+#!/bin/sh
+for a in "$@"; do last=$a; done
+printf 'curl %s\n' "$last" >>"$FAKE_LOG"
+exit "${FAKE_CURL_RC:-0}"
+EOF
+cat >"$FT/bin/systemctl" <<'EOF'
+#!/bin/sh
+case "$1" in
+show)
+    n=$(cat "$FAKE_RESTARTS" 2>/dev/null || echo 0)
+    [ "${FAKE_CRASH:-0}" = 1 ] && n=$((n + 1)) && printf '%s\n' "$n" >"$FAKE_RESTARTS"
+    printf '%s\n' "$n"
+    ;;
+is-active) exit "${FAKE_ACTIVE_RC:-0}" ;;
+esac
+EOF
+chmod +x "$FT/bin/"*
+cat >"$FT/openkkm.toml" <<'EOF'
+[server]
+bind_addr = "0.0.0.0"
+port = 6000
+
+[[devices]]
+port = 7000
+EOF
+
+# Запуск функции install.sh в подоболочке с заглушками; код возврата — код функции.
+run_install_fn() {
+    (
+        PATH="$FT/bin:$PATH"
+        FAKE_LOG="$FT/log"
+        FAKE_RESTARTS="$FT/restarts"
+        export PATH FAKE_LOG FAKE_RESTARTS
+        export OPENKKM_INSTALL_SOURCE_ONLY=1
+        # shellcheck disable=SC1090,SC1091
+        . "$INSTALL"
+        export CONFIG_FILE="$FT/openkkm.toml"
+        export OPENKKM_VERIFY_ATTEMPTS=6
+        export OPENKKM_VERIFY_SLEEP=0
+        "$@"
+    ) >/dev/null 2>&1
+}
+
+expect() {
+    # expect <описание> <ожидаемый код: 0|fail> <команда...>
+    what=$1
+    want=$2
+    shift 2
+    : >"$FT/log"
+    rm -f "$FT/restarts"
+    if "$@"; then got=0; else got=fail; fi
+    if [ "$got" = "$want" ]; then
+        ok "install.sh: $what"
+    else
+        err "install.sh: $what (ожидалось $want, получено $got)"
+    fi
+}
+
+log_has() {
+    if grep -qF -- "$1" "$FT/log"; then
+        ok "install.sh: в журнале «$1»"
+    else
+        err "install.sh: нет «$1» в журнале заглушек: $(tr '\n' ';' <"$FT/log")"
+    fi
+}
+
+# Сбросить параметры заглушек перед очередным случаем.
+reset_fakes() {
+    FAKE_OWNER=root FAKE_READ_FAIL=0 FAKE_CURL_RC=0 FAKE_ACTIVE_RC=0 FAKE_CRASH=0
+    export FAKE_OWNER FAKE_READ_FAIL FAKE_CURL_RC FAKE_ACTIVE_RC FAKE_CRASH
+}
+
+reset_fakes
+expect "чужой конфиг (root, 0600) — владелец root:openkkm и 0640" 0 \
+    run_install_fn fix_config_access "$FT/openkkm.toml"
+log_has "chown root:openkkm"
+log_has "chmod 0640"
+
+reset_fakes
+FAKE_OWNER=openkkm
+expect "конфиг службы остаётся openkkm 0600" 0 run_install_fn fix_config_access "$FT/openkkm.toml"
+log_has "chmod 0600"
+if grep -q '^chown' "$FT/log"; then
+    err "install.sh: владелец конфига службы не должен меняться"
+fi
+
+reset_fakes
+FAKE_READ_FAIL=1
+expect "нечитаемый для службы конфиг — ошибка установки" fail \
+    run_install_fn fix_config_access "$FT/openkkm.toml"
+
+reset_fakes
+expect "служба активна и отвечает по HTTP — успех" 0 run_install_fn verify_service_started
+log_has "curl http://127.0.0.1:6000/health"
+
+reset_fakes
+FAKE_ACTIVE_RC=3
+expect "служба не активна — ошибка, а не «установка завершена»" fail \
+    run_install_fn verify_service_started
+
+reset_fakes
+FAKE_CURL_RC=7
+expect "служба не отвечает по HTTP — ошибка" fail run_install_fn verify_service_started
+
+reset_fakes
+FAKE_CRASH=1
+expect "служба падает и перезапускается — ошибка" fail run_install_fn verify_service_started
+rm -rf "$FT"
+
+# Сверка тега релиза с версией workspace: скрипт и его вызов в release.yml.
+RELEASE_CHECK=$DIR/../../scripts/check-release-version.sh
+RELEASE_YML=$DIR/../../.github/workflows/release.yml
+echo "Сверка версии релиза: $RELEASE_CHECK"
+RT=$(mktemp -d)
+cat >"$RT/Cargo.toml" <<'EOF2'
+[workspace]
+members = ["a"]
+
+[workspace.dependencies]
+version = "9.9.9"
+
+[workspace.package]
+version = "1.2.3"
+edition = "2021"
+EOF2
+if sh "$RELEASE_CHECK" v1.2.3 "$RT/Cargo.toml" >/dev/null 2>&1; then
+    ok "check-release-version.sh: v1.2.3 совпадает с 1.2.3"
+else
+    err "check-release-version.sh: отклонён совпадающий тег"
+fi
+for bad in v1.2.4 1.2.3 v9.9.9 v1.2.3-rc1 ""; do
+    if sh "$RELEASE_CHECK" "$bad" "$RT/Cargo.toml" >/dev/null 2>&1; then
+        err "check-release-version.sh: принят несовпадающий тег «$bad»"
+    else
+        ok "check-release-version.sh: отклонён тег «$bad»"
+    fi
+done
+rm -rf "$RT"
+if [ -f "$RELEASE_YML" ] && grep -v '^[[:space:]]*#' "$RELEASE_YML" |
+    grep -F 'scripts/check-release-version.sh' | grep -qF 'GITHUB_REF_NAME'; then
+    ok "release.yml: тег сверяется с версией workspace"
+else
+    err "release.yml: нет вызова scripts/check-release-version.sh с GITHUB_REF_NAME"
+fi
+if awk '/^  verify:/ { s = 1; next } /^  [a-z]/ { s = 0 } s && /needs: version/ { f = 1 }
+    END { exit !f }' "$RELEASE_YML"; then
+    ok "release.yml: проверки и сборка начинаются только после сверки версии"
+else
+    err "release.yml: задача verify не зависит от сверки версии (needs: version)"
+fi
 
 # Проверка юнита средствами systemd (если доступно). Бинарника в CI нет, поэтому
 # ExecStart подменяется на /bin/true — проверяется синтаксис остальных директив.
@@ -132,7 +304,7 @@ if command -v udevadm >/dev/null 2>&1 && udevadm verify --help >/dev/null 2>&1; 
 fi
 
 if command -v shellcheck >/dev/null 2>&1; then
-    if shellcheck -s sh "$INSTALL" "$SELF"; then
+    if shellcheck -s sh "$INSTALL" "$SELF" "$RELEASE_CHECK"; then
         ok "shellcheck"
     else
         err "shellcheck нашёл замечания"

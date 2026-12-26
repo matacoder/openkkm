@@ -84,7 +84,10 @@ pub fn restart_after_update(exe: &Path) {
         let supervised = std::env::var("OPENKKM_SUPERVISED").ok();
         match restart_plan(running_under_systemd(), supervised.as_deref()) {
             RestartPlan::ExitForSupervisor(code) => {
-                tracing::info!(code, "Обновление установлено, завершаемся для перезапуска systemd");
+                tracing::info!(
+                    code,
+                    "Обновление установлено, завершаемся для перезапуска systemd"
+                );
                 std::process::exit(code);
             }
             RestartPlan::ReExec => {
@@ -555,13 +558,190 @@ fn install_block_reason_for(cfg: &UpdateConfig) -> Option<String> {
     }
 }
 
+/// Сколько установка обновления ждёт завершения уже принятых команд `/Execute`.
+pub const INSTALL_GATE_WAIT: Duration = Duration::from_secs(5);
+
+/// Текст отказа командам, пришедшим во время установки обновления.
+pub const UPDATE_IN_PROGRESS_MESSAGE: &str =
+    "Идёт установка обновления OpenKKM — повторите команду после перезапуска сервера";
+
+#[derive(Default)]
+struct GateInner {
+    installing: std::sync::atomic::AtomicBool,
+    entered: std::sync::atomic::AtomicUsize,
+}
+
+/// Барьер между установкой обновления и командами `/Execute`.
+///
+/// Команда входит через [`InstallGate::enter`] и держит разрешение до конца выполнения.
+/// Установка закрывает барьер ([`InstallGate::lock`]): новые команды сразу получают отказ
+/// «идёт обновление», а установка ждёт завершения уже принятых. Барьер остаётся закрытым,
+/// пока жива [`InstallLock`] — до остановки процесса после замены бинарника.
+#[derive(Default, Clone)]
+pub struct InstallGate {
+    inner: Arc<GateInner>,
+}
+
+/// Разрешение на выполнение команды; освобождается при уничтожении.
+pub struct CommandPermit(Arc<GateInner>);
+
+impl Drop for CommandPermit {
+    fn drop(&mut self) {
+        self.0
+            .entered
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Закрытый барьер установки; при уничтожении команды снова принимаются.
+pub struct InstallLock(Arc<GateInner>);
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        self.0
+            .installing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl InstallGate {
+    /// Разрешение на команду; `None` — идёт установка обновления.
+    pub fn enter(&self) -> Option<CommandPermit> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.inner.entered.fetch_add(1, SeqCst);
+        let permit = CommandPermit(Arc::clone(&self.inner));
+        if self.inner.installing.load(SeqCst) {
+            return None;
+        }
+        Some(permit)
+    }
+
+    /// Закрыть барьер и дождаться завершения принятых команд (не дольше `wait`).
+    pub async fn lock(&self, wait: Duration) -> Result<InstallLock> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.inner.installing.swap(true, SeqCst) {
+            return Err(OpenKkmError::InvalidRequest(
+                ALREADY_INSTALLING_MESSAGE.into(),
+            ));
+        }
+        let lock = InstallLock(Arc::clone(&self.inner));
+        let deadline = tokio::time::Instant::now() + wait;
+        while self.inner.entered.load(SeqCst) > 0 {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(operation_active_error());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(lock)
+    }
+
+    /// Идёт ли установка обновления.
+    pub fn is_installing(&self) -> bool {
+        self.inner
+            .installing
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Состояние касс, от которого зависит безопасность установки обновления.
+pub trait UpdateSafety: Send + Sync {
+    /// Хотя бы одна смена открыта или её состояние неизвестно.
+    fn shift_open(&self) -> bool;
+    /// Выполняется команда или фоновая операция на устройстве (оплата на PIN-pad и т. п.).
+    fn operation_active(&self) -> bool;
+}
+
+impl UpdateSafety for crate::manager::DeviceManager {
+    fn shift_open(&self) -> bool {
+        self.is_any_shift_open()
+    }
+    fn operation_active(&self) -> bool {
+        self.has_active_command()
+    }
+}
+
+fn operation_active_error() -> OpenKkmError {
+    OpenKkmError::InvalidRequest(OPERATION_ACTIVE_MESSAGE.into())
+}
+
+fn shift_open_error() -> OpenKkmError {
+    OpenKkmError::InvalidRequest(SHIFT_OPEN_MESSAGE.into())
+}
+
+/// Отказ установки из-за состояния касс (смена, операция в полёте, параллельная
+/// установка): текст для ответа 409 без служебного префикса ошибки.
+pub fn safety_refusal_message(e: &OpenKkmError) -> Option<&str> {
+    match e {
+        OpenKkmError::InvalidRequest(m)
+            if [
+                OPERATION_ACTIVE_MESSAGE,
+                SHIFT_OPEN_MESSAGE,
+                ALREADY_INSTALLING_MESSAGE,
+            ]
+            .contains(&m.as_str()) =>
+        {
+            Some(m)
+        }
+        _ => None,
+    }
+}
+
+const OPERATION_ACTIVE_MESSAGE: &str =
+    "Выполняется фискальная или банковская операция — обновление отложено до её завершения";
+const SHIFT_OPEN_MESSAGE: &str =
+    "Смена открыта или её состояние неизвестно. Проверьте ККТ перед обновлением.";
+const ALREADY_INSTALLING_MESSAGE: &str = "Установка обновления уже выполняется";
+
+/// Проверка перед установкой: операции в полёте запрещают её всегда, открытая смена —
+/// только без `force`.
+fn check_update_safety(force: bool, safety: &dyn UpdateSafety) -> Result<()> {
+    if safety.operation_active() {
+        return Err(operation_active_error());
+    }
+    if !force && safety.shift_open() {
+        return Err(shift_open_error());
+    }
+    Ok(())
+}
+
 pub struct AutoUpdater {
     config: RwLock<UpdateConfig>,
     status: RwLock<UpdateStatus>,
     http: reqwest::Client,
+    gate: InstallGate,
+    held: Mutex<Option<InstallLock>>,
 }
 
 impl AutoUpdater {
+    /// Барьер установки обновления для обработчика `/Execute`.
+    pub fn gate(&self) -> &InstallGate {
+        &self.gate
+    }
+
+    /// Закрыть барьер для новых команд и повторно проверить кассы: после скачивания
+    /// могла начаться оплата или открыться смена.
+    pub async fn acquire_install_lock(
+        &self,
+        force: bool,
+        safety: &dyn UpdateSafety,
+    ) -> Result<InstallLock> {
+        // Быстрый отказ, не закрывая барьер для новых команд.
+        check_update_safety(force, safety)?;
+        let lock = self.gate.lock(INSTALL_GATE_WAIT).await?;
+        check_update_safety(force, safety)?;
+        Ok(lock)
+    }
+
+    /// Держать барьер закрытым до завершения процесса (остановка уже запущена).
+    pub fn hold_until_exit(&self, lock: InstallLock) {
+        if let Ok(mut slot) = self.held.lock() {
+            *slot = Some(lock);
+        } else {
+            // Отравленный мьютекс: барьер всё равно не должен открыться до выхода.
+            std::mem::forget(lock);
+        }
+    }
+
     pub fn new(cfg: UpdateConfig) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .user_agent(format!("OpenKKM/{}", env!("CARGO_PKG_VERSION")))
@@ -578,6 +758,8 @@ impl AutoUpdater {
             config: RwLock::new(cfg),
             status: RwLock::new(st),
             http,
+            gate: InstallGate::default(),
+            held: Mutex::new(None),
         })
     }
 
@@ -689,16 +871,27 @@ impl AutoUpdater {
             })
     }
 
-    /// Download latest binary, verify SHA-256 against `SHA256SUMS.txt` (when available),
-    /// and atomically swap the current executable (`openkkm-server.exe -> .bak`, new -> `.exe`).
-    pub async fn apply_update(&self) -> Result<UpdateStatus> {
+    /// Скачать обновление, проверить SHA-256 по `SHA256SUMS.txt` и заменить бинарник.
+    ///
+    /// Кассы проверяются дважды: до скачивания и непосредственно перед заменой — под
+    /// закрытым барьером [`InstallGate`], чтобы оплата или открытие смены во время
+    /// скачивания не потерялись. `force` пропускает только проверку смены, но не
+    /// операций в полёте. При успешной замене возвращается закрытый барьер: вызывающий
+    /// держит его до остановки ([`AutoUpdater::hold_until_exit`]) или отпускает, если
+    /// перезапуска не будет.
+    pub async fn apply_update(
+        &self,
+        force: bool,
+        safety: &dyn UpdateSafety,
+    ) -> Result<(UpdateStatus, Option<InstallLock>)> {
         #[cfg(windows)]
         if std::env::args().skip(1).any(|arg| arg == "service") {
             return Err(OpenKkmError::InvalidRequest("Для обновления службы остановите её командой sc.exe stop OpenKKM, замените EXE и выполните sc.exe start OpenKKM".into()));
         }
+        check_update_safety(force, safety)?;
         let st = self.check_now().await;
         if !st.update_available {
-            return Ok(st);
+            return Ok((st, None));
         }
         if let Some(reason) = st.install_blocked_reason.clone() {
             return Err(OpenKkmError::InvalidRequest(reason));
@@ -760,6 +953,15 @@ impl AutoUpdater {
             let _ = std::fs::set_permissions(&new_exe, std::fs::Permissions::from_mode(0o755));
         }
 
+        // Повторная проверка под барьером: новые команды с этого момента отклоняются.
+        let lock = match self.acquire_install_lock(force, safety).await {
+            Ok(lock) => lock,
+            Err(e) => {
+                let _ = std::fs::remove_file(&new_exe);
+                return Err(e);
+            }
+        };
+
         #[cfg(windows)]
         spawn_windows_update_helper(&current_exe, &new_exe)?;
 
@@ -789,13 +991,13 @@ impl AutoUpdater {
             version = ?updated.latest_version,
             "OpenKKM binary updated; initiating graceful restart"
         );
-        Ok(updated.clone())
+        Ok((updated.clone(), Some(lock)))
     }
 
     pub fn spawn_background_checker(
         self: &Arc<Self>,
         mut shutdown_rx: watch::Receiver<bool>,
-        is_any_shift_open: Arc<dyn Fn() -> bool + Send + Sync>,
+        safety: Arc<dyn UpdateSafety>,
         shutdown_tx: Option<watch::Sender<bool>>,
     ) {
         let updater = Arc::clone(self);
@@ -818,32 +1020,37 @@ impl AutoUpdater {
                                 "Доступно обновление, автоустановка невозможна — только уведомление"
                             );
                         } else {
-                        let shift_open = is_any_shift_open();
-                        if cfg.auto_apply_only_when_shift_closed && shift_open {
-                            updater.status.write().await.deferred_until_shift_closed = true;
-                            tracing::info!(
-                                latest = ?st.latest_version,
-                                "Auto-update deferred because a fiscal shift is currently open"
-                            );
-                        } else {
-                            updater.status.write().await.deferred_until_shift_closed = false;
-                            match updater.apply_update().await {
-                                Ok(applied) if applied.staged_restart_required => {
-                                    tracing::info!(
-                                        version = ?applied.latest_version,
-                                        "Background auto-update applied; triggering graceful restart"
-                                    );
-                                    if let Some(ref tx) = shutdown_tx {
-                                        let _ = tx.send(true);
-                                        break;
+                            let shift_open = safety.shift_open();
+                            if cfg.auto_apply_only_when_shift_closed && shift_open {
+                                updater.status.write().await.deferred_until_shift_closed = true;
+                                tracing::info!(
+                                    latest = ?st.latest_version,
+                                    "Auto-update deferred because a fiscal shift is currently open"
+                                );
+                            } else {
+                                updater.status.write().await.deferred_until_shift_closed = false;
+                                let force = !cfg.auto_apply_only_when_shift_closed;
+                                match updater.apply_update(force, safety.as_ref()).await {
+                                    Ok((applied, lock)) if applied.staged_restart_required => {
+                                        tracing::info!(
+                                            version = ?applied.latest_version,
+                                            "Background auto-update applied; triggering graceful restart"
+                                        );
+                                        if let Some(ref tx) = shutdown_tx {
+                                            // Новые команды отклоняются до выхода процесса.
+                                            if let Some(lock) = lock {
+                                                updater.hold_until_exit(lock);
+                                            }
+                                            let _ = tx.send(true);
+                                            break;
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "Background auto-update failed");
                                     }
                                 }
-                                Ok(_) => {}
-                                Err(e) => {
-                                    tracing::warn!(error = %e, "Background auto-update failed");
-                                }
                             }
-                        }
                         }
                     }
                 }
@@ -869,6 +1076,98 @@ impl AutoUpdater {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct FakeSafety {
+        shift_open: AtomicBool,
+        busy: AtomicBool,
+    }
+
+    impl UpdateSafety for FakeSafety {
+        fn shift_open(&self) -> bool {
+            self.shift_open.load(Ordering::SeqCst)
+        }
+        fn operation_active(&self) -> bool {
+            self.busy.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn force_skips_only_shift_check_not_operations_in_flight() {
+        let updater = AutoUpdater::new(UpdateConfig::default());
+        let safety = FakeSafety::default();
+        safety.shift_open.store(true, Ordering::SeqCst);
+        let refused = updater.acquire_install_lock(false, &safety).await;
+        assert!(refused
+            .as_ref()
+            .err()
+            .and_then(safety_refusal_message)
+            .is_some_and(|m| m.contains("Смена открыта")));
+        assert!(!updater.gate().is_installing(), "отказ не держит барьер");
+        let forced = updater.acquire_install_lock(true, &safety).await;
+        assert!(forced.is_ok());
+        drop(forced);
+
+        safety.busy.store(true, Ordering::SeqCst);
+        let busy = updater.acquire_install_lock(true, &safety).await;
+        assert!(busy
+            .as_ref()
+            .err()
+            .and_then(safety_refusal_message)
+            .is_some_and(|m| m.contains("операция")));
+        assert!(!updater.gate().is_installing());
+        assert!(updater.gate().enter().is_some());
+    }
+
+    #[tokio::test]
+    async fn install_lock_rejects_new_commands_until_released() {
+        let updater = AutoUpdater::new(UpdateConfig::default());
+        let safety = FakeSafety::default();
+        let lock = updater.acquire_install_lock(false, &safety).await;
+        assert!(lock.is_ok());
+        assert!(
+            updater.gate().enter().is_none(),
+            "новая команда во время установки"
+        );
+        assert!(updater.gate().enter().is_none());
+        // Повторная установка не открывает чужой барьер.
+        assert!(updater.acquire_install_lock(true, &safety).await.is_err());
+        assert!(updater.gate().enter().is_none());
+        if let Ok(lock) = lock {
+            updater.hold_until_exit(lock);
+        }
+        assert!(
+            updater.gate().enter().is_none(),
+            "барьер держится до выхода"
+        );
+    }
+
+    #[tokio::test]
+    async fn install_waits_for_accepted_command_and_rechecks_safety() {
+        let updater = AutoUpdater::new(UpdateConfig::default());
+        let safety = Arc::new(FakeSafety::default());
+        let permit = updater.gate().enter();
+        assert!(permit.is_some());
+        // Команда уже принята и за время ожидания начала оплату.
+        let s = Arc::clone(&safety);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            s.busy.store(true, Ordering::SeqCst);
+            drop(permit);
+        });
+        let res = updater.acquire_install_lock(true, safety.as_ref()).await;
+        assert!(res.is_err(), "оплата, начатая до барьера, запрещает замену");
+        assert!(updater.gate().enter().is_some());
+    }
+
+    #[tokio::test]
+    async fn install_gives_up_when_command_does_not_finish() {
+        let gate = InstallGate::default();
+        let _permit = gate.enter();
+        assert!(gate.lock(Duration::from_millis(100)).await.is_err());
+        assert!(!gate.is_installing());
+    }
 
     #[test]
     fn failed_check_has_no_cached_release() {
@@ -938,10 +1237,14 @@ mod tests {
     #[test]
     fn integrity_rejects_mismatch_and_malformed_hash() {
         let sums = sums_for(b"other");
-        assert!(verify_release_integrity(b"bin", ASSET, Some(sums.as_bytes()), None, None).is_err());
+        assert!(
+            verify_release_integrity(b"bin", ASSET, Some(sums.as_bytes()), None, None).is_err()
+        );
         // «Сумма» не из 64 hex-символов (например, HTML-страница ошибки) не принимается.
         let html = format!("<html>  {ASSET}\n");
-        assert!(verify_release_integrity(b"bin", ASSET, Some(html.as_bytes()), None, None).is_err());
+        assert!(
+            verify_release_integrity(b"bin", ASSET, Some(html.as_bytes()), None, None).is_err()
+        );
         assert_eq!(expected_sha256_for(&html, ASSET), None);
     }
 
@@ -956,15 +1259,18 @@ mod tests {
         Ok(())
     }
 
-    fn test_key() -> std::result::Result<ring::signature::Ed25519KeyPair, Box<dyn std::error::Error>> {
+    fn test_key() -> std::result::Result<ring::signature::Ed25519KeyPair, Box<dyn std::error::Error>>
+    {
         let rng = ring::rand::SystemRandom::new();
-        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng)
-            .map_err(|_| "генерация ключа")?;
+        let pkcs8 =
+            ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| "генерация ключа")?;
         Ok(ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
             .map_err(|_| "разбор ключа")?)
     }
 
-    fn public_key(kp: &ring::signature::Ed25519KeyPair) -> std::result::Result<[u8; 32], Box<dyn std::error::Error>> {
+    fn public_key(
+        kp: &ring::signature::Ed25519KeyPair,
+    ) -> std::result::Result<[u8; 32], Box<dyn std::error::Error>> {
         use ring::signature::KeyPair;
         Ok(kp.public_key().as_ref().try_into()?)
     }
@@ -975,7 +1281,10 @@ mod tests {
         let pk = public_key(&kp)?;
         let sums = sums_for(b"bin");
         // Нет подписи — отказ, даже если хеш совпадает.
-        assert!(verify_release_integrity(b"bin", ASSET, Some(sums.as_bytes()), None, Some(&pk)).is_err());
+        assert!(
+            verify_release_integrity(b"bin", ASSET, Some(sums.as_bytes()), None, Some(&pk))
+                .is_err()
+        );
         // Подпись другого содержимого — отказ.
         let wrong = kp.sign(b"tampered");
         assert!(verify_release_integrity(
@@ -998,13 +1307,27 @@ mod tests {
         let pk = public_key(&kp)?;
         let sums = sums_for(b"bin");
         let sig = kp.sign(sums.as_bytes());
-        assert!(verify_sums_signature(sums.as_bytes(), Some(sig.as_ref()), Some(&pk))?);
+        assert!(verify_sums_signature(
+            sums.as_bytes(),
+            Some(sig.as_ref()),
+            Some(&pk)
+        )?);
         let b64 = format!(
             "{}\n",
             base64::engine::general_purpose::STANDARD.encode(sig.as_ref())
         );
-        assert!(verify_sums_signature(sums.as_bytes(), Some(b64.as_bytes()), Some(&pk))?);
-        verify_release_integrity(b"bin", ASSET, Some(sums.as_bytes()), Some(sig.as_ref()), Some(&pk))?;
+        assert!(verify_sums_signature(
+            sums.as_bytes(),
+            Some(b64.as_bytes()),
+            Some(&pk)
+        )?);
+        verify_release_integrity(
+            b"bin",
+            ASSET,
+            Some(sums.as_bytes()),
+            Some(sig.as_ref()),
+            Some(&pk),
+        )?;
         // Без вшитого ключа подпись пропускается, но хеш обязателен.
         assert!(!verify_sums_signature(sums.as_bytes(), None, None)?);
         Ok(())
@@ -1047,7 +1370,10 @@ mod tests {
 
     #[test]
     fn self_install_is_blocked_with_clear_reason() {
-        assert_eq!(self_install_block_reason(true, false, Some(Path::new("/opt/kassa")), true), None);
+        assert_eq!(
+            self_install_block_reason(true, false, Some(Path::new("/opt/kassa")), true),
+            None
+        );
         let disabled = self_install_block_reason(false, false, None, true);
         assert!(disabled.is_some_and(|r| r.contains("self_install")));
         let zps = self_install_block_reason(true, true, None, true);
@@ -1059,7 +1385,9 @@ mod tests {
     #[test]
     fn writable_probe_detects_missing_dir() {
         assert!(dir_is_writable(&std::env::temp_dir()));
-        assert!(!dir_is_writable(&std::env::temp_dir().join("openkkm-нет-такого-каталога")));
+        assert!(!dir_is_writable(
+            &std::env::temp_dir().join("openkkm-нет-такого-каталога")
+        ));
     }
 
     #[test]
@@ -1101,9 +1429,14 @@ mod tests {
     async fn fetch_checks_http_status() -> TestResult {
         let base = serve_release("404 Not Found").await?;
         let upd = AutoUpdater::new(UpdateConfig::default());
-        let res = upd.fetch(&format!("{base}/SHA256SUMS.txt"), SHA256SUMS_ASSET).await;
+        let res = upd
+            .fetch(&format!("{base}/SHA256SUMS.txt"), SHA256SUMS_ASSET)
+            .await;
         assert!(res.is_err_and(|e| e.to_string().contains("404")));
-        assert_eq!(upd.fetch(&format!("{base}/bin"), "обновления").await?.len(), 200_000);
+        assert_eq!(
+            upd.fetch(&format!("{base}/bin"), "обновления").await?.len(),
+            200_000
+        );
         Ok(())
     }
     #[cfg(windows)]

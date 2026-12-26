@@ -803,3 +803,36 @@ async fn parallel_repeat_without_id_is_aliased_before_original_registered() -> T
     mgr.shutdown_all().await;
     Ok(())
 }
+
+/// Во время установки обновления (барьер закрыт после повторной проверки касс) новая
+/// оплата не начинается, а после снятия барьера команды снова принимаются.
+#[tokio::test]
+async fn execute_is_rejected_while_update_is_being_installed() -> TestResult {
+    let dir = temp_dir();
+    let mgr = DeviceManager::new(base_config(&dir.to_string_lossy()), None)?;
+    let updater = openkkm_server::updater::AutoUpdater::new(Default::default());
+    let app = build_router(AppState {
+        manager: mgr.clone(),
+        updater: updater.clone(),
+        auth_user: String::new(),
+        auth_password: String::new(),
+        shutdown_tx: None,
+    });
+    let lock = updater
+        .acquire_install_lock(true, mgr.as_ref())
+        .await
+        .map_err(|e| e.to_string())?;
+    let resp = post(&app, sale()).await?;
+    assert_eq!(resp.status, ExecuteStatus::Error);
+    assert!(
+        resp.error.contains("Идёт установка обновления"),
+        "{}",
+        resp.error
+    );
+    assert_eq!(total_commands(&mgr, 1), 0, "оплата не должна начаться");
+    drop(lock);
+    let ok = post(&app, json!({"Command":"GetDataKKT","NumDevice":1})).await?;
+    assert_eq!(ok.status, ExecuteStatus::Ok);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

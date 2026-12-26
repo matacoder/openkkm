@@ -976,6 +976,19 @@ async fn execute_handler(
         }
     };
 
+    // Во время установки обновления новые команды не начинаются: бинарник уже заменяется,
+    // а проверка «нет операций в полёте» выполнена.
+    let Some(_permit) = state.updater.gate().enter() else {
+        let mut resp = CommandResponse::error(
+            req.command.clone(),
+            req.id_command.clone().unwrap_or_default(),
+            req.num_device,
+            ExecuteStatus::Error,
+            crate::updater::UPDATE_IN_PROGRESS_MESSAGE,
+        );
+        resp.error_kind = Some(openkkm_core::api::ERROR_KIND_BUSY.into());
+        return (StatusCode::OK, Json(resp)).into_response();
+    };
     if uri.path() == "/Execute/async" {
         req.wait_timeout = Some(0);
     }
@@ -1237,14 +1250,21 @@ async fn update_apply(State(state): State<AppState>, body: axum::body::Bytes) ->
     let force = serde_json::from_slice::<serde_json::Value>(&body)
         .ok()
         .is_some_and(|v| v["force"] == true);
-    if !force && state.manager.is_any_shift_open() {
-        return (StatusCode::CONFLICT, Json(json!({"ok":false,"error":"Смена открыта или её состояние неизвестно. Проверьте ККТ перед обновлением."}))).into_response();
-    }
-    match state.updater.apply_update().await {
-        Ok(st) => {
+    // Смена и операции в полёте проверяются до скачивания и повторно перед заменой
+    // бинарника; `force` пропускает только проверку смены.
+    match state
+        .updater
+        .apply_update(force, state.manager.as_ref())
+        .await
+    {
+        Ok((st, lock)) => {
             let restarting = st.staged_restart_required && state.shutdown_tx.is_some();
             if restarting {
                 if let Some(tx) = state.shutdown_tx.clone() {
+                    // Барьер остаётся закрытым до выхода: новые команды получают отказ.
+                    if let Some(lock) = lock {
+                        state.updater.hold_until_exit(lock);
+                    }
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(600)).await;
                         let _ = tx.send(true);
@@ -1266,11 +1286,18 @@ async fn update_apply(State(state): State<AppState>, body: axum::body::Bytes) ->
             }))
             .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => match crate::updater::safety_refusal_message(&e) {
+            Some(msg) => (
+                StatusCode::CONFLICT,
+                Json(json!({ "ok": false, "error": msg })),
+            )
+                .into_response(),
+            None => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            )
+                .into_response(),
+        },
     }
 }
 
