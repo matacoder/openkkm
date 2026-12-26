@@ -131,6 +131,13 @@ cat >"$FT/bin/curl" <<'EOF'
 printf 'curl %s\n' "$*" >>"$FAKE_LOG"
 rc=${FAKE_CURL_RC:-0}
 [ "$rc" = 0 ] || exit "$rc"
+# FAKE_CURL_DOWN — адрес (часть URL), по которому соединения нет (например, петля IPv4
+# на системе только с IPv6).
+if [ -n "${FAKE_CURL_DOWN:-}" ]; then
+    case "$*" in
+    *"$FAKE_CURL_DOWN"*) exit 7 ;;
+    esac
+fi
 # Ответ HTTP 404: curl завершается с ошибкой только с ключом -f.
 if [ "${FAKE_HTTP_404:-0}" = 1 ]; then
     case " $* " in
@@ -201,9 +208,32 @@ is-active)
     fi
     exit "$rc"
     ;;
-start | restart | stop | enable | disable | daemon-reload)
+start | restart | stop | enable | disable | daemon-reload | kill)
     ver=$(sed -n 2p "${FAKE_BIN:-/dev/null}" 2>/dev/null)
     printf 'systemctl %s %s (%s)\n' "$1" "${2:-}" "$ver" >>"$FAKE_LOG"
+    # FAKE_STUCK_ON=<подкоманда> — после первого её вызова служба «зависает»: stop
+    # завершается ошибкой и не останавливает её; kill останавливает её только при
+    # FAKE_KILL_WORKS=1.
+    if [ -e "${FAKE_STUCK_MARK:-/nonexistent}" ]; then
+        case "$1" in
+        stop)
+            printf 'systemctl stop STUCK\n' >>"$FAKE_LOG"
+            exit 1
+            ;;
+        kill)
+            [ "${FAKE_KILL_WORKS:-0}" = 1 ] || exit 0
+            rm -f "$FAKE_STUCK_MARK"
+            printf '3\n' >"$FAKE_STATE"
+            : >"$FAKE_RUNNING"
+            exit 0
+            ;;
+        esac
+    fi
+    if [ "$1" = "${FAKE_STUCK_ON:-}" ] && [ ! -e "$FAKE_STUCK_MARK.done" ]; then
+        : >"$FAKE_STUCK_MARK"
+        : >"$FAKE_STUCK_MARK.done"
+    fi
+    [ "$1" != kill ] || exit 0
     case "$1" in
     enable) printf 'enabled\n' >"$FAKE_ENABLED" ;;
     disable) printf 'disabled\n' >"$FAKE_ENABLED" ;;
@@ -295,7 +325,13 @@ expect_url "одинарные кавычки, IPv6, CRLF" "http://[::1]:6003/he
 printf '[server]\nbind_addr = "[::1]"\nport = 6004\n' >"$FT/case.toml"
 expect_url "IPv6 в скобках не получает вторые скобки" "http://[::1]:6004/health"
 printf '[server]\nbind_addr = "[::]"\nport = 6005\n' >"$FT/case.toml"
-expect_url "[::] — проверка через 127.0.0.1" "http://127.0.0.1:6005/health"
+expect_url "[::] — сначала [::1], затем 127.0.0.1" "http://[::1]:6005/health
+http://127.0.0.1:6005/health"
+printf '[server]\nbind_addr = "::"\nport = 6007\n' >"$FT/case.toml"
+expect_url ":: — сначала [::1], затем 127.0.0.1" "http://[::1]:6007/health
+http://127.0.0.1:6007/health"
+printf '[server]\nbind_addr = "0.0.0.0"\nport = 6008\n' >"$FT/case.toml"
+expect_url "0.0.0.0 — только 127.0.0.1" "http://127.0.0.1:6008/health"
 printf '[server]\nbind_addr = "[127.0.0.1]"\nport = 6006\n' >"$FT/case.toml"
 expect_url "IPv4 в скобках — без скобок" "http://127.0.0.1:6006/health"
 printf '[telemetry]\nport = 9\n[server]\n# port = 1\nbind_addr = "0.0.0.0"\n' >"$FT/case.toml"
@@ -311,8 +347,9 @@ run_install_fn() {
         FAKE_RUNNING="$FT/running"
         FAKE_ENABLED="$FT/enabled"
         FAKE_ACTIVE_QUEUE="$FT/active-queue"
+        FAKE_STUCK_MARK="$FT/stuck"
         FAKE_CURL_BODY="${FAKE_CURL_BODY:-$FT/health.json}"
-        export PATH FAKE_LOG FAKE_RESTARTS FAKE_CURL_BODY FAKE_FAIL_MARK FAKE_RUNNING FAKE_ENABLED FAKE_ACTIVE_QUEUE
+        export PATH FAKE_LOG FAKE_RESTARTS FAKE_CURL_BODY FAKE_FAIL_MARK FAKE_RUNNING FAKE_ENABLED FAKE_ACTIVE_QUEUE FAKE_STUCK_MARK
         export OPENKKM_INSTALL_SOURCE_ONLY=1
         # shellcheck disable=SC1090,SC1091
         . "$INSTALL"
@@ -327,7 +364,7 @@ run_install_fn() {
         export OPENKKM_STATE_WAIT=3
         export OPENKKM_STATE_SLEEP=0
         "$@"
-    ) >/dev/null 2>&1
+    ) >/dev/null 2>"${RUN_INSTALL_ERR:-/dev/null}"
 }
 
 expect() {
@@ -357,8 +394,8 @@ log_has() {
 reset_fakes() {
     FAKE_OWNER=root FAKE_READ_FAIL=0 FAKE_CURL_RC=0 FAKE_ACTIVE_RC=0 FAKE_CRASH=0
     FAKE_FAIL_ONCE='' FAKE_KILL_ONCE=''
-    unset FAKE_ENABLED_TEXT FAKE_ACTIVE_TEXT FAKE_AFTER_STOP
-    rm -f "$FT/active-queue" "$FT/active-queue.stopped"
+    unset FAKE_ENABLED_TEXT FAKE_ACTIVE_TEXT FAKE_AFTER_STOP FAKE_STUCK_ON FAKE_KILL_WORKS FAKE_CURL_DOWN
+    rm -f "$FT/active-queue" "$FT/active-queue.stopped" "$FT/stuck" "$FT/stuck.done"
     export FAKE_OWNER FAKE_READ_FAIL FAKE_CURL_RC FAKE_ACTIVE_RC FAKE_CRASH FAKE_FAIL_ONCE FAKE_KILL_ONCE
 }
 
@@ -409,6 +446,40 @@ expect "служба не отвечает по HTTP — ошибка" fail run_
 reset_fakes
 FAKE_CRASH=1
 expect "служба падает и перезапускается — ошибка" fail run_install_fn verify_service_started
+
+# bind_addr = "::": на системе только с IPv6 петля IPv4 не отвечает — готовность
+# проверяется сначала по [::1], затем по 127.0.0.1; для 0.0.0.0 — только 127.0.0.1.
+cp "$FT/openkkm.toml" "$FT/openkkm.toml.v4"
+printf '[server]\nbind_addr = "::"\nport = 6000\n' >"$FT/openkkm.toml"
+reset_fakes
+FAKE_CURL_DOWN=127.0.0.1
+export FAKE_CURL_DOWN
+expect "bind_addr «::», 127.0.0.1 не отвечает (только IPv6) — успех по [::1]" 0 \
+    run_install_fn verify_service_started
+log_has "curl -fsS -m 2 http://[::1]:6000/health"
+reset_fakes
+FAKE_CURL_DOWN="[::1]"
+export FAKE_CURL_DOWN
+expect "bind_addr «::», [::1] не отвечает — успех по 127.0.0.1" 0 run_install_fn verify_service_started
+if [ "$(grep -o 'http://[^ ]*' "$FT/log" | head -n 2 | tr '\n' ' ')" = "http://[::1]:6000/health http://127.0.0.1:6000/health " ]; then
+    ok "install.sh: bind_addr «::»: сначала [::1], затем 127.0.0.1"
+else
+    err "install.sh: bind_addr «::»: порядок проверки адресов: $(tr '\n' ';' <"$FT/log")"
+fi
+reset_fakes
+FAKE_CURL_RC=7
+expect "bind_addr «::», не отвечает ни один адрес — ошибка" fail run_install_fn verify_service_started
+mv "$FT/openkkm.toml.v4" "$FT/openkkm.toml"
+reset_fakes
+FAKE_CURL_DOWN=127.0.0.1
+export FAKE_CURL_DOWN
+expect "bind_addr «0.0.0.0», 127.0.0.1 не отвечает — ошибка ([::1] не проверяется)" fail \
+    run_install_fn verify_service_started
+if grep -qF "[::1]" "$FT/log"; then
+    err "install.sh: для bind_addr «0.0.0.0» проверялся [::1]"
+else
+    ok "install.sh: для bind_addr «0.0.0.0» проверяется только 127.0.0.1"
+fi
 update_binary() {
     query_service_state && stage_binary "$1" && stage_unit_and_rules "$FT/src" && prepare_config &&
         replace_binary_and_start
@@ -696,6 +767,49 @@ expect "обновление: прерывание после остановки
     run_update "$FT/new-ok" old
 log_has "restart KILLED"
 previous_restored "прерывание после остановки службы"
+
+# Откат под незавершённой остановкой: прерывание после запуска новой версии, а служба
+# не останавливается обычным systemctl stop. Файлы возвращаются только после того, как
+# служба остановлена (systemctl kill и повторная проверка).
+reset_fakes
+FAKE_KILL_ONCE=restart FAKE_STUCK_ON=restart FAKE_KILL_WORKS=1
+export FAKE_KILL_ONCE FAKE_STUCK_ON FAKE_KILL_WORKS
+expect "откат: systemctl stop не останавливает службу — systemctl kill, затем возврат" fail \
+    run_update "$FT/new-ok" old
+log_has "systemctl stop STUCK"
+log_has "systemctl kill --signal=SIGKILL"
+log_before "systemctl kill" "systemctl restart openkkm (# 0.6.12"
+previous_restored "откат после systemctl kill"
+
+# Служба не останавливается и после systemctl kill: прежние файлы не возвращаются под
+# работающей службой, установка завершается громкой ошибкой с инструкцией.
+reset_fakes
+FAKE_KILL_ONCE=restart FAKE_STUCK_ON=restart FAKE_KILL_WORKS=0
+export FAKE_KILL_ONCE FAKE_STUCK_ON FAKE_KILL_WORKS
+RUN_INSTALL_ERR="$FT/stderr"
+export RUN_INSTALL_ERR
+expect "откат: служба не останавливается и после systemctl kill — ошибка без возврата файлов" fail \
+    run_update "$FT/new-ok" old
+unset RUN_INSTALL_ERR
+log_has "systemctl kill --signal=SIGKILL"
+installed_is 0.7.0
+file_is "$FT/dest/openkkm.service" NEW-UNIT "служба не остановлена: юнит не заменён прежним под работающей службой"
+if [ "$(install_fn_out server_value "$FT/openkkm.toml" auto_start)" = true ]; then
+    ok "install.sh: служба не остановлена: конфигурация не возвращалась под работающей службой"
+else
+    err "install.sh: служба не остановлена: конфигурация возвращена под работающей службой"
+fi
+if [ "$(grep -c "systemctl daemon-reload" "$FT/log")" = 1 ] && ! grep -q "systemctl disable" "$FT/log"; then
+    ok "install.sh: служба не остановлена: юниты не перечитывались, автозапуск не менялся"
+else
+    err "install.sh: служба не остановлена: откат менял юниты или автозапуск: $(tr '\n' ';' <"$FT/log")"
+fi
+if grep -q "КРИТИЧНО" "$FT/stderr" && grep -qF "systemctl kill --signal=SIGKILL openkkm" "$FT/stderr" &&
+    grep -qF ".bak" "$FT/stderr"; then
+    ok "install.sh: служба не остановлена: ошибка с инструкцией по ручной остановке и восстановлению"
+else
+    err "install.sh: служба не остановлена: нет инструкции в выводе: $(tr '\n' ';' <"$FT/stderr")"
+fi
 
 # Служба была остановлена администратором: откат возвращает и это состояние — прежняя
 # версия восстанавливается, но не запускается.

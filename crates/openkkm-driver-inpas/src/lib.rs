@@ -261,13 +261,19 @@ impl InpasDriver {
         Self::redact(out.trim())
     }
 
-    /// Official DualConnector / INPAS SA Status (Tag 39) & Host Response (Tag 15) evaluation:
-    /// - If Tag 39 is present: must be `"1"` (Approved) or `"17"` (Approved Offline).
-    ///   Additionally, if Tag 15 (ResponseCodeHost) is also present and non-empty on a financial
-    ///   operation, it must be an approval code (`"00"`, `"000"`, `"R00"`), preventing conflicting
-    ///   Tag 39=1 + Tag 15=51 from being treated as approved.
-    /// - Only when Tag 39 is absent: check Tag 15 (`"00"`) or (for non-financial Op 26/63) Tag 67 (`"0"`) / TID.
+    /// Одобрен ли ответ операции `op_code`.
+    ///
+    /// Финансовые операции и сверка итогов — строго по единой классификации
+    /// [`protocol::classify_operation_reply`] (одобрено ⇔ `Approved`), чтобы `/Execute`,
+    /// снятие блокировки и проверка исхода не расходились.
+    ///
+    /// Тест связи (26) и сервисные команды (63) не классифицируются: статус (39) `1`/`17`
+    /// при отсутствии или «одобряющем» коде хоста (15), иначе код хоста `00`, иначе
+    /// результат команды (67) `0`, для теста связи — ещё и номер терминала (27).
     fn is_reply_approved(op_code: &str, reply: &SmartSaleMessage) -> bool {
+        if let Some(outcome) = protocol::classify_operation_reply(op_code, reply) {
+            return outcome == protocol::FinancialOutcome::Approved;
+        }
         let host = reply
             .get_str(tags::RESPONSE_CODE_HOST)
             .map(|s| s.trim().to_string())
@@ -2522,7 +2528,7 @@ mod tests {
             (Some("1"), Some("00"), Some("0"), false),
             (Some("1"), Some("00"), None, false),
             (Some("16"), Some("51"), Some("16"), false),
-            (None, None, Some("0"), false),
+            (None, None, Some("0"), true),
         ] {
             let m = msg(st, host, cr);
             assert_eq!(
@@ -2593,18 +2599,18 @@ mod tests {
         );
     }
 
-    /// Ревью: путь DualConnector.dll классифицировал ответ на сверку по правилам оплаты —
-    /// противоречивая сверка (39 = 16, 15 = 51, но 67 = 0) проходила как определённый отказ.
-    /// Один и тот же набор ответов на оплату, возврат, отмену и сверку прогоняется через все
-    /// три пути (SA-протокол, DualConnector HTTP, DualConnector.dll) с одинаковым исходом.
-    #[tokio::test]
-    async fn same_reply_gives_same_outcome_on_all_three_paths() {
-        #[derive(Debug, Clone, Copy, PartialEq)]
-        enum Want {
-            Approved,
-            Declined,
-            Indeterminate,
-        }
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Want {
+        Approved,
+        Declined,
+        Indeterminate,
+    }
+
+    type ReplyCase = (&'static str, &'static str, &'static str, &'static str, Want);
+
+    /// Набор ответов (операция, 39, 15, 67, ожидаемый исход) на оплату, возврат, отмену и
+    /// сверку — общий для проверки трёх путей и согласованности классификаций.
+    fn three_path_cases() -> Vec<ReplyCase> {
         use Want::*;
         let financial = [
             ("1", "00", "0", Approved),
@@ -2617,16 +2623,23 @@ mod tests {
             ("16", "00", "", Indeterminate),
             ("1", "00", "16", Indeterminate),
             ("0", "51", "", Indeterminate),
+            ("", "00", "", Indeterminate),
             ("", "", "", Indeterminate),
         ];
         let settlement = [
             ("1", "00", "0", Approved),
             ("1", "00", "", Approved),
+            ("17", "", "", Approved),
+            ("", "00", "0", Approved),
             ("16", "51", "16", Declined),
+            ("16", "", "", Declined),
             ("16", "51", "0", Indeterminate),
             ("1", "00", "16", Indeterminate),
             ("1", "51", "", Indeterminate),
             ("", "00", "3", Indeterminate),
+            // Ревью: единственный 67 = 0 без статуса и кода хоста не подтверждает успех
+            // сверки (признаки успеха по спецификации — 39 = 1/17 и 15 = 00).
+            ("", "", "0", Indeterminate),
         ];
         let mut cases = Vec::new();
         for op in [ops::SALE, ops::RETURN, ops::CANCEL] {
@@ -2637,6 +2650,53 @@ mod tests {
                 .iter()
                 .map(|&(st, h, cr, w)| (ops::SETTLEMENT, st, h, cr, w)),
         );
+        cases
+    }
+
+    /// Ревью: ответ на сверку с единственным 67 = 0 классифицировался как `Approved`, а
+    /// `is_reply_approved` возвращал `false` — `/Execute` отдавал ошибку, блокировка денежных
+    /// операций оставалась. Одобрение ответа и классификация исхода — одна истина для всех
+    /// операций: `is_reply_approved` ⇔ `classify_operation_reply == Approved`, а ожидаемый
+    /// исход из таблицы трёх путей совпадает с классификацией.
+    #[test]
+    fn is_reply_approved_matches_classify_operation_reply() {
+        use protocol::FinancialOutcome as F;
+        for (op, st, host, cr, want) in three_path_cases() {
+            let mut reply = SmartSaleMessage::new();
+            reply.set_str(tags::OPERATION_CODE, op);
+            for (tag, v) in [
+                (tags::STATUS, st),
+                (tags::RESPONSE_CODE_HOST, host),
+                (tags::COMMAND_RESULT, cr),
+            ] {
+                if !v.is_empty() {
+                    reply.set_str(tag, v);
+                }
+            }
+            let case = format!("op={op} 39={st:?} 15={host:?} 67={cr:?}");
+            let outcome = protocol::classify_operation_reply(op, &reply);
+            let expected = match want {
+                Want::Approved => F::Approved,
+                Want::Declined => F::Declined,
+                Want::Indeterminate => F::Ambiguous,
+            };
+            assert_eq!(outcome, Some(expected), "{case}");
+            assert_eq!(
+                InpasDriver::is_reply_approved(op, &reply),
+                outcome == Some(F::Approved),
+                "{case}"
+            );
+        }
+    }
+
+    /// Ревью: путь DualConnector.dll классифицировал ответ на сверку по правилам оплаты —
+    /// противоречивая сверка (39 = 16, 15 = 51, но 67 = 0) проходила как определённый отказ.
+    /// Один и тот же набор ответов на оплату, возврат, отмену и сверку прогоняется через все
+    /// три пути (SA-протокол, DualConnector HTTP, DualConnector.dll) с одинаковым исходом.
+    #[tokio::test]
+    async fn same_reply_gives_same_outcome_on_all_three_paths() {
+        use Want::*;
+        let cases = three_path_cases();
 
         let verdict = |op: &str, res: &Result<SmartSaleMessage>| match res {
             Ok(r) if InpasDriver::is_reply_approved(op, r) => Some(Approved),
