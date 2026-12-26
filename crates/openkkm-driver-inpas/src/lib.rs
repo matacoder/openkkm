@@ -29,6 +29,23 @@ enum BackendKind {
     Dll,
 }
 
+/// Класс команды драйвера INPAS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandClass {
+    /// Финансовая операция: оплата, возврат, отмена, преавторизация, аварийная отмена.
+    Financial,
+    /// Сверка итогов (закрытие банковской смены).
+    Settlement,
+    /// Тест связи с терминалом.
+    LinkTest,
+    /// Сервисная операция: отчёт терминала.
+    Service,
+    /// Информационная операция: сведения о транзакции.
+    Information,
+    /// Ответ формирует драйвер без обмена с терминалом.
+    Local,
+}
+
 /// Запас HTTP-клиента DualConnector сверх тайм-аута команды (см. `dualconnector::exchange_raw`).
 const HTTP_EXTRA: Duration = Duration::from_secs(5);
 /// Запас моста DualConnector.dll сверх тайм-аута команды (см. `dualconnector_dll::exchange`).
@@ -349,6 +366,44 @@ impl InpasDriver {
         Ok((kop as u64).to_string())
     }
 
+    /// Класс команды драйвера: по нему выбираются правила классификации ответа.
+    fn command_class(command: &str) -> Option<CommandClass> {
+        Some(match command {
+            "PayByPaymentCard"
+            | "ReturnPaymentByPaymentCard"
+            | "CancelPaymentByPaymentCard"
+            | "AuthorisationByPaymentCard"
+            | "AuthConfirmationByPaymentCard"
+            | "CancelAuthorisationByPaymentCard"
+            | "EmergencyReversal" => CommandClass::Financial,
+            "Settlement" => CommandClass::Settlement,
+            "DeviceTest" => CommandClass::LinkTest,
+            "TerminalReport" => CommandClass::Service,
+            "TransactionDetails" => CommandClass::Information,
+            "GetDataKKT" | "PrintSlipOnTerminal" => CommandClass::Local,
+            _ => return None,
+        })
+    }
+
+    /// Код операции SmartSale (тег 25), с которым команда отправляется на терминал; `None` —
+    /// команда выполняется без терминала или не поддерживается. Ответ классифицируется по
+    /// этому коду ([`Self::is_reply_approved`]): финансовые операции и сверка — по единой
+    /// классификации исхода; тест связи, сервисные и информационные операции (63) — по
+    /// правилам сервисной операции.
+    fn command_op_code(command: &str) -> Option<&'static str> {
+        Some(match command {
+            "PayByPaymentCard" => ops::SALE,
+            "ReturnPaymentByPaymentCard" => ops::RETURN,
+            "CancelPaymentByPaymentCard" | "CancelAuthorisationByPaymentCard" => ops::CANCEL,
+            "AuthorisationByPaymentCard" | "AuthConfirmationByPaymentCard" => ops::PRE_AUTH,
+            "EmergencyReversal" => ops::EMERGENCY_REVERSAL,
+            "Settlement" => ops::SETTLEMENT,
+            "DeviceTest" => ops::TEST_LINK,
+            "TerminalReport" | "TransactionDetails" => ops::SERVICE,
+            _ => return None,
+        })
+    }
+
     /// Команды, создающие новое списание/зачисление; до сверки после неизвестного исхода
     /// они блокируются. Корректирующие операции (отмена, аварийная отмена) разрешены — ответ
     /// на них сверяется по другому коду операции, и прошлая продажа за них не примется.
@@ -363,13 +418,7 @@ impl InpasDriver {
     }
 
     fn is_financial_command(command: &str) -> bool {
-        Self::is_new_money_command(command)
-            || matches!(
-                command,
-                "CancelPaymentByPaymentCard"
-                    | "CancelAuthorisationByPaymentCard"
-                    | "EmergencyReversal"
-            )
+        Self::command_class(command) == Some(CommandClass::Financial)
     }
 
     /// Требуется ли сверка перед новой финансовой операцией (последний исход неизвестен).
@@ -697,12 +746,9 @@ impl InpasDriver {
         let id_cmd = request.id_command.clone().unwrap_or_default();
         let num = self.config.num_device;
 
-        let req_op = match request.command.as_str() {
-            "DeviceTest" => ops::TEST_LINK,
-            "TerminalReport" => ops::SERVICE,
-            "Settlement" => ops::SETTLEMENT,
-            _ => ops::SALE,
-        };
+        // Ответ классифицируется по коду операции, с которым команда отправлена на
+        // терминал; неизвестная команда — по самым строгим правилам (финансовая операция).
+        let req_op = Self::command_op_code(&request.command).unwrap_or(ops::SALE);
         let status_code = reply.get_str(tags::STATUS).unwrap_or_default();
         let host_code = reply.get_str(tags::RESPONSE_CODE_HOST).unwrap_or_default();
         let text_resp = Self::redact(&reply.get_str(tags::TEXT_RESPONSE).unwrap_or_default());
@@ -2771,6 +2817,180 @@ mod tests {
             for (path, res) in [("SA", &sa_res), ("HTTP", &http_res), ("DLL", &dll_res)] {
                 assert_eq!(verdict(op, res), Some(want), "{path} {case}: {res:?}");
             }
+        }
+    }
+
+    /// Драйвер на заглушке SA-канала: ответ — поля `fields` и код операции запроса (25);
+    /// отправленные терминалу сообщения сохраняются в `captured`.
+    fn echo_op_driver(
+        name: &'static str,
+        fields: &'static [(u8, &'static str)],
+    ) -> (InpasDriver, Arc<std::sync::Mutex<Vec<SmartSaleMessage>>>) {
+        let captured: Arc<std::sync::Mutex<Vec<SmartSaleMessage>>> = Arc::default();
+        let cap = Arc::clone(&captured);
+        let mock = MockTransport::with_responder(name, move |written| {
+            if written.len() == 1 && written[0] == protocol::ACK {
+                return vec![];
+            }
+            let mut reply = SmartSaleMessage::new();
+            if written.len() >= 5 && written[0] == protocol::STX {
+                let len = usize::from(u16::from_le_bytes([written[1], written[2]]));
+                if written.len() >= 3 + len {
+                    if let Ok(parsed) = SmartSaleMessage::decode_tlv(&written[3..3 + len]) {
+                        if let Some(op) = parsed.get_str(tags::OPERATION_CODE) {
+                            reply.set_str(tags::OPERATION_CODE, &op);
+                        }
+                        if let Some(amount) = parsed.get_str(tags::AMOUNT) {
+                            reply.set_str(tags::AMOUNT, &amount);
+                        }
+                        if let Ok(mut g) = cap.lock() {
+                            g.push(parsed);
+                        }
+                    }
+                }
+            }
+            for &(tag, v) in fields {
+                reply.set_str(tag, v);
+            }
+            let mut bytes = vec![protocol::ACK];
+            bytes.extend_from_slice(&reply.encode_frame().unwrap_or_default());
+            vec![MockAction::Bytes(bytes)]
+        });
+        (
+            InpasDriver::new(test_inpas_cfg("95039854"), Box::new(mock)),
+            captured,
+        )
+    }
+
+    /// Ревью: TransactionDetails отправляется как сервисная операция (63, Mode2 = 22), а
+    /// ответ классифицировался как оплата — ответ 15 = 00 без статуса 39 стал ошибкой.
+    /// Информационная операция классифицируется по правилам сервисной: 15 = 00 — успех.
+    #[tokio::test]
+    async fn transaction_details_host_00_without_status_is_ok() {
+        let (mut drv, captured) = echo_op_driver(
+            "inpas-trx-details",
+            &[
+                (tags::RESPONSE_CODE_HOST, "00"),
+                (tags::TERMINAL_ID, "95039854"),
+            ],
+        );
+        let resp = drv
+            .execute(&CommandRequest {
+                command: "TransactionDetails".to_string(),
+                num_device: 2,
+                universal_id: Some("RRN:111222333444".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(resp.status, ExecuteStatus::Ok, "{}", resp.error);
+        let sent = captured
+            .lock()
+            .map(|g| g.first().and_then(|m| m.get_str(tags::OPERATION_CODE)))
+            .unwrap_or_default();
+        assert_eq!(sent.as_deref(), Some(ops::SERVICE));
+    }
+
+    /// Все команды драйвера: класс команды и код операции, с которым она отправляется на
+    /// терминал. Класс согласован с кодом операции (по нему классифицируется ответ) и с
+    /// признаком финансовой команды (блокировка до сверки).
+    #[test]
+    fn every_command_has_its_class_and_op_code() {
+        use CommandClass::*;
+        let table: &[(&str, CommandClass, Option<&str>)] = &[
+            ("PayByPaymentCard", Financial, Some(ops::SALE)),
+            ("ReturnPaymentByPaymentCard", Financial, Some(ops::RETURN)),
+            ("CancelPaymentByPaymentCard", Financial, Some(ops::CANCEL)),
+            ("AuthorisationByPaymentCard", Financial, Some(ops::PRE_AUTH)),
+            (
+                "AuthConfirmationByPaymentCard",
+                Financial,
+                Some(ops::PRE_AUTH),
+            ),
+            (
+                "CancelAuthorisationByPaymentCard",
+                Financial,
+                Some(ops::CANCEL),
+            ),
+            (
+                "EmergencyReversal",
+                Financial,
+                Some(ops::EMERGENCY_REVERSAL),
+            ),
+            ("Settlement", Settlement, Some(ops::SETTLEMENT)),
+            ("DeviceTest", LinkTest, Some(ops::TEST_LINK)),
+            ("TerminalReport", Service, Some(ops::SERVICE)),
+            ("TransactionDetails", Information, Some(ops::SERVICE)),
+            ("GetDataKKT", Local, None),
+            ("PrintSlipOnTerminal", Local, None),
+        ];
+        for &(cmd, class, op) in table {
+            assert_eq!(InpasDriver::command_class(cmd), Some(class), "{cmd}");
+            assert_eq!(InpasDriver::command_op_code(cmd), op, "{cmd}");
+            let op = op.unwrap_or_default();
+            assert_eq!(protocol::is_financial_op(op), class == Financial, "{cmd}");
+            assert_eq!(op == ops::SETTLEMENT, class == Settlement, "{cmd}");
+            assert_eq!(op == ops::TEST_LINK, class == LinkTest, "{cmd}");
+            assert_eq!(
+                op == ops::SERVICE,
+                matches!(class, Service | Information),
+                "{cmd}"
+            );
+            assert_eq!(
+                InpasDriver::is_financial_command(cmd),
+                class == Financial,
+                "{cmd}"
+            );
+        }
+        assert_eq!(InpasDriver::command_class("Unknown"), None);
+        assert_eq!(InpasDriver::command_op_code("Unknown"), None);
+    }
+
+    /// Код операции из таблицы — тот, с которым команда действительно уходит на терминал
+    /// (по нему классифицируется ответ): расхождение означало бы ответ, разобранный по
+    /// правилам другой операции.
+    #[tokio::test]
+    async fn command_op_code_matches_sent_operation() {
+        for cmd in [
+            "PayByPaymentCard",
+            "ReturnPaymentByPaymentCard",
+            "CancelPaymentByPaymentCard",
+            "AuthorisationByPaymentCard",
+            "AuthConfirmationByPaymentCard",
+            "CancelAuthorisationByPaymentCard",
+            "EmergencyReversal",
+            "Settlement",
+            "DeviceTest",
+            "TerminalReport",
+            "TransactionDetails",
+            "GetDataKKT",
+            "PrintSlipOnTerminal",
+        ] {
+            let (mut drv, captured) = echo_op_driver(
+                "inpas-op-table",
+                &[
+                    (tags::STATUS, "1"),
+                    (tags::RESPONSE_CODE_HOST, "00"),
+                    (tags::TERMINAL_ID, "95039854"),
+                    (tags::RECEIPT_DATA_90, "СЛИП"),
+                ],
+            );
+            let resp = drv
+                .execute(&CommandRequest {
+                    command: cmd.to_string(),
+                    num_device: 2,
+                    amount: Some(10.0),
+                    universal_id: Some("RRN:111222333444".to_string()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_or_else(|e| unreachable!("{cmd}: {e}"));
+            assert_eq!(resp.status, ExecuteStatus::Ok, "{cmd}: {}", resp.error);
+            let sent = captured
+                .lock()
+                .map(|g| g.first().and_then(|m| m.get_str(tags::OPERATION_CODE)))
+                .unwrap_or_default();
+            assert_eq!(sent.as_deref(), InpasDriver::command_op_code(cmd), "{cmd}");
         }
     }
 }
