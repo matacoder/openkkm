@@ -280,6 +280,21 @@ fn is_update_artifact(name: &str) -> bool {
             || (s.contains(".old.") && s.ends_with(".exe")))
 }
 
+/// Записать файл, которого ещё нет (`create_new`), и сбросить его на диск.
+fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    let res = f.write_all(bytes).and_then(|()| f.sync_all());
+    if res.is_err() {
+        drop(f);
+        let _ = std::fs::remove_file(path);
+    }
+    res
+}
+
 /// Clean up leftover temporary files from a previous self-update (`.old.*.exe`, `.exe.bak`, `.exe.new`).
 pub fn cleanup_old_update_artifacts() {
     let Ok(exe) = std::env::current_exe() else {
@@ -710,9 +725,49 @@ pub struct AutoUpdater {
     http: reqwest::Client,
     gate: InstallGate,
     held: Mutex<Option<InstallLock>>,
+    /// Идёт установка (от проверки релиза до замены бинарника): второй вызов сразу
+    /// получает отказ, а не скачивает обновление параллельно.
+    install_running: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Право на единственную установку обновления; освобождается при уничтожении.
+pub struct InstallSlot(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for InstallSlot {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Уникальный путь для скачанного бинарника рядом с текущим (`<имя>.<pid>-<n>.exe.new`):
+/// параллельные установки не пишут в один файл, а остатки убирает
+/// [`cleanup_old_update_artifacts`].
+fn unique_download_path(current_exe: &Path) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or_default();
+    let stem = current_exe
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "openkkm-server".into());
+    current_exe.with_file_name(format!("{stem}.{}-{n}-{nanos}.exe.new", std::process::id()))
 }
 
 impl AutoUpdater {
+    /// Занять единственный слот установки; `Err` — установка уже идёт (ответ 409).
+    pub fn begin_install(&self) -> Result<InstallSlot> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.gate.is_installing() || self.install_running.swap(true, SeqCst) {
+            return Err(OpenKkmError::InvalidRequest(
+                ALREADY_INSTALLING_MESSAGE.into(),
+            ));
+        }
+        Ok(InstallSlot(Arc::clone(&self.install_running)))
+    }
+
     /// Барьер установки обновления для обработчика `/Execute`.
     pub fn gate(&self) -> &InstallGate {
         &self.gate
@@ -760,6 +815,7 @@ impl AutoUpdater {
             http,
             gate: InstallGate::default(),
             held: Mutex::new(None),
+            install_running: Arc::default(),
         })
     }
 
@@ -888,6 +944,8 @@ impl AutoUpdater {
         if std::env::args().skip(1).any(|arg| arg == "service") {
             return Err(OpenKkmError::InvalidRequest("Для обновления службы остановите её командой sc.exe stop OpenKKM, замените EXE и выполните sc.exe start OpenKKM".into()));
         }
+        // До проверки релиза и скачивания: вторая установка сразу получает отказ.
+        let _slot = self.begin_install()?;
         check_update_safety(force, safety)?;
         let st = self.check_now().await;
         if !st.update_available {
@@ -935,9 +993,9 @@ impl AutoUpdater {
                 "Не удалось определить путь к текущему бинарнику: {e}"
             ))
         })?;
-        let new_exe = current_exe.with_extension("exe.new");
+        let new_exe = unique_download_path(&current_exe);
 
-        std::fs::write(&new_exe, &bytes).map_err(|e| {
+        write_new_file(&new_exe, &bytes).map_err(|e| {
             if e.kind() == std::io::ErrorKind::PermissionDenied {
                 OpenKkmError::Storage(
                     "Папка с программой защищена от записи (например, Program Files). Перенесите openkkm-server.exe в папку пользователя (например, C:\\Users\\...\\OpenKKM).".into()
@@ -1395,6 +1453,50 @@ mod tests {
         // Пока владелец не сгенерировал ключ, подпись не обязательна (см. docs/RELEASE.md).
         // Тест напоминает обновить его вместе с константой.
         assert!(UPDATE_SIGNING_PUBLIC_KEY.is_none());
+    }
+
+    #[tokio::test]
+    async fn second_apply_update_is_refused_while_install_runs() -> TestResult {
+        let updater = AutoUpdater::new(UpdateConfig::default());
+        let safety = FakeSafety::default();
+        let slot = updater.begin_install()?;
+        // Вторая установка отказывает сразу, до проверки релиза и скачивания.
+        let refused =
+            tokio::time::timeout(Duration::from_secs(2), updater.apply_update(true, &safety))
+                .await?;
+        assert_eq!(
+            refused.as_ref().err().and_then(safety_refusal_message),
+            Some(ALREADY_INSTALLING_MESSAGE)
+        );
+        drop(slot);
+        // После завершения первой слот свободен.
+        let again = updater.begin_install();
+        assert!(again.is_ok());
+        drop(again);
+        // Удерживаемый до выхода барьер (обновление уже установлено) тоже не даёт начать.
+        let lock = updater.acquire_install_lock(true, &safety).await?;
+        updater.hold_until_exit(lock);
+        assert!(updater.begin_install().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn download_paths_are_unique_and_cleaned_up() -> TestResult {
+        let exe = std::env::temp_dir().join("openkkm-server.exe");
+        let a = unique_download_path(&exe);
+        let b = unique_download_path(&exe);
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), exe.parent());
+        for p in [&a, &b] {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+            assert!(name.as_deref().is_some_and(is_update_artifact), "{p:?}");
+        }
+        write_new_file(&a, b"one")?;
+        // Существующий файл не перезаписывается.
+        assert!(write_new_file(&a, b"two").is_err());
+        assert_eq!(std::fs::read(&a)?, b"one");
+        std::fs::remove_file(&a)?;
+        Ok(())
     }
 
     /// Мини-HTTP-сервер для проверки fail-closed поведения `apply_update`.
