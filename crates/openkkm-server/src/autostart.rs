@@ -876,6 +876,46 @@ pub fn disable_systemd_autostart(runner: &dyn CommandRunner) -> Result<()> {
     )))
 }
 
+/// Включить автозапуск юнита (`systemctl enable`). Уже включённый юнит не трогается;
+/// успех подтверждается повторной проверкой `is-enabled`. Без прав или без юнита —
+/// ошибка с подсказкой, а не ложный успех (иначе `auto_start = true` сохранился бы зря).
+pub fn enable_systemd_autostart(
+    unit_installed: bool,
+    runner: &dyn CommandRunner,
+) -> Result<AutostartStatus> {
+    let status = || AutostartStatus {
+        enabled: true,
+        method: SYSTEMD_METHOD.to_string(),
+        target: "systemctl enable --now openkkm".to_string(),
+    };
+    if !unit_installed {
+        return Err(OpenKkmError::Storage(
+            "Служба systemd openkkm.service не установлена. Установите её: sudo sh install.sh"
+                .into(),
+        ));
+    }
+    if systemd_unit_enabled(runner) {
+        return Ok(status());
+    }
+    let out = runner
+        .run("systemctl", &["--no-ask-password", "enable", SYSTEMD_UNIT])
+        .map_err(|e| OpenKkmError::Storage(format!("Не удалось вызвать systemctl: {e}")))?;
+    if out.success && systemd_unit_enabled(runner) {
+        tracing::info!("Автозапуск службы systemd openkkm.service включён");
+        return Ok(status());
+    }
+    let detail = out.stderr.trim();
+    let detail = if detail.is_empty() {
+        String::new()
+    } else {
+        format!(" ({detail})")
+    };
+    Err(OpenKkmError::Storage(format!(
+        "Не удалось включить автозапуск службы systemd openkkm.service{detail}. \
+         Выполните от root: sudo systemctl enable openkkm"
+    )))
+}
+
 /// Пути, где может лежать системный юнит OpenKKM.
 pub const SYSTEMD_UNIT_PATHS: &[&str] = &[
     "/etc/systemd/system/openkkm.service",
@@ -911,15 +951,6 @@ fn current_linux_service_reason() -> Option<&'static str> {
 }
 
 #[cfg(not(windows))]
-fn systemd_status(reason: &str) -> AutostartStatus {
-    AutostartStatus {
-        enabled: systemd_unit_installed() && systemd_unit_enabled(&SystemRunner),
-        method: format!("{SYSTEMD_METHOD}: {reason}"),
-        target: "systemctl enable --now openkkm".to_string(),
-    }
-}
-
-#[cfg(not(windows))]
 fn systemd_unit_installed() -> bool {
     SYSTEMD_UNIT_PATHS.iter().any(|p| Path::new(p).exists())
 }
@@ -928,7 +959,9 @@ fn systemd_unit_installed() -> bool {
 pub fn enable_autostart(config_path: Option<&Path>) -> Result<AutostartStatus> {
     if let Some(reason) = current_linux_service_reason() {
         tracing::info!(reason, "XDG-автозапуск не создаётся");
-        return Ok(systemd_status(reason));
+        let mut st = enable_systemd_autostart(systemd_unit_installed(), &SystemRunner)?;
+        st.method = format!("{SYSTEMD_METHOD}: {reason}");
+        return Ok(st);
     }
     let (_, exe, cfg) = resolve_paths(config_path)?;
     let desktop_path = linux_desktop_path()?;
@@ -1028,6 +1061,22 @@ mod tests {
                     stderr: String::new(),
                 });
             }
+            if args.contains(&"enable") {
+                if !self.disable_ok {
+                    return Ok(CmdOutput {
+                        success: false,
+                        stdout: String::new(),
+                        stderr: "Failed to enable unit: Access denied\n".into(),
+                    });
+                }
+                if self.disable_takes_effect {
+                    *self.state.borrow_mut() = "enabled";
+                }
+                return Ok(CmdOutput {
+                    success: true,
+                    ..CmdOutput::default()
+                });
+            }
             if args.contains(&"disable") {
                 if !self.disable_ok {
                     return Ok(CmdOutput {
@@ -1106,6 +1155,51 @@ mod tests {
         assert!(disable_systemd_autostart(&silent).is_err());
     }
 
+    // Ревью: включение для установленного, но отключённого юнита только читало статус и
+    // сообщало об успехе.
+    #[test]
+    fn systemd_enable_runs_systemctl_and_verifies() -> Result<()> {
+        let off = FakeSystemctl::new("disabled", true);
+        let st = enable_systemd_autostart(true, &off)?;
+        assert!(st.enabled);
+        assert!(off
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| c == "systemctl --no-ask-password enable openkkm.service"));
+        assert!(systemd_unit_enabled(&off));
+
+        let on = FakeSystemctl::new("enabled", true);
+        enable_systemd_autostart(true, &on)?;
+        assert!(!on
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| c.contains("enable openkkm")));
+        Ok(())
+    }
+
+    #[test]
+    fn systemd_enable_without_rights_is_an_error_not_false_success() {
+        let denied = FakeSystemctl::new("disabled", false);
+        let err = enable_systemd_autostart(true, &denied)
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            err.as_deref().is_some_and(
+                |e| e.contains("Access denied") && e.contains("sudo systemctl enable openkkm")
+            ),
+            "{err:?}"
+        );
+        let mut silent = FakeSystemctl::new("disabled", true);
+        silent.disable_takes_effect = false;
+        assert!(enable_systemd_autostart(true, &silent).is_err());
+        assert!(enable_systemd_autostart(true, &NoSystemctl).is_err());
+        let missing = FakeSystemctl::new("disabled", true);
+        assert!(enable_systemd_autostart(false, &missing).is_err());
+        assert!(missing.calls.borrow().is_empty());
+    }
+
     #[test]
     fn xdg_autostart_skipped_for_root_and_systemd() {
         assert!(linux_system_service_reason(true, false, false).is_some());
@@ -1121,8 +1215,11 @@ mod tests {
         if !openkkm_core::config::is_effective_root() {
             return Ok(());
         }
-        let st = enable_autostart(None)?;
-        assert!(st.method.starts_with("systemd"));
+        // Без юнита или без прав — ошибка, но не XDG-файл.
+        match enable_autostart(None) {
+            Ok(st) => assert!(st.method.starts_with("systemd")),
+            Err(e) => assert!(e.to_string().contains("systemd"), "{e}"),
+        }
         Ok(())
     }
 
