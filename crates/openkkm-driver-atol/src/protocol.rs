@@ -29,6 +29,21 @@ pub const ERR_ILLEGAL_VALUE: u8 = 0xED;
 
 pub const MAX_PAYLOAD_LEN: usize = 16_383; // 14-bit length limit
 
+/// Наибольший размер JSON-задания в кадре ADD: тело кадра — `[CMD_ADD, флаги, задание...]`.
+pub const MAX_TASK_LEN: usize = MAX_PAYLOAD_LEN - 2;
+
+/// Проверяет, что JSON-задание размером `len` байт помещается в кадр ADD. Не помещается —
+/// задание не может быть отправлено (исход определён: документ не формировался).
+pub fn check_task_len(len: usize) -> Result<()> {
+    if len > MAX_TASK_LEN {
+        return Err(OpenKkmError::InvalidRequest(format!(
+            "АТОЛ: задание ({len} байт) превышает лимит кадра протокола ККТ ({MAX_TASK_LEN} \
+             байт) — сократите число позиций или реквизитов чека"
+        )));
+    }
+    Ok(())
+}
+
 /// Внутренний код ошибки «TID занят чужим заданием» (не пересекается с кодами ККТ).
 pub const TID_BUSY_CODE: i32 = -0xFD;
 

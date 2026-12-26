@@ -76,8 +76,9 @@ pub struct Atol5Driver {
     fn_serial_before_pending: Option<String>,
     /// Тип и сумма неподтверждённой операции — для сверки реквизитов последнего документа.
     pending_op: Option<PendingOp>,
-    /// Номер ФД, пробитого неподтверждённой операцией (по результату сверки).
-    last_reconciled: Option<u64>,
+    /// Номер ФД, пробитого неподтверждённой операцией (по результату сверки), и заводской
+    /// номер ККТ, на которой он пробит. Сообщается только для той же ККТ.
+    last_reconciled: Option<(Option<String>, u64)>,
     next_tid: u8,
     cached_info: KktInfo,
     /// Идёт ли блокирующий вызов DTO10. Сбрасывается только по завершении вызова DLL
@@ -93,10 +94,35 @@ pub struct Atol5Driver {
     pending_key: Option<String>,
     /// Заводской номер ККТ, которой принадлежит несверенная операция в памяти драйвера.
     pending_serial: Option<String>,
-    /// Заводской номер ККТ, подтверждённый в текущем соединении (реестр по нему проверен).
-    /// Сбрасывается при каждом закрытии порта, переподключении и ошибке транспорта: на том
-    /// же порту может оказаться другая ККТ.
-    session_kkt: Option<String>,
+    /// Заводской номер ККТ, подтверждённый в соединении поколения `epoch`. Действителен,
+    /// только пока поколение соединения не изменилось (см. [`Self::current_kkt`]).
+    session_kkt: Option<IdentifiedKkt>,
+    /// Поколение соединения: увеличивается при каждом открытии, переподключении и закрытии
+    /// порта и при ошибке транспорта. Подтверждённый заводской номер привязан к поколению:
+    /// на том же порту после переподключения может оказаться другая ККТ.
+    conn_epoch: u64,
+    /// Идёт внешняя команда: при `close_port_after_command` порт держится открытым до её
+    /// конца (идентификация ККТ, проверки и фискальное задание — в одном соединении).
+    holding: bool,
+    /// Заводской номер ККТ, ожидаемый текущей командой (KktNumber запроса или заводской
+    /// номер из настроек устройства). Подключена другая ККТ — операция не выполняется.
+    expected_kkt: Option<String>,
+}
+
+/// События соединения во время одного задания.
+#[derive(Default)]
+struct LinkEvents {
+    /// Соединение открыто заново, переподключено или закрыто.
+    reconnected: bool,
+    /// Заводской номер ККТ, повторно подтверждённый в новом соединении перед повтором.
+    reidentified: Option<String>,
+}
+
+/// Заводской номер ККТ, подтверждённый в соединении определённого поколения.
+#[derive(Debug, Clone)]
+struct IdentifiedKkt {
+    serial: String,
+    epoch: u64,
 }
 
 /// Несверенная фискальная операция ККТ — сохраняется в процессном реестре.
@@ -123,6 +149,22 @@ fn pending_registry() -> std::sync::MutexGuard<'static, PendingRegistry> {
         Err(p) => p.into_inner(),
     }
 }
+
+/// Процессный реестр взаимного исключения фискальных операций по заводскому номеру ККТ:
+/// несколько экземпляров драйвера одной ККТ (разные NumDevice, перенос порта) не выполняют
+/// «проверка реестра → отправка → запись результата» одновременно.
+fn kkt_lock(serial: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let mut g = match LOCKS.get_or_init(Default::default).lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    Arc::clone(g.entry(serial.to_string()).or_default())
+}
+
+/// Сколько фискальная операция ждёт завершения операции другого экземпляра драйвера той же
+/// ККТ (сверх тайм-аута самой операции).
+const KKT_LOCK_EXTRA_WAIT: Duration = Duration::from_secs(30);
 
 /// Снимает признак «идёт вызов DLL» до освобождения сессии — и при завершении вызова, и
 /// если задача так и не была запущена (отмена до старта).
@@ -168,6 +210,9 @@ impl Atol5Driver {
             pending_key,
             pending_serial: None,
             session_kkt: None,
+            conn_epoch: 0,
+            holding: false,
+            expected_kkt: None,
         };
         // Подсказка по транспорту блокирует операции до определения ККТ; после получения
         // заводского номера запись другой ККТ к этой не применяется.
@@ -220,10 +265,40 @@ impl Atol5Driver {
         self.pending_serial = None;
     }
 
-    /// Соединение закрыто или прервано: на том же порту может оказаться другая ККТ, её
-    /// заводской номер нужно подтвердить заново.
-    fn forget_kkt(&mut self) {
+    /// Соединение открыто заново, переподключено, закрыто или прервано: начинается новое
+    /// поколение соединения. На том же порту может оказаться другая ККТ — её заводской номер
+    /// нужно подтвердить заново.
+    fn connection_changed(&mut self) {
+        self.conn_epoch = self.conn_epoch.wrapping_add(1);
         self.session_kkt = None;
+    }
+
+    /// Заводской номер ККТ, подтверждённый в текущем соединении (поколение не изменилось).
+    fn current_kkt(&self) -> Option<&str> {
+        self.session_kkt
+            .as_ref()
+            .filter(|id| id.epoch == self.conn_epoch)
+            .map(|id| id.serial.as_str())
+    }
+
+    /// Ожидаемый заводской номер ККТ: KktNumber запроса, иначе заводской номер из настроек
+    /// устройства (аппаратный идентификатор `atol:<номер>`, если он не временный).
+    fn expected_kkt_of(config: &DeviceConfig, request: Option<&CommandRequest>) -> Option<String> {
+        let requested = request
+            .and_then(|r| r.kkt_number.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(sn) = requested {
+            return Some(sn.to_string());
+        }
+        let hw = config.hardware_id.as_deref()?.trim();
+        let sn = hw.strip_prefix("atol:")?.trim();
+        let provisional = sn.is_empty()
+            || sn.contains("://")
+            || sn.starts_with("serial:")
+            || sn.starts_with("tcp:")
+            || sn == "usb-auto";
+        (!provisional).then(|| sn.to_string())
     }
 
     /// Сохраняет несверенную операцию в реестре процесса под заводским номером ККТ-владельца
@@ -253,7 +328,18 @@ impl Atol5Driver {
             return;
         }
         self.cached_info.kkt_number = serial.to_string();
-        self.session_kkt = Some(serial.to_string());
+        self.session_kkt = Some(IdentifiedKkt {
+            serial: serial.to_string(),
+            epoch: self.conn_epoch,
+        });
+        // Сообщение о сверке относится к ККТ, на которой она выполнена.
+        if self
+            .last_reconciled
+            .as_ref()
+            .is_some_and(|(owner, _)| owner.as_deref().is_some_and(|o| o != serial))
+        {
+            self.last_reconciled = None;
+        }
         let Some(key) = self.pending_key.clone() else {
             return;
         };
@@ -293,49 +379,146 @@ impl Atol5Driver {
         }
     }
 
-    /// Перед фискальной операцией, сверкой или снятием блокировки драйвер с реестром должен
-    /// знать заводской номер ККТ текущего соединения и проверить по нему реестр. Номер
-    /// запрашивается у ККТ; не получен — операция не выполняется. Возвращает номер ККТ
-    /// (`None` — драйвер не участвует в реестре).
-    async fn ensure_kkt_identified(&mut self) -> Result<Option<String>> {
+    /// Состояние несверенной операции ККТ `serial` читается из реестра процесса заново (без
+    /// кеша памяти драйвера): её мог записать или сверить другой экземпляр драйвера этой ККТ.
+    /// Вызывается под блокировкой ККТ ([`Self::lock_kkt`]).
+    fn refresh_pending_from_registry(&mut self, serial: &str) {
         if self.pending_key.is_none() {
+            return;
+        }
+        let snap = pending_registry().by_kkt.get(serial).cloned();
+        match snap {
+            Some(snap) => self.apply_snapshot(serial.to_string(), snap),
+            None if self.pending_serial.as_deref() == Some(serial) => {
+                // Операция сверена другим экземпляром драйвера этой ККТ.
+                self.forget_local_pending();
+            }
+            None => {}
+        }
+    }
+
+    /// Блокировка ККТ `serial` в процессе: фискальная операция, сверка и снятие блокировки
+    /// выполняются от проверки реестра до записи результата без участия других экземпляров
+    /// драйвера той же ККТ.
+    async fn lock_kkt(serial: &str, wait: Duration) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let lock = kkt_lock(serial);
+        let wait = wait.saturating_add(KKT_LOCK_EXTRA_WAIT);
+        tokio::time::timeout(wait, lock.lock_owned())
+            .await
+            .map_err(|_| {
+                OpenKkmError::DeviceInactive(format!(
+                    "АТОЛ: ККТ №{serial} занята операцией другого подключения — фискальная \
+                     операция не выполнялась. Повторите позже"
+                ))
+            })
+    }
+
+    /// Перед фискальной операцией, сверкой или снятием блокировки драйвер с реестром (или
+    /// команда с ожидаемым заводским номером) должен знать заводской номер ККТ текущего
+    /// соединения. Номер запрашивается у ККТ; не получен или не совпал с ожидаемым —
+    /// операция не выполняется. Возвращает номер ККТ (`None` — драйвер не участвует в
+    /// реестре и номер не ожидается).
+    async fn ensure_kkt_identified(&mut self) -> Result<Option<String>> {
+        if self.pending_key.is_none() && self.expected_kkt.is_none() {
             return Ok(None);
         }
-        if let Some(sn) = &self.session_kkt {
-            return Ok(Some(sn.clone()));
-        }
-        for (kind, secs) in [("getDeviceInfo", 5), ("getDeviceStatus", 10)] {
-            if let Ok(reply) = self
-                .dispatch_json(&json!({ "type": kind }), Duration::from_secs(secs))
-                .await
-            {
-                if let Some(sn) = Self::serial_of(&reply) {
-                    self.learn_kkt_serial(&sn);
-                    if self.session_kkt.is_some() {
-                        return Ok(self.session_kkt.clone());
+        let serial = match self.current_kkt() {
+            Some(sn) => Some(sn.to_string()),
+            None => {
+                let mut found = None;
+                for (kind, secs) in [("getDeviceInfo", 5), ("getDeviceStatus", 10)] {
+                    if let Ok(reply) = self
+                        .dispatch_json(&json!({ "type": kind }), Duration::from_secs(secs))
+                        .await
+                    {
+                        if let Some(sn) = Self::serial_of(&reply) {
+                            self.learn_kkt_serial(&sn);
+                            if let Some(sn) = self.current_kkt() {
+                                found = Some(sn.to_string());
+                                break;
+                            }
+                        }
                     }
                 }
+                found
+            }
+        };
+        let Some(serial) = serial else {
+            return Err(OpenKkmError::DeviceInactive(
+                "АТОЛ: не удалось определить ККТ (заводской номер не получен) — фискальная \
+                 операция не выполнялась. Проверьте связь с ККТ и повторите"
+                    .into(),
+            ));
+        };
+        if let Some(expected) = self.expected_kkt.as_deref() {
+            if expected != serial {
+                return Err(OpenKkmError::DeviceInactive(format!(
+                    "АТОЛ: подключена ККТ с заводским номером {serial}, а ожидается {expected} — \
+                     фискальная операция не выполнялась. Проверьте подключение ККТ"
+                )));
             }
         }
-        Err(OpenKkmError::DeviceInactive(
-            "АТОЛ: не удалось определить ККТ (заводской номер не получен) — фискальная операция \
-             не выполнялась. Проверьте связь с ККТ и повторите"
-                .into(),
-        ))
+        Ok(Some(serial))
     }
 
     /// Готовность к фискальной операции: ККТ определена, предыдущая операция сверена.
     /// Одна и та же проверка — перед оплатой по карте и перед отправкой документа в ККТ.
     async fn ensure_fiscal_ready(&mut self) -> Result<Option<String>> {
         let owner = self.ensure_kkt_identified().await?;
-        self.ensure_reconciled().await?;
+        let _lock = match owner.as_deref() {
+            Some(sn) => Some(Self::lock_kkt(sn, Duration::ZERO).await?),
+            None => None,
+        };
+        self.ensure_fiscal_ready_locked(owner.as_deref()).await?;
         Ok(owner)
     }
 
-    /// Порт закрывается после каждой команды: каждая команда начинается с неподтверждённой ККТ.
-    fn begin_command(&mut self) {
+    /// Часть [`Self::ensure_fiscal_ready`] под уже взятой блокировкой ККТ `owner`: реестр
+    /// перечитывается, предыдущая операция сверяется.
+    async fn ensure_fiscal_ready_locked(&mut self, owner: Option<&str>) -> Result<()> {
+        if let Some(sn) = owner {
+            self.refresh_pending_from_registry(sn);
+        }
+        self.ensure_reconciled().await
+    }
+
+    /// Начало внешней команды. При `close_port_after_command` порт держится открытым до
+    /// [`Self::end_command`]: идентификация ККТ, проверки и фискальное задание выполняются в
+    /// одном соединении.
+    async fn begin_command(&mut self, request: Option<&CommandRequest>) {
+        if self.holding && self.settings.close_port_after_command {
+            // Предыдущая команда прервана до завершения — её соединение закрывается.
+            self.close_connection().await;
+        }
+        self.holding = true;
+        self.expected_kkt = Self::expected_kkt_of(&self.config, request);
+    }
+
+    /// Конец внешней команды: при `close_port_after_command` порт закрывается.
+    async fn end_command(&mut self) {
+        self.holding = false;
+        self.expected_kkt = None;
         if self.settings.close_port_after_command {
-            self.forget_kkt();
+            self.close_connection().await;
+        }
+    }
+
+    /// Закрывает соединение с ККТ (новое поколение соединения).
+    async fn close_connection(&mut self) {
+        self.connection_changed();
+        match &mut self.backend {
+            AtolBackend::Dto10(sess) => {
+                let busy = Arc::clone(&self.dll_busy);
+                let closed = Self::run_dto_call(sess, &busy, Duration::from_secs(5), |s| {
+                    s.close();
+                    Ok(Value::Null)
+                })
+                .await;
+                if let Err(e) = closed {
+                    tracing::warn!(%e, "АТОЛ: не удалось закрыть сессию DTO10 после команды");
+                }
+            }
+            AtolBackend::Native(transport) => transport.disconnect().await,
         }
     }
 
@@ -393,11 +576,32 @@ impl Atol5Driver {
 
     async fn run_json_task(&mut self, task: &Value, total_timeout: Duration) -> Result<Value> {
         let kind = task["type"].as_str().unwrap_or_default();
-        let receipt = Self::is_receipt_kind(kind);
         if !Self::is_fiscal_kind(kind) {
             return self.dispatch_json(task, total_timeout).await;
         }
-        let owner = self.ensure_fiscal_ready().await?;
+        let owner = self.ensure_kkt_identified().await?;
+        // Блокировка ККТ — на всё время «проверка реестра → отправка → запись результата»:
+        // другой экземпляр драйвера той же ККТ не начнёт операцию, пока исход этой не записан.
+        let _lock = match owner.as_deref() {
+            Some(sn) => Some(Self::lock_kkt(sn, total_timeout).await?),
+            None => None,
+        };
+        self.run_fiscal_task_locked(task, total_timeout, owner)
+            .await
+    }
+
+    /// Фискальное задание под блокировкой ККТ `owner`. Задание отправляется в том же
+    /// соединении, в котором подтверждён заводской номер ККТ; соединение сменилось —
+    /// задание не отправляется.
+    async fn run_fiscal_task_locked(
+        &mut self,
+        task: &Value,
+        total_timeout: Duration,
+        owner: Option<String>,
+    ) -> Result<Value> {
+        let kind = task["type"].as_str().unwrap_or_default();
+        let receipt = Self::is_receipt_kind(kind);
+        self.ensure_fiscal_ready_locked(owner.as_deref()).await?;
         // Номер последнего ФД до операции — основа последующей сверки. Он читается только
         // в этой же операции: ранее известный номер мог устареть (другой клиент пробил
         // документ), и рост номера ложно «подтвердил» бы чужой ФД. Не прочитан — сверка
@@ -415,9 +619,9 @@ impl Atol5Driver {
             Some(_) => self.query_fn_serial().await,
             None => None,
         };
-        // Ошибка транспорта при подготовке сбрасывает определённую ККТ: на порту уже может
-        // быть другая ККТ — документ не отправляется.
-        if owner.is_some() && self.session_kkt != owner {
+        // Соединение сменилось при подготовке (переподключение, ошибка транспорта): на порту
+        // уже может быть другая ККТ — документ не отправляется.
+        if owner.is_some() && (self.current_kkt() != owner.as_deref() || !self.connection_open()) {
             return Err(OpenKkmError::DeviceInactive(
                 "АТОЛ: связь с ККТ прервалась при подготовке операции — фискальная операция не \
                  выполнялась. Проверьте связь с ККТ и повторите"
@@ -428,7 +632,7 @@ impl Atol5Driver {
         self.indeterminate_fiscal_op.store(true, Ordering::SeqCst);
         self.fd_before_pending = state_before.as_ref().map(|s| s.fd);
         self.fn_serial_before_pending = serial_before;
-        self.pending_serial = owner;
+        self.pending_serial = owner.clone();
         self.pending_op = Some(PendingOp {
             kind: kind.to_string(),
             total_kopecks: if receipt {
@@ -438,7 +642,10 @@ impl Atol5Driver {
             },
         });
         self.publish_pending();
-        let result = self.dispatch_json(task, total_timeout).await;
+        let result = match owner.as_deref() {
+            Some(sn) => self.dispatch_fiscal(task, total_timeout, sn).await,
+            None => self.dispatch_json(task, total_timeout).await,
+        };
         match result {
             // Проверка единая для DTO10 и прямого протокола: rc == 0 без реквизитов чека
             // не означает, что чек пробит.
@@ -465,6 +672,26 @@ impl Atol5Driver {
             }
             Err(OpenKkmError::Indeterminate(reason)) => Err(Self::uncertain(&reason)),
             Err(e) => Err(Self::uncertain(&e.to_string())),
+        }
+    }
+
+    /// Задание помещается в кадр прямого протокола: та же сериализация, что и при отправке
+    /// (для DTO10 лимита кадра нет).
+    fn check_frame_limit(&self, task: &Value) -> Result<()> {
+        if !matches!(self.backend, AtolBackend::Native(_)) {
+            return Ok(());
+        }
+        let payload = serde_json::to_vec(task).map_err(|e| {
+            OpenKkmError::Internal(format!("Ошибка сериализации JSON-задания АТОЛ: {e}"))
+        })?;
+        protocol::check_task_len(payload.len())
+    }
+
+    /// Соединение с ККТ открыто (для DTO10 проверяется в момент вызова DLL).
+    fn connection_open(&self) -> bool {
+        match &self.backend {
+            AtolBackend::Dto10(_) => true,
+            AtolBackend::Native(transport) => transport.is_connected(),
         }
     }
 
@@ -631,12 +858,15 @@ impl Atol5Driver {
     /// номер ФД и известный с обеих сторон ФН не изменились. Всё остальное (рост больше чем
     /// на 1, уменьшение номера, смена или неизвестный номер ФН, несовпадение или отсутствие
     /// реквизитов) — неподтверждённый исход, блокировка сохраняется до ручной сверки.
+    /// ККТ-владелец несверенной операции подтверждена в текущем соединении.
+    fn pending_owner_connected(&self) -> bool {
+        self.current_kkt().is_some() && self.current_kkt() == self.pending_serial.as_deref()
+    }
+
     async fn reconcile_pending(&mut self) -> Result<Reconciled> {
         // Драйвер с реестром сверяет только операцию ККТ, подтверждённой в этом соединении:
         // иначе документы другой ККТ сняли бы её блокировку.
-        if self.pending_key.is_some()
-            && (self.session_kkt.is_none() || self.session_kkt != self.pending_serial)
-        {
+        if self.pending_key.is_some() && !self.pending_owner_connected() {
             return Err(Self::blocked(
                 "не удалось определить ККТ, сверка невозможна",
             ));
@@ -655,6 +885,12 @@ impl Atol5Driver {
             Some(s) => Some(s),
             None => self.query_fn_serial().await,
         };
+        // Сведения о ФН прочитаны в том же соединении, в котором подтверждена ККТ-владелец.
+        if self.pending_key.is_some() && !self.pending_owner_connected() {
+            return Err(Self::blocked(
+                "связь с ККТ прервалась во время сверки, сверка невозможна",
+            ));
+        }
         let unverified = |reason: String| {
             tracing::warn!(fd = now, before, "АТОЛ: сверка не подтверждена — {reason}");
             Ok(Reconciled::Unverified { fd: now, reason })
@@ -701,10 +937,20 @@ impl Atol5Driver {
             );
             return Ok(Reconciled::NotPrinted);
         }
-        match self.verify_last_document(now).await {
+        let verified = self.verify_last_document(now).await;
+        if self.pending_key.is_some() && !self.pending_owner_connected() {
+            return Err(Self::blocked(
+                "связь с ККТ прервалась во время сверки, сверка невозможна",
+            ));
+        }
+        match verified {
             Ok(params) => {
+                let owner = self
+                    .pending_serial
+                    .clone()
+                    .or_else(|| self.current_kkt().map(str::to_string));
                 self.clear_pending();
-                self.last_reconciled = Some(now);
+                self.last_reconciled = Some((owner, now));
                 tracing::warn!(
                     fd = now,
                     before,
@@ -845,50 +1091,110 @@ impl Atol5Driver {
         }
     }
 
-    /// Выполняет JSON-задание. Закрытие сессии из-за ошибки, переподключение и ошибка
-    /// транспорта сбрасывают подтверждённую ККТ: следующая фискальная операция определит её
-    /// заново (на том же порту может оказаться другая ККТ).
+    /// Выполняет JSON-задание. Открытие нового соединения, переподключение, закрытие сессии
+    /// и ошибка транспорта начинают новое поколение соединения — подтверждённая ККТ
+    /// сбрасывается: следующая фискальная операция определит её заново (на том же порту
+    /// может оказаться другая ККТ).
     async fn dispatch_json(&mut self, task: &Value, total_timeout: Duration) -> Result<Value> {
-        let mut reconnected = false;
+        self.dispatch_checked(task, total_timeout, None).await
+    }
+
+    /// Фискальное задание: отправляется только в соединении, в котором подтверждён заводской
+    /// номер ККТ `serial`. Соединение закрыто — задание не отправляется; повтор после
+    /// переподключения — только после повторной идентификации той же ККТ в новом соединении.
+    async fn dispatch_fiscal(
+        &mut self,
+        task: &Value,
+        total_timeout: Duration,
+        serial: &str,
+    ) -> Result<Value> {
+        self.dispatch_checked(task, total_timeout, Some(serial))
+            .await
+    }
+
+    async fn dispatch_checked(
+        &mut self,
+        task: &Value,
+        total_timeout: Duration,
+        guard: Option<&str>,
+    ) -> Result<Value> {
+        let mut link = LinkEvents::default();
         let result = self
-            .dispatch_raw(task, total_timeout, &mut reconnected)
+            .dispatch_raw(task, total_timeout, guard, &mut link)
             .await;
         let dto = matches!(self.backend, AtolBackend::Dto10(_));
-        let dropped = reconnected
+        let dropped = link.reconnected
             || result.as_ref().err().is_some_and(|e| {
                 dto || e.is_retryable_transport() || matches!(e, OpenKkmError::Indeterminate(_))
             });
         if dropped {
-            self.forget_kkt();
+            self.connection_changed();
+            if let (Some(sn), true) = (link.reidentified, result.is_ok()) {
+                // Та же ККТ подтверждена в новом соединении до повторной отправки задания.
+                self.session_kkt = Some(IdentifiedKkt {
+                    serial: sn,
+                    epoch: self.conn_epoch,
+                });
+            }
         }
         result
+    }
+
+    /// Ошибка «фискальное задание не отправлено: соединение сменилось».
+    fn link_changed(reason: &str) -> OpenKkmError {
+        OpenKkmError::Indeterminate(format!(
+            "связь с ККТ сменилась перед отправкой задания ({reason}) — задание не отправлялось, \
+             но ККТ требует повторного определения"
+        ))
     }
 
     async fn dispatch_raw(
         &mut self,
         task: &Value,
         total_timeout: Duration,
-        reconnected: &mut bool,
+        guard: Option<&str>,
+        link: &mut LinkEvents,
     ) -> Result<Value> {
-        let close_after = self.settings.close_port_after_command;
+        // Порт закрывается после задания, только если задание выполняется вне внешней
+        // команды: внутри команды он закрывается в её конце (end_command).
+        let close_after = self.settings.close_port_after_command && !self.holding;
         let busy = Arc::clone(&self.dll_busy);
         match &mut self.backend {
             AtolBackend::Dto10(session_arc) => {
                 let task_owned = task.clone();
-                Self::run_dto_call(session_arc, &busy, total_timeout, move |session| {
-                    let result = session.process_json(&task_owned);
-                    if close_after || result.is_err() {
-                        session.close();
-                    }
-                    result
-                })
-                .await
+                let guarded = guard.is_some();
+                let opened = Arc::new(AtomicBool::new(false));
+                let opened_c = Arc::clone(&opened);
+                let result =
+                    Self::run_dto_call(session_arc, &busy, total_timeout, move |session| {
+                        if !session.is_opened() {
+                            if guarded {
+                                return Err(Self::link_changed("сессия DTO10 закрыта"));
+                            }
+                            opened_c.store(true, Ordering::SeqCst);
+                        }
+                        let result = session.process_json(&task_owned);
+                        if close_after || result.is_err() {
+                            session.close();
+                        }
+                        result
+                    })
+                    .await;
+                link.reconnected = opened.load(Ordering::SeqCst) || close_after;
+                result
             }
             AtolBackend::Native(transport) => {
-                transport.ensure_connected(3).await?;
                 let payload = serde_json::to_vec(task).map_err(|e| {
                     OpenKkmError::Internal(format!("Ошибка сериализации JSON-задания АТОЛ: {e}"))
                 })?;
+                protocol::check_task_len(payload.len())?;
+                if !transport.is_connected() {
+                    link.reconnected = true;
+                    if guard.is_some() {
+                        return Err(Self::link_changed("соединение закрыто"));
+                    }
+                }
+                transport.ensure_connected(3).await?;
                 let io_timeout = Duration::from_secs(5);
 
                 // TID, занятый заданием прошлого сеанса, ККТ не принимает (задание не создано),
@@ -917,7 +1223,9 @@ impl Atol5Driver {
                             );
                             continue;
                         }
-                        // Проверка TID не прошла — ADD не отправлялся, повтор безопасен.
+                        // Проверка TID не прошла — ADD не отправлялся. Повтор — в новом
+                        // соединении; фискальное задание — только после повторной
+                        // идентификации той же ККТ в нём.
                         Err(OpenKkmError::FiscalDevice {
                             code: protocol::TID_CHECK_FAILED_CODE,
                             ..
@@ -926,9 +1234,30 @@ impl Atol5Driver {
                                 tid,
                                 "АТОЛ: ККТ не подтвердила, что TID свободен, переподключение и повтор"
                             );
-                            *reconnected = true;
+                            link.reconnected = true;
                             transport.disconnect().await;
                             transport.ensure_connected(3).await?;
+                            if let Some(expected) = guard {
+                                let tid = Self::bump_tid(&mut self.next_tid);
+                                let found =
+                                    Self::identify_on_link(transport.as_mut(), tid, io_timeout)
+                                        .await;
+                                match found {
+                                    Some(sn) if sn == expected => {
+                                        link.reidentified = Some(sn);
+                                    }
+                                    Some(sn) => {
+                                        return Err(Self::link_changed(&format!(
+                                            "после переподключения ответила ККТ №{sn}, а не №{expected}"
+                                        )))
+                                    }
+                                    None => {
+                                        return Err(Self::link_changed(
+                                            "после переподключения заводской номер ККТ не получен",
+                                        ))
+                                    }
+                                }
+                            }
                             continue;
                         }
                         Err(e) => {
@@ -941,6 +1270,7 @@ impl Atol5Driver {
                 };
 
                 if close_after {
+                    link.reconnected = true;
                     transport.disconnect().await;
                 }
 
@@ -965,6 +1295,26 @@ impl Atol5Driver {
                 Ok(parsed)
             }
         }
+    }
+
+    /// Заводской номер ККТ в текущем соединении прямого протокола (getDeviceInfo).
+    async fn identify_on_link(
+        transport: &mut dyn ByteTransport,
+        tid: u8,
+        io_timeout: Duration,
+    ) -> Option<String> {
+        let payload = serde_json::to_vec(&json!({ "type": "getDeviceInfo" })).ok()?;
+        let bytes = protocol::execute_task_buffer(
+            transport,
+            tid,
+            &payload,
+            io_timeout,
+            Duration::from_secs(5),
+        )
+        .await
+        .ok()?;
+        let reply: Value = serde_json::from_slice(&bytes).ok()?;
+        Self::serial_of(&reply)
     }
 
     fn build_tax_type(tax: Option<i32>) -> Result<&'static str> {
@@ -1766,44 +2116,9 @@ impl Atol5Driver {
     }
 }
 
-#[async_trait]
-impl DeviceDriver for Atol5Driver {
-    fn config(&self) -> &DeviceConfig {
-        &self.config
-    }
-
-    /// Та же сборка JSON-задания, что и в RegisterCheck, но без отправки в ККТ:
-    /// все проверки (признак агента, ставки НДС, коррекция, маркировка) срабатывают
-    /// до эквайринга.
-    fn validate_check(&self, request: &CommandRequest) -> Result<()> {
-        if !matches!(request.command.as_str(), "RegisterCheck" | "") {
-            return Ok(());
-        }
-        let task = self.build_register_check_task(request)?;
-        if task["type"] != "nonFiscal" && self.indeterminate_fiscal_op.load(Ordering::SeqCst) {
-            return Err(Self::blocked("чек не будет принят до сверки"));
-        }
-        Ok(())
-    }
-
-    /// Перед оплатой по карте — та же проверка, что и перед отправкой чека: сборка задания,
-    /// определение ККТ по заводскому номеру, проверка реестра и сверка предыдущей операции.
-    /// Отказ здесь — до списания денег.
-    async fn prepare_check(&mut self, request: &CommandRequest) -> Result<()> {
-        if !matches!(request.command.as_str(), "RegisterCheck" | "") {
-            return Ok(());
-        }
-        let task = self.build_register_check_task(request)?;
-        if task["type"] == "nonFiscal" {
-            return Ok(());
-        }
-        self.begin_command();
-        self.ensure_fiscal_ready().await?;
-        Ok(())
-    }
-
-    async fn init(&mut self) -> Result<()> {
-        self.begin_command();
+impl Atol5Driver {
+    /// Инициализация (GetDataKKT/DeviceTest) внутри внешней команды.
+    async fn init_inner(&mut self) -> Result<()> {
         let status = self
             .run_json_task(
                 &json!({ "type": "getDeviceStatus" }),
@@ -1825,6 +2140,16 @@ impl DeviceDriver for Atol5Driver {
         if let Some(sn) = serial {
             self.learn_kkt_serial(&sn);
         }
+        // Сверка — под блокировкой ККТ с повторным чтением реестра.
+        let owner = self.current_kkt().map(str::to_string);
+        let lock = match owner.as_deref() {
+            Some(sn) => {
+                let guard = Self::lock_kkt(sn, Duration::ZERO).await?;
+                self.refresh_pending_from_registry(sn);
+                Some(guard)
+            }
+            None => None,
+        };
         if self.indeterminate_fiscal_op.load(Ordering::SeqCst) {
             // Блокировка снимается только сверкой номера последнего ФД, а не любым
             // ответом о состоянии кассы.
@@ -1834,6 +2159,7 @@ impl DeviceDriver for Atol5Driver {
                 )));
             }
         }
+        drop(lock);
         let root = status.get("deviceInfo").unwrap_or(&status);
         if let Some(fn_num) = root
             .get("fnNumber")
@@ -2047,8 +2373,7 @@ impl DeviceDriver for Atol5Driver {
         Ok(())
     }
 
-    async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
-        self.begin_command();
+    async fn execute_inner(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
         let id_cmd = request.id_command.clone().unwrap_or_default();
         let num = self.config.num_device;
         let timeout = Duration::from_secs(
@@ -2060,9 +2385,14 @@ impl DeviceDriver for Atol5Driver {
 
         match request.command.as_str() {
             "DeviceTest" | "GetDataKKT" => {
-                self.init().await?;
+                self.init_inner().await?;
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
-                if let Some(fd) = self.last_reconciled.take() {
+                // Сообщение о сверке — только для той же ККТ, что подключена сейчас.
+                let reconciled = self
+                    .last_reconciled
+                    .take()
+                    .filter(|(owner, _)| owner.is_none() || owner.as_deref() == self.current_kkt());
+                if let Some((_, fd)) = reconciled {
                     resp.message = format!(
                         "Сверка АТОЛ: неподтверждённая фискальная операция пробита, ФД №{fd}"
                     );
@@ -2340,14 +2670,23 @@ impl DeviceDriver for Atol5Driver {
                         // только блокировка ККТ, подтверждённой в этом соединении: подсказка
                         // по транспорту для другой ККТ отбрасывается при определении ККТ, а
                         // запись той ККТ в реестре остаётся.
-                        if self.ensure_kkt_identified().await.is_err() {
+                        let Ok(owner) = self.ensure_kkt_identified().await else {
                             return Err(OpenKkmError::DeviceInactive(
                                 "АТОЛ: не удалось определить ККТ (заводской номер не получен), \
                                  сверка невозможна — блокировка не снята. Проверьте связь с ККТ \
                                  и повторите"
                                     .into(),
                             ));
-                        }
+                        };
+                        // Снятие блокировки — под блокировкой ККТ, по свежему состоянию реестра.
+                        let _lock = match owner.as_deref() {
+                            Some(sn) => {
+                                let guard = Self::lock_kkt(sn, Duration::ZERO).await?;
+                                self.refresh_pending_from_registry(sn);
+                                Some(guard)
+                            }
+                            None => None,
+                        };
                         if self.indeterminate_fiscal_op.load(Ordering::SeqCst) {
                             tracing::warn!("АТОЛ: блокировка фискальных операций снята оператором");
                         }
@@ -2380,6 +2719,61 @@ impl DeviceDriver for Atol5Driver {
                 "АТОЛ 5.x не поддерживает команду {other}"
             ))),
         }
+    }
+}
+
+#[async_trait]
+impl DeviceDriver for Atol5Driver {
+    fn config(&self) -> &DeviceConfig {
+        &self.config
+    }
+
+    /// Та же сборка JSON-задания, что и в RegisterCheck, но без отправки в ККТ:
+    /// все проверки (признак агента, ставки НДС, коррекция, маркировка) срабатывают
+    /// до эквайринга.
+    fn validate_check(&self, request: &CommandRequest) -> Result<()> {
+        if !matches!(request.command.as_str(), "RegisterCheck" | "") {
+            return Ok(());
+        }
+        let task = self.build_register_check_task(request)?;
+        self.check_frame_limit(&task)?;
+        if task["type"] != "nonFiscal" && self.indeterminate_fiscal_op.load(Ordering::SeqCst) {
+            return Err(Self::blocked("чек не будет принят до сверки"));
+        }
+        Ok(())
+    }
+
+    /// Перед оплатой по карте — та же проверка, что и перед отправкой чека: сборка и
+    /// сериализация задания (лимит кадра), определение ККТ по заводскому номеру (и сверка с
+    /// ожидаемым номером), проверка реестра и сверка предыдущей операции. Отказ здесь — до
+    /// списания денег.
+    async fn prepare_check(&mut self, request: &CommandRequest) -> Result<()> {
+        if !matches!(request.command.as_str(), "RegisterCheck" | "") {
+            return Ok(());
+        }
+        let task = self.build_register_check_task(request)?;
+        self.check_frame_limit(&task)?;
+        if task["type"] == "nonFiscal" {
+            return Ok(());
+        }
+        self.begin_command(Some(request)).await;
+        let result = self.ensure_fiscal_ready().await.map(|_| ());
+        self.end_command().await;
+        result
+    }
+
+    async fn init(&mut self) -> Result<()> {
+        self.begin_command(None).await;
+        let result = self.init_inner().await;
+        self.end_command().await;
+        result
+    }
+
+    async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
+        self.begin_command(Some(request)).await;
+        let result = self.execute_inner(request).await;
+        self.end_command().await;
+        result
     }
 
     fn list_item(&self, active: bool) -> UnitListItem {
@@ -2442,7 +2836,7 @@ impl DeviceDriver for Atol5Driver {
     }
 
     async fn reset_connection(&mut self) {
-        self.forget_kkt();
+        self.connection_changed();
         match &mut self.backend {
             AtolBackend::Dto10(sess) => {
                 if let Ok(guard) = Arc::clone(sess).try_lock_owned() {
@@ -4357,5 +4751,452 @@ mod tests {
         assert!(types.contains(&"sell".to_string()));
         assert!(types.contains(&"cashIn".to_string()));
         assert!(types.contains(&"cashOut".to_string()));
+    }
+
+    /// Транспорт, считающий открытия соединения (номер соединения 1, 2, …).
+    struct ConnCounting {
+        inner: MockTransport,
+        connects: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ByteTransport for ConnCounting {
+        fn endpoint(&self) -> String {
+            self.inner.endpoint()
+        }
+        fn is_connected(&self) -> bool {
+            self.inner.is_connected()
+        }
+        async fn connect(&mut self) -> Result<()> {
+            self.connects.fetch_add(1, Ordering::SeqCst);
+            self.inner.connect().await
+        }
+        async fn disconnect(&mut self) {
+            self.inner.disconnect().await
+        }
+        async fn purge_rx(&mut self) {
+            self.inner.purge_rx().await
+        }
+        async fn write_all(&mut self, data: &[u8], timeout: Duration) -> Result<()> {
+            self.inner.write_all(data, timeout).await
+        }
+        async fn read_some(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize> {
+            self.inner.read_some(buf, timeout).await
+        }
+    }
+
+    type ConnLog = Arc<std::sync::Mutex<Vec<(usize, String)>>>;
+
+    /// Скриптовая ККТ, знающая номер соединения: обработчик получает номер соединения, тип
+    /// задания и JSON (`None` — потеря ответа). `fail_req` — следующая проверка TID перед ADD
+    /// остаётся без ответа. Журнал — пары (номер соединения, тип задания).
+    fn scripted_conn_kkt(
+        fail_req: Arc<AtomicBool>,
+        handler: impl Fn(usize, &str, &Value) -> Option<Value> + Send + Sync + 'static,
+    ) -> (ConnCounting, ConnLog) {
+        use crate::protocol::{
+            encode_frame, unescape_bytes, CMD_ADD, CMD_REQ, ERR_NOT_FOUND, STATE_ERROR,
+            STATE_RESULT,
+        };
+        use openkkm_transport::mock::MockAction;
+        let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conn = Arc::clone(&connects);
+        let seen: ConnLog = Arc::default();
+        let log = Arc::clone(&seen);
+        let added = std::sync::Mutex::new(std::collections::HashSet::new());
+        let mock = MockTransport::with_responder("conn-atol", move |written| {
+            let frame = unescape_bytes(&written[3..]).unwrap_or_default();
+            if frame.len() >= 2 && frame[1] == CMD_REQ {
+                let known = added.lock().map(|g| g.contains(&frame[0])).unwrap_or(false);
+                if known {
+                    return vec![];
+                }
+                if fail_req.swap(false, Ordering::SeqCst) {
+                    return vec![MockAction::Timeout];
+                }
+                return vec![MockAction::Bytes(
+                    encode_frame(frame[0], &[STATE_ERROR, ERR_NOT_FOUND]).unwrap_or_default(),
+                )];
+            }
+            if frame.len() < 2 || frame[1] != CMD_ADD {
+                return vec![];
+            }
+            if let Ok(mut g) = added.lock() {
+                g.insert(frame[0]);
+            }
+            let task: Value =
+                serde_json::from_slice(&frame[3..frame.len() - 1]).unwrap_or(Value::Null);
+            let kind = task["type"].as_str().unwrap_or_default().to_string();
+            let n = conn.load(Ordering::SeqCst);
+            if let Ok(mut g) = log.lock() {
+                g.push((n, kind.clone()));
+            }
+            match handler(n, &kind, &task) {
+                Some(reply) => {
+                    let mut body = vec![STATE_RESULT];
+                    body.extend_from_slice(reply.to_string().as_bytes());
+                    vec![MockAction::Bytes(
+                        encode_frame(frame[0], &body).unwrap_or_default(),
+                    )]
+                }
+                None => vec![MockAction::Timeout],
+            }
+        });
+        (
+            ConnCounting {
+                inner: mock,
+                connects,
+            },
+            seen,
+        )
+    }
+
+    fn conn_log(seen: &ConnLog) -> Vec<(usize, String)> {
+        seen.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn fiscal_ok() -> Option<Value> {
+        Some(json!({"fiscalParams":{"fiscalDocumentNumber": 11, "fiscalDocumentSign": "1"}}))
+    }
+
+    fn fn_status_10() -> Option<Value> {
+        Some(json!({"fnStatus":{"fiscalDocumentNumber": 10, "serial": FN_SERIAL}}))
+    }
+
+    fn open_shift_request() -> CommandRequest {
+        CommandRequest {
+            command: "OpenShift".into(),
+            ..Default::default()
+        }
+    }
+
+    /// Ревью (инвариант A): при `close_port_after_command` порт закрывался после каждого
+    /// задания — идентификация ККТ, getFnStatus и фискальное задание шли в разных
+    /// соединениях, и задание уходило ККТ, подключившейся после идентификации. Теперь вся
+    /// внешняя команда выполняется в одном соединении, порт закрывается в её конце.
+    #[tokio::test]
+    async fn close_after_command_keeps_one_connection_per_command() -> Result<()> {
+        const KKT_A: &str = "00106700000030-hold-a";
+        const KKT_B: &str = "00106700000031-hold-b";
+        pending_on_transport_a("atol-hold-other", KKT_B).await?;
+        let (transport, seen) = scripted_conn_kkt(Arc::default(), |conn, kind, _| match kind {
+            "getDeviceInfo" | "getDeviceStatus" => {
+                Some(json!({"deviceInfo":{"serial": if conn <= 1 { KKT_A } else { KKT_B }}}))
+            }
+            "getFnStatus" => fn_status_10(),
+            _ => fiscal_ok(),
+        });
+        let mut cfg = shared_cfg("atol-hold-port");
+        if let Some(atol) = cfg.atol.as_mut() {
+            atol.close_port_after_command = true;
+        }
+        let mut drv = Atol5Driver::new_shared(cfg, Box::new(transport));
+        drv.execute(&open_shift_request()).await?;
+        let log = conn_log(&seen);
+        assert!(log.contains(&(1, "openShift".to_string())), "{log:?}");
+        assert!(log.iter().all(|(conn, _)| *conn == 1), "{log:?}");
+        // Порт закрыт в конце команды: следующая команда — новое соединение (там ККТ B с
+        // несверенной операцией), ККТ определяется заново, смена на ККТ B не открывается.
+        let res = drv.execute(&open_shift_request()).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::DeviceInactive(m)) if m.contains("не сверена")),
+            "{res:?}"
+        );
+        let log = conn_log(&seen);
+        assert!(
+            !log.iter()
+                .any(|(conn, kind)| *conn > 1 && kind == "openShift"),
+            "{log:?}"
+        );
+        pending_registry().by_kkt.remove(KKT_B);
+        Ok(())
+    }
+
+    /// Ревью (инвариант A): после ошибки проверки TID драйвер переподключался и повторял
+    /// фискальное задание вслепую. Теперь повтор — только после повторной идентификации той
+    /// же ККТ в новом соединении; другая ККТ — задание не отправляется, исход неизвестен.
+    #[tokio::test]
+    async fn tid_reconnect_reidentifies_before_fiscal_retry() -> Result<()> {
+        const KKT_A: &str = "00106700000032-tid-a";
+        const KKT_B: &str = "00106700000033-tid-b";
+        for (after, same) in [(KKT_A, true), (KKT_B, false)] {
+            let fail_req = Arc::new(AtomicBool::new(false));
+            let fail = Arc::clone(&fail_req);
+            let (transport, seen) =
+                scripted_conn_kkt(Arc::clone(&fail_req), move |conn, kind, _| match kind {
+                    "getDeviceInfo" | "getDeviceStatus" => Some(
+                        json!({"deviceInfo":{"serial": if conn <= 1 { KKT_A } else { after }}}),
+                    ),
+                    "getFnStatus" => {
+                        // Проверка TID перед фискальным заданием останется без ответа.
+                        fail.store(true, Ordering::SeqCst);
+                        fn_status_10()
+                    }
+                    _ => fiscal_ok(),
+                });
+            let mut drv = Atol5Driver::new_shared(
+                shared_cfg(&format!("atol-tid-{same}")),
+                Box::new(transport),
+            );
+            let res = drv
+                .run_json_task(&json!({"type":"openShift"}), Duration::from_secs(2))
+                .await;
+            let log = conn_log(&seen);
+            if same {
+                assert!(res.is_ok(), "{res:?}");
+                assert_eq!(
+                    log.iter()
+                        .filter(|(_, k)| k == "openShift")
+                        .collect::<Vec<_>>(),
+                    vec![&(2, "openShift".to_string())],
+                    "{log:?}"
+                );
+                assert!(log.contains(&(2, "getDeviceInfo".to_string())), "{log:?}");
+                assert_eq!(drv.current_kkt(), Some(KKT_A));
+            } else {
+                assert!(
+                    matches!(&res, Err(OpenKkmError::Indeterminate(m)) if m.contains(KKT_B)),
+                    "{res:?}"
+                );
+                assert!(!log.iter().any(|(_, k)| k == "openShift"), "{log:?}");
+                assert_eq!(drv.current_kkt(), None);
+                pending_registry().by_kkt.remove(KKT_A);
+            }
+        }
+        Ok(())
+    }
+
+    /// Ревью (инвариант B): второй экземпляр драйвера той же ККТ (другой NumDevice) брал
+    /// признак несверенной операции из своей памяти и не видел операцию первого экземпляра —
+    /// повторный чек. Теперь реестр читается под блокировкой ККТ при каждой операции.
+    #[tokio::test]
+    async fn second_driver_of_same_kkt_reads_registry() -> Result<()> {
+        const KKT: &str = "00106700000040-two";
+        let (mx, _) = scripted_kkt(|kind, _| match kind {
+            "getDeviceInfo" => Some(json!({"deviceInfo":{"serial": KKT}})),
+            "getFnStatus" => {
+                Some(json!({"fnStatus":{"fiscalDocumentNumber": 50, "serial": FN_SERIAL}}))
+            }
+            "sell" => None,
+            _ => Some(json!({})),
+        });
+        let (my, seen_y) = scripted_kkt(|kind, _| match kind {
+            "getDeviceInfo" => Some(json!({"deviceInfo":{"serial": KKT}})),
+            "getFnStatus" => fn_status_10(),
+            _ => fiscal_ok(),
+        });
+        let mut x = Atol5Driver::new_shared(shared_cfg("atol-two-x"), Box::new(mx));
+        let mut y = Atol5Driver::new_shared(shared_cfg("atol-two-y"), Box::new(my));
+        // Экземпляр Y уже определил ККТ.
+        y.execute(&open_shift_request()).await?;
+        // Экземпляр X той же ККТ теряет ответ на продажу.
+        assert!(matches!(
+            x.run_json_task(&sell_task(10.0), Duration::from_millis(300))
+                .await,
+            Err(OpenKkmError::Indeterminate(_))
+        ));
+        let res = y
+            .run_json_task(&sell_task(10.0), Duration::from_millis(300))
+            .await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::DeviceInactive(m)) if m.contains("не сверена")),
+            "{res:?}"
+        );
+        assert_eq!(sent(&seen_y, "sell"), 0, "повторный чек не отправлен");
+        pending_registry().by_kkt.remove(KKT);
+        Ok(())
+    }
+
+    /// Ревью (инвариант B): два экземпляра драйвера одной ККТ не выполняют фискальные
+    /// операции одновременно — второй ждёт записи результата первого.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn second_driver_of_same_kkt_waits_for_fiscal_op() -> Result<()> {
+        const KKT: &str = "00106700000041-two-wait";
+        let busy = Arc::new(AtomicBool::new(false));
+        let overlap = Arc::new(AtomicBool::new(false));
+        let kkt = |busy: Arc<AtomicBool>, overlap: Arc<AtomicBool>| {
+            scripted_kkt(move |kind, _| match kind {
+                "getDeviceInfo" => Some(json!({"deviceInfo":{"serial": KKT}})),
+                "getFnStatus" => {
+                    if busy.load(Ordering::SeqCst) {
+                        overlap.store(true, Ordering::SeqCst);
+                    }
+                    fn_status_10()
+                }
+                "openShift" => {
+                    busy.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(400));
+                    busy.store(false, Ordering::SeqCst);
+                    fiscal_ok()
+                }
+                _ => Some(json!({})),
+            })
+        };
+        let (mx, _) = kkt(Arc::clone(&busy), Arc::clone(&overlap));
+        let (my, seen_y) = kkt(Arc::clone(&busy), Arc::clone(&overlap));
+        let mut x = Atol5Driver::new_shared(shared_cfg("atol-wait-x"), Box::new(mx));
+        let mut y = Atol5Driver::new_shared(shared_cfg("atol-wait-y"), Box::new(my));
+        let first = tokio::spawn(async move {
+            x.run_json_task(&json!({"type":"openShift"}), Duration::from_secs(3))
+                .await
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !busy.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(busy.load(Ordering::SeqCst), "первая операция начата");
+        let second = y
+            .run_json_task(&json!({"type":"openShift"}), Duration::from_secs(3))
+            .await;
+        let first = first
+            .await
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        assert!(first.is_ok(), "{first:?}");
+        assert!(second.is_ok(), "{second:?}");
+        assert!(
+            !overlap.load(Ordering::SeqCst),
+            "вторая операция начата до записи результата первой"
+        );
+        assert_eq!(sent(&seen_y, "openShift"), 1);
+        Ok(())
+    }
+
+    /// Ревью (п.1): KktNumber запроса сверялся только со снимком до проверки готовности.
+    /// Подключена другая ККТ — отказ до оплаты и без отправки чека; ожидаемый номер берётся
+    /// и из аппаратного идентификатора устройства.
+    #[tokio::test]
+    async fn expected_kkt_number_is_checked_before_payment() -> Result<()> {
+        const KKT_A: &str = "00106700000050-expect-a";
+        const KKT_B: &str = "00106700000051-expect-b";
+        let mismatch = |res: &Result<_>| matches!(res, Err(OpenKkmError::DeviceInactive(m)) if m.contains(KKT_B) && m.contains("ожидается"));
+        let mut req = sale_request();
+        req.kkt_number = Some(KKT_A.into());
+        let (mock, seen) = kkt_with_serial(|| Some(KKT_B));
+        let mut drv = Atol5Driver::new_shared(shared_cfg("atol-expect-1"), Box::new(mock));
+        let res = drv.prepare_check(&req).await;
+        assert!(mismatch(&res), "{res:?}");
+        let res = drv.execute(&req).await.map(|_| ());
+        assert!(mismatch(&res), "{res:?}");
+        assert_eq!(sent(&seen, "sell"), 0);
+        // Тот же номер — проверка проходит.
+        let (mock, _) = kkt_with_serial(|| Some(KKT_A));
+        let mut ok = Atol5Driver::new_shared(shared_cfg("atol-expect-2"), Box::new(mock));
+        ok.prepare_check(&req).await?;
+        // Ожидаемый номер из настроек устройства (аппаратный идентификатор).
+        for (hw, expect_err) in [
+            (format!("atol:{KKT_A}"), true),
+            ("atol:serial://COM3".to_string(), false),
+        ] {
+            let mut cfg = shared_cfg("atol-expect-3");
+            cfg.hardware_id = Some(hw.clone());
+            let (mock, _) = kkt_with_serial(|| Some(KKT_B));
+            let mut drv = Atol5Driver::new_shared(cfg, Box::new(mock));
+            let res = drv.prepare_check(&sale_request()).await;
+            assert_eq!(mismatch(&res), expect_err, "{hw}: {res:?}");
+            if !expect_err {
+                assert!(res.is_ok(), "{hw}: {res:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Ревью (п.2): лимит кадра прямого протокола (16383 байта) не проверялся до оплаты —
+    /// карта списывалась, затем ADD не отправлялся. Теперь задание сериализуется и
+    /// проверяется так же, как при отправке, до оплаты и без обмена с ККТ.
+    #[tokio::test]
+    async fn oversized_receipt_is_rejected_before_payment() {
+        let mut req = sale_request();
+        req.check_strings = Some(
+            (0..300)
+                .map(|i| CheckString {
+                    register: Some(RegisterItem {
+                        name: format!("Товар {i} {}", "х".repeat(50)),
+                        quantity: 1.0,
+                        price: 1.0,
+                        amount: 1.0,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        req.cash = Some(300.0);
+        let (mock, seen) = kkt_with_serial(|| Some("00106700000052-frame"));
+        let mut drv = Atol5Driver::new_shared(shared_cfg("atol-frame"), Box::new(mock));
+        let task = drv.build_register_check_task(&req);
+        assert!(task.is_ok(), "{task:?}");
+        let too_big = |res: &Result<()>| matches!(res, Err(OpenKkmError::InvalidRequest(m)) if m.contains("лимит кадра"));
+        let res = drv.validate_check(&req);
+        assert!(too_big(&res), "{res:?}");
+        let res = drv.prepare_check(&req).await;
+        assert!(too_big(&res), "{res:?}");
+        assert!(
+            seen.lock().map(|g| g.is_empty()).unwrap_or(false),
+            "обмена с ККТ не было"
+        );
+        // Обычный чек проходит.
+        assert!(drv.prepare_check(&sale_request()).await.is_ok());
+    }
+
+    /// Ревью (п.4): сообщение «неподтверждённая операция пробита, ФД №…» не было привязано
+    /// к ККТ: после смены кассы GetDataKKT возвращал данные ККТ B с ФД кассы A.
+    #[tokio::test]
+    async fn reconciled_fd_message_is_bound_to_kkt() -> Result<()> {
+        use std::sync::atomic::AtomicU64;
+        const KKT_A: &str = "00106700000053-rec-a";
+        const KKT_B: &str = "00106700000054-rec-b";
+        let swapped = Arc::new(AtomicBool::new(false));
+        let fd = Arc::new(AtomicU64::new(10));
+        let (flag, fd_c) = (Arc::clone(&swapped), Arc::clone(&fd));
+        let (mock, _) = scripted_kkt(move |kind, _| {
+            let b = flag.load(Ordering::SeqCst);
+            match kind {
+                "getDeviceInfo" | "getDeviceStatus" => {
+                    Some(json!({"deviceInfo":{"serial": if b { KKT_B } else { KKT_A }}}))
+                }
+                "getFnStatus" if b => {
+                    Some(json!({"fnStatus":{"fiscalDocumentNumber": 99, "serial": FN_SERIAL}}))
+                }
+                "getFnStatus" => Some(
+                    json!({"fnStatus":{"fiscalDocumentNumber": fd_c.load(Ordering::SeqCst), "serial": FN_SERIAL}}),
+                ),
+                "sell" => {
+                    fd_c.fetch_add(1, Ordering::SeqCst);
+                    None
+                }
+                "getLastFiscalParams" => last_params(fd_c.load(Ordering::SeqCst), 10.0),
+                _ => Some(json!({})),
+            }
+        });
+        let mut drv = Atol5Driver::new_shared(shared_cfg("atol-rec-port"), Box::new(mock));
+        assert!(matches!(
+            drv.run_json_task(&sell_task(10.0), Duration::from_millis(300))
+                .await,
+            Err(OpenKkmError::Indeterminate(_))
+        ));
+        // Сверка в другой команде: чек пробит (ФД №11), новая операция не выполнялась.
+        let res = drv.execute(&open_shift_request()).await;
+        assert!(
+            matches!(
+                &res,
+                Err(OpenKkmError::FiscalDevice {
+                    code: RECONCILED_PRINTED_CODE,
+                    ..
+                })
+            ),
+            "{res:?}"
+        );
+        // Кассу заменили.
+        drv.reset_connection().await;
+        swapped.store(true, Ordering::SeqCst);
+        let resp = drv
+            .execute(&CommandRequest {
+                command: "GetDataKKT".into(),
+                ..Default::default()
+            })
+            .await?;
+        assert!(!resp.message.contains("ФД №11"), "{}", resp.message);
+        assert_eq!(resp.info.map(|i| i.kkt_number).unwrap_or_default(), KKT_B);
+        Ok(())
     }
 }

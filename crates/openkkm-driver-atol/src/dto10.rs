@@ -453,6 +453,11 @@ impl AtolDto10Session {
         Ok(())
     }
 
+    /// Открыто ли соединение сессии с ККТ.
+    pub fn is_opened(&self) -> bool {
+        unsafe { (self.lib.is_opened)(self.handle) != 0 }
+    }
+
     pub fn close(&self) {
         unsafe {
             (self.lib.close)(self.handle);
