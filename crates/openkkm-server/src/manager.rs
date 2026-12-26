@@ -5741,6 +5741,54 @@ mod late_result_tests {
         Ok(())
     }
 
+    // Оплата одобрена, проверка готовности ККТ пройдена, но ККТ не пробила чек — Indeterminate
+    // с данными оплаты, а не «ошибка» (раньше сценарий воспроизводился АТОЛ без связи, теперь
+    // такая ККТ отклоняется до оплаты).
+    #[tokio::test]
+    async fn fiscal_failure_after_approval_requires_reconciliation() -> Result<()> {
+        let h = harness_with(
+            1,
+            DeviceKind::KktEmulator,
+            None,
+            |cfg| cfg.devices.clear(),
+            |_| {},
+        )?;
+        let acquiring: Script = Arc::default();
+        let acquiring_seen: Arc<Mutex<Vec<CommandRequest>>> = Arc::default();
+        let cfg7 = mock_cfg(7, DeviceKind::SberbankPilot);
+        h.mgr.spawn_actor_with_driver(
+            cfg7.clone(),
+            Box::new(MockDriver {
+                cfg: cfg7,
+                script: Arc::clone(&acquiring),
+                late: Arc::default(),
+                gate: None,
+                seen: Arc::clone(&acquiring_seen),
+                validator: Arc::default(),
+                busy: Arc::default(),
+            }),
+        )?;
+        push(
+            &acquiring,
+            Ok(approved(&acquiring_id_for("paid-no-check"), 7)),
+        );
+        push(
+            &h.script,
+            Err(OpenKkmError::DeviceInactive("ККТ не отвечает".into())),
+        );
+        let resp = h.mgr.execute_command(sale("paid-no-check")?).await;
+        assert_eq!(
+            acquiring_seen.lock().map(|s| s.len()).unwrap_or_default(),
+            1
+        );
+        assert_eq!(resp.status, ExecuteStatus::Run, "{resp:?}");
+        assert!(resp.indeterminate && resp.requires_reconciliation);
+        assert!(resp.rezult_processing.is_some());
+        assert_eq!(resp.rrn_code.as_deref(), Some("RRN-777"));
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
     // Повторное ревью п.4: реквизиты разрешительного режима меняют документ — чек
     // проверяется драйвером повторно и не уходит в ККТ, если проверка не пройдена.
     #[tokio::test]

@@ -309,9 +309,11 @@ async fn invalid_check_is_rejected_before_acquiring() -> TestResult {
     Ok(())
 }
 
-// П.7: оплата одобрена, ККТ не пробила чек — Indeterminate с данными оплаты, а не «ошибка».
+// Ревью: АТОЛ без связи (ККТ не определена) — чек отклоняется ДО списания с карты, а не
+// после одобрения оплаты. Сценарий «оплата одобрена, ККТ не пробила чек» проверяется
+// модульным тестом менеджера `fiscal_failure_after_approval_requires_reconciliation`.
 #[tokio::test]
-async fn fiscal_failure_after_approval_requires_reconciliation() -> TestResult {
+async fn unreachable_kkt_is_rejected_before_acquiring() -> TestResult {
     let mut cfg = base_config("");
     atol_without_port(&mut cfg);
     let mgr = DeviceManager::new(cfg, None)?;
@@ -319,11 +321,19 @@ async fn fiscal_failure_after_approval_requires_reconciliation() -> TestResult {
     let mut body = sale();
     body["IdCommand"] = json!("paid-no-check");
     let resp = post(&app, body).await?;
-    assert_eq!(total_commands(&mgr, 2), 1);
-    assert_eq!(resp.status, ExecuteStatus::Run, "{}", resp.error);
-    assert!(resp.indeterminate && resp.requires_reconciliation);
-    assert!(resp.rezult_processing.is_some());
-    assert!(resp.rrn_code.is_some());
+    assert_eq!(
+        total_commands(&mgr, 2),
+        0,
+        "эквайринг выполнен до проверки ККТ"
+    );
+    assert_eq!(resp.status, ExecuteStatus::Error, "{}", resp.error);
+    assert!(!resp.indeterminate);
+    assert!(
+        resp.error.contains("не удалось определить ККТ"),
+        "{}",
+        resp.error
+    );
+    assert!(resp.rezult_processing.is_none());
     mgr.shutdown_all().await;
     Ok(())
 }
