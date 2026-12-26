@@ -160,6 +160,12 @@ if [ "$1" = "${FAKE_KILL_ONCE:-}" ] && [ ! -e "$FAKE_FAIL_MARK" ]; then
 fi
 case "$1" in
 is-enabled)
+    # FAKE_ENABLED_TEXT — ответ systemctl как есть (неизвестное состояние, пустой вывод
+    # прежних версий systemd или сбой systemctl).
+    if [ -n "${FAKE_ENABLED_TEXT+x}" ]; then
+        [ -z "$FAKE_ENABLED_TEXT" ] || printf '%s\n' "$FAKE_ENABLED_TEXT"
+        exit 1
+    fi
     st=$(cat "${FAKE_ENABLED:-/dev/null}" 2>/dev/null)
     printf '%s\n' "${st:-not-found}"
     [ "$st" = enabled ]
@@ -171,10 +177,20 @@ show)
     printf '%s\n' "$n"
     ;;
 is-active)
-    if [ -n "${FAKE_STATE:-}" ] && [ -f "$FAKE_STATE" ]; then
-        exit "$(cat "$FAKE_STATE")"
+    # Текст состояния, как у systemctl (кроме --quiet); FAKE_ACTIVE_TEXT — ответ как есть.
+    if [ -n "${FAKE_ACTIVE_TEXT+x}" ]; then
+        [ -z "$FAKE_ACTIVE_TEXT" ] || printf '%s\n' "$FAKE_ACTIVE_TEXT"
+        exit 1
     fi
-    exit "${FAKE_ACTIVE_RC:-0}"
+    if [ -n "${FAKE_STATE:-}" ] && [ -f "$FAKE_STATE" ]; then
+        rc=$(cat "$FAKE_STATE")
+    else
+        rc=${FAKE_ACTIVE_RC:-0}
+    fi
+    if [ "$2" != --quiet ]; then
+        if [ "$rc" = 0 ]; then echo active; else echo inactive; fi
+    fi
+    exit "$rc"
     ;;
 start | restart | stop | enable | disable | daemon-reload)
     ver=$(sed -n 2p "${FAKE_BIN:-/dev/null}" 2>/dev/null)
@@ -323,6 +339,7 @@ log_has() {
 reset_fakes() {
     FAKE_OWNER=root FAKE_READ_FAIL=0 FAKE_CURL_RC=0 FAKE_ACTIVE_RC=0 FAKE_CRASH=0
     FAKE_FAIL_ONCE='' FAKE_KILL_ONCE=''
+    unset FAKE_ENABLED_TEXT FAKE_ACTIVE_TEXT
     export FAKE_OWNER FAKE_READ_FAIL FAKE_CURL_RC FAKE_ACTIVE_RC FAKE_CRASH FAKE_FAIL_ONCE FAKE_KILL_ONCE
 }
 
@@ -374,7 +391,8 @@ reset_fakes
 FAKE_CRASH=1
 expect "служба падает и перезапускается — ошибка" fail run_install_fn verify_service_started
 update_binary() {
-    stage_binary "$1" && stage_unit_and_rules "$FT/src" && replace_binary_and_start
+    query_service_state && stage_binary "$1" && stage_unit_and_rules "$FT/src" && prepare_config &&
+        replace_binary_and_start
 }
 
 # --- Обновление бинарника: проверка нового до остановки, откат при сбое запуска ---
@@ -392,6 +410,9 @@ fake_bin() {
         # check-config: пустая конфигурация или с меткой INVALID_TOML_MARK — ошибка.
         # shellcheck disable=SC2016
         printf 'if [ "${3:-}" = check-config ]; then [ -s "$2" ] && ! grep -q INVALID_TOML_MARK "$2"; exit; fi\n'
+        # init-config: конфигурация по умолчанию с меткой DEFAULT_CONFIG_MARK.
+        # shellcheck disable=SC2016
+        printf 'if [ "${3:-}" = init-config ]; then printf "%%s\\n" "# DEFAULT_CONFIG_MARK" "[server]" "data_dir = \\"data\\"" >"$2"; printf "init-config\\n" >>"$FAKE_LOG"; exit; fi\n'
         printf 'echo "openkkm-server %s"\n' "$2"
     } >"$1"
     chmod 0755 "$1"
@@ -421,10 +442,16 @@ EOF2
 run_update() {
     rm -rf "$FT/dest"
     mkdir -p "$FT/dest"
-    cp "${RUN_UPDATE_CONFIG:-$FT/config-orig}" "$FT/openkkm.toml"
-    rm -f "$FT/openkkm.toml.bak"
+    rm -f "$FT/openkkm.toml" "$FT"/openkkm.toml.bak*
+    if [ "${RUN_UPDATE_CONFIG:-}" != none ]; then
+        cp "${RUN_UPDATE_CONFIG:-$FT/config-orig}" "$FT/openkkm.toml"
+    fi
     if [ -n "${RUN_UPDATE_BAK:-}" ]; then
         cp "$RUN_UPDATE_BAK" "$FT/openkkm.toml.bak"
+    fi
+    # RUN_UPDATE_SETUP — функция, готовящая дополнительные резервные копии и т. п.
+    if [ -n "${RUN_UPDATE_SETUP:-}" ]; then
+        "$RUN_UPDATE_SETUP"
     fi
     if [ "${2:-}" = old ]; then
         fake_bin "$FT/dest/openkkm-server" 0.6.12
@@ -466,11 +493,29 @@ state_restored() {
     else
         err "install.sh: $1: конфигурация изменена: $(tr '\n' ';' <"$FT/openkkm.toml")"
     fi
-    for leftover in "$FT/dest/openkkm.service.new" "$FT/dest/99-openkkm.rules.new" "$FT/openkkm.toml.bak"; do
+    for leftover in "$FT/dest/openkkm.service.new" "$FT/dest/99-openkkm.rules.new" "$FT/openkkm.toml.bak" "$FT"/openkkm.toml.baktmp.*; do
         if [ -e "$leftover" ]; then
             err "install.sh: $1: остался $leftover"
         fi
     done
+    # Резервная копия, сделанная при обновлении, после отката не удаляется и не меняется.
+    for b in "$FT"/openkkm.toml.bak.[0-9]*; do
+        [ -e "$b" ] || continue
+        if cmp -s "$b" "$FT/config-orig"; then
+            ok "install.sh: $1: резервная копия $(basename "$b") сохранена"
+        else
+            err "install.sh: $1: резервная копия $(basename "$b") изменена"
+        fi
+    done
+}
+
+# Число резервных копий конфигурации с меткой времени.
+stamped_backups() {
+    n=0
+    for b in "$FT"/openkkm.toml.bak.[0-9]*; do
+        [ -e "$b" ] && n=$((n + 1))
+    done
+    printf '%s\n' "$n"
 }
 
 installed_is() {
@@ -529,8 +574,14 @@ if cmp -s "$FT/openkkm.toml" "$FT/config-want"; then
 else
     err "install.sh: конфигурация после обновления: $(tr '\n' ';' <"$FT/openkkm.toml")"
 fi
+# Успешное обновление: копия прежней конфигурации с меткой времени остаётся.
+if [ "$(stamped_backups)" = 1 ] && cmp -s "$FT"/openkkm.toml.bak.[0-9]* "$FT/config-orig"; then
+    ok "install.sh: после обновления осталась копия прежней конфигурации openkkm.toml.bak.<дата-время>"
+else
+    err "install.sh: после обновления нет единственной копии прежней конфигурации ($(stamped_backups))"
+fi
 if [ -e "$FT/openkkm.toml.bak" ]; then
-    err "install.sh: после успешного обновления остался openkkm.toml.bak"
+    err "install.sh: после успешного обновления появился openkkm.toml.bak без метки времени"
 fi
 
 reset_fakes
@@ -746,6 +797,157 @@ expect_auto_start "секции [server] нет — добавлена" \
 expect_auto_start "уже true — без изменений" \
     '[server]\n  auto_start=true\nport = 1\n' \
     '[server]\nauto_start = true\nport = 1\n'
+
+# --- Резервные копии конфигурации ------------------------------------------------
+sed 's/^port = 6000$/port = 6100/' "$FT/config-orig" >"$FT/config-older"
+
+# Конфигурации нет, пригодная копия прежнего установщика (.bak) есть: конфигурация
+# восстанавливается из копии (а не создаётся по умолчанию), копия не удаляется.
+reset_fakes
+RUN_UPDATE_CONFIG=none RUN_UPDATE_BAK="$FT/config-orig"
+expect "нет конфигурации, есть пригодная .bak — восстановление из копии, установка" 0 \
+    run_update "$FT/new-ok" old enabled
+RUN_UPDATE_CONFIG="" RUN_UPDATE_BAK=""
+installed_is 0.7.0
+if cmp -s "$FT/openkkm.toml" "$FT/config-want"; then
+    ok "install.sh: конфигурация восстановлена из .bak (auto_start = true)"
+else
+    err "install.sh: конфигурация не восстановлена из .bak: $(tr '\n' ';' <"$FT/openkkm.toml" 2>/dev/null)"
+fi
+if grep -q init-config "$FT/log"; then
+    err "install.sh: при пригодной .bak создана конфигурация по умолчанию"
+fi
+if cmp -s "$FT/openkkm.toml.bak" "$FT/config-orig"; then
+    ok "install.sh: копия .bak после восстановления и установки сохранена"
+else
+    err "install.sh: копия .bak удалена или изменена"
+fi
+
+# Несколько копий с меткой времени: берётся самая новая пригодная (повреждённая самая
+# новая пропускается), копии не удаляются.
+backups_mixed() {
+    cp "$FT/config-older" "$FT/openkkm.toml.bak.20200101-000000"
+    cp "$FT/config-orig" "$FT/openkkm.toml.bak.20210101-000000"
+    cp "$FT/config-broken" "$FT/openkkm.toml.bak.20220101-000000"
+}
+reset_fakes
+RUN_UPDATE_CONFIG=none RUN_UPDATE_SETUP=backups_mixed
+expect "нет конфигурации, несколько копий — восстановление из самой новой пригодной" 0 \
+    run_update "$FT/new-ok" old enabled
+RUN_UPDATE_CONFIG="" RUN_UPDATE_SETUP=""
+if cmp -s "$FT/openkkm.toml" "$FT/config-want"; then
+    ok "install.sh: восстановлена самая новая пригодная копия"
+else
+    err "install.sh: восстановлена не та копия: $(tr '\n' ';' <"$FT/openkkm.toml" 2>/dev/null)"
+fi
+if cmp -s "$FT/openkkm.toml.bak.20200101-000000" "$FT/config-older" &&
+    cmp -s "$FT/openkkm.toml.bak.20220101-000000" "$FT/config-broken"; then
+    ok "install.sh: прежние копии не удалены и не изменены"
+else
+    err "install.sh: прежние копии удалены или изменены"
+fi
+if [ "$(stamped_backups)" = 4 ]; then
+    ok "install.sh: к трём копиям добавлена копия этого обновления"
+else
+    err "install.sh: ожидалось 4 копии, есть $(stamped_backups)"
+fi
+
+# Только повреждённая копия: создаётся конфигурация по умолчанию, копия не трогается.
+backups_broken() {
+    cp "$FT/config-broken" "$FT/openkkm.toml.bak.20220101-000000"
+}
+reset_fakes
+RUN_UPDATE_CONFIG=none RUN_UPDATE_SETUP=backups_broken
+expect "нет конфигурации, пригодной копии нет — конфигурация по умолчанию" 0 \
+    run_update "$FT/new-ok"
+RUN_UPDATE_CONFIG="" RUN_UPDATE_SETUP=""
+log_has "init-config"
+if grep -q DEFAULT_CONFIG_MARK "$FT/openkkm.toml" &&
+    grep -q '^data_dir = "/var/lib/openkkm"$' "$FT/openkkm.toml"; then
+    ok "install.sh: создана конфигурация по умолчанию с data_dir = /var/lib/openkkm"
+else
+    err "install.sh: конфигурация по умолчанию не создана: $(tr '\n' ';' <"$FT/openkkm.toml" 2>/dev/null)"
+fi
+if cmp -s "$FT/openkkm.toml.bak.20220101-000000" "$FT/config-broken"; then
+    ok "install.sh: непригодная копия не тронута"
+else
+    err "install.sh: непригодная копия удалена или изменена"
+fi
+
+# Успешная установка оставляет 5 последних копий с меткой времени; .bak прежнего
+# установщика не удаляется.
+backups_many() {
+    for d in 01 02 03 04 05 06; do
+        cp "$FT/config-orig" "$FT/openkkm.toml.bak.201901$d-000000"
+    done
+}
+reset_fakes
+RUN_UPDATE_SETUP=backups_many RUN_UPDATE_BAK="$FT/config-older"
+expect "обновление при 6 копиях — успех" 0 run_update "$FT/new-ok" old enabled
+RUN_UPDATE_SETUP="" RUN_UPDATE_BAK=""
+if [ "$(stamped_backups)" = 5 ] && [ ! -e "$FT/openkkm.toml.bak.20190101-000000" ] &&
+    [ ! -e "$FT/openkkm.toml.bak.20190102-000000" ] && [ -e "$FT/openkkm.toml.bak.20190103-000000" ]; then
+    ok "install.sh: оставлены 5 последних копий, удалены самые старые"
+else
+    err "install.sh: очистка копий: $(stamped_backups) шт."
+fi
+if cmp -s "$FT/openkkm.toml.bak" "$FT/config-older"; then
+    ok "install.sh: .bak прежнего установщика не удалён"
+else
+    err "install.sh: .bak прежнего установщика удалён или изменён"
+fi
+
+# Откат: копии (и прежняя .bak, и сделанная при обновлении) не удаляются.
+reset_fakes
+RUN_UPDATE_SETUP=backups_many
+expect "откат при 6 копиях — ошибка установки" fail run_update "$FT/new-broken" old enabled
+RUN_UPDATE_SETUP=""
+state_restored "откат при 6 копиях" enabled
+if [ "$(stamped_backups)" = 7 ]; then
+    ok "install.sh: при откате копии не удаляются"
+else
+    err "install.sh: при откате копий $(stamped_backups), ожидалось 7"
+fi
+
+# --- Состояние службы до установки: неизвестный ответ systemctl — ошибка без изменений ---
+nothing_changed() {
+    installed_is 0.6.12
+    file_is "$FT/dest/openkkm.service" OLD-UNIT "$1: юнит не тронут"
+    if grep -q "systemctl stop" "$FT/log" || [ -e "$FT/dest/openkkm-server.new" ] ||
+        [ -e "$FT/dest/openkkm-server.bak" ] || [ "$(stamped_backups)" != 0 ]; then
+        err "install.sh: $1: установка что-то изменила: $(tr '\n' ';' <"$FT/log")"
+    else
+        ok "install.sh: $1: ничего не изменено"
+    fi
+    if cmp -s "$FT/openkkm.toml" "$FT/config-orig"; then
+        ok "install.sh: $1: конфигурация не изменена"
+    else
+        err "install.sh: $1: конфигурация изменена"
+    fi
+}
+for text in "bad-state" "" "enabled
+disabled"; do
+    reset_fakes
+    FAKE_ENABLED_TEXT=$text
+    shown=$(printf "%s" "$text" | tr "\n" "/")
+    export FAKE_ENABLED_TEXT
+    expect "is-enabled вернул «$shown» при установленном юните — ошибка" fail \
+        run_update "$FT/new-ok" old enabled
+    nothing_changed "is-enabled «$shown»"
+done
+for text in "" "unknown-state"; do
+    reset_fakes
+    FAKE_ACTIVE_TEXT=$text
+    export FAKE_ACTIVE_TEXT
+    expect "is-active вернул «$text» — ошибка" fail run_update "$FT/new-ok" old enabled
+    nothing_changed "is-active «$text»"
+done
+# Прежние версии systemd о неустановленном юните пишут только в stderr: первая установка.
+reset_fakes
+FAKE_ENABLED_TEXT=""
+export FAKE_ENABLED_TEXT
+expect "первая установка, is-enabled без вывода (прежний systemd) — успех" 0 run_update "$FT/new-ok"
+installed_is 0.7.0
 reset_fakes
 rm -rf "$FT"
 

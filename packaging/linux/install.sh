@@ -12,9 +12,14 @@
 # или прерывание после остановки службы возвращает прежние бинарник, юнит, правила
 # udev, конфигурацию и состояния автозапуска и работы службы (остановленная до
 # установки служба после отката не запускается). Конфигурация переписывается только
-# атомарно (временный файл, sync, mv); пустая или повреждённая конфигурация до начала
-# обновления восстанавливается из .bak, и установка останавливается с ошибкой.
-# Остальная конфигурация и данные сохраняются.
+# атомарно (временный файл, sync, mv); перед каждым обновлением её копия сохраняется
+# в openkkm.toml.bak.<дата-время> (хранятся 5 последних, прежние копии не
+# перезаписываются). Пустая или повреждённая конфигурация до начала обновления
+# восстанавливается из самой новой пригодной копии, и установка останавливается с
+# ошибкой; отсутствующая — восстанавливается из копии, а не создаётся заново.
+# Состояние службы (systemctl is-enabled/is-active) читается до любых изменений:
+# неизвестный ответ systemctl прекращает установку. Остальная конфигурация и данные
+# сохраняются.
 set -eu
 
 SERVICE_USER=openkkm
@@ -229,19 +234,126 @@ config_usable() {
     "$BIN_DEST.new" --config "$1" check-config >/dev/null 2>&1
 }
 
+# Резервные копии конфигурации: $CONFIG_FILE.bak.<дата-время> — по одной на каждое
+# обновление (установщик их не перезаписывает и после успешной установки оставляет
+# OPENKKM_CONFIG_BACKUPS_KEEP последних, по умолчанию 5), и $CONFIG_FILE.bak прежних
+# версий установщика (не удаляется никогда). Печатает самую новую пригодную копию
+# (проверка check-config); пригодной нет — код 1.
+latest_usable_config_backup() {
+    found=""
+    for f in "$CONFIG_FILE.bak" "$CONFIG_FILE".bak.[0-9]*; do
+        if [ -f "$f" ] && config_usable "$f"; then
+            found=$f
+        fi
+    done
+    [ -n "$found" ] || return 1
+    printf '%s\n' "$found"
+}
+
+# Имя новой резервной копии конфигурации (существующие не перезаписываются).
+new_config_backup_name() {
+    base="$CONFIG_FILE.bak.$(date +%Y%m%d-%H%M%S)"
+    name=$base
+    n=0
+    while [ -e "$name" ]; do
+        n=$((n + 1))
+        name="$base-$n"
+    done
+    printf '%s\n' "$name"
+}
+
+# После успешной установки: оставить OPENKKM_CONFIG_BACKUPS_KEEP последних копий
+# $CONFIG_FILE.bak.<дата-время> (самые старые удаляются; сбой удаления — предупреждение).
+prune_config_backups() {
+    keep=${OPENKKM_CONFIG_BACKUPS_KEEP:-5}
+    case "$keep" in
+    "" | *[!0-9]* | 0) keep=5 ;;
+    esac
+    total=0
+    for f in "$CONFIG_FILE".bak.[0-9]*; do
+        [ -f "$f" ] && total=$((total + 1))
+    done
+    excess=$((total - keep))
+    for f in "$CONFIG_FILE".bak.[0-9]*; do
+        [ "$excess" -gt 0 ] || break
+        [ -f "$f" ] || continue
+        rm -f "$f" || info "ВНИМАНИЕ: не удалось удалить старую копию конфигурации $f"
+        excess=$((excess - 1))
+    done
+}
+
 # До остановки службы: текущая конфигурация должна быть пригодной. Пустая или
-# повреждённая (например, после потери питания) — восстанавливается из $CONFIG_FILE.bak,
-# если копия пригодна, и установка останавливается с ошибкой; копия при этом не удаляется.
+# повреждённая (например, после потери питания) — восстанавливается из самой новой
+# пригодной резервной копии, и установка останавливается с ошибкой; копия не удаляется.
 ensure_config_usable() {
     if config_usable "$CONFIG_FILE"; then
         return 0
     fi
-    if [ -f "$CONFIG_FILE.bak" ] && config_usable "$CONFIG_FILE.bak"; then
-        replace_config_atomic "$CONFIG_FILE.bak" "$CONFIG_FILE" ||
-            fail_before_stop "конфигурация $CONFIG_FILE пуста или повреждена, восстановить её из $CONFIG_FILE.bak не удалось — восстановите вручную"
-        fail_before_stop "конфигурация $CONFIG_FILE была пустой или повреждённой и восстановлена из $CONFIG_FILE.bak (копия сохранена). Проверьте настройки и запустите установку снова"
+    if bak=$(latest_usable_config_backup); then
+        replace_config_atomic "$bak" "$CONFIG_FILE" ||
+            fail_before_stop "конфигурация $CONFIG_FILE пуста или повреждена, восстановить её из $bak не удалось — восстановите вручную"
+        fail_before_stop "конфигурация $CONFIG_FILE была пустой или повреждённой и восстановлена из $bak (копия сохранена). Проверьте настройки и запустите установку снова"
     fi
-    fail_before_stop "конфигурация $CONFIG_FILE пуста или повреждена (проверка: $BIN_DEST.new --config $CONFIG_FILE check-config), пригодной копии $CONFIG_FILE.bak нет. Исправьте файл вручную или удалите его, чтобы создать конфигурацию по умолчанию, и запустите установку снова"
+    fail_before_stop "конфигурация $CONFIG_FILE пуста или повреждена (проверка: $BIN_DEST.new --config $CONFIG_FILE check-config), пригодной резервной копии ($CONFIG_FILE.bak*) нет. Исправьте файл вручную или удалите его, чтобы создать конфигурацию по умолчанию, и запустите установку снова"
+}
+
+# Конфигурация перед установкой. Есть — не меняется (кроме auto_start позже). Нет, но
+# есть пригодная резервная копия — конфигурация восстанавливается из самой новой копии
+# (а не создаётся по умолчанию, иначе настройки потеряются). Копий нет — создаётся
+# конфигурация по умолчанию (init-config нового бинарника).
+prepare_config() {
+    if [ -f "$CONFIG_FILE" ]; then
+        info "конфигурация $CONFIG_FILE уже есть — меняется только auto_start = true (юнит включается)"
+        return 0
+    fi
+    if bak=$(latest_usable_config_backup); then
+        info "ВНИМАНИЕ: конфигурации $CONFIG_FILE нет — восстанавливаю её из резервной копии $bak (копия сохраняется)"
+        replace_config_atomic "$bak" "$CONFIG_FILE" ||
+            fail_before_stop "не удалось восстановить $CONFIG_FILE из $bak — восстановите вручную"
+        return 0
+    fi
+    info "создаю конфигурацию $CONFIG_FILE"
+    if ! "$BIN_DEST.new" --config "$CONFIG_FILE" init-config; then
+        fail_before_stop "не удалось создать конфигурацию (бинарник не запускается? для ЗПС Astra его нужно подписать)"
+    fi
+    # Относительный data_dir указывал бы в /etc/openkkm/data — переносим в /var/lib/openkkm.
+    sed -i 's|^data_dir = "data"$|data_dir = "/var/lib/openkkm"|' "$CONFIG_FILE"
+    if ! grep -q '^data_dir = "/var/lib/openkkm"$' "$CONFIG_FILE"; then
+        info "ВНИМАНИЕ: не удалось выставить data_dir = \"/var/lib/openkkm\" — проверьте $CONFIG_FILE вручную"
+    fi
+    chown "$SERVICE_USER:$SERVICE_USER" "$CONFIG_FILE"
+    chmod 0600 "$CONFIG_FILE"
+    sync_paths "$CONFIG_FILE" "$CONFIG_DIR"
+}
+
+# Состояние службы до установки — до любых изменений: автозапуск юнита (is-enabled) и
+# работа (is-active) разбираются по тексту ответа systemctl. Неизвестный ответ или сбой
+# systemctl (пустой вывод) — установка прекращается: иначе откат вернул бы неверное
+# состояние (например, не запустил бы работавшую службу).
+query_service_state() {
+    enabled=$(systemctl is-enabled openkkm 2>/dev/null || true)
+    case "$enabled" in
+    enabled) WAS_ENABLED=1 ;;
+    disabled | static | indirect | masked | masked-runtime | linked | linked-runtime | \
+        alias | generated | transient | enabled-runtime | not-found)
+        WAS_ENABLED=0
+        ;;
+    "")
+        # Прежние версии systemd о неустановленном юните пишут только в stderr.
+        [ ! -e "$UNIT_DEST" ] ||
+            fail_before_stop "systemctl is-enabled openkkm не вернул состояние автозапуска — проверьте systemctl status openkkm"
+        WAS_ENABLED=0
+        ;;
+    *) fail_before_stop "systemctl is-enabled openkkm вернул неизвестное состояние «$enabled» — проверьте systemctl status openkkm" ;;
+    esac
+    active=$(systemctl is-active openkkm 2>/dev/null || true)
+    case "$active" in
+    active | reloading | refreshing) WAS_ACTIVE=1 ;;
+    inactive | failed | activating | deactivating | maintenance) WAS_ACTIVE=0 ;;
+    "") fail_before_stop "systemctl is-active openkkm не вернул состояние службы (systemd недоступен?) — проверьте systemctl status openkkm" ;;
+    *) fail_before_stop "systemctl is-active openkkm вернул неизвестное состояние «$active» — проверьте systemctl status openkkm" ;;
+    esac
+    SERVICE_STATE_KNOWN=1
 }
 
 # Выставить auto_start = true в секции [server] файла $1 (юнит включается установщиком,
@@ -288,8 +400,11 @@ WAS_ENABLED=0
 # Была ли служба активна (systemctl is-active) до установки: откат возвращает именно это
 # состояние — остановленная администратором служба после отката не запускается.
 WAS_ACTIVE=0
-# Сохранена ли копия конфигурации ($CONFIG_FILE.bak) после остановки службы.
+# Сохранена ли копия конфигурации ($CONFIG_BAK) после остановки службы.
 CONFIG_SAVED=0
+CONFIG_BAK=""
+# Состояние службы до установки получено (query_service_state).
+SERVICE_STATE_KNOWN=0
 
 # Ошибка до остановки службы: подготовленные файлы удаляются, установленная версия
 # и работающая служба не меняются.
@@ -336,12 +451,9 @@ rollback() {
     restore_file "$BIN_DEST" "$HAD_OLD" || restored=0
     restore_file "$UNIT_DEST" "$HAD_UNIT" || restored=0
     restore_file "$RULES_DEST" "$HAD_RULES" || restored=0
+    # Резервная копия конфигурации после возврата не удаляется.
     if [ "$CONFIG_SAVED" = 1 ]; then
-        if replace_config_atomic "$CONFIG_FILE.bak" "$CONFIG_FILE"; then
-            rm -f "$CONFIG_FILE.bak"
-        else
-            restored=0
-        fi
+        replace_config_atomic "$CONFIG_BAK" "$CONFIG_FILE" || restored=0
     fi
     systemctl daemon-reload || restored=0
     if [ "$WAS_ENABLED" = 1 ]; then
@@ -349,7 +461,7 @@ rollback() {
     fi
     reload_udev
     if [ "$restored" != 1 ]; then
-        fail "не удалось полностью вернуть прежнее состояние: восстановите вручную из $BIN_DEST.bak, $UNIT_DEST.bak, $RULES_DEST.bak, $CONFIG_FILE.bak, затем systemctl daemon-reload и systemctl restart openkkm"
+        fail "не удалось полностью вернуть прежнее состояние: восстановите вручную из $BIN_DEST.bak, $UNIT_DEST.bak, $RULES_DEST.bak, ${CONFIG_BAK:-$CONFIG_FILE.bak.*}, затем systemctl daemon-reload и systemctl restart openkkm"
     fi
     if [ "$HAD_OLD" != 1 ]; then
         fail "установка не выполнена, служба не установлена — причина выше и в journalctl -u openkkm -n 50"
@@ -382,6 +494,8 @@ backup_file() {
 # автозапуска — ошибка там не трогает работающую службу. Всё остальное — после
 # остановки, и любая ошибка возвращает прежнее состояние целиком (rollback).
 replace_binary_and_start() {
+    # Состояние службы — до любых изменений (при обычной установке уже получено в начале).
+    [ "$SERVICE_STATE_KNOWN" = 1 ] || query_service_state
     ensure_config_usable
     HAD_OLD=0
     HAD_UNIT=0
@@ -398,14 +512,6 @@ replace_binary_and_start() {
         backup_file "$RULES_DEST"
         HAD_RULES=1
     fi
-    WAS_ENABLED=0
-    if [ "$(systemctl is-enabled openkkm 2>/dev/null || true)" = enabled ]; then
-        WAS_ENABLED=1
-    fi
-    WAS_ACTIVE=0
-    if systemctl is-active --quiet openkkm 2>/dev/null; then
-        WAS_ACTIVE=1
-    fi
     CONFIG_SAVED=0
 
     ROLLBACK_ARMED=1
@@ -417,15 +523,17 @@ replace_binary_and_start() {
         info "останавливаю службу openkkm для обновления"
         systemctl stop openkkm || rollback "не удалось остановить службу openkkm"
     fi
-    # Копия конфигурации — после остановки: работающая служба могла её изменить. Прежняя
-    # копия заменяется только пригодной конфигурацией и атомарно (временный файл, sync, mv).
+    # Копия конфигурации — после остановки: работающая служба могла её изменить. Каждое
+    # обновление пишет новую копию с меткой времени (атомарно: временный файл, sync, mv);
+    # прежние копии не перезаписываются и не удаляются до успешной установки.
     config_usable "$CONFIG_FILE" ||
-        rollback "конфигурация $CONFIG_FILE пуста или повреждена после остановки службы; $CONFIG_FILE.bak не тронут"
-    bak_tmp="$CONFIG_FILE.bak.$$"
+        rollback "конфигурация $CONFIG_FILE пуста или повреждена после остановки службы; резервные копии $CONFIG_FILE.bak* не тронуты"
+    CONFIG_BAK=$(new_config_backup_name)
+    bak_tmp="$CONFIG_FILE.baktmp.$$"
     rm -f "$bak_tmp"
-    if ! { cp -p "$CONFIG_FILE" "$bak_tmp" && sync_paths "$bak_tmp" && mv -f "$bak_tmp" "$CONFIG_FILE.bak"; }; then
+    if ! { cp -p "$CONFIG_FILE" "$bak_tmp" && sync_paths "$bak_tmp" && mv -f "$bak_tmp" "$CONFIG_BAK"; }; then
         rm -f "$bak_tmp"
-        rollback "не удалось сохранить $CONFIG_FILE в $CONFIG_FILE.bak"
+        rollback "не удалось сохранить $CONFIG_FILE в $CONFIG_BAK"
     fi
     sync_paths "$(dirname "$CONFIG_FILE")"
     CONFIG_SAVED=1
@@ -443,7 +551,8 @@ replace_binary_and_start() {
     check_service_started || rollback "новая версия не запустилась"
     ROLLBACK_ARMED=0
     trap - EXIT HUP INT TERM
-    rm -f "$CONFIG_FILE.bak"
+    info "резервная копия конфигурации: $CONFIG_BAK"
+    prune_config_backups
 }
 
 # Для проверок упаковки: только определения функций, без установки.
@@ -457,6 +566,8 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 command -v systemctl >/dev/null 2>&1 || fail "не найден systemctl — нужна система с systemd"
+# Состояние службы — до любых изменений: неизвестный ответ systemctl прекращает установку.
+query_service_state
 
 # --- Бинарник -----------------------------------------------------------------
 if [ "$#" -ge 1 ]; then
@@ -515,22 +626,8 @@ stage_binary "$BIN_SRC"
 stage_unit_and_rules "$SCRIPT_DIR"
 
 # --- Конфигурация -------------------------------------------------------------
-if [ ! -f "$CONFIG_FILE" ]; then
-    info "создаю конфигурацию $CONFIG_FILE"
-    if ! "$BIN_DEST.new" --config "$CONFIG_FILE" init-config; then
-        fail_before_stop "не удалось создать конфигурацию (бинарник не запускается? для ЗПС Astra его нужно подписать)"
-    fi
-    # Относительный data_dir указывал бы в /etc/openkkm/data — переносим в /var/lib/openkkm.
-    sed -i 's|^data_dir = "data"$|data_dir = "/var/lib/openkkm"|' "$CONFIG_FILE"
-    if ! grep -q '^data_dir = "/var/lib/openkkm"$' "$CONFIG_FILE"; then
-        info "ВНИМАНИЕ: не удалось выставить data_dir = \"/var/lib/openkkm\" — проверьте $CONFIG_FILE вручную"
-    fi
-    chown "$SERVICE_USER:$SERVICE_USER" "$CONFIG_FILE"
-    chmod 0600 "$CONFIG_FILE"
-    sync_paths "$CONFIG_FILE" "$CONFIG_DIR"
-else
-    info "конфигурация $CONFIG_FILE уже есть — меняется только auto_start = true (юнит включается)"
-fi
+# Нет файла, но есть пригодная резервная копия — восстанавливается из неё.
+prepare_config
 # Существующий файл мог быть создан root с правами 0600 — служба его бы не прочитала.
 fix_config_access "$CONFIG_FILE"
 
