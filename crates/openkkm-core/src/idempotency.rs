@@ -604,6 +604,10 @@ fn recover_interrupted(entry: &mut IdempotencyEntry) {
         entry.record.response = alias_response(&entry.record.id_command);
         return;
     }
+    if money_charged_without_success(entry) {
+        recover_charged_without_check(entry);
+        return;
+    }
     let rec = &mut entry.record;
     if !matches!(rec.status, ExecuteStatus::Run | ExecuteStatus::NotRun) {
         return;
@@ -622,6 +626,65 @@ fn recover_interrupted(entry: &mut IdempotencyEntry) {
     };
     rec.response
         .mark_indeterminate(OpenKkmError::Indeterminate(reason.into()).to_string());
+    rec.status = rec.response.status;
+}
+
+/// Завершённая без успеха запись, по которой деньги, возможно, списаны: этап «оплата
+/// одобрена» (выпущенные версии сохраняли одобренную оплату с неудачной фискализацией как
+/// `Status=Error` с этим этапом) либо — у записи прежней версии журнала — данные одобрения
+/// (RRN, код авторизации) в сохранённом ответе. Такую запись нельзя отдавать как «ошибка»:
+/// учётная система повторила бы оплату с новым IdCommand (второе списание).
+fn money_charged_without_success(entry: &IdempotencyEntry) -> bool {
+    let rec = &entry.record;
+    let r = &rec.response;
+    if matches!(
+        rec.status,
+        ExecuteStatus::Ok | ExecuteStatus::AlreadyDone | ExecuteStatus::Run | ExecuteStatus::NotRun
+    ) || r.is_indeterminate()
+    {
+        return false;
+    }
+    if entry.stage.is_some() {
+        return true;
+    }
+    if entry.fingerprint_version == FINGERPRINT_VERSION {
+        return false;
+    }
+    let filled = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+    filled(&r.rrn_code)
+        || filled(&r.authorization_code)
+        || r.rezult_processing.as_ref().is_some_and(|p| {
+            p.status == ExecuteStatus::Ok
+                || !p.rrn_code.trim().is_empty()
+                || !p.authorization_code.trim().is_empty()
+        })
+}
+
+/// Перевод записи «деньги, возможно, списаны, успеха нет» в «исход неизвестен, требуется
+/// сверка». Данные оплаты и исходная ошибка сохраняются в ответе.
+fn recover_charged_without_check(entry: &mut IdempotencyEntry) {
+    let rec = &mut entry.record;
+    if let (Some(stage), None) = (&entry.stage, &rec.response.rezult_processing) {
+        attach_processing(&mut rec.response, stage);
+    }
+    let base = if entry.stage.is_some() || rec.response.command == "RegisterCheck" {
+        APPROVED_NOT_FISCALIZED
+    } else {
+        "операция по карте, возможно, проведена банком (в ответе есть RRN или код \
+         авторизации), успех не подтверждён — требуется сверка с терминалом"
+    };
+    let original = rec.response.error.trim().to_owned();
+    let reason = if original.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}. Исходная ошибка: {original}")
+    };
+    tracing::warn!(
+        id_command = %rec.id_command,
+        "Запись журнала: оплата одобрена, успех не подтверждён — исход неизвестен, требуется сверка"
+    );
+    rec.response
+        .mark_indeterminate(OpenKkmError::Indeterminate(reason).to_string());
     rec.status = rec.response.status;
 }
 
@@ -1934,6 +1997,91 @@ mod tests {
             );
         }
         drop(reopened);
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Ревью: выпущенная версия сохраняла одобренную оплату с неудачной фискализацией как
+    /// `Status=2` с этапом `AcquiringApproved` (или, если этап записать не удалось, — с
+    /// данными одобрения в ответе). После обновления GetRezult должен вернуть «исход
+    /// неизвестен» (Status=1), а не «ошибка», иначе 1С повторит оплату с новым IdCommand.
+    #[tokio::test]
+    async fn released_error_with_approved_payment_becomes_indeterminate() -> TestResult {
+        let path = path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let at = Utc::now();
+        let processing = serde_json::json!({
+            "Command": "PayByPaymentCard", "Status": 0, "UniversalID": "U-612",
+            "Amount": 150.0, "CardNumber": "****1234", "ReceiptNumber": "77",
+            "RRNCode": "RRN-612", "AuthorizationCode": "AUTH-1", "IdProcessing": "",
+            "Slip": "", "PrintSlipOnTerminal": false, "TerminalID": "T-1", "TransDate": ""
+        });
+        let warning = "ВНИМАНИЕ: Оплата по карте прошла (RRN: RRN-612, UniversalID: U-612), \
+                       фискализация не подтверждена. Не повторяйте оплату до сверки с терминалом!";
+        let response = |id: &str, error: &str| {
+            serde_json::json!({
+                "Command": "RegisterCheck", "Error": error, "Warning": warning, "Message": "",
+                "Status": 2, "IdCommand": id, "NumDevice": 1, "UniversalID": "U-612",
+                "CardNumber": "****1234", "ReceiptNumber": "77", "RRNCode": "RRN-612",
+                "AuthorizationCode": "AUTH-1", "TerminalID": "T-1",
+                "RezultProcessing": processing,
+            })
+        };
+        // Строки журнала в формате выпущенной версии: без fingerprint_version.
+        let lines = [
+            serde_json::json!({
+                "id_command": "pay-staged", "status": 2, "updated_at": at,
+                "response": response("pay-staged", "ККТ: нет бумаги"),
+                "fingerprint": "fp-old", "stage": {"AcquiringApproved": processing},
+                "target": ["RegisterCheck", 1],
+            }),
+            serde_json::json!({
+                "id_command": "pay-nostage", "status": 2, "updated_at": at,
+                "response": response("pay-nostage", "Оплата одобрена, запись в журнал не удалась"),
+                "fingerprint": "fp-old2", "stage": null, "target": ["RegisterCheck", 1],
+            }),
+            serde_json::json!({
+                "id_command": "plain-error", "status": 2, "updated_at": at,
+                "response": {"Command": "RegisterCheck", "Error": "ККТ: нет бумаги",
+                    "Warning": "", "Message": "", "Status": 2, "IdCommand": "plain-error",
+                    "NumDevice": 1},
+                "fingerprint": "fp-old3", "stage": null, "target": ["RegisterCheck", 1],
+            }),
+        ];
+        let wal: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&path, wal)?;
+        for _ in 0..2 {
+            let store = CommandStore::open(Some(path.clone()), 10)?;
+            for id in ["pay-staged", "pay-nostage"] {
+                let rec = store.get(id).ok_or("нет записи")?;
+                let r = &rec.response;
+                assert_eq!(rec.status, ExecuteStatus::Run, "{id}");
+                assert_eq!(r.status, ExecuteStatus::Run, "{id}");
+                assert!(r.indeterminate && r.requires_reconciliation, "{id}: {r:?}");
+                assert!(
+                    r.error.contains("оплата одобрена банком"),
+                    "{id}: {}",
+                    r.error
+                );
+                assert_eq!(r.rrn_code.as_deref(), Some("RRN-612"));
+                assert_eq!(r.universal_id.as_deref(), Some("U-612"));
+                assert_eq!(
+                    r.rezult_processing.as_ref().map(|p| p.rrn_code.as_str()),
+                    Some("RRN-612")
+                );
+                assert!(r.warning.contains("Не повторяйте оплату"));
+            }
+            assert!(store
+                .get("pay-staged")
+                .is_some_and(|r| r.response.error.contains("нет бумаги")));
+            // Ошибка без признаков списания остаётся ошибкой.
+            let plain = store.get("plain-error").ok_or("нет записи")?;
+            assert_eq!(plain.status, ExecuteStatus::Error);
+            assert!(!plain.response.indeterminate);
+            drop(store);
+        }
         cleanup(&path);
         Ok(())
     }
