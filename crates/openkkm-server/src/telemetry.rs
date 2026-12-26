@@ -153,8 +153,30 @@ fn looks_like_marking_code(token: &str) -> bool {
     digits >= 3 && alnum * 10 >= len * 9
 }
 
+/// Сколько символов сообщения обезличивается: результат всё равно ограничен 300 символами,
+/// а длинный вход (мегабайтный ответ устройства) не должен замедлять отправку телеметрии.
+const SANITIZE_INPUT_LIMIT: usize = 2000;
+
+/// Первые [`SANITIZE_INPUT_LIMIT`] символов и признак обрезки. При обрезке последнее
+/// (возможно, неполное) слово отбрасывается: часть кода маркировки не распознаётся как код.
+fn truncate_for_sanitize(raw: &str) -> (&str, bool) {
+    match raw.char_indices().nth(SANITIZE_INPUT_LIMIT) {
+        None => (raw, false),
+        Some((end, _)) => {
+            let head = &raw[..end];
+            (
+                head.rfind(char::is_whitespace).map_or("", |i| &head[..i]),
+                true,
+            )
+        }
+    }
+}
+
 /// Удалить коды маркировки и содержимое кавычек (значения полей, наименования товаров).
-fn redact_codes_and_quotes(raw: &str) -> String {
+/// Один проход: для каждой открывающей кавычки ближайшая закрывающая берётся из заранее
+/// посчитанной таблицы. `truncated` — вход обрезан: незакрытая кавычка могла закрываться
+/// за границей обрезки, поэтому остаток после неё тоже скрывается.
+fn redact_codes_and_quotes(raw: &str, truncated: bool) -> String {
     let mut out = String::with_capacity(raw.len());
     for (i, token) in raw.split(' ').enumerate() {
         if i > 0 {
@@ -166,35 +188,53 @@ fn redact_codes_and_quotes(raw: &str) -> String {
             out.push_str(token);
         }
     }
+    // Закрывающие кавычки; открывающая → индекс своей закрывающей.
+    const CLOSERS: [char; 4] = ['"', '»', '”', '“'];
+    let closer_of = |c: char| match c {
+        '"' => Some(0),
+        '«' => Some(1),
+        '“' => Some(2),
+        '„' => Some(3),
+        _ => None,
+    };
+    let chars: Vec<char> = out.chars().collect();
+    // next[i][k] — позиция ближайшей закрывающей CLOSERS[k] не раньше i.
+    let mut next = vec![[None::<usize>; 4]; chars.len() + 1];
+    for (i, &c) in chars.iter().enumerate().rev() {
+        let mut row = next[i + 1];
+        for (k, &close) in CLOSERS.iter().enumerate() {
+            if c == close {
+                row[k] = Some(i);
+            }
+        }
+        next[i] = row;
+    }
     let mut result = String::with_capacity(out.len());
-    let mut chars = out.chars().peekable();
-    while let Some(c) = chars.next() {
-        let close = match c {
-            '"' => Some('"'),
-            '«' => Some('»'),
-            '“' => Some('”'),
-            '„' => Some('“'),
-            _ => None,
-        };
-        if let Some(close) = close {
-            let rest: String = chars.clone().collect();
-            if let Some(end) = rest.find(close) {
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        if let Some(k) = closer_of(c) {
+            if let Some(end) = next[i + 1][k] {
                 result.push_str("[TEXT]");
-                let skip = rest[..end].chars().count() + 1;
-                for _ in 0..skip {
-                    chars.next();
-                }
+                i = end + 1;
                 continue;
+            }
+            if truncated {
+                result.push_str("[TEXT]");
+                break;
             }
         }
         result.push(c);
+        i += 1;
     }
     result
 }
 
 /// Агрессивная очистка свободного текста ошибки: остаётся только шаблон сообщения.
+/// Вход сначала ограничивается [`SANITIZE_INPUT_LIMIT`] символами, затем обрабатывается
+/// за линейное время.
 pub fn sanitize_error_message(raw: &str) -> String {
-    redact_sensitive(&redact_codes_and_quotes(raw))
+    let (head, truncated) = truncate_for_sanitize(raw);
+    redact_sensitive(&redact_codes_and_quotes(head, truncated))
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -591,8 +631,14 @@ mod tests {
 
     #[test]
     fn strips_digit_runs_of_six_or_more() {
-        assert_eq!(sanitize_error_message("чек 123456 не найден"), "чек [NUM] не найден");
-        assert_eq!(sanitize_error_message("код 1234 таймаут 3000 мс"), "код 1234 таймаут 3000 мс");
+        assert_eq!(
+            sanitize_error_message("чек 123456 не найден"),
+            "чек [NUM] не найден"
+        );
+        assert_eq!(
+            sanitize_error_message("код 1234 таймаут 3000 мс"),
+            "код 1234 таймаут 3000 мс"
+        );
     }
 
     #[test]
@@ -614,7 +660,11 @@ mod tests {
             "оператор John Smith не авторизован",
             "оператор Петров-Водкин Кузьма не авторизован",
         ] {
-            assert_eq!(sanitize_error_message(raw), "оператор [NAME] не авторизован", "{raw}");
+            assert_eq!(
+                sanitize_error_message(raw),
+                "оператор [NAME] не авторизован",
+                "{raw}"
+            );
         }
         // Одно слово с заглавной и аббревиатуры остаются.
         assert_eq!(
@@ -629,14 +679,26 @@ mod tests {
             sanitize_error_message("товар \"Молоко Простоквашино\" не найден"),
             "товар [TEXT] не найден"
         );
-        assert_eq!(sanitize_error_message("поле «Адрес покупателя» пусто"), "поле [TEXT] пусто");
+        assert_eq!(
+            sanitize_error_message("поле «Адрес покупателя» пусто"),
+            "поле [TEXT] пусто"
+        );
     }
 
     #[test]
     fn strips_email_phone_inn() {
-        assert_eq!(sanitize_error_message("e-mail a.b@c.ru неверен"), "e-mail [EMAIL] неверен");
-        assert_eq!(sanitize_error_message("тел. +7 912 345-67-89"), "тел. [NUM]");
-        assert_eq!(sanitize_error_message("ИНН 500100732259 неверен"), "ИНН [NUM] неверен");
+        assert_eq!(
+            sanitize_error_message("e-mail a.b@c.ru неверен"),
+            "e-mail [EMAIL] неверен"
+        );
+        assert_eq!(
+            sanitize_error_message("тел. +7 912 345-67-89"),
+            "тел. [NUM]"
+        );
+        assert_eq!(
+            sanitize_error_message("ИНН 500100732259 неверен"),
+            "ИНН [NUM] неверен"
+        );
         assert_eq!(sanitize_error_message("ИНН 7707083893"), "ИНН [NUM]");
     }
 
@@ -736,5 +798,54 @@ mod tests {
         assert!(clean.contains("[NUM]"));
         assert!(clean.contains("[EMAIL]"));
         assert!(clean.contains("[PATH]"));
+    }
+
+    /// Ревью: обезличивание было квадратичным (копирование остатка строки на каждую
+    /// открывающую кавычку), ограничение 300 символов применялось в конце. Мегабайт
+    /// незакрытых кавычек теперь обрабатывается мгновенно: вход обрезается до 2000 символов,
+    /// кавычки разбираются за один проход. Запас по времени большой (старый код на таком
+    /// входе работает часами), поэтому проверка не зависит от загрузки машины.
+    #[test]
+    fn sanitize_is_fast_on_megabyte_of_quotes() {
+        let inputs = [
+            "«".repeat(1 << 20),
+            "\" ".repeat(1 << 19),
+            format!("ошибка {}", "„x “ ".repeat(1 << 18)),
+        ];
+        for input in inputs {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                let out = sanitize_error_message(&input);
+                let _ = tx.send((started.elapsed(), out));
+            });
+            let res = rx.recv_timeout(std::time::Duration::from_secs(5));
+            assert!(res.is_ok(), "обезличивание 1 МБ не завершилось за 5 с");
+            if let Ok((elapsed, out)) = res {
+                assert!(
+                    elapsed < std::time::Duration::from_secs(1),
+                    "обезличивание 1 МБ заняло {elapsed:?}"
+                );
+                assert!(out.chars().count() <= 300);
+            }
+        }
+    }
+
+    /// Обрезка входа не раскрывает содержимое кавычек, закрывающихся за её границей, и
+    /// неполный последний токен (часть кода маркировки).
+    #[test]
+    fn truncated_input_hides_unclosed_quote_and_partial_token() {
+        let tail = "Иванов Иван секрет";
+        let raw = format!("товар «{tail}{}» не найден", " x".repeat(3000));
+        let out = sanitize_error_message(&raw);
+        assert_eq!(out, "товар [TEXT]");
+        let raw = format!("{}010460406000590021N4N57RTCBUZTQ", "a ".repeat(999));
+        let out = sanitize_error_message(&raw);
+        assert!(!out.contains("0104604"), "{out}");
+        // Короткие сообщения обрабатываются как раньше.
+        assert_eq!(
+            sanitize_error_message("поле \"а\" и «б» и „в“ и “г” пусто, \"незакрыто"),
+            "поле [TEXT] и [TEXT] и [TEXT] и [TEXT] пусто, \"незакрыто"
+        );
     }
 }
