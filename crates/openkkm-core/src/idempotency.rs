@@ -560,6 +560,13 @@ fn legacy_replay_accepted(old: &IdempotencyEntry, legacy: &LegacyKey, command: &
     if legacy.fingerprint_v1.is_some() && old.fingerprint == legacy.fingerprint_v1 {
         return true;
     }
+    // Упрощённая сверка (по сохранённым суммам) — только для команд, у которых суммы
+    // запроса надёжно сохранены в ответе. У служебных команд (OnOffUnut, смена, ящик,
+    // печать) сверять нечего: разные запросы с одним IdCommand неотличимы.
+    if !legacy_amount_replay_command(command) {
+        tracing::warn!(id_command = %id, command, "Повтор IdCommand прежней версии журнала без совпадения отпечатка для команды без сверяемых реквизитов — конфликт");
+        return false;
+    }
     // Возврат, отмена, подтверждение и чек не прихода ссылаются на исходную операцию
     // (RRNCode/UniversalID, исходный чек), которая по сохранённым суммам не сверяется:
     // второй возврат на ту же сумму по другому платежу получил бы результат первого.
@@ -579,6 +586,16 @@ fn legacy_replay_accepted(old: &IdempotencyEntry, legacy: &LegacyKey, command: &
         tracing::warn!(id_command = %id, "Повтор IdCommand прежней версии журнала старше окна сверки — конфликт");
     }
     fresh
+}
+
+/// Белый список упрощённой сверки записей прежней версии журнала: суммы запроса этих
+/// команд сохранялись в ответе (`Amount` оплаты по карте, суммы и тип чека прихода) и
+/// сверяются [`LegacyKey::mismatch`]. Остальные команды — только точный отпечаток v1.
+fn legacy_amount_replay_command(command: &str) -> bool {
+    matches!(
+        command,
+        "RegisterCheck" | "PayByPaymentCard" | "AuthorisationByPaymentCard"
+    )
 }
 
 /// Команды, выполняемые по ранее проведённой операции (возврат, отмена, подтверждение):
@@ -1673,7 +1690,7 @@ mod tests {
             id_command: "old".into(),
             status: ExecuteStatus::Ok,
             updated_at: Utc::now(),
-            response: CommandResponse::ok("Pay", "old", 1),
+            response: CommandResponse::ok("PayByPaymentCard", "old", 1),
         };
         let line = serde_json::to_string(&legacy)?;
         if let Some(dir) = path.parent() {
@@ -1689,7 +1706,7 @@ mod tests {
         let reopened = CommandStore::open(Some(path.clone()), 1)?;
         assert_eq!(
             reopened
-                .try_begin("old", "Pay", 1)
+                .try_begin("old", "PayByPaymentCard", 1)
                 .await?
                 .and_then(|r| r.response.check_number),
             Some(77)
@@ -1946,11 +1963,26 @@ mod tests {
                 .await,
             Err(OpenKkmError::Conflict(_))
         ));
-        // Прочие команды без сумм: свежая запись принимается, запись старше окна — конфликт.
+        // Команда вне белого списка упрощённой сверки (нет сверяемых реквизитов) — только
+        // по точному отпечатку версии 1, иначе конфликт даже в окне сверки.
+        assert!(matches!(
+            store
+                .try_begin_with("legacy-shift", "OpenShift", 1, BeginOptions::default())
+                .await,
+            Err(OpenKkmError::Conflict(_))
+        ));
+        let shift_exact = BeginOptions {
+            legacy: LegacyKey {
+                fingerprint_v1: Some("c21lbmE=".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         assert!(store
-            .try_begin_with("legacy-shift", "OpenShift", 1, BeginOptions::default())
+            .try_begin_with("legacy-shift", "OpenShift", 1, shift_exact)
             .await?
             .is_some());
+        // Запись старше окна — конфликт.
         assert!(matches!(
             store
                 .try_begin_with("legacy-old", "RegisterCheck", 1, legacy_key(Some(0)))
@@ -1989,6 +2021,80 @@ mod tests {
             Err(OpenKkmError::Conflict(_))
         ));
         drop(store);
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Ревью: упрощённая сверка записи v1 (без точного отпечатка) принимала разные
+    /// служебные команды с одним IdCommand в течение 24 ч: OnOffUnut, включивший режим,
+    /// и OnOffUnut, выключающий его, получали один сохранённый результат. Упрощённая сверка
+    /// допустима только для команд белого списка с надёжно сохранёнными реквизитами.
+    #[tokio::test]
+    async fn legacy_service_command_needs_exact_v1_fingerprint() -> TestResult {
+        let path = path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let lines: Vec<String> = [
+            "OnOffUnut",
+            "OpenShift",
+            "CloseShift",
+            "OpenCashDrawer",
+            "PrintDocument",
+        ]
+        .iter()
+        .map(|c| {
+            legacy_line(
+                &format!("svc-{c}"),
+                &CommandResponse::ok(*c, format!("svc-{c}"), 1),
+                Utc::now(),
+                &format!("v1-{c}"),
+            )
+        })
+        .collect();
+        std::fs::write(&path, lines.join("\n") + "\n")?;
+        for _ in 0..2 {
+            let store = CommandStore::open(Some(path.clone()), 10)?;
+            for c in [
+                "OnOffUnut",
+                "OpenShift",
+                "CloseShift",
+                "OpenCashDrawer",
+                "PrintDocument",
+            ] {
+                let id = format!("svc-{c}");
+                let key = |v1: &str| BeginOptions {
+                    fingerprint: Some("novyi".into()),
+                    legacy: LegacyKey {
+                        fingerprint_v1: Some(v1.into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                assert!(
+                    matches!(
+                        store.try_begin_with(&id, c, 1, key("drugoi")).await,
+                        Err(OpenKkmError::Conflict(_))
+                    ),
+                    "{c}"
+                );
+                assert!(
+                    matches!(
+                        store
+                            .try_begin_with(&id, c, 1, BeginOptions::default())
+                            .await,
+                        Err(OpenKkmError::Conflict(_))
+                    ),
+                    "{c}"
+                );
+                let replay = store
+                    .try_begin_with(&id, c, 1, key(&format!("v1-{c}")))
+                    .await?
+                    .ok_or("точный повтор не распознан")?;
+                assert_eq!(replay.status, ExecuteStatus::Ok, "{c}");
+            }
+            drop(store);
+        }
         cleanup(&path);
         Ok(())
     }
