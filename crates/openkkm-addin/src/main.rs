@@ -119,9 +119,16 @@ fn request_field(parsed: &serde_json::Value, name: &str) -> String {
     }
 }
 
+/// Тело запроса без UTF-8 BOM в начале: сервер OpenKKM принимает запрос с BOM, поэтому и
+/// хост разбирает его так же — иначе денежная команда с BOM ушла бы без присвоенного
+/// IdCommand.
+fn strip_bom(body: &[u8]) -> &[u8] {
+    body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body)
+}
+
 /// Команда, IdCommand и NumDevice запроса — для ответа хоста без ответа сервера.
 fn request_identity(request: &[u8]) -> (String, String, u32) {
-    let parsed: serde_json::Value = serde_json::from_slice(request).unwrap_or_default();
+    let parsed: serde_json::Value = serde_json::from_slice(strip_bom(request)).unwrap_or_default();
     let num = parsed
         .get("NumDevice")
         .and_then(serde_json::Value::as_u64)
@@ -233,7 +240,8 @@ pub fn prepare_request(msg: Vec<u8>) -> Result<PreparedRequest, Vec<u8>> {
             auto_id: false,
         })
     };
-    let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_slice::<serde_json::Value>(&msg)
+    let Ok(serde_json::Value::Object(mut obj)) =
+        serde_json::from_slice::<serde_json::Value>(strip_bom(&msg))
     else {
         return keep(msg);
     };
@@ -526,15 +534,13 @@ fn truncate_marked(text: &str, max: usize) -> String {
     format!("{}{TRUNCATED_MARK}", &text[..end])
 }
 
-/// Последний шаг урезания: служебные поля сами превышают лимит. Возвращается минимальный
-/// ответ — Status, IdCommand, Command, Error, Warning, признаки неизвестного исхода и
-/// короткие реквизиты операции; длинные строки (кроме Status/IdCommand) урезаются с
-/// пометкой. IdCommand длиннее [`MINIMAL_ID_LEN`] не включается — тогда `Status=1` и
-/// `Indeterminate`: учётная система не должна принять ответ за отказ и повторить операцию.
-fn minimal_response(value: &serde_json::Value, limit: usize) -> Vec<u8> {
+/// Минимальный набор полей ответа (или вложенного результата `Rezult`): Status, IdCommand,
+/// признаки неизвестного исхода и короткие реквизиты; длинные строки урезаются с пометкой.
+/// IdCommand длиннее [`MINIMAL_ID_LEN`] не включается — тогда `Status=1` и `Indeterminate`.
+fn minimal_fields(
+    src: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
     use serde_json::Value;
-    let empty = serde_json::Map::new();
-    let src = value.as_object().unwrap_or(&empty);
     let mut out = serde_json::Map::new();
     let status = src.get("Status").filter(|v| v.is_number()).cloned();
     let id = src
@@ -547,10 +553,9 @@ fn minimal_response(value: &serde_json::Value, limit: usize) -> Vec<u8> {
         || src.get("Indeterminate").and_then(Value::as_bool) == Some(true);
     out.insert(
         "Status".into(),
-        if id_dropped || status.is_none() {
-            Value::from(1)
-        } else {
-            status.unwrap_or_else(|| Value::from(1))
+        match status {
+            Some(status) if !id_dropped => status,
+            _ => Value::from(1),
         },
     );
     if let Some(id) = id {
@@ -570,12 +575,7 @@ fn minimal_response(value: &serde_json::Value, limit: usize) -> Vec<u8> {
         out.insert(key.clone(), kept);
     }
     if indeterminate {
-        out.insert("Indeterminate".into(), Value::Bool(true));
-        out.insert("RequiresReconciliation".into(), Value::Bool(true));
-        out.insert(
-            "ErrorKind".into(),
-            Value::String(openkkm_core::api::ERROR_KIND_INDETERMINATE.into()),
-        );
+        mark_indeterminate(&mut out);
     }
     if id_dropped {
         out.insert(
@@ -588,10 +588,61 @@ fn minimal_response(value: &serde_json::Value, limit: usize) -> Vec<u8> {
             ),
         );
     }
+    out
+}
+
+fn mark_indeterminate(out: &mut serde_json::Map<String, serde_json::Value>) {
+    use serde_json::Value;
+    out.insert("Indeterminate".into(), Value::Bool(true));
+    out.insert("RequiresReconciliation".into(), Value::Bool(true));
+    out.insert(
+        "ErrorKind".into(),
+        Value::String(openkkm_core::api::ERROR_KIND_INDETERMINATE.into()),
+    );
+}
+
+/// Последний шаг урезания: служебные поля сами превышают лимит. Возвращается минимальный
+/// ответ ([`minimal_fields`]). Вложенный результат операции (`Rezult` ответа GetRezult)
+/// сохраняется в минимальном виде — без него внешний `Status=0` выглядел бы успехом без
+/// статуса операции; не помещается и он — внешний `Status=1` + `Indeterminate`.
+fn minimal_response(value: &serde_json::Value, limit: usize) -> Vec<u8> {
+    use serde_json::Value;
+    let empty = serde_json::Map::new();
+    let src = value.as_object().unwrap_or(&empty);
+    let mut out = minimal_fields(src);
     out.insert("Warning".into(), Value::String(TOO_BIG_NOTE.into()));
-    let bytes = serde_json::to_vec(&Value::Object(out)).unwrap_or_default();
+    let rezult = src.get("Rezult").filter(|v| !v.is_null());
+    if let Some(rezult) = rezult {
+        let inner = rezult.as_object().map(minimal_fields).unwrap_or_else(|| {
+            let mut m = serde_json::Map::new();
+            m.insert("Status".into(), Value::from(1));
+            mark_indeterminate(&mut m);
+            m
+        });
+        out.insert("Rezult".into(), Value::Object(inner));
+    }
+    let bytes = serde_json::to_vec(&Value::Object(out.clone())).unwrap_or_default();
     if bytes.len() <= limit {
         return bytes;
+    }
+    if rezult.is_some() {
+        // Результат операции не помещается даже в минимальном виде: исход для учётной
+        // системы неизвестен — внешний статус не должен выглядеть успехом.
+        out.remove("Rezult");
+        out.insert("Status".into(), Value::from(1));
+        mark_indeterminate(&mut out);
+        out.insert(
+            "Error".into(),
+            Value::String(
+                "Результат операции слишком большой для браузерного расширения и не передан: \
+                 исход неизвестен — не повторяйте операцию, выполните сверку с ККТ/терминалом"
+                    .into(),
+            ),
+        );
+        let bytes = serde_json::to_vec(&Value::Object(out)).unwrap_or_default();
+        if bytes.len() <= limit {
+            return bytes;
+        }
     }
     // Лимит меньше даже минимального ответа: только статус «исход неизвестен».
     serde_json::to_vec(&serde_json::json!({
@@ -1277,6 +1328,82 @@ mod tests {
         assert!(parsed["Error"]
             .as_str()
             .is_some_and(|e| e.contains("IdCommand слишком длинный")));
+    }
+
+    // Ревью: тело с UTF-8 BOM хост не разбирал — денежная команда без IdCommand уходила
+    // без присвоенного идентификатора (сервер BOM принимает и выполнял её). BOM снимается
+    // перед разбором, как в сервере.
+    #[test]
+    fn money_command_with_bom_gets_id() {
+        let mut body = b"\xEF\xBB\xBF".to_vec();
+        body.extend_from_slice(br#"{"Command":"RegisterCheck","NumDevice":1}"#);
+        let prepared = prepare_request(body.clone());
+        let Ok(PreparedRequest {
+            body: sent,
+            auto_id,
+        }) = prepared
+        else {
+            panic_free_fail();
+            return;
+        };
+        assert!(auto_id);
+        let parsed: serde_json::Value = serde_json::from_slice(&sent).unwrap_or_default();
+        assert!(
+            parsed["IdCommand"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("addin-")),
+            "{parsed}"
+        );
+        assert_eq!(parsed["Command"], "RegisterCheck");
+        // Ответ хоста без ответа сервера берёт команду и IdCommand из тела с BOM.
+        let mut with_id = b"\xEF\xBB\xBF".to_vec();
+        with_id.extend_from_slice(br#"{"Command":"PaymentCash","IdCommand":"bom-1"}"#);
+        let lost: serde_json::Value =
+            serde_json::from_slice(&connection_lost_json(&with_id, "обрыв")).unwrap_or_default();
+        assert_eq!(lost["IdCommand"], "bom-1", "{lost}");
+        assert_eq!(lost["Command"], "PaymentCash");
+    }
+
+    // Ревью: минимальный ответ отбрасывал вложенный Rezult, оставляя внешний Status=0 —
+    // 1С получала «успешный» GetRezult без статуса операции.
+    #[test]
+    fn minimal_get_rezult_keeps_operation_status() {
+        let request = br#"{"Command":"GetRezult","IdCommand":"gr-1"}"#;
+        let huge = "о".repeat(MAX_RESPONSE_LEN);
+        let big = serde_json::to_vec(&serde_json::json!({
+            "Status": 0, "IdCommand": "gr-1", "Command": "GetRezult", "Error": huge.clone(),
+            "Rezult": {
+                "Status": 1, "IdCommand": "gr-1", "Command": "RegisterCheck",
+                "Indeterminate": true, "Error": huge.clone(), "Slip": huge.clone(),
+            },
+        }))
+        .unwrap_or_default();
+        let out = limit_response(big, request);
+        assert!(out.len() <= MAX_RESPONSE_LEN, "{}", out.len());
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+        assert_eq!(parsed["Status"], 0, "{parsed}");
+        let rezult = &parsed["Rezult"];
+        assert_eq!(rezult["Status"], 1, "{parsed}");
+        assert_eq!(rezult["Indeterminate"], true);
+        assert_eq!(rezult["IdCommand"], "gr-1");
+        assert_eq!(rezult["Command"], "RegisterCheck");
+        assert!(rezult["Error"]
+            .as_str()
+            .is_some_and(|e| e.contains("урезано") && e.len() < 4096));
+        assert!(rezult.get("Slip").is_none());
+        // Даже минимальный Rezult не помещается — внешний Status=1 и Indeterminate.
+        let big = serde_json::json!({
+            "Status": 0, "IdCommand": "gr-2", "Command": "GetRezult",
+            "Rezult": {"Status": 0, "IdCommand": "gr-2", "Error": "е".repeat(5000)},
+        });
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&minimal_response(&big, 1000)).unwrap_or_default();
+        assert_eq!(parsed["Status"], 1, "{parsed}");
+        assert_eq!(parsed["Indeterminate"], true);
+        assert!(parsed.get("Rezult").is_none());
+        assert!(parsed["Error"]
+            .as_str()
+            .is_some_and(|e| e.contains("исход неизвестен")));
     }
 
     // Ревью: IdCommand boolean/объект/массив хост заменял сгенерированным и отправлял
