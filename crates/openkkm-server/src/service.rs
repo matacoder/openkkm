@@ -51,6 +51,9 @@ pub async fn run_server_with_desktop(
         // Brief grace window so Windows finishes releasing USB/COM handles from the terminated instance
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     }
+    // Прежний экземпляр может ещё останавливать устройства и держать WAL: обслуживание
+    // начинается только после получения журнала команд (порт уже занят, запросы ждут).
+    wait_for_data_dir_lock(&config.server.data_dir, DATA_DIR_LOCK_WAIT).await?;
 
     let manager = DeviceManager::new(config.clone(), config_path)?;
     manager.spawn_plug_and_play_watcher(shutdown_rx.clone());
@@ -210,6 +213,34 @@ pub async fn run_server_with_desktop(
     manager.shutdown_all().await;
 
     http_res.map_err(|e| OpenKkmError::Internal(format!("HTTP server error: {e}")))
+}
+
+/// Сколько новый экземпляр ждёт, пока прежний освободит каталог данных: штатная остановка
+/// устройств (завершение текущей фискальной или банковской операции) длится до минуты.
+pub const DATA_DIR_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Дождаться освобождения блокировки WAL в `data_dir` (пустой `data_dir` — журнал в памяти).
+async fn wait_for_data_dir_lock(data_dir: &str, limit: std::time::Duration) -> Result<()> {
+    if data_dir.is_empty() {
+        return Ok(());
+    }
+    let wal = PathBuf::from(data_dir).join(openkkm_core::idempotency::WAL_FILE_NAME);
+    let waited = tokio::task::spawn_blocking(move || {
+        openkkm_core::idempotency::wait_for_process_lock(
+            &wal,
+            limit,
+            std::time::Duration::from_millis(250),
+        )
+    })
+    .await
+    .map_err(|e| OpenKkmError::Internal(format!("Ожидание каталога данных прервано: {e}")))??;
+    if waited >= std::time::Duration::from_millis(250) {
+        tracing::info!(
+            waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+            "Каталог данных освобождён прежним экземпляром — продолжаем запуск"
+        );
+    }
+    Ok(())
 }
 
 /// Сколько завершение runtime ждёт незавершённые блокирующие задачи (например, зависший
@@ -620,6 +651,39 @@ pub mod win_service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Новый экземпляр ждёт WAL, который держит работающий менеджер (то же имя файла,
+    // что использует DeviceManager), и продолжает запуск после его освобождения.
+    #[tokio::test]
+    async fn startup_waits_for_wal_held_by_previous_instance() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openkkm-svc-wal-{}", uuid::Uuid::new_v4()));
+        let data_dir = dir.display().to_string();
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = data_dir.clone();
+        cfg.telemetry.enabled = false;
+        cfg.devices.clear();
+        let previous = DeviceManager::new(cfg, None)?;
+        let busy = wait_for_data_dir_lock(&data_dir, std::time::Duration::from_millis(300)).await;
+        assert!(busy.is_err(), "WAL занят прежним экземпляром");
+        drop(previous);
+
+        // Медленная остановка: блокировку отпускают через 700 мс.
+        let store = openkkm_core::idempotency::CommandStore::open(
+            Some(dir.join(openkkm_core::idempotency::WAL_FILE_NAME)),
+            10,
+        )?;
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            drop(store);
+        });
+        wait_for_data_dir_lock(&data_dir, std::time::Duration::from_secs(10)).await?;
+        let _ = releaser.join();
+        assert!(wait_for_data_dir_lock("", std::time::Duration::ZERO)
+            .await
+            .is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 
     // Ревью 5 п.3: незавершённая блокирующая задача не держит завершение runtime дольше
     // предела (обычный drop runtime ждал бы её бессрочно).

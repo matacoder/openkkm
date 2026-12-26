@@ -641,6 +641,54 @@ pub struct CommandStore {
     pub corrupted_lines: usize,
 }
 
+/// Имя файла журнала команд (WAL) в каталоге данных.
+pub const WAL_FILE_NAME: &str = "commands_wal.jsonl";
+
+/// Дождаться, пока прежний экземпляр сервера освободит блокировку каталога данных.
+///
+/// Используется при запуске перед открытием журнала: штатная остановка устройств
+/// прежнего экземпляра может длиться до минуты, и новый экземпляр не должен ни падать,
+/// ни начинать обслуживание без WAL. Блокировка проверяется каждые `poll` до `limit`;
+/// возвращает время ожидания. Сама блокировка после проверки отпускается — её берёт
+/// [`CommandStore::open`].
+pub fn wait_for_process_lock(
+    wal: &Path,
+    limit: std::time::Duration,
+    poll: std::time::Duration,
+) -> Result<std::time::Duration> {
+    if let Some(parent) = wal.parent() {
+        std::fs::create_dir_all(parent).map_err(storage)?;
+    }
+    let started = std::time::Instant::now();
+    let mut logged = false;
+    loop {
+        match acquire_process_lock(wal) {
+            Ok(file) => {
+                drop(file);
+                return Ok(started.elapsed());
+            }
+            Err(err) if is_lock_busy(&err) && started.elapsed() < limit => {
+                if !logged {
+                    tracing::warn!(
+                        wal = %wal.display(),
+                        limit_secs = limit.as_secs(),
+                        "Каталог данных ещё занят прежним экземпляром OpenKKM — ждём завершения его остановки"
+                    );
+                    logged = true;
+                }
+                std::thread::sleep(poll);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn is_lock_busy(err: &OpenKkmError) -> bool {
+    matches!(err, OpenKkmError::Storage(m) if m.starts_with(LOCK_BUSY_PREFIX))
+}
+
+const LOCK_BUSY_PREFIX: &str = "Каталог данных уже используется другим процессом OpenKKM";
+
 fn acquire_process_lock(wal: &Path) -> Result<File> {
     let lock_path = wal.with_extension("lock");
     let file = OpenOptions::new()
@@ -653,7 +701,7 @@ fn acquire_process_lock(wal: &Path) -> Result<File> {
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(OpenKkmError::Storage(format!(
-            "Каталог данных уже используется другим процессом OpenKKM (заблокирован {}). \
+            "{LOCK_BUSY_PREFIX} (заблокирован {}). \
              Остановите второй экземпляр сервера или укажите другой data_dir",
             lock_path.display()
         ))),
@@ -2103,6 +2151,52 @@ mod tests {
         );
         drop(first);
         assert!(CommandStore::open(Some(path.clone()), 10).is_ok());
+        cleanup(&path);
+        Ok(())
+    }
+
+    // Медленная остановка прежнего экземпляра: новый ждёт освобождения WAL, а не падает.
+    #[test]
+    fn new_instance_waits_for_slow_previous_instance() -> TestResult {
+        let path = path();
+        let first = CommandStore::open(Some(path.clone()), 10)?;
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            drop(first);
+        });
+        let waited = wait_for_process_lock(
+            &path,
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_millis(50),
+        )?;
+        assert!(
+            waited >= std::time::Duration::from_millis(500),
+            "{waited:?}"
+        );
+        assert!(CommandStore::open(Some(path.clone()), 10).is_ok());
+        let _ = releaser.join();
+        cleanup(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn wait_for_lock_gives_up_after_limit() -> TestResult {
+        let path = path();
+        let first = CommandStore::open(Some(path.clone()), 10)?;
+        let res = wait_for_process_lock(
+            &path,
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(20),
+        );
+        assert!(
+            matches!(&res, Err(OpenKkmError::Storage(s)) if s.contains("другим процессом")),
+            "{res:?}"
+        );
+        drop(first);
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some(WAL_FILE_NAME)
+        );
         cleanup(&path);
         Ok(())
     }
