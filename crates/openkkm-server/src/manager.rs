@@ -1105,6 +1105,9 @@ pub struct DeviceManager {
     updater: std::sync::OnceLock<Arc<crate::updater::AutoUpdater>>,
     /// Подмена операций автозапуска (тесты); не задана — автозапуск системы.
     autostart_ops: std::sync::OnceLock<Arc<dyn crate::autostart::AutostartOps>>,
+    /// Сериализует изменения автозапуска целиком: снимок → изменение ОС → сохранение
+    /// конфигурации → откат. Берётся первым, до блокировки конфигурации.
+    autostart_lock: tokio::sync::Mutex<()>,
     /// Ссылка на себя: изменение набора устройств выполняется в отдельной задаче
     /// (см. [`DeviceManager::run_detached`]).
     self_ref: std::sync::Weak<DeviceManager>,
@@ -1160,6 +1163,7 @@ impl DeviceManager {
             takeover_token: std::sync::OnceLock::new(),
             updater: std::sync::OnceLock::new(),
             autostart_ops: std::sync::OnceLock::new(),
+            autostart_lock: tokio::sync::Mutex::new(()),
         });
 
         for dev in config.devices {
@@ -1865,7 +1869,8 @@ impl DeviceManager {
     /// Автозапуск в ОС меняется, только если запрошенное состояние отличается от
     /// фактического: сохранение мастера без изменений не трогает автозапуск (на Linux
     /// непривилегированная служба не может выполнить `systemctl disable`, и из-за этого не
-    /// сохранились бы остальные настройки).
+    /// сохранились бы остальные настройки). Вся операция выполняется под блокировкой
+    /// автозапуска: параллельные включение и отключение не расходятся.
     async fn change_autostart_and_save<F>(
         &self,
         enabled: bool,
@@ -1874,6 +1879,7 @@ impl DeviceManager {
     where
         F: FnOnce(&mut AppConfig),
     {
+        let _autostart = self.autostart_lock.lock().await;
         let ops = self.autostart_ops();
         let original = ops.snapshot().map_err(|e| {
             OpenKkmError::Storage(format!(
@@ -8078,6 +8084,46 @@ mod late_result_tests {
         );
         mgr.set_autostart_enabled(true).await?;
         assert!(fake.calls.lock().map(|c| c.is_empty()).unwrap_or(false));
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    // Ревью: снимок автозапуска и изменение ОС выполнялись до блокировки конфигурации —
+    // параллельные включение и отключение перемешивали снимки, изменения ОС и откаты.
+    // Теперь вся операция идёт под блокировкой автозапуска: второй запрос не трогает ОС,
+    // пока первый не сохранил конфигурацию.
+    #[tokio::test]
+    async fn parallel_autostart_changes_are_serialized() -> Result<()> {
+        let (dir, cfg) = autostart_test_config("autostart-race")?;
+        let cfg_path = dir.join("openkkm.toml");
+        let fake = FakeAutostart::new(false);
+        let mgr = DeviceManager::new(cfg, Some(cfg_path.clone()))?;
+        mgr.set_autostart_ops(fake.clone());
+        let held = mgr.config.write().await;
+        let on = tokio::spawn({
+            let mgr = Arc::clone(&mgr);
+            async move { mgr.set_autostart_enabled(true).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let off = tokio::spawn({
+            let mgr = Arc::clone(&mgr);
+            async move { mgr.set_autostart_enabled(false).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let calls = fake.calls.lock().map(|c| c.clone()).unwrap_or_default();
+        assert_eq!(
+            calls,
+            vec!["enable"],
+            "второй запрос изменил автозапуск, пока первый не сохранён"
+        );
+        drop(held);
+        on.await
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))??;
+        off.await
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))??;
+        assert!(!fake.is_enabled());
+        assert!(!AppConfig::load_or_default(&cfg_path)?.server.auto_start);
+        assert!(!mgr.config_snapshot().await.server.auto_start);
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }
