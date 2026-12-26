@@ -36,6 +36,26 @@ fn required_tax_variant<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String
 /// запросу защиту от повтора по отпечатку тела, как к запросу без IdCommand.
 pub const AUTO_ID_HEADER: &str = "X-OpenKKM-Auto-Id";
 
+/// UTF-8 BOM (`U+FEFF`) в кодировке UTF-8.
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// Тело запроса `POST /Execute` без всех начальных UTF-8 BOM. Одна и та же функция
+/// используется сервером и Native Messaging хостом: оба разбирают тело одинаково.
+pub fn strip_leading_boms(body: &[u8]) -> &[u8] {
+    let mut rest = body;
+    while let Some(tail) = rest.strip_prefix(UTF8_BOM) {
+        rest = tail;
+    }
+    rest
+}
+
+/// [`strip_leading_boms`] для строки.
+pub fn strip_leading_boms_str(body: &str) -> &str {
+    let rest = strip_leading_boms(body.as_bytes());
+    // Снимаются только целые трёхбайтовые BOM — остаток начинается на границе символа.
+    body.get(body.len() - rest.len()..).unwrap_or(body)
+}
+
 /// Execution status codes returned by `POST /Execute`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExecuteStatus {

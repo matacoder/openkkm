@@ -119,11 +119,11 @@ fn request_field(parsed: &serde_json::Value, name: &str) -> String {
     }
 }
 
-/// Тело запроса без UTF-8 BOM в начале: сервер OpenKKM принимает запрос с BOM, поэтому и
-/// хост разбирает его так же — иначе денежная команда с BOM ушла бы без присвоенного
-/// IdCommand.
+/// Тело запроса без всех начальных UTF-8 BOM: сервер OpenKKM снимает их той же функцией,
+/// поэтому и хост разбирает запрос так же — иначе денежная команда с BOM ушла бы без
+/// присвоенного IdCommand.
 fn strip_bom(body: &[u8]) -> &[u8] {
-    body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body)
+    openkkm_core::api::strip_leading_boms(body)
 }
 
 /// Команда, IdCommand и NumDevice запроса — для ответа хоста без ответа сервера.
@@ -1362,6 +1362,40 @@ mod tests {
             serde_json::from_slice(&connection_lost_json(&with_id, "обрыв")).unwrap_or_default();
         assert_eq!(lost["IdCommand"], "bom-1", "{lost}");
         assert_eq!(lost["Command"], "PaymentCash");
+    }
+
+    // Ревью: хост снимал один BOM, а сервер — все начальные. Тело с двумя BOM сервер
+    // выполнял, а хост не разбирал: денежная команда уходила без присвоенного IdCommand.
+    #[test]
+    fn money_command_with_double_bom_gets_id() {
+        let mut body = b"\xEF\xBB\xBF\xEF\xBB\xBF".to_vec();
+        body.extend_from_slice(br#"{"Command":"RegisterCheck","NumDevice":1}"#);
+        let Ok(PreparedRequest {
+            body: sent,
+            auto_id,
+        }) = prepare_request(body)
+        else {
+            panic_free_fail();
+            return;
+        };
+        assert!(auto_id);
+        let parsed: serde_json::Value = serde_json::from_slice(&sent).unwrap_or_default();
+        assert!(
+            parsed["IdCommand"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("addin-")),
+            "{parsed}"
+        );
+        let mut with_id = b"\xEF\xBB\xBF\xEF\xBB\xBF\xEF\xBB\xBF".to_vec();
+        with_id.extend_from_slice(br#"{"Command":"PaymentCash","IdCommand":"bom-2"}"#);
+        let lost: serde_json::Value =
+            serde_json::from_slice(&connection_lost_json(&with_id, "обрыв")).unwrap_or_default();
+        assert_eq!(lost["IdCommand"], "bom-2", "{lost}");
+        // Та же функция, что и в сервере.
+        assert_eq!(
+            openkkm_core::api::strip_leading_boms_str("\u{feff}\u{feff}{}"),
+            "{}"
+        );
     }
 
     // Ревью: минимальный ответ отбрасывал вложенный Rezult, оставляя внешний Status=0 —

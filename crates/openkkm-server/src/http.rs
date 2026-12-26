@@ -909,7 +909,7 @@ fn coerce_field_value(key: &str, v: &mut serde_json::Value) {
 fn parse_execute_request(
     raw_body: &str,
 ) -> std::result::Result<CommandRequest, (String, String, String)> {
-    let cleaned = raw_body.trim_start_matches('\u{feff}').trim();
+    let cleaned = openkkm_core::api::strip_leading_boms_str(raw_body).trim();
     let mut val: serde_json::Value = serde_json::from_str(cleaned).map_err(|e| {
         (
             "Execute".to_string(),
