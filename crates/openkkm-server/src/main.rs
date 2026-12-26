@@ -221,7 +221,7 @@ async fn async_main() {
             // create Desktop + Start Menu shortcuts, and relaunch from the permanent folder.
             if !explicit_config {
                 let forward_args: Vec<String> = std::env::args().skip(1).collect();
-                if openkkm_server::autostart::maybe_relocate_to_install_dir(
+                match openkkm_server::autostart::maybe_relocate_to_install_dir(
                     &config_path,
                     bind.as_deref().unwrap_or(&config.server.bind_addr),
                     effective_port,
@@ -229,7 +229,12 @@ async fn async_main() {
                 )
                 .await
                 {
-                    std::process::exit(0);
+                    Ok(true) => std::process::exit(0),
+                    Ok(false) => {}
+                    Err(reason) => {
+                        tracing::error!(error = %reason, "OpenKKM не запущен из исходного каталога");
+                        std::process::exit(1);
+                    }
                 }
             }
 
@@ -267,6 +272,13 @@ async fn async_main() {
             }
             if let Some(hp) = https_port {
                 config.server.https_port = Some(hp);
+            }
+
+            // Копия, запущенная установщиком, не открывает журнал команд и не принимает
+            // команды, пока установка не зафиксирована (до этого установщик может её откатить).
+            if let Err(reason) = openkkm_server::autostart::await_install_commit().await {
+                tracing::error!(error = %reason, "Установка не подтверждена");
+                std::process::exit(1);
             }
 
             let (shutdown_tx, shutdown_rx) = watch::channel(false);

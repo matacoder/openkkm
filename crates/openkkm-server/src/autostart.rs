@@ -545,6 +545,150 @@ impl InstallTxn {
     }
 }
 
+/// Переменная окружения с путём к файлу подтверждения установки. Установленная копия,
+/// запущенная с ней, ждёт появления файла до открытия журнала команд и приёма команд:
+/// пока установка не зафиксирована, установленная копия ничего не обслуживает, поэтому
+/// откат после её запуска безопасен.
+pub const INSTALL_COMMIT_ENV: &str = "OPENKKM_INSTALL_COMMIT";
+
+/// Сколько установленная копия ждёт подтверждения установки.
+const INSTALL_COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Ожидает появления файла подтверждения `marker` не дольше `timeout`. `true` — файл
+/// появился (он удаляется), `false` — подтверждения нет.
+async fn wait_for_install_commit(marker: &Path, timeout: std::time::Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if marker.is_file() {
+            let _ = std::fs::remove_file(marker);
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Вызывается установленной копией до открытия журнала команд и приёма команд. Если копия
+/// запущена установщиком ([`INSTALL_COMMIT_ENV`]), ждёт подтверждения установки; без
+/// подтверждения возвращает ошибку — копия должна завершиться, ничего не обслужив.
+pub async fn await_install_commit() -> std::result::Result<(), String> {
+    let Some(marker) = std::env::var_os(INSTALL_COMMIT_ENV) else {
+        return Ok(());
+    };
+    // Дочерние процессы (перезапуск после обновления) подтверждения не ждут.
+    std::env::remove_var(INSTALL_COMMIT_ENV);
+    let marker = PathBuf::from(marker);
+    if wait_for_install_commit(&marker, INSTALL_COMMIT_TIMEOUT).await {
+        Ok(())
+    } else {
+        Err(format!(
+            "установка OpenKKM не подтверждена за {} с (файл {}); установленная копия \
+             завершается, не приняв ни одной команды",
+            INSTALL_COMMIT_TIMEOUT.as_secs(),
+            marker.display()
+        ))
+    }
+}
+
+/// Запущенная установленная копия (в тестах — заглушка).
+#[cfg(any(windows, test))]
+trait InstalledChild {
+    /// `Ok(None)` — процесс работает, `Ok(Some(код))` — завершился.
+    fn try_wait(&mut self) -> std::io::Result<Option<String>>;
+    /// Остановить процесс и дождаться завершения.
+    fn kill_and_wait(&mut self);
+}
+
+#[cfg(windows)]
+impl InstalledChild for std::process::Child {
+    fn try_wait(&mut self) -> std::io::Result<Option<String>> {
+        std::process::Child::try_wait(self).map(|s| s.map(|s| s.to_string()))
+    }
+    fn kill_and_wait(&mut self) {
+        let _ = self.kill();
+        let _ = self.wait();
+    }
+}
+
+/// Итог запуска установленной копии.
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+enum InstallLaunch {
+    /// Установка зафиксирована, работает установленная копия.
+    Committed,
+    /// Установленная копия не запустилась до фиксации и ничего не обслужила; установка
+    /// откачена, можно продолжать работу из исходного каталога.
+    RolledBack(String),
+    /// Нельзя ни продолжать исходную копию, ни считать установку успешной.
+    Fatal(String),
+}
+
+/// Запускает установленную копию (`spawn` получает путь к файлу подтверждения для
+/// [`INSTALL_COMMIT_ENV`]), ждёт `probe`, и если копия жива — фиксирует установку и только
+/// затем разрешает ей работать. Откат выполняется лишь пока копия гарантированно не
+/// обслужила ни одной команды (ждёт подтверждения); после подтверждения отката нет.
+#[cfg(any(windows, test))]
+async fn launch_installed_copy(
+    mut txn: InstallTxn,
+    marker: &Path,
+    probe: std::time::Duration,
+    spawn: impl FnOnce(&Path) -> std::io::Result<Box<dyn InstalledChild>>,
+) -> InstallLaunch {
+    if let Err(e) = std::fs::remove_file(marker) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            txn.rollback();
+            return InstallLaunch::RolledBack(format!(
+                "не удалось удалить старый файл подтверждения {}: {e}",
+                marker.display()
+            ));
+        }
+    }
+    let mut child = match txn.swap().and_then(|_| spawn(marker)) {
+        Ok(child) => child,
+        Err(e) => {
+            txn.rollback();
+            return InstallLaunch::RolledBack(e.to_string());
+        }
+    };
+    tokio::time::sleep(probe).await;
+    match child.try_wait() {
+        Ok(None) => {}
+        Ok(Some(status)) => {
+            txn.rollback();
+            return InstallLaunch::RolledBack(format!("процесс завершился с кодом {status}"));
+        }
+        Err(e) => {
+            // Состояние не читается — копия не подтверждена и не обслуживает команды:
+            // останавливаем её и откатываем установку.
+            child.kill_and_wait();
+            txn.rollback();
+            return InstallLaunch::RolledBack(format!(
+                "не удалось проверить запущенный процесс: {e}"
+            ));
+        }
+    }
+    let tmp = marker.with_extension("tmp");
+    let written = std::fs::write(&tmp, b"commit").and_then(|_| std::fs::rename(&tmp, marker));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        child.kill_and_wait();
+        if marker.exists() {
+            // Подтверждение могло дойти до копии — она могла принять команды.
+            return InstallLaunch::Fatal(format!(
+                "не удалось подтвердить установку ({e}); установленная копия могла начать \
+                 работу. Запустите OpenKKM из каталога установки {}",
+                txn.target_exe.display()
+            ));
+        }
+        txn.rollback();
+        return InstallLaunch::RolledBack(format!("не удалось подтвердить установку: {e}"));
+    }
+    txn.commit();
+    InstallLaunch::Committed
+}
+
 /// Операции с автозапуском текущего пользователя (в тестах подменяются, чтобы не менять
 /// реестр и автозапуск системы).
 pub(crate) trait AutostartOps: Send + Sync {
@@ -593,29 +737,32 @@ pub(crate) fn relocation_takeover_token(
 /// On Windows, when launched from a transient folder (Downloads / Desktop / Temp) or under a
 /// release download filename (`openkkm-server-windows-x86_64 (3).exe`), automatically install into
 /// `%LOCALAPPDATA%\OpenKKM\openkkm-server.exe`, create Desktop & Start Menu shortcuts, launch the
-/// installed copy, and return `true` so the temporary downloader binary exits cleanly.
+/// installed copy, and return `Ok(true)` so the temporary downloader binary exits cleanly.
+/// `Ok(false)` — установки не было или она откачена до того, как установленная копия начала
+/// работу: можно работать из исходного каталога. `Err` — исходная копия не должна
+/// продолжать работу (установленная копия могла принять команды); текст — для пользователя.
 pub async fn maybe_relocate_to_install_dir(
     config_path: &Path,
     bind: &str,
     port: u16,
     forward_args: &[String],
-) -> bool {
+) -> std::result::Result<bool, String> {
     #[cfg(not(windows))]
     {
         let _ = (config_path, bind, port, forward_args);
-        false
+        Ok(false)
     }
 
     #[cfg(windows)]
     {
         if !current_exe_needs_relocation() {
-            return false;
+            return Ok(false);
         }
         let Ok(current_exe) = std::env::current_exe() else {
-            return false;
+            return Ok(false);
         };
         let Some(install_dir) = default_windows_install_dir() else {
-            return false;
+            return Ok(false);
         };
         let target_exe = install_dir.join("openkkm-server.exe");
 
@@ -625,11 +772,11 @@ pub async fn maybe_relocate_to_install_dir(
                 dir = %install_dir.display(),
                 "Could not create LocalAppData OpenKKM directory; running in place"
             );
-            return false;
+            return Ok(false);
         }
 
         let Ok(addr) = crate::service::server_addr(bind, port) else {
-            return false;
+            return Ok(false);
         };
         let Ok((listener, replaced)) = crate::service::graceful_bind(
             addr,
@@ -638,53 +785,46 @@ pub async fn maybe_relocate_to_install_dir(
         .await
         else {
             tracing::warn!(%addr,"Порт занят, перенос данных отменён");
-            return false;
+            return Ok(false);
         };
         if replaced {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
         let pid = std::process::id().to_string();
-        let mut txn = match InstallTxn::prepare(&current_exe, config_path, &install_dir, &pid) {
+        let txn = match InstallTxn::prepare(&current_exe, config_path, &install_dir, &pid) {
             Ok(txn) => txn,
             Err(e) => {
                 tracing::error!(error=%e,"Установка в LocalAppData отменена, запуск из исходного каталога");
-                return false;
+                return Ok(false);
             }
         };
         drop(listener);
-        let launch = txn.swap().and_then(|_| {
-            std::process::Command::new(&target_exe)
-                .current_dir(&install_dir)
-                .args(forward_args)
-                .env("OPENKKM_RELOCATED", "1")
-                .spawn()
-        });
-        let result = match launch {
-            Ok(mut child) => {
-                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                match child.try_wait() {
-                    Ok(None) => Ok(()),
-                    Ok(Some(status)) => Err(std::io::Error::other(format!(
-                        "Процесс завершился с кодом {status}"
-                    ))),
-                    Err(e) => {
-                        // Процесс запущен, но его состояние не читается: он, вероятно,
-                        // работает — второй экземпляр из исходного каталога не запускается.
-                        tracing::warn!(error=%e,"Не удалось проверить запущенный процесс");
-                        Ok(())
-                    }
-                }
+        let marker = install_dir.join(format!("openkkm-install.{pid}.commit"));
+        let launch = launch_installed_copy(
+            txn,
+            &marker,
+            std::time::Duration::from_millis(1500),
+            |marker| {
+                std::process::Command::new(&target_exe)
+                    .current_dir(&install_dir)
+                    .args(forward_args)
+                    .env("OPENKKM_RELOCATED", "1")
+                    .env(INSTALL_COMMIT_ENV, marker)
+                    .spawn()
+                    .map(|c| Box::new(c) as Box<dyn InstalledChild>)
+            },
+        )
+        .await;
+        match launch {
+            InstallLaunch::Committed => {}
+            InstallLaunch::RolledBack(reason) => {
+                tracing::error!(error=%reason,"Не удалось запустить установленную копию OpenKKM; установка отменена, запуск из исходного каталога");
+                return Ok(false);
             }
-            Err(e) => Err(e),
-        };
-        if let Err(e) = result {
-            tracing::error!(error=%e,"Не удалось запустить установленную копию OpenKKM; установка отменена, запуск из исходного каталога");
-            txn.rollback();
-            return false;
+            InstallLaunch::Fatal(reason) => return Err(reason),
         }
-        txn.commit();
         let _ = ensure_desktop_shortcuts_for(&target_exe);
-        true
+        Ok(true)
     }
 }
 
@@ -1742,6 +1882,174 @@ mod tests {
         assert_eq!(wal_of(&aside.path())?, "A\nC\n");
         std::fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    /// Заглушка установленной копии: состояние процесса меняет задача-«копия».
+    struct FakeInstalled {
+        exited: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        killed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        wait_fails: bool,
+    }
+
+    impl InstalledChild for FakeInstalled {
+        fn try_wait(&mut self) -> std::io::Result<Option<String>> {
+            if self.wait_fails {
+                return Err(std::io::Error::other("нет доступа к процессу"));
+            }
+            Ok(self
+                .exited
+                .lock()
+                .map_err(|_| std::io::Error::other("lock"))?
+                .clone())
+        }
+        fn kill_and_wait(&mut self) {
+            self.killed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// «Установленная копия» как в `main`: ждёт подтверждения установки, затем выполняет
+    /// команду (дописывает журнал) и сразу падает. Если `crash_before_commit` — падает при
+    /// старте, не дождавшись подтверждения.
+    fn fake_installed(
+        wal: PathBuf,
+        crash_before_commit: bool,
+        wait_fails: bool,
+    ) -> impl FnOnce(&Path) -> std::io::Result<Box<dyn InstalledChild>> {
+        move |marker: &Path| {
+            let exited = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let killed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let marker = marker.to_path_buf();
+            let state = exited.clone();
+            let stop = killed.clone();
+            tokio::spawn(async move {
+                if crash_before_commit {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                } else if wait_for_install_commit(&marker, std::time::Duration::from_secs(5)).await
+                    && !stop.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&wal) {
+                        let _ = f.write_all(b"PAY-1\n");
+                    }
+                }
+                if let Ok(mut s) = state.lock() {
+                    *s = Some("1".into());
+                }
+            });
+            Ok(Box::new(FakeInstalled {
+                exited,
+                killed,
+                wait_fails,
+            }) as Box<dyn InstalledChild>)
+        }
+    }
+
+    fn failed_dirs(dst: &Path) -> std::io::Result<usize> {
+        Ok(std::fs::read_dir(dst)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("data.failed-"))
+            .count())
+    }
+
+    /// Ревью (критично): установленная копия принимала оплату в первые 1,5 с и падала,
+    /// откат откладывал её журнал, а исходная копия продолжала работу со старым журналом —
+    /// повтор с тем же IdCommand выполнялся бы заново. Теперь копия не принимает команды до
+    /// фиксации установки, а после фиксации отката нет: исходная копия не продолжает работу.
+    #[tokio::test]
+    async fn installed_copy_serves_only_after_commit_and_is_never_rolled_back_after(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (root, exe, config, dst) = install_sandbox("A\n")?;
+        let txn = InstallTxn::prepare(&exe, &config, &dst, "t")?;
+        let wal = dst
+            .join("data")
+            .join(openkkm_core::idempotency::WAL_FILE_NAME);
+        let marker = dst.join("openkkm-install.t.commit");
+        let outcome = launch_installed_copy(
+            txn,
+            &marker,
+            std::time::Duration::from_millis(300),
+            fake_installed(wal.clone(), false, false),
+        )
+        .await;
+        assert!(matches!(outcome, InstallLaunch::Committed), "{outcome:?}");
+        // Копия выполнила команду после фиксации и упала — её данные остаются рабочими.
+        for _ in 0..100 {
+            if wal_of(&dst.join("data"))? == "A\nPAY-1\n" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(wal_of(&dst.join("data"))?, "A\nPAY-1\n");
+        assert_eq!(std::fs::read(dst.join("openkkm-server.exe"))?, b"NEW-EXE");
+        assert!(dst.join("openkkm.toml").exists());
+        assert_eq!(failed_dirs(&dst)?, 0);
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// Копия упала при старте (до подтверждения) — она ничего не обслужила, откат безопасен.
+    #[tokio::test]
+    async fn installed_copy_crash_before_commit_rolls_back_untouched_data(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (root, exe, config, dst) = install_sandbox("A\n")?;
+        let txn = InstallTxn::prepare(&exe, &config, &dst, "t")?;
+        let wal = dst
+            .join("data")
+            .join(openkkm_core::idempotency::WAL_FILE_NAME);
+        let marker = dst.join("openkkm-install.t.commit");
+        let outcome = launch_installed_copy(
+            txn,
+            &marker,
+            std::time::Duration::from_millis(300),
+            fake_installed(wal, true, false),
+        )
+        .await;
+        assert!(
+            matches!(outcome, InstallLaunch::RolledBack(_)),
+            "{outcome:?}"
+        );
+        assert!(!dst.join("data").exists() && !dst.join("openkkm.toml").exists());
+        assert!(!dst.join("openkkm-server.exe").exists());
+        assert_eq!(failed_dirs(&dst)?, 0);
+        assert!(!marker.exists());
+        assert_eq!(wal_of(&config.with_file_name("data"))?, "A\n");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// Состояние копии не читается — она не подтверждается: копия останавливается до
+    /// приёма команд, установка откатывается (раньше такая копия считалась работающей).
+    #[tokio::test]
+    async fn unreadable_installed_copy_is_stopped_before_commit(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (root, exe, config, dst) = install_sandbox("A\n")?;
+        let txn = InstallTxn::prepare(&exe, &config, &dst, "t")?;
+        let wal = dst
+            .join("data")
+            .join(openkkm_core::idempotency::WAL_FILE_NAME);
+        let marker = dst.join("openkkm-install.t.commit");
+        let outcome = launch_installed_copy(
+            txn,
+            &marker,
+            std::time::Duration::from_millis(100),
+            fake_installed(wal, false, true),
+        )
+        .await;
+        assert!(
+            matches!(outcome, InstallLaunch::RolledBack(_)),
+            "{outcome:?}"
+        );
+        assert!(!marker.exists());
+        assert!(!dst.join("data").exists());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn install_commit_wait_times_out_without_marker() {
+        let marker = std::env::temp_dir().join(format!("openkkm-commit-{}", uuid::Uuid::new_v4()));
+        assert!(!wait_for_install_commit(&marker, std::time::Duration::from_millis(100)).await);
     }
 
     /// Ревью: при повторной установке, когда журнал в исходном каталоге новее журнала
