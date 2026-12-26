@@ -112,9 +112,14 @@ done
 echo "Функции install.sh (заглушки команд во временном каталоге)"
 FT=$(mktemp -d)
 mkdir -p "$FT/bin"
+# Заглушка stat: «-c %U» — владелец FAKE_OWNER, «-c %U:%G» — владелец и группа
+# (FAKE_GROUP, по умолчанию openkkm).
 cat >"$FT/bin/stat" <<'EOF'
 #!/bin/sh
-printf '%s\n' "${FAKE_OWNER:-root}"
+case "${2:-}" in
+*%G*) printf '%s:%s\n' "${FAKE_OWNER:-root}" "${FAKE_GROUP:-openkkm}" ;;
+*) printf '%s\n' "${FAKE_OWNER:-root}" ;;
+esac
 EOF
 for c in chown chmod; do
     cat >"$FT/bin/$c" <<'EOF'
@@ -354,6 +359,9 @@ run_install_fn() {
         # shellcheck disable=SC1090,SC1091
         . "$INSTALL"
         export CONFIG_FILE="$FT/openkkm.toml"
+        # Каталоги поиска журнала команд прежней установки — во временном каталоге.
+        export CONFIG_DIR="$FT"
+        export DATA_DIR="$FT/varlib"
         if [ -n "${TEST_DEST_DIR:-}" ]; then
             export BIN_DEST="$TEST_DEST_DIR/openkkm-server"
             export UNIT_DEST="$TEST_DEST_DIR/openkkm.service"
@@ -409,7 +417,7 @@ reset_fakes
 FAKE_OWNER=openkkm
 expect "конфиг службы остаётся openkkm 0600" 0 run_install_fn fix_config_access "$FT/openkkm.toml"
 log_has "chmod 0600"
-if grep -q '^chown' "$FT/log"; then
+if grep -q '^chown .*openkkm\.toml$' "$FT/log"; then
     err "install.sh: владелец конфига службы не должен меняться"
 fi
 
@@ -417,6 +425,41 @@ reset_fakes
 FAKE_READ_FAIL=1
 expect "нечитаемый для службы конфиг — ошибка установки" fail \
     run_install_fn fix_config_access "$FT/openkkm.toml"
+
+# Файл блокировки конфигурации (его создаёт сервер): владелец и группа — как у
+# конфигурации, права 0644; нет — создаётся; ссылка — ошибка.
+rm -f "$FT/openkkm.toml.lock"
+reset_fakes
+expect "нет файла блокировки — создаётся" 0 run_install_fn fix_config_access "$FT/openkkm.toml"
+if [ -f "$FT/openkkm.toml.lock" ] && [ ! -L "$FT/openkkm.toml.lock" ]; then
+    ok "install.sh: создан файл блокировки openkkm.toml.lock"
+else
+    err "install.sh: файл блокировки openkkm.toml.lock не создан"
+fi
+log_has "chown root:openkkm $FT/openkkm.toml.lock"
+log_has "chmod 0644 $FT/openkkm.toml.lock"
+
+reset_fakes
+FAKE_OWNER=openkkm
+expect "файл блокировки есть, конфиг службы — владелец как у конфига" 0 \
+    run_install_fn fix_config_access "$FT/openkkm.toml"
+log_has "chown openkkm:openkkm $FT/openkkm.toml.lock"
+log_has "chmod 0644 $FT/openkkm.toml.lock"
+
+rm -f "$FT/openkkm.toml.lock"
+# Без поддержки символьных ссылок (Git Bash в Windows) случай пропускается.
+if ln -s "$FT/lock-target" "$FT/openkkm.toml.lock" 2>/dev/null && [ -L "$FT/openkkm.toml.lock" ]; then
+    reset_fakes
+    expect "файл блокировки — ссылка — ошибка" fail run_install_fn fix_config_access "$FT/openkkm.toml"
+    if grep -qF "openkkm.toml.lock" "$FT/log" || [ -e "$FT/lock-target" ]; then
+        err "install.sh: по ссылке файла блокировки выполнены chown/chmod или создан файл"
+    else
+        ok "install.sh: ссылка файла блокировки не тронута"
+    fi
+else
+    echo "  пропуск: символьные ссылки не поддерживаются — случай «файл блокировки — ссылка»"
+fi
+rm -f "$FT/openkkm.toml.lock" "$FT/lock-target"
 
 reset_fakes
 expect "служба активна и отвечает по HTTP — успех" 0 run_install_fn verify_service_started
@@ -1005,6 +1048,74 @@ if cmp -s "$FT/openkkm.toml.bak.20220101-000000" "$FT/config-broken"; then
     ok "install.sh: непригодная копия не тронута"
 else
     err "install.sh: непригодная копия удалена или изменена"
+fi
+
+# Нет конфигурации и пригодной копии, но есть журнал команд прежней установки (в
+# каталоге данных или там, куда прежние версии клали относительный data_dir = "data"):
+# конфигурация по умолчанию не создаётся, установка — ошибка до замены файлов.
+WAL_DIR=""
+wal_setup() {
+    rm -rf "$FT/varlib" "$FT/data" "$FT/commands_wal.jsonl"
+    mkdir -p "$WAL_DIR"
+    printf '%s\n' '{"id":"cmd-1"}' >"$WAL_DIR/commands_wal.jsonl"
+}
+RUN_INSTALL_ERR="$FT/stderr"
+export RUN_INSTALL_ERR
+for WAL_DIR in "$FT/varlib" "$FT/varlib/data" "$FT/data" "$FT"; do
+    for prev in new old; do
+        reset_fakes
+        RUN_UPDATE_CONFIG=none RUN_UPDATE_SETUP=wal_setup
+        if [ "$prev" = old ]; then
+            expect "нет конфигурации, журнал $WAL_DIR, прежняя версия — ошибка" fail \
+                run_update "$FT/new-ok" old enabled
+        else
+            expect "нет конфигурации, журнал $WAL_DIR, новая установка — ошибка" fail \
+                run_update "$FT/new-ok"
+        fi
+        RUN_UPDATE_CONFIG="" RUN_UPDATE_SETUP=""
+        if [ -e "$FT/openkkm.toml" ] || grep -q init-config "$FT/log"; then
+            err "install.sh: журнал $WAL_DIR: создана конфигурация по умолчанию"
+        else
+            ok "install.sh: журнал $WAL_DIR: конфигурация по умолчанию не создана"
+        fi
+        if grep -qF "найден журнал команд $WAL_DIR/commands_wal.jsonl, но нет конфигурации" "$FT/stderr" &&
+            grep -qF "data_dir = \"$WAL_DIR\"" "$FT/stderr"; then
+            ok "install.sh: журнал $WAL_DIR: сообщение с путём журнала и data_dir"
+        else
+            err "install.sh: журнал $WAL_DIR: нет сообщения о журнале: $(tr '\n' ';' <"$FT/stderr")"
+        fi
+        if grep -q "systemctl stop" "$FT/log" || [ -e "$FT/dest/openkkm-server.new" ] ||
+            [ -e "$FT/dest/openkkm-server.bak" ]; then
+            err "install.sh: журнал $WAL_DIR: установка что-то изменила: $(tr '\n' ';' <"$FT/log")"
+        elif [ "$prev" = old ]; then
+            installed_is 0.6.12
+        elif [ -e "$FT/dest/openkkm-server" ]; then
+            err "install.sh: журнал $WAL_DIR: бинарник установлен"
+        else
+            ok "install.sh: журнал $WAL_DIR: ничего не установлено"
+        fi
+        if [ -s "$WAL_DIR/commands_wal.jsonl" ]; then
+            ok "install.sh: журнал $WAL_DIR не тронут"
+        else
+            err "install.sh: журнал $WAL_DIR изменён или удалён"
+        fi
+    done
+done
+unset RUN_INSTALL_ERR
+rm -rf "$FT/varlib" "$FT/data" "$FT/commands_wal.jsonl"
+
+# Чистая установка без журнала и без копий — конфигурация по умолчанию.
+reset_fakes
+RUN_UPDATE_CONFIG=none
+expect "нет конфигурации, копий и журнала — новая установка с конфигурацией по умолчанию" 0 \
+    run_update "$FT/new-ok"
+RUN_UPDATE_CONFIG=""
+installed_is 0.7.0
+if grep -q DEFAULT_CONFIG_MARK "$FT/openkkm.toml" &&
+    grep -q '^data_dir = "/var/lib/openkkm"$' "$FT/openkkm.toml"; then
+    ok "install.sh: без журнала создана конфигурация по умолчанию"
+else
+    err "install.sh: без журнала конфигурация по умолчанию не создана: $(tr '\n' ';' <"$FT/openkkm.toml" 2>/dev/null)"
 fi
 
 # Успешная установка оставляет 5 последних копий с меткой времени; .bak прежнего
