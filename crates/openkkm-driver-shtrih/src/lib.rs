@@ -23,6 +23,8 @@ const U40_MAX: u64 = 0xFF_FFFF_FFFF;
 /// Maximum value of a 6-byte little-endian quantity field (millionths).
 const U48_MAX: u64 = 0xFFFF_FFFF_FFFF;
 
+/// `0x10` Короткий запрос состояния ККТ.
+const CMD_SHORT_STATUS: u8 = protocol::CMD_SHORT_STATUS;
 /// `0x8D` Открыть чек.
 const CMD_OPEN_RECEIPT: u8 = 0x8D;
 /// `0x88` Аннулирование чека.
@@ -311,25 +313,33 @@ impl ShtrihDriver {
         Ok(resp)
     }
 
+    /// Короткий запрос состояния ККТ (`0x10`) и разбор режима и флагов.
+    ///
+    /// Протокол ККТ Штрих-М: ответ `10h` — 16 (или 17) байт: код команды, код ошибки, номер
+    /// оператора (1), флаги ККТ (2, LE), режим ККТ (1), подрежим ККТ (1), …
+    /// Режим ККТ — младший полубайт: 2 — смена открыта, 24 часа не кончились; 3 — смена
+    /// открыта, 24 часа кончились; 4 — смена закрыта (Приложение 1).
+    /// Если режим не получен или не определяет состояние смены, `session_state` = 0
+    /// («неизвестно»): прежнее значение не сохраняется.
     async fn refresh_short_status(&mut self, timeout: Duration) -> Result<()> {
+        // Пока состояние не подтверждено ответом ККТ, оно неизвестно.
+        self.cached_info.session_state = 0;
         let mut cmd = Vec::with_capacity(5);
-        cmd.push(0x11); // GetShortStatus
+        cmd.push(CMD_SHORT_STATUS);
         cmd.extend_from_slice(&self.pwd_le());
+        // `run_cmd` отклоняет ответ короче `min_success_len` (16 байт для `0x10`).
         let resp = self.run_cmd(&cmd, timeout).await?;
 
-        // Byte 3 = ECR mode (low nibble): 2 = open shift (<24h), 3 = open shift (>24h expired), 4 = closed shift
-        if let Some(&mode_byte) = resp.get(4) {
-            let mode = mode_byte & 0x0F;
-            self.cached_info.session_state = match mode {
-                2 => 2,
-                3 => 3,
-                4 => 1,
-                _ => self.cached_info.session_state,
-            };
-        }
-        // Flags byte 6..7 bit 6 = receipt paper sensor (0 = paper over on older models; keep conservative)
-        if let Some(&flags_lo) = resp.get(6) {
-            self.cached_info.paper_over = (flags_lo & 0x40) == 0 && (flags_lo & 0x80) == 0;
+        self.cached_info.session_state = match resp.get(5).map(|m| m & 0x0F) {
+            Some(2) => 2,
+            Some(3) => 3,
+            Some(4) => 1,
+            _ => 0,
+        };
+        // Флаги ККТ, бит 1 — рулон чековой ленты, бит 7 — оптический датчик чековой ленты
+        // (0 — бумаги нет). Бумаги нет, когда оба признака сброшены.
+        if let Some(&flags_lo) = resp.get(3) {
+            self.cached_info.paper_over = (flags_lo & 0x02) == 0 && (flags_lo & 0x80) == 0;
         }
         self.cached_info.fn_is_fiscal = true;
 
@@ -1207,7 +1217,7 @@ mod tests {
             // Ошибка, 2004, причина, 2100, длина доп. данных, код ответа ФН, 2106.
             [0xFF, 0x61, ..] => vec![0xFF, 0x61, 0x00, 0x0F, 0, 0, 0, 0, 0x0F],
             [0xFF, sub, ..] => vec![0xFF, *sub, 0x00, 30, 0, 0, 0],
-            [0x11, ..] => vec![0x11, 0x00, 30, 0, 0x02, 0, 0x40, 0],
+            [CMD_SHORT_STATUS, ..] => short_status(0x02, 0x82),
             [cmd, ..] => vec![*cmd, 0x00, 30],
             [] => vec![],
         }
@@ -1893,5 +1903,76 @@ mod tests {
         let res = drv.execute(&req).await;
         assert!(res.is_ok(), "{res:?}");
         assert!(protocol::deadline_after(Duration::MAX) > tokio::time::Instant::now());
+    }
+
+    /// Ответ `0x10` по протоколу: 16 байт, флаги ККТ (младший байт) — байт 3, режим — байт 5.
+    fn short_status(mode: u8, flags_lo: u8) -> Vec<u8> {
+        let mut r = vec![0u8; 16];
+        r[0] = CMD_SHORT_STATUS;
+        r[2] = 30;
+        r[3] = flags_lo;
+        r[5] = mode;
+        r
+    }
+
+    fn get_data_kkt() -> CommandRequest {
+        CommandRequest {
+            command: "GetDataKKT".to_string(),
+            num_device: 1,
+            ..Default::default()
+        }
+    }
+
+    // Находка: неполный ответ / неизвестный режим не должен сохранять прежнее состояние смены.
+    #[tokio::test]
+    async fn short_status_requires_full_reply_and_resets_unknown_mode() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let stage = Arc::new(AtomicUsize::new(0));
+        let sc = Arc::clone(&stage);
+        let (mut drv, _) = driver_with(Box::new(move |p| {
+            // Короткий (0x10) и полный (0x11) запросы состояния получают один и тот же ответ.
+            let code = *p.first()?;
+            if code != 0x10 && code != 0x11 {
+                return None;
+            }
+            let mut r = match sc.load(Ordering::SeqCst) {
+                0 => short_status(0x04, 0x82),     // смена закрыта, бумага есть
+                1 => short_status(0x02, 0x00),     // смена открыта, бумаги нет
+                2 => short_status(0x08, 0x82), // открытый документ: состояние смены не определено
+                _ => vec![CMD_SHORT_STATUS, 0x00], // неполный ответ: только код и ошибка
+            };
+            r[0] = code;
+            Some(r)
+        }));
+        let state = |r: &Result<CommandResponse>| {
+            r.as_ref()
+                .ok()
+                .and_then(|c| c.info.as_ref())
+                .map(|i| (i.session_state, i.paper_over))
+        };
+
+        let r = drv.execute(&get_data_kkt()).await;
+        assert_eq!(state(&r), Some((1, false)), "{r:?}");
+
+        stage.store(1, Ordering::SeqCst);
+        let r = drv.execute(&get_data_kkt()).await;
+        assert_eq!(state(&r), Some((2, true)), "{r:?}");
+
+        stage.store(2, Ordering::SeqCst);
+        let r = drv.execute(&get_data_kkt()).await;
+        assert_eq!(state(&r), Some((0, false)), "неизвестный режим → 0: {r:?}");
+
+        stage.store(1, Ordering::SeqCst);
+        assert_eq!(
+            state(&drv.execute(&get_data_kkt()).await).map(|s| s.0),
+            Some(2)
+        );
+        stage.store(3, Ordering::SeqCst);
+        let r = drv.execute(&get_data_kkt()).await;
+        assert!(r.is_err(), "неполный ответ 0x10 должен быть ошибкой: {r:?}");
+        assert_eq!(
+            drv.cached_info.session_state, 0,
+            "после неполного ответа прежнее состояние смены не сохраняется"
+        );
     }
 }
