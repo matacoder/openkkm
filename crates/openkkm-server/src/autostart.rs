@@ -689,27 +689,91 @@ async fn launch_installed_copy(
     InstallLaunch::Committed
 }
 
+/// Исходная запись автозапуска целиком — для точного отката: не только «включён ли»,
+/// но и куда указывает (значение HKCU Run и VBS-скрипт на Windows, `.desktop` и юнит
+/// systemd на Linux).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct AutostartSnapshot {
+    /// Значение `HKCU\…\Run\OpenKKM` (`None` — значения нет). На Linux не используется.
+    pub(crate) entry: Option<String>,
+    /// Содержимое файла запуска (VBS на Windows, `openkkm.desktop` на Linux); `None` — нет.
+    pub(crate) file: Option<Vec<u8>>,
+    /// Автозапуск юнита systemd, если юнит установлен (Linux).
+    pub(crate) systemd_enabled: Option<bool>,
+}
+
 /// Операции с автозапуском текущего пользователя (в тестах подменяются, чтобы не менять
 /// реестр и автозапуск системы).
 pub(crate) trait AutostartOps: Send + Sync {
-    fn check(&self) -> Result<AutostartStatus>;
     fn enable(&self, config_path: Option<&Path>) -> Result<AutostartStatus>;
     fn disable(&self) -> Result<AutostartStatus>;
+    /// Прочитать текущую запись автозапуска целиком.
+    fn snapshot(&self) -> Result<AutostartSnapshot>;
+    /// Вернуть запись автозапуска, прочитанную [`AutostartOps::snapshot`]; успех
+    /// подтверждается повторным чтением.
+    fn restore(&self, snapshot: &AutostartSnapshot) -> Result<()>;
 }
 
 /// Автозапуск операционной системы (HKCU Run, XDG Autostart, systemd).
 pub(crate) struct SystemAutostart;
 
 impl AutostartOps for SystemAutostart {
-    fn check(&self) -> Result<AutostartStatus> {
-        check_autostart()
-    }
     fn enable(&self, config_path: Option<&Path>) -> Result<AutostartStatus> {
         enable_autostart(config_path)
     }
     fn disable(&self) -> Result<AutostartStatus> {
         disable_autostart()
     }
+    fn snapshot(&self) -> Result<AutostartSnapshot> {
+        snapshot_autostart()
+    }
+    fn restore(&self, snapshot: &AutostartSnapshot) -> Result<()> {
+        restore_autostart(snapshot)?;
+        if snapshot_autostart()? != *snapshot {
+            return Err(OpenKkmError::Storage(
+                "Не удалось вернуть исходную запись автозапуска: после восстановления она \
+                 отличается от исходной"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Содержимое файла (`None` — файла нет; прочие ошибки чтения — ошибка).
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(OpenKkmError::Storage(format!(
+            "Не удалось прочитать {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// Записать (`Some`) или удалить (`None`) файл.
+fn write_optional(path: &Path, content: Option<&[u8]>) -> Result<()> {
+    let result = match content {
+        Some(bytes) => std::fs::write(path, bytes),
+        None => match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        },
+    };
+    result.map_err(|e| {
+        OpenKkmError::Storage(format!("Не удалось восстановить {}: {e}", path.display()))
+    })
+}
+
+/// Данные значения `OpenKKM` из вывода `reg query …\Run /v OpenKKM`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn parse_run_value(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|line| {
+        let rest = line.trim_start().strip_prefix("OpenKKM")?;
+        let rest = rest.trim_start().strip_prefix("REG_SZ")?;
+        Some(rest.trim().to_string())
+    })
 }
 
 /// Токен захвата порта для переноса скачанного EXE в каталог установки. Порт обычно
@@ -1083,20 +1147,18 @@ pub fn enable_autostart(config_path: Option<&Path>) -> Result<AutostartStatus> {
 
 #[cfg(windows)]
 pub fn disable_autostart() -> Result<AutostartStatus> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let _ = Command::new("reg")
-        .args([
-            "delete",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-            "/v",
-            "OpenKKM",
-            "/f",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let present =
+        || -> Result<bool> { Ok(reg(&["query", RUN_KEY, "/v", "OpenKKM"])?.status.success()) };
+    if present()? {
+        let out = reg(&["delete", RUN_KEY, "/v", "OpenKKM", "/f"])?;
+        // Успех подтверждается повторной проверкой: отказ ОС — ошибка, а не ложный успех.
+        if !out.status.success() || present()? {
+            return Err(OpenKkmError::Storage(format!(
+                "Не удалось удалить OpenKKM из HKCU Run: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+    }
 
     if let Ok((exe_dir, _, _)) = resolve_paths(None) {
         let _ = std::fs::remove_file(exe_dir.join("openkkm-autostart.vbs"));
@@ -1151,6 +1213,73 @@ pub fn check_autostart() -> Result<AutostartStatus> {
             target: String::new(),
         },
     })
+}
+
+#[cfg(windows)]
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+#[cfg(windows)]
+fn reg(args: &[&str]) -> Result<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("reg")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| OpenKkmError::Storage(format!("Не удалось вызвать reg.exe: {e}")))
+}
+
+/// Значение `HKCU\…\Run\OpenKKM` (`None` — значения нет).
+#[cfg(windows)]
+fn read_run_value() -> Result<Option<String>> {
+    let out = reg(&["query", RUN_KEY, "/v", "OpenKKM"])?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_run_value(&stdout).map(Some).ok_or_else(|| {
+        OpenKkmError::Storage(
+            "Значение автозапуска OpenKKM в HKCU Run имеет неподдерживаемый тип".into(),
+        )
+    })
+}
+
+#[cfg(windows)]
+fn autostart_vbs_path() -> Result<PathBuf> {
+    let (exe_dir, _, _) = resolve_paths(None)?;
+    Ok(exe_dir.join("openkkm-autostart.vbs"))
+}
+
+#[cfg(windows)]
+fn snapshot_autostart() -> Result<AutostartSnapshot> {
+    Ok(AutostartSnapshot {
+        entry: read_run_value()?,
+        file: read_optional(&autostart_vbs_path()?)?,
+        systemd_enabled: None,
+    })
+}
+
+#[cfg(windows)]
+fn restore_autostart(snapshot: &AutostartSnapshot) -> Result<()> {
+    write_optional(&autostart_vbs_path()?, snapshot.file.as_deref())?;
+    let out = match &snapshot.entry {
+        Some(value) => reg(&[
+            "add", RUN_KEY, "/v", "OpenKKM", "/t", "REG_SZ", "/d", value, "/f",
+        ])?,
+        None => {
+            if read_run_value()?.is_none() {
+                return Ok(());
+            }
+            reg(&["delete", RUN_KEY, "/v", "OpenKKM", "/f"])?
+        }
+    };
+    if !out.status.success() {
+        return Err(OpenKkmError::Storage(format!(
+            "Не удалось восстановить HKCU Run: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -1436,6 +1565,30 @@ pub fn check_autostart() -> Result<AutostartStatus> {
             target: String::new(),
         },
     })
+}
+
+#[cfg(not(windows))]
+fn snapshot_autostart() -> Result<AutostartSnapshot> {
+    let systemd_enabled = if systemd_unit_installed() {
+        Some(systemd_unit_enabled(&SystemRunner)?)
+    } else {
+        None
+    };
+    Ok(AutostartSnapshot {
+        entry: None,
+        file: read_optional(&linux_desktop_path()?)?,
+        systemd_enabled,
+    })
+}
+
+#[cfg(not(windows))]
+fn restore_autostart(snapshot: &AutostartSnapshot) -> Result<()> {
+    write_optional(&linux_desktop_path()?, snapshot.file.as_deref())?;
+    match snapshot.systemd_enabled {
+        Some(true) => enable_systemd_autostart(systemd_unit_installed(), &SystemRunner).map(|_| ()),
+        Some(false) => disable_systemd_autostart(&SystemRunner),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -2100,6 +2253,24 @@ mod tests {
         assert_eq!(wal_of(&dst.join("data"))?, "A\n");
         std::fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    /// Значение HKCU Run читается целиком (путь с пробелами и аргументами) — для точного
+    /// восстановления исходной записи автозапуска.
+    #[test]
+    fn parses_run_value_with_spaces_and_arguments() {
+        let out = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    \
+                   OpenKKM    REG_SZ    wscript.exe \"C:\\Users\\Иван Петров\\OpenKKM\\openkkm-autostart.vbs\" --silent\r\n\r\n";
+        assert_eq!(
+            parse_run_value(out).as_deref(),
+            Some(r#"wscript.exe "C:\Users\Иван Петров\OpenKKM\openkkm-autostart.vbs" --silent"#)
+        );
+        assert_eq!(
+            parse_run_value("    OpenKKM    REG_EXPAND_SZ    %APPDATA%\\x"),
+            None
+        );
+        assert_eq!(parse_run_value("    OpenKKMOther    REG_SZ    x"), None);
+        assert_eq!(parse_run_value(""), None);
     }
 
     #[test]

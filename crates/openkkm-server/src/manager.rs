@@ -1769,30 +1769,61 @@ impl DeviceManager {
         &self,
         enabled: bool,
     ) -> Result<crate::autostart::AutostartStatus> {
+        self.change_autostart_and_save(enabled, |_| {}).await
+    }
+
+    /// Изменить автозапуск в системе и сохранить `auto_start = enabled` (и `patch`) в
+    /// конфигурации — одной операцией. Исходная запись автозапуска читается целиком до
+    /// изменения (без неё откат невозможен — ничего не меняется). Отказ ОС изменить
+    /// автозапуск — ошибка, конфигурация не сохраняется; ошибка сохранения — автозапуск
+    /// возвращается к исходной записи (флаг и цель запуска).
+    async fn change_autostart_and_save<F>(
+        &self,
+        enabled: bool,
+        patch: F,
+    ) -> Result<crate::autostart::AutostartStatus>
+    where
+        F: FnOnce(&mut AppConfig),
+    {
         let ops = self.autostart_ops();
-        // Исходное состояние запоминается до изменения: при ошибке сохранения возвращается
-        // именно оно (запрос мог совпадать с текущим состоянием).
-        let original = ops.check().map(|s| s.enabled);
-        let status = if enabled {
-            ops.enable(self.config_path.as_deref())?
+        let original = ops.snapshot().map_err(|e| {
+            OpenKkmError::Storage(format!(
+                "Не удалось прочитать текущую запись автозапуска, настройки не изменены: {e}"
+            ))
+        })?;
+        let restore = |reason: &str| {
+            if let Err(e) = ops.restore(&original) {
+                tracing::error!(error = %e, reason, "Не удалось вернуть исходную запись автозапуска");
+            }
+        };
+        let changed = if enabled {
+            ops.enable(self.config_path.as_deref())
         } else {
-            ops.disable()?
+            ops.disable()
+        };
+        let status = match changed {
+            Ok(status) => status,
+            Err(e) => {
+                // Изменение могло пройти частично (например, записан скрипт, но не реестр).
+                restore("отказ изменения автозапуска");
+                return Err(OpenKkmError::Storage(format!(
+                    "Не удалось {} автозапуск: {e}. Настройки не сохранены",
+                    if enabled {
+                        "включить"
+                    } else {
+                        "отключить"
+                    }
+                )));
+            }
         };
         if let Err(e) = self
-            .save_config_with(|cfg| cfg.server.auto_start = enabled)
+            .save_config_with(|cfg| {
+                cfg.server.auto_start = enabled;
+                patch(cfg);
+            })
             .await
         {
-            // Настройка не сохранена — автозапуск в системе возвращается к исходному.
-            let revert = match original {
-                Ok(true) => ops.enable(self.config_path.as_deref()).map(|_| ()),
-                Ok(false) => ops.disable().map(|_| ()),
-                Err(check) => Err(OpenKkmError::Internal(format!(
-                    "исходное состояние автозапуска не удалось прочитать: {check}"
-                ))),
-            };
-            if let Err(revert) = revert {
-                tracing::error!(error = %revert, "Не удалось вернуть исходное состояние автозапуска");
-            }
+            restore("ошибка сохранения конфигурации");
             return Err(e);
         }
         Ok(status)
@@ -1895,6 +1926,10 @@ impl DeviceManager {
     }
 
     /// Apply system preferences from wizard Step 3 (autostart, updater, telemetry).
+    ///
+    /// Одна операция: если ОС отказала в изменении автозапуска, мастер получает ошибку и
+    /// ничего не сохраняется (в конфигурации не появляется `auto_start`, которого нет в
+    /// системе); при ошибке сохранения автозапуск возвращается к исходной записи.
     pub async fn apply_wizard_system(
         &self,
         auto_start: bool,
@@ -1902,22 +1937,12 @@ impl DeviceManager {
         telemetry_enabled: bool,
     ) -> Result<()> {
         let instance_id = self.telemetry.instance_id().to_string();
-        self.save_config_with(|cfg| {
-            cfg.server.auto_start = auto_start;
+        self.change_autostart_and_save(auto_start, |cfg| {
             cfg.updater.enabled = updater_enabled;
             cfg.telemetry.enabled = telemetry_enabled;
             cfg.telemetry.instance_id = Some(instance_id);
         })
         .await?;
-        let ops = self.autostart_ops();
-        let applied = if auto_start {
-            ops.enable(self.config_path.as_deref()).map(|_| ())
-        } else {
-            ops.disable().map(|_| ())
-        };
-        if let Err(e) = applied {
-            tracing::warn!(error = %e, "Не удалось применить настройку автозапуска из мастера");
-        }
         self.telemetry.set_enabled(telemetry_enabled);
         Ok(())
     }
@@ -7611,56 +7636,99 @@ mod late_result_tests {
         Ok(())
     }
 
-    /// Автозапуск в памяти: состояние и журнал вызовов.
+    /// Автозапуск в памяти: запись (значение «реестра» и файл запуска), журнал вызовов и
+    /// отказ ОС по запросу.
     struct FakeAutostart {
-        enabled: std::sync::Mutex<bool>,
+        state: std::sync::Mutex<crate::autostart::AutostartSnapshot>,
         calls: std::sync::Mutex<Vec<&'static str>>,
+        refuse: std::sync::atomic::AtomicBool,
     }
+
+    /// Исходная запись, которую установил не этот экземпляр: другой путь и аргументы.
+    const FOREIGN_TARGET: &str = r#"wscript.exe "C:\Users\cashier\OpenKKM\openkkm-autostart.vbs""#;
 
     impl FakeAutostart {
         fn new(enabled: bool) -> Arc<Self> {
             Arc::new(Self {
-                enabled: std::sync::Mutex::new(enabled),
+                state: std::sync::Mutex::new(crate::autostart::AutostartSnapshot {
+                    entry: enabled.then(|| FOREIGN_TARGET.to_string()),
+                    file: enabled.then(|| b"--config C:\\old\\openkkm.toml".to_vec()),
+                    systemd_enabled: None,
+                }),
                 calls: std::sync::Mutex::new(Vec::new()),
+                refuse: std::sync::atomic::AtomicBool::new(false),
             })
+        }
+        fn refusing(enabled: bool) -> Arc<Self> {
+            let fake = Self::new(enabled);
+            fake.refuse.store(true, Ordering::SeqCst);
+            fake
+        }
+        fn log(&self, call: &'static str) {
+            if let Ok(mut c) = self.calls.lock() {
+                c.push(call);
+            }
+        }
+        fn state(&self) -> crate::autostart::AutostartSnapshot {
+            self.state.lock().map(|s| s.clone()).unwrap_or_default()
         }
         fn set(
             &self,
             call: &'static str,
-            value: bool,
+            entry: Option<String>,
         ) -> Result<crate::autostart::AutostartStatus> {
-            if let Ok(mut c) = self.calls.lock() {
-                c.push(call);
+            self.log(call);
+            if let Ok(mut s) = self.state.lock() {
+                // Отказ ОС после частичного изменения: файл запуска уже перезаписан.
+                s.file = entry.as_ref().map(|e| e.as_bytes().to_vec());
+                if self.refuse.load(Ordering::SeqCst) {
+                    return Err(OpenKkmError::Storage("Отказано в доступе".into()));
+                }
+                s.entry = entry;
             }
-            if let Ok(mut e) = self.enabled.lock() {
-                *e = value;
-            }
-            crate::autostart::AutostartOps::check(self)
+            let state = self.state();
+            Ok(crate::autostart::AutostartStatus {
+                enabled: state.entry.is_some(),
+                method: "тест".into(),
+                target: state.entry.unwrap_or_default(),
+            })
         }
         fn is_enabled(&self) -> bool {
-            self.enabled.lock().map(|e| *e).unwrap_or_default()
+            self.state().entry.is_some()
         }
     }
 
     impl crate::autostart::AutostartOps for FakeAutostart {
-        fn check(&self) -> Result<crate::autostart::AutostartStatus> {
-            Ok(crate::autostart::AutostartStatus {
-                enabled: self.is_enabled(),
-                method: "тест".into(),
-                target: String::new(),
-            })
-        }
-        fn enable(&self, _: Option<&std::path::Path>) -> Result<crate::autostart::AutostartStatus> {
-            self.set("enable", true)
+        fn enable(
+            &self,
+            config: Option<&std::path::Path>,
+        ) -> Result<crate::autostart::AutostartStatus> {
+            let target = format!(
+                "wscript.exe \"новый.vbs\" {}",
+                config.map(|p| p.display().to_string()).unwrap_or_default()
+            );
+            self.set("enable", Some(target))
         }
         fn disable(&self) -> Result<crate::autostart::AutostartStatus> {
-            self.set("disable", false)
+            self.set("disable", None)
+        }
+        fn snapshot(&self) -> Result<crate::autostart::AutostartSnapshot> {
+            Ok(self.state())
+        }
+        fn restore(&self, snapshot: &crate::autostart::AutostartSnapshot) -> Result<()> {
+            self.log("restore");
+            if let Ok(mut s) = self.state.lock() {
+                *s = snapshot.clone();
+            }
+            Ok(())
         }
     }
 
     // Ревью: при ошибке сохранения откат автозапуска ставил состояние, противоположное
     // запрошенному, а не исходное: включённый автозапуск после повторного «включить» и
-    // сбоя записи конфигурации оказывался выключен.
+    // сбоя записи конфигурации оказывался выключен. Ревью 2: откат восстанавливал только
+    // флаг — включённый автозапуск указывал уже на другой путь и аргументы; теперь
+    // возвращается исходная запись целиком.
     #[tokio::test]
     async fn autostart_revert_restores_original_state() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("openkkm-autostart-{}", uuid::Uuid::new_v4()));
@@ -7673,6 +7741,7 @@ mod late_result_tests {
         cfg.devices.clear();
         for (original, requested) in [(true, true), (false, false), (true, false), (false, true)] {
             let fake = FakeAutostart::new(original);
+            let before = fake.state();
             let mgr = DeviceManager::new(cfg.clone(), Some(cfg_path.clone()))?;
             mgr.set_autostart_ops(fake.clone());
             assert!(mgr.set_autostart_enabled(requested).await.is_err());
@@ -7680,6 +7749,62 @@ mod late_result_tests {
                 fake.is_enabled(),
                 original,
                 "исходное {original}, запрошено {requested}"
+            );
+            assert_eq!(
+                fake.state(),
+                before,
+                "запись автозапуска не восстановлена целиком: исходное {original}, \
+                 запрошено {requested}"
+            );
+            // Мастер откатывает так же.
+            assert!(mgr
+                .apply_wizard_system(requested, true, false)
+                .await
+                .is_err());
+            assert_eq!(fake.state(), before, "мастер: исходное {original}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    // Ревью: мастер сообщал успех, когда ОС отказала изменить автозапуск (ошибка — только
+    // в журнал), а `auto_start` сохранялся в конфигурации. Теперь — ошибка, конфигурация
+    // не меняется, частичное изменение автозапуска откатывается.
+    #[tokio::test]
+    async fn wizard_reports_autostart_refusal_and_keeps_config() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openkkm-autostart-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let cfg_path = dir.join("openkkm.toml");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir.clear();
+        cfg.telemetry.enabled = false;
+        cfg.updater.enabled = true;
+        cfg.devices.clear();
+        for original in [false, true] {
+            cfg.server.auto_start = original;
+            cfg.save(&cfg_path)?;
+            let fake = FakeAutostart::refusing(original);
+            let before = fake.state();
+            let mgr = DeviceManager::new(cfg.clone(), Some(cfg_path.clone()))?;
+            mgr.set_autostart_ops(fake.clone());
+            let err = mgr
+                .apply_wizard_system(!original, false, false)
+                .await
+                .err()
+                .map(|e| e.to_string())
+                .ok_or_else(|| OpenKkmError::Internal("мастер сообщил успех".into()))?;
+            assert!(err.contains("автозапуск"), "{err}");
+            assert_eq!(fake.state(), before, "частичное изменение не откачено");
+            let saved = AppConfig::load_or_default(&cfg_path)?;
+            assert_eq!(saved.server.auto_start, original);
+            assert!(saved.updater.enabled, "настройки шага сохранены частично");
+            assert_eq!(mgr.config_snapshot().await.server.auto_start, original);
+            // Отдельный переключатель автозапуска — так же.
+            assert!(mgr.set_autostart_enabled(!original).await.is_err());
+            assert_eq!(fake.state(), before);
+            assert_eq!(
+                AppConfig::load_or_default(&cfg_path)?.server.auto_start,
+                original
             );
         }
         let _ = std::fs::remove_dir_all(dir);
