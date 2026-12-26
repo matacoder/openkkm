@@ -185,7 +185,7 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Number of ENQ probes used to recover the response once the command frame has left the host.
 const RECOVERY_ENQ_ATTEMPTS: usize = 5;
-/// Number of times an unconfirmed (`NAK`-rejected) command frame may be re-sent.
+/// Number of times a command frame provably not accepted by the KKT may be re-sent.
 const SEND_ATTEMPTS: usize = 3;
 
 /// Outcome of the ENQ probe sent after the command frame.
@@ -193,7 +193,9 @@ enum Probe {
     /// The KKT has a response ready (ENQ -> ACK) and it was read successfully.
     Response(Vec<u8>),
     /// The KKT answered NAK: it has no pending response and waits for a new command.
-    Idle,
+    /// `busy_seen` — до этого NAK ККТ хотя бы раз ответила на ENQ не NAK (ACK «готовлю ответ»
+    /// или искажённый байт): команда, возможно, была принята.
+    Idle { busy_seen: bool },
 }
 
 /// Send ENQ until the KKT either returns the pending response or reports it is idle.
@@ -202,6 +204,7 @@ async fn probe_after_send(
     io_timeout: Duration,
 ) -> Result<Probe> {
     let mut last_err = None;
+    let mut busy_seen = false;
     for attempt in 1..=RECOVERY_ENQ_ATTEMPTS {
         transport.purge_rx().await;
         if let Err(e) = transport.write_all(&[ENQ], io_timeout).await {
@@ -209,15 +212,21 @@ async fn probe_after_send(
             continue;
         }
         match transport.read_byte(io_timeout).await {
-            Ok(ACK) => match read_response_frame(transport, io_timeout).await {
-                Ok(resp) => return Ok(Probe::Response(resp)),
-                Err(e) => {
-                    tracing::warn!(attempt, error = %e, "Повторное чтение ответа Штрих-М после ENQ не удалось");
-                    last_err = Some(e);
+            Ok(ACK) => {
+                // ККТ подтвердила, что готовит/имеет ответ: команда принята.
+                busy_seen = true;
+                match read_response_frame(transport, io_timeout).await {
+                    Ok(resp) => return Ok(Probe::Response(resp)),
+                    Err(e) => {
+                        tracing::warn!(attempt, error = %e, "Повторное чтение ответа Штрих-М после ENQ не удалось");
+                        last_err = Some(e);
+                    }
                 }
-            },
-            Ok(NAK) => return Ok(Probe::Idle),
+            }
+            Ok(NAK) => return Ok(Probe::Idle { busy_seen }),
             Ok(other) => {
+                // Искажённый байт может быть повреждённым ACK: считаем возможным признаком приёма.
+                busy_seen = true;
                 last_err = Some(OpenKkmError::Protocol {
                     protocol: "ShtrihM".to_string(),
                     message: format!("Неожиданный ответ Штрих-М на ENQ: 0x{other:02X}"),
@@ -240,12 +249,27 @@ fn indeterminate(payload: &[u8], reason: impl std::fmt::Display) -> OpenKkmError
     ))
 }
 
+/// Реакция ККТ на отправленный кадр команды.
+enum FrameReply {
+    /// `ACK`: кадр принят.
+    Ack,
+    /// `NAK`: ошибка интерфейса, кадр не принят (протокол: «данные приняты с ошибкой»).
+    Nak,
+    /// Байт, отличный от `ACK`/`NAK` (возможно, искажённый `ACK`): приём не исключён.
+    Garbled,
+    /// Ничего не получено за тайм-аут или ошибка записи
+    /// (протокол: «отсутствие подтверждения в течение тайм-аута означает, что сообщение не принято»).
+    Silent,
+}
+
 /// Execute a full Shtrih-M transaction with ENQ resynchronization.
 ///
-/// A command frame is re-sent only when the KKT provably did not accept it (no `ACK` on the
-/// frame and `NAK` on the follow-up `ENQ`). Once the frame has been sent the response is
-/// recovered through `ENQ` -> `ACK` -> response; if this is impossible the error is
-/// [`OpenKkmError::Indeterminate`], because the command may already have been executed.
+/// Правило повторной отправки: как только ККТ хоть раз дала признак приёма команды
+/// (`ACK` или искажённый байт на кадр, `ACK`/искажённый байт на `ENQ` после отправки,
+/// ответ в рукопожатии перед повторной отправкой), кадр больше не отправляется, а при
+/// невозможности получить ответ исход — [`OpenKkmError::Indeterminate`]. Повтор допустим
+/// только при доказанном неприёме: `NAK` на сам кадр, либо отсутствие подтверждения кадра
+/// и `NAK` («ожидание команды») на первый же ответ ККТ на `ENQ`.
 /// Returns the raw response payload (command byte(s) + error code + fields).
 pub async fn exchange_command(
     transport: &mut dyn ByteTransport,
@@ -256,7 +280,7 @@ pub async fn exchange_command(
     let mut last_err = None;
 
     for attempt in 1..=SEND_ATTEMPTS {
-        // 1. Handshake before sending: NAK = ready; ACK = a stale response of a previous command.
+        // 1. Handshake before sending: NAK = ready; ACK = a pending response.
         transport.purge_rx().await;
         if let Err(e) = transport.write_all(&[ENQ], io_timeout).await {
             last_err = Some(e);
@@ -264,6 +288,13 @@ pub async fn exchange_command(
         }
         match transport.read_byte(io_timeout).await {
             Ok(NAK) => {}
+            Ok(ACK) if attempt > 1 => {
+                // Кадр этой команды уже уходил в ККТ: ответ мог быть нашим — повтор запрещён.
+                return Err(indeterminate(
+                    payload,
+                    "перед повторной отправкой ККТ сообщила о готовом ответе",
+                ));
+            }
             Ok(ACK) => {
                 // The command has not been sent yet, so the pending response belongs to an
                 // earlier command: read it to return the KKT to the idle state and drop it.
@@ -294,50 +325,54 @@ pub async fn exchange_command(
         }
 
         // 2. From here on the frame may reach the KKT: never re-send it blindly.
-        let write_res = transport.write_all(&frame, io_timeout).await;
-        let accepted = match write_res {
+        let reply = match transport.write_all(&frame, io_timeout).await {
             Ok(()) => match transport.read_byte(io_timeout).await {
-                Ok(ACK) => true,
-                Ok(NAK) => {
-                    // Explicit rejection of the frame: the command was not accepted.
-                    last_err = Some(OpenKkmError::Protocol {
-                        protocol: "ShtrihM".to_string(),
-                        message: "ККТ Штрих-М ответила NAK на команду".into(),
-                    });
-                    continue;
-                }
+                Ok(ACK) => FrameReply::Ack,
+                Ok(NAK) => FrameReply::Nak,
                 Ok(other) => {
                     tracing::warn!(
                         attempt,
                         byte = other,
                         "Неожиданный байт подтверждения Штрих-М"
                     );
-                    false
+                    FrameReply::Garbled
                 }
                 Err(e) => {
                     tracing::warn!(attempt, error = %e, "Нет подтверждения приёма команды Штрих-М");
-                    false
+                    FrameReply::Silent
                 }
             },
             Err(e) => {
                 tracing::warn!(attempt, error = %e, "Ошибка отправки команды Штрих-М");
-                false
+                FrameReply::Silent
             }
         };
 
-        // 3. Read the response directly if the frame was confirmed.
-        if accepted {
-            match read_response_frame(transport, io_timeout).await {
-                Ok(resp) => {
-                    return check_response_code(payload, &resp)
-                        .map(|()| resp)
-                        .map_err(|e| indeterminate(payload, e));
-                }
-                Err(e) => {
-                    tracing::warn!(attempt, error = %e, "Ответ Штрих-М не получен, запрашиваем через ENQ");
+        match reply {
+            FrameReply::Nak => {
+                // Explicit rejection of the frame: the command was not accepted.
+                last_err = Some(OpenKkmError::Protocol {
+                    protocol: "ShtrihM".to_string(),
+                    message: "ККТ Штрих-М ответила NAK на команду".into(),
+                });
+                continue;
+            }
+            FrameReply::Ack => {
+                // 3. Read the response directly if the frame was confirmed.
+                match read_response_frame(transport, io_timeout).await {
+                    Ok(resp) => {
+                        return check_response_code(payload, &resp)
+                            .map(|()| resp)
+                            .map_err(|e| indeterminate(payload, e));
+                    }
+                    Err(e) => {
+                        tracing::warn!(attempt, error = %e, "Ответ Штрих-М не получен, запрашиваем через ENQ");
+                    }
                 }
             }
+            FrameReply::Garbled | FrameReply::Silent => {}
         }
+        let accept_seen = !matches!(reply, FrameReply::Silent);
 
         // 4. Recover the response via ENQ.
         match probe_after_send(transport, io_timeout).await {
@@ -346,15 +381,15 @@ pub async fn exchange_command(
                     .map(|()| resp)
                     .map_err(|e| indeterminate(payload, e));
             }
-            Ok(Probe::Idle) if !accepted => {
-                // No ACK on the frame and the KKT is idle: the command was not received.
+            Ok(Probe::Idle { busy_seen }) if !accept_seen && !busy_seen => {
+                // No confirmation of the frame and the KKT is idle: the command was not received.
                 last_err = Some(OpenKkmError::Protocol {
                     protocol: "ShtrihM".to_string(),
                     message: "ККТ Штрих-М не подтвердила приём команды".into(),
                 });
                 continue;
             }
-            Ok(Probe::Idle) => {
+            Ok(Probe::Idle { .. }) => {
                 return Err(indeterminate(
                     payload,
                     "ККТ подтвердила приём команды, но ответа не имеет",
@@ -618,5 +653,227 @@ mod tests {
         assert_eq!(min_success_len(&[0xFF, 0x69, 1]), 4);
         assert_eq!(min_success_len(&[0xFF, 0x67, 1]), 4);
         assert_eq!(min_success_len(&[0xFF, 0x61, 1]), 9);
+    }
+
+    /// Ожидаемый исход сценария обмена.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Outcome {
+        Ok,
+        Indeterminate,
+        /// Команда доказанно не принята (не `Indeterminate`).
+        NotAccepted,
+        /// Любой другой результат (ошибка теста).
+        Other,
+    }
+
+    /// Мок с заранее заданными ответами: `enq[i]` — реакция на i-й ENQ, `frames[i]` — на i-й
+    /// кадр команды. За пределами сценария ENQ получает NAK, кадр — тишину.
+    fn scripted(enq: Vec<Vec<MockAction>>, frames: Vec<Vec<MockAction>>) -> MockTransport {
+        let enq_n = Arc::new(AtomicUsize::new(0));
+        let frame_n = Arc::new(AtomicUsize::new(0));
+        MockTransport::with_responder("shtrih-script", move |w| {
+            if w == [ENQ] {
+                let i = enq_n.fetch_add(1, Ordering::SeqCst);
+                enq.get(i)
+                    .cloned()
+                    .unwrap_or_else(|| vec![MockAction::Bytes(vec![NAK])])
+            } else if w.first() == Some(&STX) {
+                let i = frame_n.fetch_add(1, Ordering::SeqCst);
+                frames
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| vec![MockAction::Timeout])
+            } else {
+                vec![]
+            }
+        })
+    }
+
+    fn nak() -> Vec<MockAction> {
+        vec![MockAction::Bytes(vec![NAK])]
+    }
+
+    fn silence() -> Vec<MockAction> {
+        vec![MockAction::Timeout]
+    }
+
+    fn byte(b: u8) -> Vec<MockAction> {
+        vec![MockAction::Bytes(vec![b])]
+    }
+
+    /// `ACK`, после которого кадр ответа не приходит.
+    fn ack_lost_frame() -> Vec<MockAction> {
+        vec![MockAction::Bytes(vec![ACK]), MockAction::Timeout]
+    }
+
+    fn ack_resp() -> Vec<MockAction> {
+        vec![MockAction::Bytes(ack_then(&RESP))]
+    }
+
+    fn ack_bad_lrc() -> Vec<MockAction> {
+        let mut bad = ack_then(&RESP);
+        if let Some(l) = bad.last_mut() {
+            *l ^= 0xFF;
+        }
+        vec![MockAction::Bytes(bad)]
+    }
+
+    /// Сценарий: название, реакции на ENQ, реакции на кадры, исход, число отправок кадра.
+    type Scenario = (
+        &'static str,
+        Vec<Vec<MockAction>>,
+        Vec<Vec<MockAction>>,
+        Outcome,
+        usize,
+    );
+
+    #[tokio::test]
+    async fn exchange_state_machine_never_resends_after_sign_of_acceptance() {
+        let table: Vec<Scenario> = vec![
+            (
+                "штатный обмен",
+                vec![nak()],
+                vec![ack_resp()],
+                Outcome::Ok,
+                1,
+            ),
+            (
+                "ACK кадра потерян, ACK на ENQ, кадр не прочитан, затем NAK",
+                vec![nak(), ack_lost_frame(), nak()],
+                vec![silence()],
+                Outcome::Indeterminate,
+                1,
+            ),
+            (
+                "ACK кадра, ответ потерян, ACK на ENQ, кадр не прочитан, затем NAK",
+                vec![nak(), ack_lost_frame(), nak()],
+                vec![ack_lost_frame()],
+                Outcome::Indeterminate,
+                1,
+            ),
+            (
+                "ACK кадра, ответ потерян, NAK на ENQ",
+                vec![nak(), nak()],
+                vec![ack_lost_frame()],
+                Outcome::Indeterminate,
+                1,
+            ),
+            (
+                "ACK кадра, битый LRC, ответ получен через ENQ",
+                vec![nak(), ack_resp()],
+                vec![ack_bad_lrc()],
+                Outcome::Ok,
+                1,
+            ),
+            (
+                "ACK кадра, ответ потерян, ответ получен через ENQ",
+                vec![nak(), ack_resp()],
+                vec![ack_lost_frame()],
+                Outcome::Ok,
+                1,
+            ),
+            (
+                "нет ACK кадра, ответ получен через ENQ",
+                vec![nak(), ack_resp()],
+                vec![silence()],
+                Outcome::Ok,
+                1,
+            ),
+            (
+                "искажённый байт вместо ACK кадра, NAK на ENQ",
+                vec![nak(), nak()],
+                vec![byte(0x86)],
+                Outcome::Indeterminate,
+                1,
+            ),
+            (
+                "нет ACK кадра, искажённый байт на ENQ, затем NAK",
+                vec![nak(), byte(0x86), nak()],
+                vec![silence()],
+                Outcome::Indeterminate,
+                1,
+            ),
+            (
+                "ACK кадра, искажённый байт на ENQ, затем NAK",
+                vec![nak(), byte(0x00), nak()],
+                vec![ack_lost_frame()],
+                Outcome::Indeterminate,
+                1,
+            ),
+            (
+                "нет ACK кадра, ККТ не отвечает на ENQ",
+                vec![nak(), silence(), silence(), silence(), silence(), silence()],
+                vec![silence()],
+                Outcome::Indeterminate,
+                1,
+            ),
+            (
+                "нет ACK кадра, NAK на ENQ — повтор допустим",
+                vec![nak(), nak(), nak()],
+                vec![silence(), ack_resp()],
+                Outcome::Ok,
+                2,
+            ),
+            (
+                "нет ACK кадра, тишина, затем NAK на ENQ — повтор допустим",
+                vec![nak(), silence(), nak(), nak()],
+                vec![silence(), ack_resp()],
+                Outcome::Ok,
+                2,
+            ),
+            (
+                "NAK на кадр — повтор допустим",
+                vec![nak(), nak()],
+                vec![nak(), ack_resp()],
+                Outcome::Ok,
+                2,
+            ),
+            (
+                "NAK на кадр трижды — команда не принята",
+                vec![nak(), nak(), nak()],
+                vec![nak(), nak(), nak()],
+                Outcome::NotAccepted,
+                3,
+            ),
+            (
+                "после неприёма ККТ перед повтором сообщает о готовом ответе",
+                vec![nak(), nak(), ack_resp()],
+                vec![silence()],
+                Outcome::Indeterminate,
+                1,
+            ),
+            (
+                "после NAK на кадр ККТ перед повтором сообщает о готовом ответе",
+                vec![nak(), ack_resp()],
+                vec![nak()],
+                Outcome::Indeterminate,
+                1,
+            ),
+            (
+                "устаревший ответ до первой отправки отбрасывается",
+                vec![vec![MockAction::Bytes(ack_then(&[0x11, 0x00, 30]))], nak()],
+                vec![ack_resp()],
+                Outcome::Ok,
+                1,
+            ),
+        ];
+
+        for (name, enq, frames, want, want_sends) in table {
+            let mut mock = scripted(enq, frames);
+            let _ = mock.connect().await;
+            let res = exchange_command(&mut mock, &CMD, Duration::from_millis(100)).await;
+            let got = match &res {
+                Ok(r) if r.as_slice() == RESP => Outcome::Ok,
+                Err(OpenKkmError::Indeterminate(_)) => Outcome::Indeterminate,
+                Err(OpenKkmError::Protocol { .. }) => Outcome::NotAccepted,
+                _ => Outcome::Other,
+            };
+            assert_eq!(got, want, "{name}: {res:?}");
+            assert_eq!(
+                command_sends(&mock),
+                want_sends,
+                "{name}: число отправок кадра"
+            );
+        }
     }
 }
