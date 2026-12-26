@@ -55,9 +55,30 @@ struct PendingOp {
     total_kopecks: Option<i64>,
 }
 
+/// Сессия драйвера ККТ v10: вызовы выполняются в блокирующем потоке.
+trait DtoSession: Send {
+    fn is_opened(&self) -> bool;
+    fn close(&self);
+    fn process_json(&self, task: &Value) -> Result<Value>;
+}
+
+impl DtoSession for AtolDto10Session {
+    fn is_opened(&self) -> bool {
+        AtolDto10Session::is_opened(self)
+    }
+    fn close(&self) {
+        AtolDto10Session::close(self);
+    }
+    fn process_json(&self, task: &Value) -> Result<Value> {
+        AtolDto10Session::process_json(self, task)
+    }
+}
+
+type DtoHandle = Arc<Mutex<Box<dyn DtoSession>>>;
+
 enum AtolBackend {
     /// Isolated ATOL Driver v10 (`fptr10.dll` / `libfptr10.so`) running on a timeout-guarded blocking thread.
-    Dto10(Arc<Mutex<AtolDto10Session>>),
+    Dto10(DtoHandle),
     /// Direct pure-Rust Atol Protocol v5 framing over `ByteTransport` (COM/TCP/Mock).
     Native(Box<dyn ByteTransport>),
 }
@@ -84,6 +105,9 @@ pub struct Atol5Driver {
     /// Идёт ли блокирующий вызов DTO10. Сбрасывается только по завершении вызова DLL
     /// (тайм-аут ответа кассе вызов не прерывает).
     dll_busy: Arc<AtomicBool>,
+    /// Блокировка ККТ, которой владеет текущая операция драйвера: каждый вызов DLL получает
+    /// её копию и держит до своего фактического завершения (см. [`KktLease`]).
+    kkt_hold: HoldSlot,
     /// Ключ транспорта в процессном реестре несверенных операций. `None` — драйвер не
     /// участвует в реестре (явный транспорт, тесты).
     ///
@@ -166,16 +190,93 @@ fn kkt_lock(serial: &str) -> Arc<Mutex<()>> {
 /// ККТ (сверх тайм-аута самой операции).
 const KKT_LOCK_EXTRA_WAIT: Duration = Duration::from_secs(30);
 
+/// Владение блокировкой ККТ по заводскому номеру. Блокировка освобождается, только когда
+/// отпущены все копии: операцией драйвера и каждым вызовом DLL, начатым под ней. Вызов DLL
+/// после тайм-аута ответа кассе продолжается и держит ККТ до своего фактического возврата —
+/// другой экземпляр драйвера той же ККТ не сверит и не пробьёт документ, пока ККТ ещё
+/// выполняет прежнее задание.
+struct KktLease {
+    serial: String,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+type KktHold = Arc<KktLease>;
+type HoldSlot = Arc<std::sync::Mutex<Option<KktHold>>>;
+
+fn lock_slot(slot: &HoldSlot) -> std::sync::MutexGuard<'_, Option<KktHold>> {
+    match slot.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+/// Блокировка ККТ на время операции драйвера: при выходе из операции (в том числе при
+/// отмене future) копия операции отпускается; копии незавершённых вызовов DLL остаются.
+struct HoldScope {
+    slot: HoldSlot,
+}
+
+impl Drop for HoldScope {
+    fn drop(&mut self) {
+        *lock_slot(&self.slot) = None;
+    }
+}
+
+/// Процессный реестр ККТ, на которых вызов DLL продолжается после тайм-аута ответа:
+/// заводской номер → число таких вызовов.
+fn abandoned_calls() -> std::sync::MutexGuard<'static, HashMap<String, usize>> {
+    static CALLS: OnceLock<std::sync::Mutex<HashMap<String, usize>>> = OnceLock::new();
+    match CALLS.get_or_init(Default::default).lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+/// Продолжается ли на ККТ `serial` вызов DLL, брошенный по тайм-ауту.
+fn kkt_call_abandoned(serial: &str) -> bool {
+    abandoned_calls().get(serial).is_some_and(|n| *n > 0)
+}
+
+/// Состояние одного вызова DLL: завершён ли он и брошен ли по тайм-ауту.
+#[derive(Default)]
+struct CallState {
+    done: bool,
+    abandoned: bool,
+}
+
+fn lock_state(state: &std::sync::Mutex<CallState>) -> std::sync::MutexGuard<'_, CallState> {
+    match state.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
 /// Снимает признак «идёт вызов DLL» до освобождения сессии — и при завершении вызова, и
-/// если задача так и не была запущена (отмена до старта).
+/// если задача так и не была запущена (отмена до старта). Блокировка ККТ (`hold`)
+/// отпускается вместе с сессией — только после возврата DLL.
 struct DllCallGuard<G> {
     busy: Arc<AtomicBool>,
+    state: Arc<std::sync::Mutex<CallState>>,
     _session: G,
+    hold: Option<KktHold>,
 }
 
 impl<G> Drop for DllCallGuard<G> {
     fn drop(&mut self) {
         self.busy.store(false, Ordering::SeqCst);
+        let mut st = lock_state(&self.state);
+        st.done = true;
+        if st.abandoned {
+            if let Some(hold) = &self.hold {
+                let mut calls = abandoned_calls();
+                if let Some(n) = calls.get_mut(&hold.serial) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        calls.remove(&hold.serial);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -207,6 +308,7 @@ impl Atol5Driver {
             next_tid: Self::next_initial_tid(),
             cached_info,
             dll_busy: Arc::new(AtomicBool::new(false)),
+            kkt_hold: HoldSlot::default(),
             pending_key,
             pending_serial: None,
             session_kkt: None,
@@ -401,16 +503,44 @@ impl Atol5Driver {
     /// выполняются от проверки реестра до записи результата без участия других экземпляров
     /// драйвера той же ККТ.
     async fn lock_kkt(serial: &str, wait: Duration) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        if kkt_call_abandoned(serial) {
+            return Err(Self::kkt_stuck(serial));
+        }
         let lock = kkt_lock(serial);
         let wait = wait.saturating_add(KKT_LOCK_EXTRA_WAIT);
         tokio::time::timeout(wait, lock.lock_owned())
             .await
             .map_err(|_| {
+                if kkt_call_abandoned(serial) {
+                    return Self::kkt_stuck(serial);
+                }
                 OpenKkmError::DeviceInactive(format!(
                     "АТОЛ: ККТ №{serial} занята операцией другого подключения — фискальная \
                      операция не выполнялась. Повторите позже"
                 ))
             })
+    }
+
+    /// ККТ занята вызовом DLL, который продолжается после тайм-аута ответа.
+    fn kkt_stuck(serial: &str) -> OpenKkmError {
+        OpenKkmError::DeviceInactive(format!(
+            "АТОЛ: ККТ №{serial} занята незавершённой операцией (вызов драйвера ККТ после \
+             тайм-аута ещё не завершился) — сверка и новая фискальная операция не выполнялись. \
+             Дождитесь завершения операции и повторите"
+        ))
+    }
+
+    /// Берёт блокировку ККТ `serial` для операции драйвера и делает её доступной вызовам
+    /// DLL этой операции (каждый держит свою копию до фактического возврата).
+    async fn hold_kkt(slot: &HoldSlot, serial: &str, wait: Duration) -> Result<HoldScope> {
+        let guard = Self::lock_kkt(serial, wait).await?;
+        *lock_slot(slot) = Some(Arc::new(KktLease {
+            serial: serial.to_string(),
+            _guard: guard,
+        }));
+        Ok(HoldScope {
+            slot: Arc::clone(slot),
+        })
     }
 
     /// Перед фискальной операцией, сверкой или снятием блокировки драйвер с реестром (или
@@ -465,8 +595,8 @@ impl Atol5Driver {
     /// Одна и та же проверка — перед оплатой по карте и перед отправкой документа в ККТ.
     async fn ensure_fiscal_ready(&mut self) -> Result<Option<String>> {
         let owner = self.ensure_kkt_identified().await?;
-        let _lock = match owner.as_deref() {
-            Some(sn) => Some(Self::lock_kkt(sn, Duration::ZERO).await?),
+        let _hold = match owner.as_deref() {
+            Some(sn) => Some(Self::hold_kkt(&self.kkt_hold, sn, Duration::ZERO).await?),
             None => None,
         };
         self.ensure_fiscal_ready_locked(owner.as_deref()).await?;
@@ -509,7 +639,7 @@ impl Atol5Driver {
         match &mut self.backend {
             AtolBackend::Dto10(sess) => {
                 let busy = Arc::clone(&self.dll_busy);
-                let closed = Self::run_dto_call(sess, &busy, Duration::from_secs(5), |s| {
+                let closed = Self::run_dto_call(sess, &busy, None, Duration::from_secs(5), |s| {
                     s.close();
                     Ok(Value::Null)
                 })
@@ -544,7 +674,7 @@ impl Atol5Driver {
             let key = Self::device_key(&config);
             return Ok(Self::build(
                 config,
-                AtolBackend::Dto10(Arc::new(Mutex::new(session))),
+                AtolBackend::Dto10(Arc::new(Mutex::new(Box::new(session)))),
                 Some(key),
             ));
         }
@@ -582,8 +712,8 @@ impl Atol5Driver {
         let owner = self.ensure_kkt_identified().await?;
         // Блокировка ККТ — на всё время «проверка реестра → отправка → запись результата»:
         // другой экземпляр драйвера той же ККТ не начнёт операцию, пока исход этой не записан.
-        let _lock = match owner.as_deref() {
-            Some(sn) => Some(Self::lock_kkt(sn, total_timeout).await?),
+        let _hold = match owner.as_deref() {
+            Some(sn) => Some(Self::hold_kkt(&self.kkt_hold, sn, total_timeout).await?),
             None => None,
         };
         self.run_fiscal_task_locked(task, total_timeout, owner)
@@ -672,6 +802,91 @@ impl Atol5Driver {
             }
             Err(OpenKkmError::Indeterminate(reason)) => Err(Self::uncertain(&reason)),
             Err(e) => Err(Self::uncertain(&e.to_string())),
+        }
+    }
+
+    /// Фискальный чек: определение ККТ, сверка предыдущей операции, отмена «зависшего»
+    /// документа (если включена), автооткрытие смены и сам чек — под одной блокировкой ККТ:
+    /// между сверкой и отменой другой экземпляр драйвера этой ККТ не начнёт свою операцию.
+    async fn run_receipt(
+        &mut self,
+        request: &CommandRequest,
+        task: &Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let owner = self.ensure_kkt_identified().await?;
+        let _hold = match owner.as_deref() {
+            Some(sn) => Some(Self::hold_kkt(&self.kkt_hold, sn, timeout).await?),
+            None => None,
+        };
+        self.ensure_fiscal_ready_locked(owner.as_deref()).await?;
+        if request
+            .cancel_opened_check
+            .unwrap_or(self.settings.auto_cancel_opened_check)
+        {
+            // Отмена открытого документа перед новым — без гарантии: ошибка не мешает чеку.
+            if let Err(e) = self
+                .cancel_open_document_locked(owner.as_deref(), Duration::from_secs(5))
+                .await
+            {
+                tracing::warn!(%e, "АТОЛ: открытый документ перед чеком не отменён");
+            }
+        }
+        match self
+            .run_fiscal_task_locked(task, timeout, owner.clone())
+            .await
+        {
+            Err(OpenKkmError::FiscalDevice { code, ref message })
+                if self.settings.auto_open_shift
+                    && (code == 68
+                        || message.to_lowercase().contains("смена закрыта")
+                        || message.to_lowercase().contains("смена не открыта")) =>
+            {
+                tracing::info!("ATOL shift is closed — auto-opening shift before RegisterCheck");
+                let open_task = json!({
+                    "type": "openShift",
+                    "operator": Self::build_operator(request.cashier_name.as_deref(), request.cashier_vatin.as_deref()),
+                });
+                self.run_fiscal_task_locked(&open_task, timeout, owner.clone())
+                    .await?;
+                self.cached_info.session_state = 2;
+                self.run_fiscal_task_locked(task, timeout, owner).await
+            }
+            other => other,
+        }
+    }
+
+    /// Отмена открытого документа под уже взятой блокировкой ККТ `owner` (после сверки).
+    /// Непосредственно перед отменой реестр перечитывается: несверенная операция (в том
+    /// числе записанная другим экземпляром драйвера этой ККТ) — открытый документ может быть
+    /// её, отмена не выполняется. Отмена отправляется только в соединении, в котором
+    /// подтверждена ККТ-владелец.
+    async fn cancel_open_document_locked(
+        &mut self,
+        owner: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value> {
+        if let Some(sn) = owner {
+            self.refresh_pending_from_registry(sn);
+        }
+        if self.indeterminate_fiscal_op.load(Ordering::SeqCst) {
+            return Err(Self::blocked(
+                "открытый документ может принадлежать несверенной операции, отмена не выполнялась",
+            ));
+        }
+        let task = json!({ "type": "cancelDocument" });
+        match owner {
+            Some(sn) => {
+                if self.current_kkt() != Some(sn) || !self.connection_open() {
+                    return Err(OpenKkmError::DeviceInactive(
+                        "АТОЛ: связь с ККТ прервалась перед отменой документа — отмена не \
+                         выполнялась. Проверьте связь с ККТ и повторите"
+                            .into(),
+                    ));
+                }
+                self.dispatch_fiscal(&task, timeout, sn).await
+            }
+            None => self.dispatch_json(&task, timeout).await,
         }
     }
 
@@ -1053,9 +1268,11 @@ impl Atol5Driver {
     }
 
     // Захватываем сессию до запуска задачи: после тайм-аута в очереди не останется повторного чека.
-    async fn run_dto_call<T: Send + 'static>(
+    // Блокировка ККТ `hold` передаётся в задачу и отпускается только после возврата DLL.
+    async fn run_dto_call<T: Send + ?Sized + 'static>(
         session: &Arc<Mutex<T>>,
         busy: &Arc<AtomicBool>,
+        hold: Option<KktHold>,
         total_timeout: Duration,
         operation: impl FnOnce(&T) -> Result<Value> + Send + 'static,
     ) -> Result<Value> {
@@ -1065,9 +1282,13 @@ impl Atol5Driver {
             )
         })?;
         busy.store(true, Ordering::SeqCst);
+        let state = Arc::new(std::sync::Mutex::new(CallState::default()));
+        let serial = hold.as_ref().map(|h| h.serial.clone());
         let call = DllCallGuard {
             busy: Arc::clone(busy),
+            state: Arc::clone(&state),
             _session: guard,
+            hold,
         };
         let mut join = tokio::task::spawn_blocking(move || {
             let result = operation(&call._session);
@@ -1080,9 +1301,17 @@ impl Atol5Driver {
                 "Сбой задачи АТОЛ DTO10: {e}"
             ))),
             Err(_) => {
-                // Отменяет ещё не начатую задачу. Запущенная DLL удержит сессию до возврата;
-                // до него operation_in_flight() сообщает, что устройство занято.
+                // Отменяет ещё не начатую задачу. Запущенная DLL удержит сессию и блокировку
+                // ККТ до возврата; до него operation_in_flight() сообщает, что устройство
+                // занято, а другие экземпляры драйвера этой ККТ — что ККТ занята.
                 join.abort();
+                if let Some(serial) = serial {
+                    let mut st = lock_state(&state);
+                    if !st.done {
+                        st.abandoned = true;
+                        *abandoned_calls().entry(serial).or_default() += 1;
+                    }
+                }
                 Err(OpenKkmError::Timeout {
                     timeout_ms: total_timeout.as_millis() as u64,
                     context: "Тайм-аут выполнения JSON-задания АТОЛ DTO10".to_string(),
@@ -1159,6 +1388,7 @@ impl Atol5Driver {
         // команды: внутри команды он закрывается в её конце (end_command).
         let close_after = self.settings.close_port_after_command && !self.holding;
         let busy = Arc::clone(&self.dll_busy);
+        let hold = lock_slot(&self.kkt_hold).clone();
         match &mut self.backend {
             AtolBackend::Dto10(session_arc) => {
                 let task_owned = task.clone();
@@ -1166,7 +1396,7 @@ impl Atol5Driver {
                 let opened = Arc::new(AtomicBool::new(false));
                 let opened_c = Arc::clone(&opened);
                 let result =
-                    Self::run_dto_call(session_arc, &busy, total_timeout, move |session| {
+                    Self::run_dto_call(session_arc, &busy, hold, total_timeout, move |session| {
                         if !session.is_opened() {
                             if guarded {
                                 return Err(Self::link_changed("сессия DTO10 закрыта"));
@@ -2495,42 +2725,10 @@ impl Atol5Driver {
             "RegisterCheck" | "PrintDocument" => {
                 let task = self.build_register_check_task(request)?;
                 let fiscal = task["type"] != "nonFiscal";
-                if fiscal {
-                    // До отмены «зависшего» документа: сначала определение ККТ и сверка
-                    // предыдущей операции.
-                    self.ensure_fiscal_ready().await?;
-                }
-                if fiscal
-                    && request
-                        .cancel_opened_check
-                        .unwrap_or(self.settings.auto_cancel_opened_check)
-                {
-                    // Best-effort abort any stale opened document before opening a new one
-                    let _ = self
-                        .run_json_task(&json!({ "type": "cancelDocument" }), Duration::from_secs(5))
-                        .await;
-                }
-                let out = match self.run_json_task(&task, timeout).await {
-                    Ok(v) => v,
-                    Err(OpenKkmError::FiscalDevice { code, ref message })
-                        if fiscal
-                            && self.settings.auto_open_shift
-                            && (code == 68
-                                || message.to_lowercase().contains("смена закрыта")
-                                || message.to_lowercase().contains("смена не открыта")) =>
-                    {
-                        tracing::info!(
-                            "ATOL shift is closed — auto-opening shift before RegisterCheck"
-                        );
-                        let open_task = json!({
-                            "type": "openShift",
-                            "operator": Self::build_operator(request.cashier_name.as_deref(), request.cashier_vatin.as_deref()),
-                        });
-                        let _ = self.run_json_task(&open_task, timeout).await?;
-                        self.cached_info.session_state = 2;
-                        self.run_json_task(&task, timeout).await?
-                    }
-                    Err(e) => return Err(e),
+                let out = if fiscal {
+                    self.run_receipt(request, &task, timeout).await?
+                } else {
+                    self.run_json_task(&task, timeout).await?
                 };
                 // Print extra non-fiscal copies if NumberCopies > 1
                 let copies = request.number_copies.unwrap_or(1);
@@ -2679,11 +2877,12 @@ impl Atol5Driver {
                             ));
                         };
                         // Снятие блокировки — под блокировкой ККТ, по свежему состоянию реестра.
-                        let _lock = match owner.as_deref() {
+                        let _hold = match owner.as_deref() {
                             Some(sn) => {
-                                let guard = Self::lock_kkt(sn, Duration::ZERO).await?;
+                                let hold =
+                                    Self::hold_kkt(&self.kkt_hold, sn, Duration::ZERO).await?;
                                 self.refresh_pending_from_registry(sn);
-                                Some(guard)
+                                Some(hold)
                             }
                             None => None,
                         };
@@ -2694,8 +2893,15 @@ impl Atol5Driver {
                         Ok(CommandResponse::ok(&request.command, id_cmd, num))
                     }
                     "CancelOpenedCheck" | "ClearCheck" => {
-                        let _ = self
-                            .run_json_task(&json!({ "type": "cancelDocument" }), timeout)
+                        // Отмена — под блокировкой ККТ, после сверки предыдущей операции: открытый
+                        // документ может принадлежать операции другого экземпляра драйвера.
+                        let owner = self.ensure_kkt_identified().await?;
+                        let _hold = match owner.as_deref() {
+                            Some(sn) => Some(Self::hold_kkt(&self.kkt_hold, sn, timeout).await?),
+                            None => None,
+                        };
+                        self.ensure_fiscal_ready_locked(owner.as_deref()).await?;
+                        self.cancel_open_document_locked(owner.as_deref(), timeout)
                             .await?;
                         Ok(CommandResponse::ok(&request.command, id_cmd, num))
                     }
@@ -2886,18 +3092,25 @@ mod tests {
         let session = Arc::new(Mutex::new(()));
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let busy = Arc::new(AtomicBool::new(false));
-        let result =
-            Atol5Driver::run_dto_call(&session, &busy, Duration::from_millis(20), move |_| {
+        let result = Atol5Driver::run_dto_call(
+            &session,
+            &busy,
+            None,
+            Duration::from_millis(20),
+            move |_| {
                 let _ = wait.recv_timeout(Duration::from_secs(2));
                 Ok(json!({}))
-            })
-            .await;
+            },
+        )
+        .await;
         assert!(matches!(result, Err(OpenKkmError::Timeout { .. })));
         assert!(session.try_lock().is_err());
         assert!(
-            Atol5Driver::run_dto_call(&session, &busy, Duration::from_secs(1), |_| Ok(json!({})))
-                .await
-                .is_err()
+            Atol5Driver::run_dto_call(&session, &busy, None, Duration::from_secs(1), |_| Ok(
+                json!({})
+            ))
+            .await
+            .is_err()
         );
         let _ = release.send(());
         assert!(tokio::time::timeout(Duration::from_secs(1), session.lock())
@@ -2916,6 +3129,7 @@ mod tests {
         let result = Atol5Driver::run_dto_call(
             &session,
             &drv.dll_busy,
+            None,
             Duration::from_millis(20),
             move |_| {
                 let _ = wait.recv_timeout(Duration::from_secs(5));
@@ -2936,9 +3150,13 @@ mod tests {
         // Сессия освобождена после сброса признака.
         assert!(session.try_lock().is_ok());
         // Успешный вызов не оставляет признак.
-        let ok = Atol5Driver::run_dto_call(&session, &drv.dll_busy, Duration::from_secs(1), |_| {
-            Ok(json!({}))
-        })
+        let ok = Atol5Driver::run_dto_call(
+            &session,
+            &drv.dll_busy,
+            None,
+            Duration::from_secs(1),
+            |_| Ok(json!({})),
+        )
         .await;
         assert!(ok.is_ok());
         assert!(!drv.operation_in_flight());
@@ -5197,6 +5415,228 @@ mod tests {
             .await?;
         assert!(!resp.message.contains("ФД №11"), "{}", resp.message);
         assert_eq!(resp.info.map(|i| i.kkt_number).unwrap_or_default(), KKT_B);
+        Ok(())
+    }
+
+    type DtoHandler = Arc<dyn Fn(&str) -> Result<Value> + Send + Sync>;
+
+    /// Сессия DTO10-заглушка: обработчик получает тип задания.
+    struct FakeDto {
+        handler: DtoHandler,
+    }
+
+    impl DtoSession for FakeDto {
+        fn is_opened(&self) -> bool {
+            true
+        }
+        fn close(&self) {}
+        fn process_json(&self, task: &Value) -> Result<Value> {
+            (self.handler)(task["type"].as_str().unwrap_or_default())
+        }
+    }
+
+    fn dto_driver(
+        id: &str,
+        handler: impl Fn(&str) -> Result<Value> + Send + Sync + 'static,
+    ) -> Atol5Driver {
+        let cfg = shared_cfg(id);
+        let key = Atol5Driver::device_key(&cfg);
+        let session: Box<dyn DtoSession> = Box::new(FakeDto {
+            handler: Arc::new(handler),
+        });
+        Atol5Driver::build(
+            cfg,
+            AtolBackend::Dto10(Arc::new(Mutex::new(session))),
+            Some(key),
+        )
+    }
+
+    /// Ревью (критично): тайм-аут ответа освобождал блокировку ККТ, хотя вызов DLL продолжал
+    /// пробивать чек. Второй экземпляр драйвера той же ККТ видел прежний номер ФД, «сверял»
+    /// операцию как непробитую и пробивал второй чек. Теперь блокировка ККТ держится до
+    /// фактического возврата DLL: второй экземпляр не сверяет и не пробивает документ.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn timed_out_dll_call_keeps_kkt_locked_for_other_driver() -> Result<()> {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        const KKT: &str = "00106700000060-dll-hang";
+        let fd = Arc::new(AtomicU64::new(10));
+        let sold_b = Arc::new(AtomicUsize::new(0));
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Mutex::new(wait);
+        let status = |fd: &AtomicU64| {
+            Ok(
+                json!({"fnStatus":{"fiscalDocumentNumber": fd.load(Ordering::SeqCst), "serial": FN_SERIAL}}),
+            )
+        };
+        let fd_a = Arc::clone(&fd);
+        let mut a = dto_driver("atol-dll-hang-a", move |kind| match kind {
+            "getDeviceInfo" => Ok(json!({"deviceInfo":{"serial": KKT}})),
+            "getFnStatus" => status(&fd_a),
+            "sell" => {
+                // DLL «зависла»: чек пробивается уже после тайм-аута ответа кассе.
+                if let Ok(rx) = wait.lock() {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+                let n = fd_a.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(json!({"fiscalParams":{"fiscalDocumentNumber": n, "fiscalDocumentSign": "1"}}))
+            }
+            _ => Ok(json!({})),
+        });
+        let (fd_b, sold) = (Arc::clone(&fd), Arc::clone(&sold_b));
+        let mut b = dto_driver("atol-dll-hang-b", move |kind| match kind {
+            "getDeviceInfo" => Ok(json!({"deviceInfo":{"serial": KKT}})),
+            "getFnStatus" => status(&fd_b),
+            "getFnInfo" => Ok(json!({"fnInfo":{"serial": FN_SERIAL}})),
+            "getLastFiscalParams" => Ok(json!({"fiscalParams":{
+                "fiscalDocumentNumber": fd_b.load(Ordering::SeqCst), "fiscalDocumentSign": "1",
+                "total": 10.0, "receiptType": "sell"}})),
+            "sell" => {
+                sold.fetch_add(1, Ordering::SeqCst);
+                let n = fd_b.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(json!({"fiscalParams":{"fiscalDocumentNumber": n, "fiscalDocumentSign": "1"}}))
+            }
+            _ => Ok(json!({})),
+        });
+        let first = a
+            .run_json_task(&sell_task(10.0), Duration::from_millis(200))
+            .await;
+        assert!(
+            matches!(first, Err(OpenKkmError::Indeterminate(_))),
+            "{first:?}"
+        );
+        assert!(a.operation_in_flight(), "вызов DLL ещё идёт");
+        // Вызов DLL экземпляра A ещё идёт: B не сверяет и не пробивает чек.
+        let busy = |res: &Result<Value>| matches!(res, Err(OpenKkmError::DeviceInactive(m)) if m.contains(KKT) && m.contains("не завершился"));
+        let second = b
+            .run_json_task(&sell_task(10.0), Duration::from_millis(500))
+            .await;
+        assert!(busy(&second), "{second:?}");
+        let ready = b.ensure_fiscal_ready().await.map(|_| Value::Null);
+        assert!(busy(&ready), "{ready:?}");
+        assert_eq!(sold_b.load(Ordering::SeqCst), 0, "второй чек не отправлен");
+        assert_eq!(fd.load(Ordering::SeqCst), 10);
+        // DLL завершила чек (ФД №11) — блокировка освобождена, сверка видит пробитый чек.
+        let _ = release.send(());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while a.operation_in_flight() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!a.operation_in_flight());
+        let third = b
+            .run_json_task(&sell_task(10.0), Duration::from_millis(500))
+            .await;
+        assert!(
+            matches!(
+                third,
+                Err(OpenKkmError::FiscalDevice {
+                    code: RECONCILED_PRINTED_CODE,
+                    ..
+                })
+            ),
+            "{third:?}"
+        );
+        assert_eq!(sold_b.load(Ordering::SeqCst), 0, "второй чек не отправлен");
+        pending_registry().by_kkt.remove(KKT);
+        Ok(())
+    }
+
+    /// Ревью: ручная отмена открытого документа (CancelOpenedCheck) отправлялась без
+    /// блокировки ККТ — посреди фискальной операции другого экземпляра драйвера той же ККТ
+    /// и при её несверенном исходе. Теперь отмена ждёт блокировку ККТ, перечитывает реестр и
+    /// не выполняется, пока операция другого экземпляра не сверена.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancel_opened_check_waits_for_kkt_lock_and_reconciliation() -> Result<()> {
+        const KKT: &str = "00106700000061-cancel";
+        let busy = Arc::new(AtomicBool::new(false));
+        let overlap = Arc::new(AtomicBool::new(false));
+        let lose_reply = Arc::new(AtomicBool::new(false));
+        let lost_sale = Arc::new(AtomicBool::new(false));
+        let kkt = |busy: Arc<AtomicBool>, overlap: Arc<AtomicBool>, lose: Arc<AtomicBool>| {
+            let lost = Arc::clone(&lost_sale);
+            scripted_kkt(move |kind, _| match kind {
+                "getDeviceInfo" => Some(json!({"deviceInfo":{"serial": KKT}})),
+                // После чека с потерянным ответом номер ФД вырос на 2 — исход не подтверждён.
+                "getFnStatus" if lose.load(Ordering::SeqCst) && lost.load(Ordering::SeqCst) => {
+                    Some(json!({"fnStatus":{"fiscalDocumentNumber": 12, "serial": FN_SERIAL}}))
+                }
+                "getFnStatus" => fn_status_10(),
+                "cancelDocument" => {
+                    if busy.load(Ordering::SeqCst) {
+                        overlap.store(true, Ordering::SeqCst);
+                    }
+                    Some(json!({}))
+                }
+                "sell" if lose.load(Ordering::SeqCst) => {
+                    lost.store(true, Ordering::SeqCst);
+                    None
+                }
+                "sell" => {
+                    busy.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(400));
+                    busy.store(false, Ordering::SeqCst);
+                    fiscal_ok()
+                }
+                _ => Some(json!({})),
+            })
+        };
+        let (mx, _) = kkt(
+            Arc::clone(&busy),
+            Arc::clone(&overlap),
+            Arc::clone(&lose_reply),
+        );
+        let (my, seen_y) = kkt(
+            Arc::clone(&busy),
+            Arc::clone(&overlap),
+            Arc::clone(&lose_reply),
+        );
+        let mut x = Atol5Driver::new_shared(shared_cfg("atol-cancel-x"), Box::new(mx));
+        let mut y = Atol5Driver::new_shared(shared_cfg("atol-cancel-y"), Box::new(my));
+        let cancel = CommandRequest {
+            command: "DoAdditionalAction".into(),
+            additional_actions: Some("CancelOpenedCheck".into()),
+            timeout: Some(5),
+            ..Default::default()
+        };
+        let first = tokio::spawn(async move {
+            let res = x
+                .run_json_task(&sell_task(10.0), Duration::from_secs(3))
+                .await;
+            (x, res)
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !busy.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(busy.load(Ordering::SeqCst), "чек экземпляра X начат");
+        let res = y.execute(&cancel).await;
+        assert!(res.is_ok(), "{res:?}");
+        let (mut x, sold) = first
+            .await
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        assert!(sold.is_ok(), "{sold:?}");
+        assert!(
+            !overlap.load(Ordering::SeqCst),
+            "отмена документа отправлена во время чека другого экземпляра"
+        );
+        // Исход чека X неизвестен — Y не отменяет документ, который может быть его.
+        lose_reply.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            x.run_json_task(&sell_task(10.0), Duration::from_millis(300))
+                .await,
+            Err(OpenKkmError::Indeterminate(_))
+        ));
+        let before = sent(&seen_y, "cancelDocument");
+        let res = y.execute(&cancel).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::DeviceInactive(m)) if m.contains("не сверена")),
+            "{res:?}"
+        );
+        assert_eq!(
+            sent(&seen_y, "cancelDocument"),
+            before,
+            "отмена не отправлена"
+        );
+        pending_registry().by_kkt.remove(KKT);
         Ok(())
     }
 }
