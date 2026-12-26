@@ -985,7 +985,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         <details class="card">
           <summary>Для разработчиков и связь с поддержкой</summary>
           <p><strong>Команды API.</strong> Откройте <a href="/swagger" target="_blank" rel="noopener">справочник Swagger</a>. Для проверки состояния первой кассы отправьте на <code>POST /Execute</code> запрос <code>{"Command":"GetDataKKT","NumDevice":1}</code>. Замените номер на номер устройства из настроек.</p>
-          <p><strong>Как избежать повторной оплаты?</strong> Для каждой новой операции формируйте уникальный UUID в <code>IdCommand</code>. Для долгой операции с <code>Timeout: 0</code> ответ <code>Status = 1</code> означает, что выполнение продолжается. Запросите результат командой <code>GetRezult</code> с тем же <code>IdCommand</code> до принятия решения о повторе.</p>
+          <p><strong>Как избежать повторной оплаты?</strong> Для каждой новой операции формируйте уникальный UUID в <code>IdCommand</code>. Для долгой операции с <code>WaitTimeout: 0</code> (или через <code>POST /Execute/async</code>) ответ <code>Status = 1</code> означает, что выполнение продолжается. Запросите результат командой <code>GetRezult</code> с тем же <code>IdCommand</code> до принятия решения о повторе.</p>
           <p>Разработчик — Денис Матаков (<a href="https://mtkv.ru" target="_blank" rel="noopener">МТКВ</a>) · <a href="mailto:d@mtkv.ru" target="_blank" rel="noopener">d@mtkv.ru</a> · <a href="https://github.com/matacoder/openkkm" target="_blank" rel="noopener">Проект на GitHub</a>.</p>
         </details>
       </div>

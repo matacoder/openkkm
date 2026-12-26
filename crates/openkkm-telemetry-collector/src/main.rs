@@ -941,56 +941,15 @@ fn spawn_monthly_standards_audit(st: Arc<CollectorState>) {
     });
 }
 
+/// Контракт v1 HTTP API OpenKKM (docs/openapi/openkkm-v1.yaml в JSON) — тот же документ,
+/// что отдаёт сервер OpenKKM по `/openapi.json`.
+const OPENAPI_V1_JSON: &str = include_str!("../../openkkm-server/src/openapi_v1.json");
+
 async fn openapi_json() -> impl IntoResponse {
-    Json(json!({
-        "openapi": "3.1.0",
-        "info": {
-            "title": "OpenKKM API — Кассовый и эквайринговый сервер на Rust",
-            "version": env!("CARGO_PKG_VERSION"),
-            "description": "Полный справочник API OpenKKM: фискальные чеки ФФД 1.2 (АТОЛ Платформа 5.0), маркировка Честный ЗНАК (Разрешительный режим + ТС ПИоТ), банковский эквайринг INPAS SmartSale (PAX S300 / PAX Q25 / Verifone), Plug & Play автопоиск, проверка драйверов и автообновление.",
-            "contact": {
-                "name": "Денис Матаков (МТКВ)",
-                "url": "https://mtkv.ru",
-                "email": "d@mtkv.ru"
-            }
-        },
-        "servers": [
-            { "url": "http://127.0.0.1:5893", "description": "Локальный сервер OpenKKM на кассе" }
-        ],
-        "paths": {
-            "/Execute": {
-                "post": {
-                    "summary": "Выполнение команд ККТ и эквайринга (List, XReport, OpenShift, RegisterCheck, CloseShift, PayByPaymentCard, ReturnPaymentByPaymentCard, Settlement, GetGoodCodeData, GetDataKKT)",
-                    "requestBody": {
-                        "required": true,
-                        "content": {
-                            "application/json": {
-                                "schema": {
-                                    "type": "object",
-                                    "required": ["Command"],
-                                    "properties": {
-                                        "Command": { "type": "string" },
-                                        "NumDevice": { "type": "integer" },
-                                        "IdCommand": { "type": "string" }
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    "responses": { "200": { "description": "Результат выполнения команды (Status: 0 = Ок, 5 = AlreadyDone из WAL, 2 = Ошибка)" } }
-                }
-            },
-            "/health": { "get": { "summary": "Статус сервера и подключённых устройств", "responses": { "200": { "description": "OK" } } } },
-            "/api/drivers": { "get": { "summary": "Проверка драйверов АТОЛ ДТО 10 (fptr10) и INPAS SmartSale", "responses": { "200": { "description": "Диагностический отчёт" } } } },
-            "/api/devices": { "get": { "summary": "Список настроенных устройств", "responses": { "200": { "description": "Устройства" } } } },
-            "/api/discover": { "post": { "summary": "Plug & Play поиск касс и терминалов (USB + LAN)", "responses": { "200": { "description": "Найденное оборудование" } } } },
-            "/api/browsers": { "get": { "summary": "Статус браузеров Chrome / Яндекс / Edge и расширения", "responses": { "200": { "description": "Статус браузеров" } } } },
-            "/api/browsers/install": { "post": { "summary": "Установка расширения Manifest V3 и Native Host в HKCU без прав админа", "responses": { "200": { "description": "OK" } } } },
-            "/api/autostart": { "get": { "summary": "Статус автозапуска без прав администратора", "responses": { "200": { "description": "OK" } } } },
-            "/api/telemetry": { "get": { "summary": "Статус анонимной отправки ошибок (Opt-Out)", "responses": { "200": { "description": "OK" } } } },
-            "/api/update/status": { "get": { "summary": "Статус автообновления (GitHub Releases + SHA-256)", "responses": { "200": { "description": "OK" } } } }
-        }
-    }))
+    (
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        OPENAPI_V1_JSON,
+    )
 }
 
 /// Публичная главная; `/?token=<DASHBOARD_TOKEN>` (старые закладки) ведёт на вход в дашборд.
@@ -1193,6 +1152,22 @@ mod tests {
             .await?;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let _ = std::fs::remove_file(file);
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn openapi_json_serves_contract_v1() -> Result<(), Box<dyn std::error::Error>> {
+        let (addr, server) = serve_state(test_state(temp_file("openapi"))).await?;
+        let spec: serde_json::Value = test_client()?
+            .get(format!("http://{addr}/openapi.json"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(spec["openapi"], "3.1.0");
+        assert!(spec["paths"]["/Execute/async"].is_object());
+        assert!(!spec.to_string().contains("AlreadyDone из WAL"));
         server.abort();
         Ok(())
     }

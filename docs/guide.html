@@ -138,7 +138,7 @@
           </div>
           <div class="box">
             <h3>Защита от двойного пробития (WAL)</h3>
-            <p>Каждый <code>IdCommand</code> сохраняется в журнал <code>data/commands_wal.jsonl</code>. При повторной отправке клиент получает кэшированный ответ (<code>Status = 5</code> / <code>AlreadyDone</code>), даже после перезапуска сервера.</p>
+            <p>Каждый <code>IdCommand</code> сохраняется в журнал <code>data/commands_wal.jsonl</code>. При повторной отправке клиент получает сохранённый ответ с исходным <code>Status</code> (обычно <code>0</code>), даже после перезапуска сервера.</p>
           </div>
           <div class="box">
             <h3>АТОЛ 5.x + ФФД 1.2 + Честный ЗНАК</h3>
@@ -338,8 +338,8 @@ cargo build --release</code></pre>
               <td>OpenKKM автоматически повторяет кадр до 3 раз. Если ошибка повторяется — проверьте скорость (<code>115200</code> / <code>9600</code>) или переведите PAX на Ethernet.</td>
             </tr>
             <tr>
-              <td><span class="tag-err">Status = 5 (AlreadyDone)</span></td>
-              <td>Кассовая программа повторно отправила запрос с уже использованным <code>IdCommand</code>.</td>
+              <td><span class="tag-err">Повтор с тем же IdCommand</span></td>
+              <td>Кассовая программа повторно отправила запрос с уже использованным <code>IdCommand</code>; пришёл сохранённый ответ первой операции с её исходным <code>Status</code>.</td>
               <td><span class="tag-ok">Это защита от дублей!</span> Чек НЕ пробит повторно — OpenKKM вернул результат первого успешного пробития из WAL. Для нового чека передайте новый UUID в <code>IdCommand</code>.</td>
             </tr>
             <tr>
