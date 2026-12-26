@@ -3016,7 +3016,7 @@ impl DeviceManager {
                 repeat_completed,
             ) {
                 Ok(warning) => auto_warning = warning,
-                Err(in_flight) => return *in_flight,
+                Err(previous) => return self.alias_repeat(&id_cmd, *previous).await,
             }
         }
 
@@ -3255,6 +3255,42 @@ impl DeviceManager {
             }
         }
         Ok(warning)
+    }
+
+    /// Повтор без IdCommand распознан как повтор команды `previous`: новая операция не
+    /// запускалась. IdCommand повтора (его присвоили расширение или сервер, и учётная
+    /// система могла получить именно его при обрыве связи) регистрируется в журнале как
+    /// псевдоним исходной команды — GetRezult по нему возвращает результат исходной.
+    async fn alias_repeat(
+        &self,
+        repeat_id: &str,
+        mut previous: CommandResponse,
+    ) -> CommandResponse {
+        let original = previous.id_command.clone();
+        if repeat_id.is_empty() || original.is_empty() || repeat_id == original {
+            return previous;
+        }
+        match self
+            .store
+            .register_alias(repeat_id, &original, previous.clone())
+            .await
+        {
+            Ok(()) => {
+                previous.warning = format!(
+                    "{}. IdCommand повтора ({repeat_id}) связан с исходной командой: \
+                     GetRezult по нему вернёт её результат",
+                    previous.warning
+                );
+            }
+            Err(e) => {
+                tracing::warn!(%e, repeat_id, original, "Не удалось связать IdCommand повтора с исходной командой");
+                previous.warning = format!(
+                    "{}. Используйте для GetRezult IdCommand={original}",
+                    previous.warning
+                );
+            }
+        }
+        previous
     }
 
     /// Действует ли ещё резерв: `Some(запись журнала)` — держать, `None` — снять.
@@ -4303,8 +4339,11 @@ impl DeviceManager {
         match self.store.get(id_cmd) {
             Some(mut rec) => {
                 if rec.response.indeterminate {
-                    if let Some(updated) =
-                        self.reconcile_with_late_result(id_cmd, &rec.response).await
+                    // По IdCommand записи (для псевдонима — исходной команды).
+                    let own_id = rec.id_command.clone();
+                    if let Some(updated) = self
+                        .reconcile_with_late_result(&own_id, &rec.response)
+                        .await
                     {
                         rec.response = updated;
                     }

@@ -48,11 +48,21 @@ pub struct IdempotencyEntry {
     /// после перезапуска восстанавливается связь «отпечаток → IdCommand».
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_id: bool,
+    /// Псевдоним: IdCommand повтора, распознанного как повтор этой команды (запрос без
+    /// IdCommand, которому расширение или сервер присвоили новый идентификатор). Запись
+    /// псевдонима хранит лишь ссылку и снимок ответа; по IdCommand псевдонима возвращается
+    /// актуальная запись исходной команды.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias_of: Option<String>,
 }
 
 impl IdempotencyEntry {
-    /// Записи, которые нельзя вытеснять: незавершённые и требующие сверки.
+    /// Записи, которые нельзя вытеснять: незавершённые и требующие сверки. Псевдоним
+    /// вытесняется в общем порядке (исходная запись защищена сама).
     fn protected(&self) -> bool {
+        if self.alias_of.is_some() {
+            return false;
+        }
         let r = &self.record;
         matches!(r.status, ExecuteStatus::Run | ExecuteStatus::NotRun)
             || r.response.indeterminate
@@ -423,6 +433,9 @@ fn attach_processing(response: &mut CommandResponse, stage: &CommandStage) {
 
 /// Восстановление незавершённой после перезапуска команды: исход неизвестен.
 fn recover_interrupted(entry: &mut IdempotencyEntry) {
+    if entry.alias_of.is_some() {
+        return;
+    }
     let rec = &mut entry.record;
     if !matches!(rec.status, ExecuteStatus::Run | ExecuteStatus::NotRun) {
         return;
@@ -656,8 +669,28 @@ impl CommandStore {
             .iter()
             .rev()
             .take(limit)
-            .filter_map(|(_, id)| index.lookup(id).ok().flatten().map(|e| e.record))
+            .filter_map(|(_, id)| index.lookup(id).ok().flatten())
+            .filter(|e| e.alias_of.is_none())
+            .map(|e| e.record)
             .collect()
+    }
+
+    /// Регистрирует `alias` как псевдоним команды `target`: GetRezult и повтор с IdCommand
+    /// псевдонима получают актуальную запись исходной команды. `snapshot` — ответ на момент
+    /// регистрации (возвращается, если исходная запись вытеснена). Уже существующая запись
+    /// с IdCommand псевдонима не заменяется.
+    pub async fn register_alias(
+        &self,
+        alias: &str,
+        target: &str,
+        snapshot: CommandResponse,
+    ) -> Result<()> {
+        if alias.is_empty() || target.is_empty() || alias == target {
+            return Ok(());
+        }
+        let (alias, target) = (alias.to_owned(), target.to_owned());
+        self.blocking(move |s| s.register_alias(&alias, &target, snapshot))
+            .await
     }
 
     /// Число записей в индексе дедупликации.
@@ -675,8 +708,51 @@ impl CommandStore {
 }
 
 impl Shared {
+    /// Запись команды; для псевдонима — запись исходной команды (если она ещё в журнале).
     fn get_entry(&self, id: &str) -> Result<Option<IdempotencyEntry>> {
+        let index = self.index.read().map_err(storage)?;
+        let entry = index.lookup(id)?;
+        let Some(target) = entry.as_ref().and_then(|e| e.alias_of.clone()) else {
+            return Ok(entry);
+        };
+        Ok(match index.lookup(&target)? {
+            Some(original) if original.alias_of.is_none() => Some(original),
+            _ => entry,
+        })
+    }
+
+    /// Запись с этим IdCommand без разрешения псевдонима.
+    fn get_own_entry(&self, id: &str) -> Result<Option<IdempotencyEntry>> {
         self.index.read().map_err(storage)?.lookup(id)
+    }
+
+    fn register_alias(&self, alias: &str, target: &str, snapshot: CommandResponse) -> Result<()> {
+        let _w = self.writer.lock().map_err(storage)?;
+        if self.get_own_entry(alias)?.is_some() {
+            return Ok(());
+        }
+        // Ссылка всегда на исходную команду, а не на другой псевдоним.
+        let target = match self.get_own_entry(target)?.and_then(|e| e.alias_of) {
+            Some(original) => original,
+            None => target.to_owned(),
+        };
+        if target == alias {
+            return Ok(());
+        }
+        self.persist(&IdempotencyEntry {
+            record: CommandRecord {
+                id_command: alias.into(),
+                status: snapshot.status,
+                updated_at: Utc::now(),
+                response: snapshot,
+            },
+            fingerprint: None,
+            fingerprint_version: FINGERPRINT_VERSION,
+            stage: None,
+            target: None,
+            auto_id: false,
+            alias_of: Some(target),
+        })
     }
 
     fn begin(
@@ -738,6 +814,7 @@ impl Shared {
             fingerprint_version: FINGERPRINT_VERSION,
             stage: None,
             auto_id,
+            alias_of: None,
         })?;
         Ok(None)
     }
@@ -749,7 +826,7 @@ impl Shared {
             updated_at: Utc::now(),
             response,
         };
-        Ok(match self.get_entry(id)? {
+        Ok(match self.get_own_entry(id)? {
             Some(e) => IdempotencyEntry { record, ..e },
             None => IdempotencyEntry {
                 record,
@@ -758,6 +835,7 @@ impl Shared {
                 stage: None,
                 target: None,
                 auto_id: false,
+                alias_of: None,
             },
         })
     }
@@ -1884,6 +1962,50 @@ mod tests {
         drop(store);
         let reopened = CommandStore::open(Some(path.clone()), 100)?;
         assert_eq!(reopened.len(), 20);
+        drop(reopened);
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Псевдоним IdCommand повтора: возвращает актуальную запись исходной команды, не
+    /// попадает в историю, ссылается только на исходную команду и сохраняется в журнале.
+    #[tokio::test]
+    async fn alias_resolves_to_original_and_survives_reopen() -> TestResult {
+        let path = path();
+        {
+            let store = CommandStore::open(Some(path.clone()), 100)?;
+            store.try_begin("orig", "RegisterCheck", 1).await?;
+            let snapshot = store.get("orig").ok_or("нет записи")?.response;
+            store
+                .register_alias("rep-1", "orig", snapshot.clone())
+                .await?;
+            // Псевдоним псевдонима ссылается на исходную команду.
+            store.register_alias("rep-2", "rep-1", snapshot).await?;
+            let mut done = CommandResponse::ok("RegisterCheck", "orig", 1);
+            done.check_number = Some(7);
+            store.update("orig", done).await?;
+            for id in ["rep-1", "rep-2"] {
+                let rec = store.get(id).ok_or("нет псевдонима")?;
+                assert_eq!(rec.id_command, "orig");
+                assert_eq!(rec.status, ExecuteStatus::Ok);
+                assert_eq!(rec.response.check_number, Some(7));
+            }
+            assert_eq!(
+                store.get_entry("rep-2")?.and_then(|e| e.alias_of),
+                None,
+                "возвращается запись исходной команды"
+            );
+            assert!(store.recent(10).iter().all(|r| r.id_command == "orig"));
+            // Существующая запись не заменяется псевдонимом.
+            store
+                .register_alias("orig", "rep-1", CommandResponse::default())
+                .await?;
+            assert_eq!(store.get("orig").map(|r| r.status), Some(ExecuteStatus::Ok));
+        }
+        let reopened = CommandStore::open(Some(path.clone()), 100)?;
+        let rec = reopened.get("rep-2").ok_or("псевдоним не сохранён")?;
+        assert_eq!(rec.id_command, "orig");
+        assert_eq!(rec.response.check_number, Some(7));
         drop(reopened);
         cleanup(&path);
         Ok(())

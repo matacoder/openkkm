@@ -643,3 +643,85 @@ async fn addin_generated_id_is_deduplicated_by_body() -> TestResult {
     mgr.shutdown_all().await;
     Ok(())
 }
+
+// Ревью: повтор без IdCommand получал в расширении новый IdCommand B, сервер распознавал
+// выполняющуюся команду A и возвращал её статус, но B нигде не регистрировал: при потере
+// этого ответа учётная система (знающая только B) получала на GetRezult(B) «не найдено».
+// Теперь B регистрируется в журнале как псевдоним A — GetRezult(B) возвращает результат A,
+// в том числе после перезапуска сервера.
+#[tokio::test]
+async fn addin_repeat_id_is_alias_of_original_in_journal() -> TestResult {
+    let dir = temp_dir();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let mgr = DeviceManager::new(base_config(&dir.to_string_lossy()), None)?;
+    mgr.upsert_device(hung_atol(3, port, 3000)).await?;
+    let app = router(mgr.clone());
+    let send = |id: &'static str| {
+        let app = app.clone();
+        async move {
+            let body = json!({"Command":"RegisterCheck","NumDevice":3,"TaxVariant":0,"Cash":10.0,
+                "IdCommand": id,
+                "CheckStrings":[{"Register":{"Name":"Кофе","Quantity":1,"Price":10,"Tax":22}}]});
+            let req = Request::builder()
+                .method("POST")
+                .uri("/Execute/async")
+                .header("Content-Type", "application/json")
+                .header(openkkm_core::api::AUTO_ID_HEADER, "1")
+                .body(Body::from(body.to_string()))?;
+            let resp = app.oneshot(req).await?;
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await?;
+            Ok::<CommandResponse, Box<dyn std::error::Error>>(serde_json::from_slice(&bytes)?)
+        }
+    };
+    let first = send("addin-alias-a").await?;
+    assert_eq!(first.id_command, "addin-alias-a");
+    let second = send("addin-alias-b").await?;
+    assert_eq!(second.id_command, "addin-alias-a", "{second:?}");
+    assert!(
+        second.warning.contains("addin-alias-b"),
+        "{}",
+        second.warning
+    );
+    // Ответ на повтор потерян: учётная система знает только IdCommand повтора.
+    let rezult = post(
+        &app,
+        json!({"Command":"GetRezult","IdCommand":"addin-alias-b"}),
+    )
+    .await?;
+    assert_eq!(rezult.status, ExecuteStatus::Ok, "{}", rezult.error);
+    let inner = rezult.rezult.ok_or("нет Rezult")?;
+    assert_eq!(inner.id_command, "addin-alias-a");
+    assert_eq!(inner.command, "RegisterCheck");
+    // Повтор с тем же IdCommand повтора — снова статус исходной команды, без новой операции.
+    let third = send("addin-alias-b").await?;
+    assert_eq!(third.id_command, "addin-alias-a", "{third:?}");
+    mgr.shutdown_all().await;
+    drop(app);
+    drop(mgr);
+    drop(listener);
+    // Псевдоним сохранён в журнале и переживает перезапуск (копия журнала: блокировку
+    // каталога держит ещё не завершившаяся задача зависшей команды).
+    let restarted = temp_dir();
+    std::fs::create_dir_all(&restarted)?;
+    std::fs::copy(
+        dir.join("commands_wal.jsonl"),
+        restarted.join("commands_wal.jsonl"),
+    )?;
+    let mgr = DeviceManager::new(base_config(&restarted.to_string_lossy()), None)?;
+    let app = router(mgr.clone());
+    let rezult = post(
+        &app,
+        json!({"Command":"GetRezult","IdCommand":"addin-alias-b"}),
+    )
+    .await?;
+    assert_eq!(rezult.status, ExecuteStatus::Ok, "{}", rezult.error);
+    let inner = rezult.rezult.ok_or("нет Rezult")?;
+    assert_eq!(inner.id_command, "addin-alias-a");
+    mgr.shutdown_all().await;
+    drop(app);
+    drop(mgr);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(restarted);
+    Ok(())
+}
