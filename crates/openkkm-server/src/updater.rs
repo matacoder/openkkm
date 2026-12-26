@@ -733,6 +733,14 @@ fn shift_open_error() -> OpenKkmError {
     OpenKkmError::InvalidRequest(SHIFT_OPEN_MESSAGE.into())
 }
 
+/// Ошибка установки: проверить наличие новой версии не удалось.
+fn update_check_failed(reason: &str) -> OpenKkmError {
+    OpenKkmError::Transport {
+        endpoint: "GitHub Releases".into(),
+        message: format!("Не удалось проверить обновления: {reason}"),
+    }
+}
+
 /// Отказ установки из-за состояния касс (смена, операция в полёте, параллельная
 /// установка): текст для ответа 409 без служебного префикса ошибки.
 pub fn safety_refusal_message(e: &OpenKkmError) -> Option<&str> {
@@ -778,6 +786,8 @@ pub struct AutoUpdater {
     /// Идёт установка (от проверки релиза до замены бинарника): второй вызов сразу
     /// получает отказ, а не скачивает обновление параллельно.
     install_running: Arc<std::sync::atomic::AtomicBool>,
+    /// Адрес API релизов (в тестах — локальный сервер).
+    releases_api: String,
 }
 
 /// Право на единственную установку обновления; освобождается при уничтожении.
@@ -880,6 +890,10 @@ impl AutoUpdater {
     }
 
     pub fn new(cfg: UpdateConfig) -> Arc<Self> {
+        Self::with_releases_api(cfg, "https://api.github.com".into())
+    }
+
+    fn with_releases_api(cfg: UpdateConfig, releases_api: String) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .user_agent(format!("OpenKKM/{}", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(30))
@@ -898,6 +912,7 @@ impl AutoUpdater {
             gate: InstallGate::default(),
             held: Mutex::new(None),
             install_running: Arc::default(),
+            releases_api,
         })
     }
 
@@ -928,7 +943,8 @@ impl AutoUpdater {
     pub async fn check_now(&self) -> UpdateStatus {
         let cfg = self.config.read().await.clone();
         let url = format!(
-            "https://api.github.com/repos/{}/releases/latest",
+            "{}/repos/{}/releases/latest",
+            self.releases_api.trim_end_matches('/'),
             cfg.github_repo.trim_matches('/')
         );
 
@@ -1030,6 +1046,11 @@ impl AutoUpdater {
         let _slot = self.begin_install()?;
         check_update_safety(force, safety)?;
         let st = self.check_now().await;
+        // Проверка не удалась (нет связи, отказ GitHub, неразборчивый ответ) — это не
+        // «установлена актуальная версия»: о новой версии ничего не известно.
+        if let Some(err) = st.last_error.as_deref() {
+            return Err(update_check_failed(err));
+        }
         if !st.update_available {
             return Ok((st, None));
         }
@@ -1607,6 +1628,37 @@ mod tests {
             }
         });
         Ok(base)
+    }
+
+    /// Ревью: ошибка проверки обновлений (нет связи, отказ GitHub, неразборчивый ответ)
+    /// выдавалась за «установлена актуальная версия». Теперь установка возвращает ошибку
+    /// с причиной, а статус проверки — `last_error` без признака доступной версии.
+    #[tokio::test]
+    async fn failed_update_check_is_error_not_up_to_date() -> TestResult {
+        let forbidden = serve_release("403 Forbidden").await?;
+        let garbage = serve_release("200 OK").await?;
+        // Порт закрытого слушателя: соединение отклоняется.
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+            format!("http://{}", l.local_addr()?)
+        };
+        let safety = FakeSafety::default();
+        for (api, reason) in [
+            (forbidden, "403"),
+            (garbage, "разбора ответа"),
+            (closed, "Нет связи"),
+        ] {
+            let updater = AutoUpdater::with_releases_api(UpdateConfig::default(), api);
+            let res = updater.apply_update(true, &safety).await;
+            let err = res.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(err.contains("Не удалось проверить обновления"), "{err}");
+            assert!(err.contains(reason), "{err}");
+            assert!(!updater.gate().is_installing(), "отказ не держит барьер");
+            let st = updater.check_now().await;
+            assert!(!st.update_available);
+            assert!(st.last_error.is_some_and(|e| e.contains(reason)));
+        }
+        Ok(())
     }
 
     #[tokio::test]

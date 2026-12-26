@@ -137,3 +137,21 @@ test("Причина запрета установки обновления ви
   assert.equal(els["sys-update-blocked"].classList.set.has("hidden"),true);
   assert.equal(els["btn-apply-update"].disabled,false);
 });
+
+test("Ошибка проверки обновлений не выдаётся за актуальную версию",()=>{
+  const mk=()=>({textContent:"",title:"",disabled:false,checked:false,classList:{set:new Set(),
+    add(c){this.set.add(c)},remove(c){this.set.delete(c)},toggle(c,on){on?this.set.add(c):this.set.delete(c)}}});
+  const els={"sys-update-text":mk(),"btn-apply-update":mk(),"sys-update-blocked":mk(),"sys-upd-auto":mk(),"sys-upd-shift":mk()};
+  ui.document={getElementById:id=>els[id]};
+  const failed={update_available:false,current_version:"0.8.0",checked_at:"2026-12-26T09:00:00Z",
+    last_error:"GitHub Releases вернул статус 403 Forbidden"};
+  ui.renderUpdateStatus(failed);
+  const text=els["sys-update-text"].textContent;
+  assert.match(text,/^Не удалось проверить обновления: GitHub Releases вернул статус 403/);
+  assert.doesNotMatch(text,/актуальная/);
+  assert.equal(els["btn-apply-update"].classList.set.has("hidden"),true);
+  assert.match(ui.updateCheckSummary(failed),/^Не удалось проверить обновления/);
+  assert.match(ui.updateCheckSummary({update_available:false,current_version:"0.8.0",checked_at:"2026-12-26T09:00:00Z"}),
+    /^Установлена актуальная версия v0\.8\.0$/);
+  assert.doesNotMatch(ui.updateCheckSummary({update_available:false,current_version:"0.8.0"}),/актуальная/);
+});

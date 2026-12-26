@@ -2357,6 +2357,13 @@ function fmtVer(v) {
   const s = String(v || "").trim().replace(/^v+/i, "");
   return s ? ("v" + s) : "";
 }
+// Итог проверки обновлений: ошибка проверки — не «актуальная версия».
+function updateCheckSummary(st) {
+  if (st.update_available && st.latest_version) return "Доступна версия " + fmtVer(st.latest_version);
+  if (st.last_error) return `Не удалось проверить обновления: ${st.last_error} (текущая версия ${fmtVer(st.current_version)})`;
+  if (!st.checked_at) return `Текущая версия ${fmtVer(st.current_version)} · обновления ещё не проверялись`;
+  return `Установлена актуальная версия ${fmtVer(st.current_version)}`;
+}
 let lastUpdateStatus;
 function renderUpdateStatus(st) {
   lastUpdateStatus = st;
@@ -2371,7 +2378,7 @@ function renderUpdateStatus(st) {
     txt.textContent = `Доступна новая версия ${fmtVer(st.latest_version)} (текущая ${fmtVer(st.current_version)})${defNote}`;
     btn.classList.remove("hidden");
   } else {
-    txt.textContent = `Установлена актуальная версия ${fmtVer(st.current_version)}` + (st.last_error ? ` (${st.last_error})` : "");
+    txt.textContent = updateCheckSummary(st);
     btn.classList.add("hidden");
   }
   // Установка из интерфейса невозможна (например, каталог программы недоступен для записи):
@@ -2425,7 +2432,7 @@ async function checkUpdates() {
   try {
     const st = await (await apiFetch("/api/update/check", { method: "POST" })).json();
     renderUpdateStatus(st);
-    toast(st.update_available ? ("Доступна версия " + fmtVer(st.latest_version)) : "Установлена актуальная версия");
+    toast(updateCheckSummary(st));
   } catch (e) { showFailure(e); }
   finally {
     if (btn) { btn.disabled = false; btn.textContent = "Проверить обновления"; }
