@@ -545,6 +545,28 @@ impl InstallTxn {
     }
 }
 
+/// Токен захвата порта для переноса скачанного EXE в каталог установки. Порт обычно
+/// держит уже установленная копия, а её токен лежит в её каталоге данных (конфигурация
+/// `install_dir/openkkm.toml`), а не рядом со скачанным файлом. Если установленной копии
+/// нет или её токен недоступен — токен из каталога данных конфигурации `config_path`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn relocation_takeover_token(
+    config_path: &Path,
+    install_dir: &Path,
+) -> crate::service::TakeoverCredential {
+    let installed = install_dir.join("openkkm.toml");
+    if installed.is_file() {
+        match crate::service::TakeoverToken::read_for_config(&installed) {
+            Ok(token) => return Ok(token),
+            Err(reason) => tracing::info!(
+                reason = %reason,
+                "Токен захвата установленной копии недоступен, используется токен рядом с запущенным файлом"
+            ),
+        }
+    }
+    crate::service::TakeoverToken::read_for_config(config_path)
+}
+
 /// On Windows, when launched from a transient folder (Downloads / Desktop / Temp) or under a
 /// release download filename (`openkkm-server-windows-x86_64 (3).exe`), automatically install into
 /// `%LOCALAPPDATA%\OpenKKM\openkkm-server.exe`, create Desktop & Start Menu shortcuts, launch the
@@ -588,7 +610,7 @@ pub async fn maybe_relocate_to_install_dir(
         };
         let Ok((listener, replaced)) = crate::service::graceful_bind(
             addr,
-            &crate::service::TakeoverToken::read_for_config(config_path),
+            &relocation_takeover_token(config_path, &install_dir),
         )
         .await
         else {
@@ -1835,5 +1857,53 @@ mod tests {
         );
         assert!(d.contains("[Desktop Entry]"));
         assert!(d.contains("X-GNOME-Autostart-enabled=true"));
+    }
+    // Ревью: при запуске скачанного EXE токен захвата искался только рядом с загрузкой —
+    // работающую установленную копию нельзя было штатно остановить. Сначала берётся токен
+    // из каталога данных установленной копии, при его отсутствии — рядом с загрузкой.
+    #[test]
+    fn relocation_uses_installed_instance_takeover_token(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::service::TakeoverToken;
+        let root = std::env::temp_dir().join(format!("openkkm-reloc-tok-{}", uuid::Uuid::new_v4()));
+        let downloads = root.join("Downloads");
+        let install = root.join("OpenKKM");
+        let config_for = |dir: &Path| -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
+            std::fs::create_dir_all(dir.join("data"))?;
+            let mut cfg = AppConfig::default();
+            cfg.server.data_dir = dir.join("data").display().to_string();
+            let path = dir.join("openkkm.toml");
+            cfg.save(&path)?;
+            Ok(path)
+        };
+        let download_cfg = config_for(&downloads)?;
+        // Установленной копии нет, токена у загрузки нет — причина ошибки.
+        assert!(relocation_takeover_token(&download_cfg, &install).is_err());
+        let near_download = TakeoverToken::generate();
+        near_download.publish(&downloads.join("data").display().to_string())?;
+        assert_eq!(
+            relocation_takeover_token(&download_cfg, &install).ok(),
+            Some(near_download.clone())
+        );
+        // Установленная копия есть, её токен опубликован — используется он.
+        config_for(&install)?;
+        let installed = TakeoverToken::generate();
+        installed.publish(&install.join("data").display().to_string())?;
+        assert_eq!(
+            relocation_takeover_token(&download_cfg, &install).ok(),
+            Some(installed)
+        );
+        // Токена у установленной копии нет — запасной вариант: токен рядом с загрузкой.
+        std::fs::remove_file(
+            install
+                .join("data")
+                .join(crate::service::TAKEOVER_TOKEN_FILE),
+        )?;
+        assert_eq!(
+            relocation_takeover_token(&download_cfg, &install).ok(),
+            Some(near_download)
+        );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 }

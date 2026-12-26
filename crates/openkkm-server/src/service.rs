@@ -26,18 +26,57 @@ pub async fn run_server_with_desktop(
     tray_shutdown_tx: Option<watch::Sender<bool>>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    crate::updater::cleanup_old_update_artifacts();
+    run_server_inner(
+        config,
+        config_path,
+        silent,
+        tray_shutdown_tx,
+        shutdown_rx,
+        &SystemDesktopIntegration,
+    )
+    .await
+}
 
-    // Automatically register in current-user autostart (works without admin rights!)
-    if config.server.auto_start {
-        if let Err(e) = autostart::enable_autostart(config_path.as_deref()) {
-            tracing::warn!(error = %e, "Could not register automatic user autostart");
+/// Регистрация в системе (автозапуск, ярлыки), выполняемая после успешного старта.
+pub(crate) trait DesktopIntegration: Send + Sync {
+    fn register(&self, config: &AppConfig, config_path: Option<&std::path::Path>);
+}
+
+/// Автозапуск текущего пользователя и ярлыки рабочего стола.
+struct SystemDesktopIntegration;
+
+impl DesktopIntegration for SystemDesktopIntegration {
+    fn register(&self, config: &AppConfig, config_path: Option<&std::path::Path>) {
+        // Копия из временного каталога (Загрузки, Рабочий стол, Temp), которую не удалось
+        // перенести в каталог установки, автозапуск не перенастраивает: запись HKCU Run
+        // указывала бы на временный EXE и его конфигурацию.
+        if autostart::current_exe_needs_relocation() {
+            tracing::info!("Запуск из временного каталога: автозапуск и ярлыки не изменяются");
+            return;
+        }
+        if config.server.auto_start {
+            if let Err(e) = autostart::enable_autostart(config_path) {
+                tracing::warn!(error = %e, "Не удалось зарегистрировать автозапуск");
+            }
+        }
+        if let Err(e) = autostart::ensure_desktop_shortcuts() {
+            tracing::warn!(error = %e, "Не удалось создать или обновить ярлыки OpenKKM");
         }
     }
-    // Ensure Desktop & Start Menu shortcuts exist and point to the active OpenKKM executable
-    if let Err(e) = autostart::ensure_desktop_shortcuts() {
-        tracing::warn!(error = %e, "Could not create/update Desktop shortcut");
-    }
+}
+
+/// Запуск сервера. Автозапуск и ярлыки (`integration`) меняются только после того, как
+/// получены порт и журнал команд: экземпляр, который не смог стартовать (порт занят
+/// установленной копией, WAL удерживается), систему не перенастраивает.
+pub(crate) async fn run_server_inner(
+    config: AppConfig,
+    config_path: Option<PathBuf>,
+    silent: bool,
+    tray_shutdown_tx: Option<watch::Sender<bool>>,
+    shutdown_rx: watch::Receiver<bool>,
+    integration: &dyn DesktopIntegration,
+) -> Result<()> {
+    crate::updater::cleanup_old_update_artifacts();
 
     let http_addr = server_addr(&config.server.bind_addr, config.server.port)?;
     let local_addr = desktop_addr(http_addr);
@@ -56,7 +95,9 @@ pub async fn run_server_with_desktop(
     // начинается только после получения журнала команд (порт уже занят, запросы ждут).
     wait_for_data_dir_lock(&config.server.data_dir, DATA_DIR_LOCK_WAIT).await?;
 
-    let manager = DeviceManager::new(config.clone(), config_path)?;
+    let manager = DeviceManager::new(config.clone(), config_path.clone())?;
+    // Порт и журнал команд получены — сервер стартовал из этого каталога.
+    integration.register(&config, config_path.as_deref());
     // Свой токен захвата публикуется только после получения журнала команд: прежний
     // экземпляр к этому моменту уже остановился.
     let own_token = TakeoverToken::generate();
@@ -939,6 +980,117 @@ mod tests {
         assert!(wait_for_data_dir_lock("", std::time::Duration::ZERO)
             .await
             .is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Запоминает вызовы регистрации и по первому вызову останавливает сервер.
+    struct RecordingIntegration {
+        calls: std::sync::Mutex<Vec<Option<PathBuf>>>,
+        stop: watch::Sender<bool>,
+    }
+
+    impl DesktopIntegration for RecordingIntegration {
+        fn register(&self, _config: &AppConfig, config_path: Option<&std::path::Path>) {
+            if let Ok(mut calls) = self.calls.lock() {
+                calls.push(config_path.map(std::path::Path::to_path_buf));
+            }
+            self.stop.send_replace(true);
+        }
+    }
+
+    fn startup_config(port: u16, data_dir: &std::path::Path) -> AppConfig {
+        let mut cfg = AppConfig::default();
+        cfg.server.bind_addr = "127.0.0.1".into();
+        cfg.server.port = port;
+        cfg.server.https_port = None;
+        cfg.server.data_dir = data_dir.display().to_string();
+        cfg.server.auto_start = true;
+        cfg.server.open_ui_on_start = false;
+        cfg.telemetry.enabled = false;
+        cfg.updater.enabled = false;
+        cfg.devices.clear();
+        cfg
+    }
+
+    // Ревью: скачанный EXE другой версии, у которого перенос отменён (порт держит
+    // установленная копия, токена захвата рядом с загрузкой нет), переписывал HKCU Run на
+    // EXE и конфиг из «Загрузок» до ошибки захвата порта. Автозапуск и ярлыки меняются
+    // только после получения порта и журнала команд.
+    #[tokio::test]
+    async fn failed_start_does_not_touch_autostart_and_successful_start_does(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("openkkm-svc-int-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        // Порт держит «установленный экземпляр OpenKKM», токена захвата в каталоге нет.
+        let owner = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let busy_port = owner.local_addr()?.port();
+        let responder = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = owner.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"server":"OpenKKM","version":"0.0.1"}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        let cfg_path = dir.join("openkkm.toml");
+        let (stop, stop_rx) = watch::channel(false);
+        let integration = RecordingIntegration {
+            calls: std::sync::Mutex::new(Vec::new()),
+            stop,
+        };
+        let res = run_server_inner(
+            startup_config(busy_port, &dir.join("data")),
+            Some(cfg_path.clone()),
+            true,
+            None,
+            stop_rx.clone(),
+            &integration,
+        )
+        .await;
+        assert!(res.is_err(), "порт занят установленной копией: {res:?}");
+        assert!(
+            integration
+                .calls
+                .lock()
+                .map_err(|e| e.to_string())?
+                .is_empty(),
+            "автозапуск изменён до старта сервера"
+        );
+        responder.abort();
+
+        // Свободный порт: регистрация выполняется после старта (и останавливает сервер).
+        let free_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+            l.local_addr()?.port()
+        };
+        let (stop, stop_rx) = watch::channel(false);
+        let integration = RecordingIntegration {
+            calls: std::sync::Mutex::new(Vec::new()),
+            stop,
+        };
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            run_server_inner(
+                startup_config(free_port, &dir.join("data")),
+                Some(cfg_path.clone()),
+                true,
+                None,
+                stop_rx,
+                &integration,
+            ),
+        )
+        .await?;
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(
+            *integration.calls.lock().map_err(|e| e.to_string())?,
+            vec![Some(cfg_path)]
+        );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
