@@ -269,6 +269,29 @@ fn extract_simple_tag(xml: &str, tag_name: &str) -> Option<String> {
     Some(xml_unescape(xml[s..e].trim()))
 }
 
+/// Разметка, которую разбор ответа DualConnector не поддерживает: комментарии, CDATA,
+/// DOCTYPE/ENTITY и инструкции обработки (кроме начального объявления `<?xml ...?>`).
+/// Служба такую разметку в ответах не использует; встретив её, ответ не принимается.
+fn unsupported_xml_markup(xml: &str) -> Option<&'static str> {
+    let body = xml.trim_start_matches('\u{feff}').trim_start();
+    let body = match body.strip_prefix("<?xml") {
+        Some(rest) => rest.split_once("?>").map_or("", |(_, tail)| tail),
+        None => body,
+    };
+    let upper = body.to_ascii_uppercase();
+    [
+        ("<!--", "комментарий"),
+        ("<![CDATA[", "CDATA"),
+        ("<!DOCTYPE", "DOCTYPE"),
+        ("<!ENTITY", "ENTITY"),
+        ("<!", "объявление"),
+        ("<?", "инструкция обработки"),
+    ]
+    .into_iter()
+    .find(|(token, _)| upper.contains(token))
+    .map(|(_, name)| name)
+}
+
 /// Parse an INPAS DualConnector 2.0 XML `<response>` into `SmartSaleMessage`.
 pub fn parse_xml_response(raw_bytes: &[u8]) -> Result<SmartSaleMessage> {
     if raw_bytes.is_empty() {
@@ -285,6 +308,17 @@ pub fn parse_xml_response(raw_bytes: &[u8]) -> Result<SmartSaleMessage> {
         return Err(OpenKkmError::Protocol {
             protocol: "INPAS-DC-HTTP".into(),
             message: "Ожидался XML-ответ DualConnector".into(),
+        });
+    }
+    if let Some(markup) = unsupported_xml_markup(&xml) {
+        // Поля внутри комментария или CDATA, сущности из DOCTYPE разбор по тексту
+        // прочитал бы неверно: ответ не принимается (для оплаты — исход неизвестен).
+        return Err(OpenKkmError::Protocol {
+            protocol: "INPAS-DC-HTTP".into(),
+            message: format!(
+                "XML-ответ DualConnector содержит неподдерживаемую разметку ({markup}) — \
+                 ответ не может быть разобран однозначно"
+            ),
         });
     }
 
@@ -832,6 +866,50 @@ mod tests {
                 "{bad}"
             );
         }
+        Ok(())
+    }
+
+    /// Ревью: разбор искал `<field` по всему тексту ответа, включая комментарии, CDATA и
+    /// инструкции обработки, — поле из комментария принималось за настоящее. Ответ с такой
+    /// разметкой не принимается: ошибка протокола, для оплаты — исход неизвестен.
+    #[test]
+    fn xml_comments_cdata_and_doctype_are_rejected() -> Result<()> {
+        let approved = r#"<field id="00">15050</field><field id="25">1</field><field id="15">00</field><field id="39">1</field>"#;
+        for wrap in [
+            r#"<!-- <field id="39">16</field> -->"#,
+            r#"<![CDATA[<field id="39">16</field>]]>"#,
+            r#"<?pi <field id="39">16</field> ?>"#,
+            r#"<!--<errorcode>0</errorcode>-->"#,
+        ] {
+            let xml = format!("<response>{approved}{wrap}</response>");
+            let err = parse_xml_response(xml.as_bytes())
+                .err()
+                .ok_or_else(|| OpenKkmError::Internal(format!("разобран: {wrap}")))?;
+            assert!(
+                matches!(err, OpenKkmError::Protocol { .. }),
+                "{wrap}: {err:?}"
+            );
+            assert!(
+                matches!(
+                    escalate_for_financial(ops::SALE, err),
+                    OpenKkmError::Indeterminate(_)
+                ),
+                "{wrap}"
+            );
+        }
+        let doctype = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE r [<!ENTITY ok "1">]><response>{approved}</response>"#
+        );
+        assert!(matches!(
+            parse_xml_response(doctype.as_bytes()),
+            Err(OpenKkmError::Protocol { .. })
+        ));
+        // Начальное объявление XML допустимо.
+        let declared = format!(
+            "<?xml version=\"1.0\" encoding=\"windows-1251\"?>\n<response>{approved}</response>"
+        );
+        let reply = parse_xml_response(declared.as_bytes())?;
+        assert_eq!(reply.get_str(tags::STATUS).as_deref(), Some("1"));
         Ok(())
     }
 
