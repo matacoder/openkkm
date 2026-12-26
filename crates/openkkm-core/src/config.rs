@@ -597,21 +597,7 @@ impl AppConfig {
     where
         F: FnOnce(&mut AppConfig),
     {
-        let _lock = ConfigLock::acquire(path)?;
-        let mut cfg = if path.is_file() {
-            match AppConfig::load_or_default(path) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(error = %e, "Конфигурация на диске не читается — изменение применяется к конфигурации в памяти");
-                    fallback.clone()
-                }
-            }
-        } else {
-            fallback.clone()
-        };
-        change(&mut cfg);
-        cfg.write_unlocked(path)?;
-        Ok(cfg)
+        ConfigGuard::acquire(path)?.save_with(fallback, change)
     }
 
     /// Создать файл конфигурации с настройками по умолчанию, если его нет (чистая
@@ -660,6 +646,61 @@ impl AppConfig {
             crate::OpenKkmError::Storage(format!("Ошибка сохранения конфига: {e}"))
         })?;
         Ok(())
+    }
+}
+
+/// Выполнить `f` под межпроцессной блокировкой файла конфигурации `path`: блокировка
+/// держится всё время работы `f` (например, чтение → изменение автозапуска в ОС →
+/// сохранение → откат), сохранение внутри — через [`ConfigGuard::save_with`], без
+/// повторного захвата.
+pub fn with_config_lock<T>(path: &Path, f: impl FnOnce(&ConfigGuard) -> T) -> crate::Result<T> {
+    let guard = ConfigGuard::acquire(path)?;
+    Ok(f(&guard))
+}
+
+/// Удерживаемая блокировка файла конфигурации: чтение и сохранение под ней.
+pub struct ConfigGuard {
+    path: std::path::PathBuf,
+    _lock: ConfigLock,
+}
+
+impl ConfigGuard {
+    pub fn acquire(path: &Path) -> crate::Result<Self> {
+        Ok(Self {
+            _lock: ConfigLock::acquire(path)?,
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Конфигурация с диска (файла нет — настройки по умолчанию).
+    pub fn load(&self) -> crate::Result<AppConfig> {
+        AppConfig::load_or_default(&self.path)
+    }
+
+    /// Чтение-изменение-запись под удерживаемой блокировкой (см. [`AppConfig::save_with`]).
+    pub fn save_with<F>(&self, fallback: &AppConfig, change: F) -> crate::Result<AppConfig>
+    where
+        F: FnOnce(&mut AppConfig),
+    {
+        let path = self.path.as_path();
+        let mut cfg = if path.is_file() {
+            match AppConfig::load_or_default(path) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(error = %e, "Конфигурация на диске не читается — изменение применяется к конфигурации в памяти");
+                    fallback.clone()
+                }
+            }
+        } else {
+            fallback.clone()
+        };
+        change(&mut cfg);
+        cfg.write_unlocked(path)?;
+        Ok(cfg)
     }
 }
 

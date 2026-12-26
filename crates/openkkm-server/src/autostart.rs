@@ -835,7 +835,26 @@ pub(crate) fn change_autostart_in_config(
     config_path: &Path,
     enabled: bool,
 ) -> Result<AutostartStatus> {
-    let cfg = openkkm_core::AppConfig::load_or_default(config_path).map_err(|e| {
+    // Межпроцессная блокировка конфигурации держится всю операцию — чтение, изменение
+    // автозапуска в ОС, сохранение и откат: параллельные `autostart on` и `off` не
+    // расходятся (иначе ОС менялась бы в одном порядке, а конфигурация — в обратном).
+    openkkm_core::config::with_config_lock(config_path, |guard| {
+        change_autostart_locked(ops, guard, enabled)
+    })
+    .map_err(|e| {
+        OpenKkmError::Storage(format!(
+            "Не удалось заблокировать конфигурацию, автозапуск не изменён: {e}"
+        ))
+    })?
+}
+
+fn change_autostart_locked(
+    ops: &dyn AutostartOps,
+    guard: &openkkm_core::config::ConfigGuard,
+    enabled: bool,
+) -> Result<AutostartStatus> {
+    let config_path = guard.path();
+    let cfg = guard.load().map_err(|e| {
         OpenKkmError::Storage(format!(
             "Не удалось прочитать конфигурацию, автозапуск не изменён: {e}"
         ))
@@ -868,7 +887,8 @@ pub(crate) fn change_autostart_in_config(
     let status = changed.map_err(|e| restore(format!("Не удалось {action} автозапуск: {e}")))?;
     // Меняется только auto_start — в конфигурации, прочитанной с диска под блокировкой:
     // параллельные сохранения работающего сервера (устройства, пароль) не затираются.
-    openkkm_core::AppConfig::save_with(config_path, &cfg, |c| c.server.auto_start = enabled)
+    guard
+        .save_with(&cfg, |c| c.server.auto_start = enabled)
         .map_err(|e| {
             restore(format!(
                 "Не удалось сохранить настройку автозапуска в {}: {e}",
@@ -2716,8 +2736,9 @@ mod tests {
     struct MemAutostart {
         state: std::sync::Mutex<AutostartSnapshot>,
         calls: std::sync::Mutex<Vec<&'static str>>,
-        /// Выполняется во время изменения автозапуска (параллельное сохранение сервером).
-        during_change: Option<Box<dyn Fn() + Send + Sync>>,
+        /// Выполняется сразу после изменения автозапуска (параллельное сохранение
+        /// сервером, задержка); аргумент — вызов (`enable`/`disable`).
+        during_change: Option<Box<dyn Fn(&'static str) + Send + Sync>>,
     }
 
     impl MemAutostart {
@@ -2731,12 +2752,12 @@ mod tests {
             if let Ok(mut c) = self.calls.lock() {
                 c.push(call);
             }
-            if let Some(hook) = &self.during_change {
-                hook();
-            }
             if let Ok(mut s) = self.state.lock() {
                 s.launches = entry.is_some();
                 s.entry = entry;
+            }
+            if let Some(hook) = &self.during_change {
+                hook(call);
             }
             Ok(AutostartStatus {
                 enabled: self.state().entry.is_some(),
@@ -2794,7 +2815,8 @@ mod tests {
         );
         assert!(ops.calls().is_empty(), "{:?}", ops.calls());
 
-        // Сохранение невозможно (на месте файла блокировки — каталог): откат и ошибка.
+        // Блокировку конфигурации взять нельзя (на месте файла блокировки — каталог):
+        // автозапуск не трогается.
         openkkm_core::AppConfig::default()
             .save(&cfg)
             .map_err(|e| e.to_string())?;
@@ -2805,12 +2827,34 @@ mod tests {
         let err = change_autostart_in_config(&ops, &cfg, true).err();
         assert!(
             err.as_ref()
+                .is_some_and(|e| e.to_string().contains("не изменён")),
+            "{err:?}"
+        );
+        assert!(ops.calls().is_empty(), "{:?}", ops.calls());
+        std::fs::remove_dir_all(&blocker).map_err(|e| e.to_string())?;
+
+        // Сохранение невозможно (во время изменения на месте конфигурации появился
+        // каталог): откат и ошибка.
+        let blocked_cfg = cfg.clone();
+        let ops = MemAutostart {
+            during_change: Some(Box::new(move |_| {
+                let _ = std::fs::remove_file(&blocked_cfg);
+                let _ = std::fs::create_dir_all(blocked_cfg.join("x"));
+            })),
+            ..mem()
+        };
+        let err = change_autostart_in_config(&ops, &cfg, true).err();
+        assert!(
+            err.as_ref()
                 .is_some_and(|e| e.to_string().contains("возвращён к прежнему")),
             "{err:?}"
         );
         assert_eq!(ops.calls(), vec!["enable", "restore"]);
         assert_eq!(ops.state(), AutostartSnapshot::default());
-        std::fs::remove_dir_all(&blocker).map_err(|e| e.to_string())?;
+        std::fs::remove_dir_all(&cfg).map_err(|e| e.to_string())?;
+        openkkm_core::AppConfig::default()
+            .save(&cfg)
+            .map_err(|e| e.to_string())?;
 
         // Успех: автозапуск включён, в конфигурации auto_start = true.
         let ops = mem();
@@ -2835,17 +2879,35 @@ mod tests {
         initial.server.auto_start = false;
         initial.save(&cfg).map_err(|e| e.to_string())?;
         let server_cfg = cfg.clone();
+        type SaveThread = std::thread::JoinHandle<openkkm_core::Result<()>>;
+        let server_save: std::sync::Arc<std::sync::Mutex<Option<SaveThread>>> =
+            std::sync::Arc::default();
+        let server_save_result = std::sync::Arc::clone(&server_save);
         let ops = MemAutostart {
             state: std::sync::Mutex::new(AutostartSnapshot::default()),
             calls: std::sync::Mutex::new(Vec::new()),
-            // Работающий сервер сохраняет пароль, пока CLI меняет автозапуск.
-            during_change: Some(Box::new(move || {
-                let _ = AppConfig::save_with(&server_cfg, &AppConfig::default(), |c| {
-                    c.server.auth_password = "новый-пароль".into();
+            // Работающий сервер (другой поток) сохраняет пароль, пока CLI меняет
+            // автозапуск: его сохранение ждёт блокировку конфигурации.
+            during_change: Some(Box::new(move |_| {
+                let path = server_cfg.clone();
+                let save = std::thread::spawn(move || {
+                    AppConfig::save_with(&path, &AppConfig::default(), |c| {
+                        c.server.auth_password = "новый-пароль".into();
+                    })
+                    .map(drop)
                 });
+                if let Ok(mut s) = server_save.lock() {
+                    *s = Some(save);
+                }
             })),
         };
         let res = change_autostart_in_config(&ops, &cfg, true).map(|_| ());
+        let save = server_save_result.lock().ok().and_then(|mut s| s.take());
+        let server_saved = save
+            .ok_or("сохранение сервером не запускалось")?
+            .join()
+            .map_err(|_| "поток сохранения сервером упал")?;
+        server_saved.map_err(|e| e.to_string())?;
         let saved = AppConfig::load_or_default(&cfg).map_err(|e| e.to_string());
         let _ = std::fs::remove_dir_all(&dir);
         res.map_err(|e| e.to_string())?;
@@ -2855,6 +2917,49 @@ mod tests {
             saved.server.auth_password, "новый-пароль",
             "CLI затёр пароль, сохранённый сервером"
         );
+        Ok(())
+    }
+
+    /// Ревью: межпроцессная блокировка охватывала только сохранение конфигурации — два
+    /// параллельных `autostart on` и `off` меняли ОС в одном порядке, а конфигурацию в
+    /// обратном (итог: автозапуск выключен, в конфигурации включён). Блокировка держится
+    /// всю операцию: итог в ОС и в файле совпадает.
+    #[test]
+    fn parallel_cli_on_off_end_consistent() -> std::result::Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("openkkm-cli-on-off-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let cfg = dir.join("openkkm.toml");
+        AppConfig::default().save(&cfg).map_err(|e| e.to_string())?;
+        // Включение долго сохраняет конфигурацию после изменения ОС, отключение — быстро.
+        let ops = MemAutostart {
+            state: std::sync::Mutex::new(AutostartSnapshot::default()),
+            calls: std::sync::Mutex::new(Vec::new()),
+            during_change: Some(Box::new(|call| {
+                if call == "enable" {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            })),
+        };
+        let mut mismatches = Vec::new();
+        for round in 0..3 {
+            std::thread::scope(|scope| {
+                let on = scope.spawn(|| change_autostart_in_config(&ops, &cfg, true).map(drop));
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                let off = scope.spawn(|| change_autostart_in_config(&ops, &cfg, false).map(drop));
+                let _ = on.join();
+                let _ = off.join();
+            });
+            let os = ops.state().entry.is_some();
+            let file = AppConfig::load_or_default(&cfg)
+                .map_err(|e| e.to_string())?
+                .server
+                .auto_start;
+            if os != file {
+                mismatches.push(format!("раунд {round}: ОС {os}, конфигурация {file}"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(mismatches.is_empty(), "{mismatches:?}");
         Ok(())
     }
 
