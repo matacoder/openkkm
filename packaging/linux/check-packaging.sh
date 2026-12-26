@@ -282,9 +282,15 @@ if [ "${FAKE_FAIL_ONCE:-}" = mv ] && [ ! -e "$FAKE_FAIL_MARK" ]; then
 fi
 exec /bin/mv "$@"
 EOF
-# Заглушка install: копирует файл (владелец и права в проверке не важны).
+# Заглушка install: копирует файл (владелец и права в проверке не важны); -d — каталог.
 cat >"$FT/bin/install" <<'EOF'
 #!/bin/sh
+if [ "$1" = -d ]; then
+    for a in "$@"; do
+        dir=$a
+    done
+    exec mkdir -p "$dir"
+fi
 src=
 dst=
 for a in "$@"; do
@@ -558,6 +564,20 @@ fake_bin "$FT/new-norun" 0.7.2 NORUN
 mkdir -p "$FT/src"
 printf 'NEW-UNIT\n' >"$FT/src/openkkm.service"
 printf 'NEW-RULES\n' >"$FT/src/99-openkkm.rules"
+
+# Минимальная система (контейнер без udev и systemd): каталогов юнита и правил нет —
+# установщик создаёт их, а не падает.
+rm -rf "$FT/nodirs"
+TEST_DEST_DIR="$FT/nodirs/etc"
+export TEST_DEST_DIR
+expect "нет каталогов юнита и правил udev — создаются" 0 run_install_fn stage_unit_and_rules "$FT/src"
+unset TEST_DEST_DIR
+if [ -f "$FT/nodirs/etc/openkkm.service.new" ] && [ -f "$FT/nodirs/etc/99-openkkm.rules.new" ]; then
+    ok "install.sh: юнит и правила подготовлены в созданном каталоге"
+else
+    err "install.sh: юнит и правила не подготовлены, когда каталога не было"
+fi
+rm -rf "$FT/nodirs"
 cat >"$FT/config-orig" <<'EOF2'
 [server]
 bind_addr = "0.0.0.0"

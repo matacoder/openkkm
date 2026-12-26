@@ -220,6 +220,9 @@ verify_service_started() {
 # Положить новый бинарник рядом с установленным ($BIN_DEST.new) и проверить, что он
 # запускается (--version). Работающая служба при этом не останавливается.
 stage_binary() {
+    # В минимальной системе (контейнер) каталога может не быть.
+    install -d -m 0755 -o root -g root "$(dirname "$BIN_DEST")" ||
+        fail "не удалось создать каталог $(dirname "$BIN_DEST")"
     rm -f "$BIN_DEST.new"
     install -m 0755 -o root -g root "$1" "$BIN_DEST.new" ||
         fail "не удалось скопировать $1 в $BIN_DEST.new"
@@ -233,6 +236,12 @@ stage_binary() {
 # Положить юнит и правила udev рядом с установленными ($UNIT_DEST.new, $RULES_DEST.new).
 # Установленные файлы и работающая служба при этом не меняются.
 stage_unit_and_rules() {
+    # Без установленного udev или systemd (минимальная система, контейнер) каталогов
+    # /etc/udev/rules.d и /etc/systemd/system может не быть.
+    for dir in "$(dirname "$UNIT_DEST")" "$(dirname "$RULES_DEST")"; do
+        install -d -m 0755 -o root -g root "$dir" ||
+            fail_before_stop "не удалось создать каталог $dir"
+    done
     rm -f "$UNIT_DEST.new" "$RULES_DEST.new"
     install -m 0644 -o root -g root "$1/openkkm.service" "$UNIT_DEST.new" ||
         fail_before_stop "не удалось скопировать openkkm.service в $UNIT_DEST.new"
