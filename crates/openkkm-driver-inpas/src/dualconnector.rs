@@ -269,16 +269,34 @@ fn extract_simple_tag(xml: &str, tag_name: &str) -> Option<String> {
     Some(xml_unescape(xml[s..e].trim()))
 }
 
+/// Текст ответа после начального объявления XML. Допускается только одно объявление вида
+/// `<?xml version=...?>` без `<` внутри; любая иная инструкция обработки в начале — ошибка
+/// (`Err` — название неподдерживаемой разметки). Поля читаются только из возвращённого текста.
+fn strip_xml_declaration(xml: &str) -> std::result::Result<&str, &'static str> {
+    let body = xml.trim_start_matches('\u{feff}').trim_start();
+    let Some(rest) = body.strip_prefix("<?") else {
+        return Ok(body);
+    };
+    let Some((decl, tail)) = rest.split_once("?>") else {
+        return Err("инструкция обработки");
+    };
+    let is_declaration = decl
+        .strip_prefix("xml")
+        .filter(|d| d.starts_with(char::is_whitespace))
+        .is_some_and(|d| d.trim_start().starts_with("version"))
+        && !decl.contains('<');
+    if is_declaration {
+        Ok(tail)
+    } else {
+        Err("инструкция обработки")
+    }
+}
+
 /// Разметка, которую разбор ответа DualConnector не поддерживает: комментарии, CDATA,
-/// DOCTYPE/ENTITY и инструкции обработки (кроме начального объявления `<?xml ...?>`).
+/// DOCTYPE/ENTITY и инструкции обработки (`xml` — текст после начального объявления).
 /// Служба такую разметку в ответах не использует; встретив её, ответ не принимается.
 fn unsupported_xml_markup(xml: &str) -> Option<&'static str> {
-    let body = xml.trim_start_matches('\u{feff}').trim_start();
-    let body = match body.strip_prefix("<?xml") {
-        Some(rest) => rest.split_once("?>").map_or("", |(_, tail)| tail),
-        None => body,
-    };
-    let upper = body.to_ascii_uppercase();
+    let upper = xml.to_ascii_uppercase();
     [
         ("<!--", "комментарий"),
         ("<![CDATA[", "CDATA"),
@@ -303,26 +321,32 @@ pub fn parse_xml_response(raw_bytes: &[u8]) -> Result<SmartSaleMessage> {
         });
     }
 
-    let xml = decode_xml_bytes(raw_bytes);
-    if !xml.contains("<response>") || !xml.trim_end().ends_with("</response>") {
+    let decoded = decode_xml_bytes(raw_bytes);
+    if !decoded.contains("<response>") || !decoded.trim_end().ends_with("</response>") {
         return Err(OpenKkmError::Protocol {
             protocol: "INPAS-DC-HTTP".into(),
             message: "Ожидался XML-ответ DualConnector".into(),
         });
     }
-    if let Some(markup) = unsupported_xml_markup(&xml) {
-        // Поля внутри комментария или CDATA, сущности из DOCTYPE разбор по тексту
-        // прочитал бы неверно: ответ не принимается (для оплаты — исход неизвестен).
-        return Err(OpenKkmError::Protocol {
-            protocol: "INPAS-DC-HTTP".into(),
-            message: format!(
-                "XML-ответ DualConnector содержит неподдерживаемую разметку ({markup}) — \
-                 ответ не может быть разобран однозначно"
-            ),
-        });
-    }
+    let checked = strip_xml_declaration(&decoded)
+        .and_then(|body| unsupported_xml_markup(body).map_or(Ok(body), Err));
+    let xml = match checked {
+        Ok(body) => body,
+        Err(markup) => {
+            // Поля внутри комментария, CDATA или инструкции обработки, сущности из DOCTYPE
+            // разбор по тексту прочитал бы неверно: ответ не принимается (для оплаты —
+            // исход неизвестен).
+            return Err(OpenKkmError::Protocol {
+                protocol: "INPAS-DC-HTTP".into(),
+                message: format!(
+                    "XML-ответ DualConnector содержит неподдерживаемую разметку ({markup}) — \
+                     ответ не может быть разобран однозначно"
+                ),
+            });
+        }
+    };
 
-    if let Some(err_code) = extract_simple_tag(&xml, "errorcode") {
+    if let Some(err_code) = extract_simple_tag(xml, "errorcode") {
         let trimmed = err_code.trim();
         if !trimmed.is_empty() && trimmed != "0" {
             let trimmed =
@@ -354,7 +378,7 @@ pub fn parse_xml_response(raw_bytes: &[u8]) -> Result<SmartSaleMessage> {
             cursor = after_name;
             continue;
         }
-        let field = parse_field(&xml, after_name).map_err(|reason| OpenKkmError::Protocol {
+        let field = parse_field(xml, after_name).map_err(|reason| OpenKkmError::Protocol {
             protocol: "INPAS-DC-HTTP".into(),
             message: format!(
                 "Не удалось однозначно разобрать поле XML-ответа DualConnector: {reason}"
@@ -910,6 +934,39 @@ mod tests {
         );
         let reply = parse_xml_response(declared.as_bytes())?;
         assert_eq!(reply.get_str(tags::STATUS).as_deref(), Some("1"));
+        Ok(())
+    }
+
+    /// Ревью: начальная инструкция `<?xml...?>` пропускалась проверкой разметки целиком, но
+    /// поля из неё читались: `<?xml-stylesheet <errorcode>4</errorcode>?>` давал ответу код
+    /// ошибки из инструкции. Допускается только одно начальное объявление `<?xml version=...?>`.
+    #[test]
+    fn leading_processing_instruction_other_than_declaration_is_rejected() -> Result<()> {
+        let approved = r#"<field id="00">15050</field><field id="25">1</field><field id="15">00</field><field id="39">1</field>"#;
+        for head in [
+            r#"<?xml-stylesheet <errorcode>4</errorcode>?>"#,
+            r#"<?xml-stylesheet href="a"?>"#,
+            r#"<?xml version="1.0" <field id="39">16</field>?>"#,
+            r#"<?xml version="1.0"?><?xml version="1.0"?>"#,
+            r#"<?xml encoding="utf-8"?>"#,
+            r#"<?pi?>"#,
+        ] {
+            let xml = format!("{head}<response>{approved}</response>");
+            let err = parse_xml_response(xml.as_bytes())
+                .err()
+                .ok_or_else(|| OpenKkmError::Internal(format!("разобран: {head}")))?;
+            assert!(
+                matches!(err, OpenKkmError::Protocol { .. }),
+                "{head}: {err:?}"
+            );
+            assert!(
+                matches!(
+                    escalate_for_financial(ops::SALE, err),
+                    OpenKkmError::Indeterminate(_)
+                ),
+                "{head}"
+            );
+        }
         Ok(())
     }
 
