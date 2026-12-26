@@ -1011,7 +1011,9 @@ if command -v systemd-analyze >/dev/null 2>&1; then
     if [ -n "${OUT:-}" ]; then
         printf '%s\n' "$OUT"
         # Неизвестная директива — только предупреждение systemd, но для нас это ошибка.
-        if printf '%s\n' "$OUT" | grep -qE 'Unknown key name|Unknown lvalue'; then
+        # Учитываются только строки о нашем юните: systemd-analyze проверяет и связанные
+        # системные юниты (например, snapd.service на раннере CI), их предупреждения не наши.
+        if printf '%s\n' "$OUT" | grep -E 'Unknown key name|Unknown lvalue' | grep -q 'openkkm\.service'; then
             err "systemd-analyze: неизвестная директива в юните"
         fi
     fi
