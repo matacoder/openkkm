@@ -583,12 +583,68 @@ impl AppConfig {
             crate::OpenKkmError::Storage(format!("Ошибка сериализации конфига: {e}"))
         })?;
         let tmp_path = path.with_extension("toml.tmp");
-        write_private_file(&tmp_path, body.as_bytes()).map_err(|e| {
-            crate::OpenKkmError::Storage(format!("Ошибка записи временного конфига: {e}"))
+        if let Err(e) = write_replacement_file(&tmp_path, path, body.as_bytes()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(crate::OpenKkmError::Storage(format!(
+                "Ошибка записи временного конфига: {e}"
+            )));
+        }
+        std::fs::rename(&tmp_path, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            crate::OpenKkmError::Storage(format!("Ошибка сохранения конфига: {e}"))
         })?;
-        std::fs::rename(&tmp_path, path)
-            .map_err(|e| crate::OpenKkmError::Storage(format!("Ошибка сохранения конфига: {e}")))?;
         Ok(())
+    }
+}
+
+/// Записать `tmp` — замену файла `original` (затем `tmp` переименовывается в `original`).
+///
+/// Новый файл — с правами `0600`. Если `original` уже есть, на Unix замена получает его
+/// владельца, группу и права (без прав для «прочих» — в файле пароли): иначе, например,
+/// `sudo openkkm-server autostart on` оставил бы системный конфиг `root:root 0600`, и служба
+/// `openkkm` не смогла бы его прочитать. Сменить владельца может только root; без прав
+/// сохраняется хотя бы группа (если процесс в ней состоит), а файл остаётся у владельца
+/// процесса — тот, кто сохранил конфиг, его и прочитает.
+fn write_replacement_file(tmp: &Path, original: &Path, body: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let previous = std::fs::metadata(original).ok().filter(|m| m.is_file());
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(tmp)?;
+        let mut mode = 0o600;
+        if let Some(prev) = previous {
+            let mine = file.metadata()?;
+            if (prev.uid(), prev.gid()) != (mine.uid(), mine.gid()) {
+                let owner = std::os::unix::fs::fchown(&file, Some(prev.uid()), Some(prev.gid()));
+                if owner.is_err() && prev.gid() != mine.gid() {
+                    if let Err(e) = std::os::unix::fs::fchown(&file, None, Some(prev.gid())) {
+                        tracing::warn!(
+                            error = %e,
+                            path = %original.display(),
+                            "Не удалось сохранить группу файла конфигурации — проверьте его права"
+                        );
+                    }
+                }
+            }
+            // Права владельца и группы как у прежнего файла; владелец всегда может читать
+            // и записывать конфиг.
+            mode = (prev.mode() & 0o660) | 0o600;
+        }
+        // Файл мог существовать с более широкими правами — выставляем явно.
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        file.write_all(body)?;
+        file.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = original;
+        write_private_file(tmp, body)
     }
 }
 
@@ -1032,8 +1088,57 @@ mod path_tests {
         cfg.server.auth_password = "секрет".into();
         cfg.save(&path)?;
         let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+        // «Прочие» теряют доступ (в файле пароли), права владельца и группы сохраняются.
+        assert_eq!(mode, 0o640);
+        // Новый файл — только для владельца.
+        let fresh = dir.join("new.toml");
+        cfg.save(&fresh)?;
+        let mode = std::fs::metadata(&fresh)?.permissions().mode() & 0o777;
         std::fs::remove_dir_all(&dir)?;
         assert_eq!(mode, 0o600);
+        Ok(())
+    }
+
+    /// Ревью п.2: `sudo openkkm-server autostart on/off` перезаписывал системный конфиг как
+    /// `root:root 0600`, и служба `openkkm` не могла его прочитать. Замена файла сохраняет
+    /// владельца (под root), группу и права исходного файла.
+    #[cfg(unix)]
+    #[test]
+    fn save_keeps_owner_group_and_mode_of_existing_file() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("openkkm-cfg-own-{}", uuid_like()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("openkkm.toml");
+        std::fs::write(&path, "")?;
+        let me = std::fs::metadata(&path)?;
+        let is_root = me.uid() == 0;
+        // Владелец и группа исходного файла: под root — чужие (как openkkm:openkkm), иначе —
+        // своя дополнительная группа, если она есть.
+        let groups = std::process::Command::new("id").arg("-G").output()?;
+        let other_gid = String::from_utf8_lossy(&groups.stdout)
+            .split_whitespace()
+            .filter_map(|g| g.parse::<u32>().ok())
+            .find(|g| *g != me.gid());
+        let (uid, gid) = if is_root {
+            (65534, 65534)
+        } else {
+            (me.uid(), other_gid.unwrap_or(me.gid()))
+        };
+        std::os::unix::fs::chown(&path, Some(uid), Some(gid))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))?;
+
+        let mut cfg = AppConfig::default();
+        cfg.server.auto_start = true;
+        cfg.save(&path)?;
+        let saved = std::fs::metadata(&path)?;
+        let text = std::fs::read_to_string(&path)?;
+        let leftovers = std::fs::read_dir(&dir)?.count();
+        std::fs::remove_dir_all(&dir)?;
+        assert_eq!(saved.mode() & 0o777, 0o640, "права исходного файла");
+        assert_eq!((saved.uid(), saved.gid()), (uid, gid), "владелец и группа");
+        assert!(text.contains("auto_start = true"));
+        assert_eq!(leftovers, 1, "временный файл не остаётся");
         Ok(())
     }
 

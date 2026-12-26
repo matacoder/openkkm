@@ -113,7 +113,12 @@ async fn async_main() {
                     Ok(st) => {
                         if let Ok(mut cfg) = AppConfig::load_or_default(&config_path) {
                             cfg.server.auto_start = true;
-                            let _ = cfg.save(&config_path);
+                            if let Err(e) = cfg.save(&config_path) {
+                                eprintln!(
+                                    "Не удалось сохранить настройку автозапуска в {}: {e}",
+                                    config_path.display()
+                                );
+                            }
                         }
                         println!("Автозапуск включён ({}): {}", st.method, st.target);
                     }
@@ -127,7 +132,12 @@ async fn async_main() {
                 Ok(st) => {
                     if let Ok(mut cfg) = AppConfig::load_or_default(&config_path) {
                         cfg.server.auto_start = false;
-                        let _ = cfg.save(&config_path);
+                        if let Err(e) = cfg.save(&config_path) {
+                            eprintln!(
+                                "Не удалось сохранить настройку автозапуска в {}: {e}",
+                                config_path.display()
+                            );
+                        }
                     }
                     println!("Автозапуск отключён ({})", st.method);
                 }
