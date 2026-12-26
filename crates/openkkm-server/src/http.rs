@@ -976,15 +976,15 @@ async fn execute_handler(
         }
     };
 
-    // Во время установки обновления новые команды не начинаются: бинарник уже заменяется,
-    // а проверка «нет операций в полёте» выполнена.
+    // Во время установки обновления или остановки сервера новые команды не начинаются:
+    // проверка «нет операций в полёте» уже выполнена.
     let Some(_permit) = state.updater.gate().enter() else {
         let mut resp = CommandResponse::error(
             req.command.clone(),
             req.id_command.clone().unwrap_or_default(),
             req.num_device,
             ExecuteStatus::Error,
-            crate::updater::UPDATE_IN_PROGRESS_MESSAGE,
+            state.updater.gate().refusal_message(),
         );
         resp.error_kind = Some(openkkm_core::api::ERROR_KIND_BUSY.into());
         return (StatusCode::OK, Json(resp)).into_response();
@@ -1305,18 +1305,20 @@ async fn graceful_shutdown_handler(State(state): State<AppState>, headers: Heade
     if headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if state.shutdown_tx.is_some() && state.manager.has_active_command() {
-        // Остановка во время оплаты или печати чека оставила бы операцию с неизвестным исходом.
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "ok": false,
-                "error": "Выполняется фискальная или банковская операция. Дождитесь её завершения и повторите остановку OpenKKM"
-            })),
-        )
-            .into_response();
-    }
     if let Some(tx) = state.shutdown_tx.clone() {
+        // Остановка во время оплаты или печати чека оставила бы операцию с неизвестным
+        // исходом: приём команд закрывается, принятые дожидаются, проверка повторяется.
+        if let Err(msg) = state
+            .updater
+            .close_for_shutdown(state.manager.as_ref())
+            .await
+        {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "ok": false, "error": msg })),
+            )
+                .into_response();
+        }
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(120)).await;
             let _ = tx.send(true);

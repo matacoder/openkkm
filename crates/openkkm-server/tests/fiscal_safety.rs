@@ -583,6 +583,66 @@ async fn shutdown_is_refused_while_command_is_running() -> TestResult {
     Ok(())
 }
 
+// Ревью: /api/shutdown проверял операции один раз и 120 мс до остановки принимал новые
+// команды. Теперь приём закрывается сразу, принятые команды дожидаются, а при отказе
+// приём открывается снова.
+#[tokio::test]
+async fn shutdown_closes_command_intake_and_waits_for_accepted() -> TestResult {
+    let mgr = DeviceManager::new(base_config(""), None)?;
+    let updater = openkkm_server::updater::AutoUpdater::new(Default::default());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let app = build_router(AppState {
+        manager: mgr.clone(),
+        updater: updater.clone(),
+        auth_user: String::new(),
+        auth_password: String::new(),
+        shutdown_tx: Some(shutdown_tx),
+    });
+    let shutdown = || {
+        Request::builder()
+            .method("POST")
+            .uri("/api/shutdown")
+            .body(Body::empty())
+    };
+
+    // Принятая команда, не завершившаяся за отведённое время: остановка — 409,
+    // приём команд снова открыт.
+    let permit = updater.gate().enter();
+    assert!(permit.is_some());
+    let resp = app.clone().oneshot(shutdown()?).await?;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert!(!*shutdown_rx.borrow());
+    assert!(
+        !updater.gate().is_installing(),
+        "приём команд не открыт обратно"
+    );
+
+    // Команда завершается, пока остановка ждёт: остановка проходит.
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(permit);
+    };
+    let (resp, ()) = tokio::join!(app.clone().oneshot(shutdown()?), release);
+    assert_eq!(resp?.status(), StatusCode::OK);
+
+    // Сразу после ответа новые команды отклоняются, а не начинаются.
+    let mut body = sale();
+    body["IdCommand"] = json!("after-shutdown");
+    let refused = post(&app, body).await?;
+    assert_eq!(refused.status, ExecuteStatus::Error);
+    assert!(
+        refused.error.contains("останавливается"),
+        "{}",
+        refused.error
+    );
+    assert_eq!(
+        refused.error_kind.as_deref(),
+        Some(openkkm_core::api::ERROR_KIND_BUSY)
+    );
+    mgr.shutdown_all().await;
+    Ok(())
+}
+
 // Ревью: числовой IdCommand (1С может передать число) отклонялся при разборе /Execute.
 #[tokio::test]
 async fn numeric_id_command_is_accepted() -> TestResult {

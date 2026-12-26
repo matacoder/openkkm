@@ -63,7 +63,7 @@ pub async fn run_server_with_desktop(
     updater.spawn_background_checker(shutdown_rx.clone(), safety, tray_shutdown_tx.clone());
     let state = AppState {
         manager: manager.clone(),
-        updater,
+        updater: updater.clone(),
         auth_user: config.server.auth_user.clone(),
         auth_password: config.server.auth_password.clone(),
         shutdown_tx: tray_shutdown_tx.clone(),
@@ -81,7 +81,13 @@ pub async fn run_server_with_desktop(
 
     // Spawn native OS tray icon (Windows taskbar) and optionally open the Settings/Wizard window
     if let Some(stx) = tray_shutdown_tx {
-        tray::spawn_tray(local_addr, manager.clone(), stx, shutdown_rx.clone());
+        tray::spawn_tray(
+            local_addr,
+            manager.clone(),
+            updater.clone(),
+            stx,
+            shutdown_rx.clone(),
+        );
         if !silent && config.server.open_ui_on_start {
             let url = if config.server.onboarding_completed {
                 format!("http://{local_addr}/")

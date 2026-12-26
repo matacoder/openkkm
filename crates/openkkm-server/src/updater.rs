@@ -580,10 +580,19 @@ pub const INSTALL_GATE_WAIT: Duration = Duration::from_secs(5);
 pub const UPDATE_IN_PROGRESS_MESSAGE: &str =
     "Идёт установка обновления OpenKKM — повторите команду после перезапуска сервера";
 
+/// Текст отказа командам, пришедшим во время остановки сервера.
+pub const SHUTDOWN_IN_PROGRESS_MESSAGE: &str =
+    "Сервер OpenKKM останавливается — повторите команду после его запуска";
+
+const SHUTDOWN_OPERATION_ACTIVE_MESSAGE: &str = "Выполняется фискальная или банковская операция. Дождитесь её завершения и повторите остановку OpenKKM";
+const SHUTDOWN_GATE_BUSY_MESSAGE: &str = "OpenKKM уже останавливается или устанавливает обновление";
+
 #[derive(Default)]
 struct GateInner {
     installing: std::sync::atomic::AtomicBool,
     entered: std::sync::atomic::AtomicUsize,
+    /// Почему барьер закрыт (обновление или остановка) — текст отказа командам.
+    reason: Mutex<&'static str>,
 }
 
 /// Барьер между установкой обновления и командами `/Execute`.
@@ -633,11 +642,19 @@ impl InstallGate {
 
     /// Закрыть барьер и дождаться завершения принятых команд (не дольше `wait`).
     pub async fn lock(&self, wait: Duration) -> Result<InstallLock> {
+        self.lock_for(wait, UPDATE_IN_PROGRESS_MESSAGE).await
+    }
+
+    /// Как [`InstallGate::lock`], но новые команды получают отказ с текстом `reason`.
+    pub async fn lock_for(&self, wait: Duration, reason: &'static str) -> Result<InstallLock> {
         use std::sync::atomic::Ordering::SeqCst;
         if self.inner.installing.swap(true, SeqCst) {
             return Err(OpenKkmError::InvalidRequest(
                 ALREADY_INSTALLING_MESSAGE.into(),
             ));
+        }
+        if let Ok(mut r) = self.inner.reason.lock() {
+            *r = reason;
         }
         let lock = InstallLock(Arc::clone(&self.inner));
         let deadline = tokio::time::Instant::now() + wait;
@@ -648,6 +665,14 @@ impl InstallGate {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         Ok(lock)
+    }
+
+    /// Текст отказа команде, не прошедшей барьер.
+    pub fn refusal_message(&self) -> &'static str {
+        match self.inner.reason.lock() {
+            Ok(r) if !r.is_empty() => *r,
+            _ => UPDATE_IN_PROGRESS_MESSAGE,
+        }
     }
 
     /// Идёт ли установка обновления.
@@ -785,6 +810,36 @@ impl AutoUpdater {
         let lock = self.gate.lock(INSTALL_GATE_WAIT).await?;
         check_update_safety(force, safety)?;
         Ok(lock)
+    }
+
+    /// Подготовка к штатной остановке сервера: закрыть приём новых команд (они получают
+    /// отказ «сервер останавливается»), дождаться завершения принятых и повторно проверить
+    /// операции в полёте. При успехе барьер остаётся закрытым до выхода процесса; при
+    /// отказе приём команд открывается снова, а текст ошибки — для ответа 409.
+    pub async fn close_for_shutdown(
+        &self,
+        safety: &dyn UpdateSafety,
+    ) -> std::result::Result<(), &'static str> {
+        if safety.operation_active() {
+            return Err(SHUTDOWN_OPERATION_ACTIVE_MESSAGE);
+        }
+        let lock = match self
+            .gate
+            .lock_for(INSTALL_GATE_WAIT, SHUTDOWN_IN_PROGRESS_MESSAGE)
+            .await
+        {
+            Ok(lock) => lock,
+            Err(OpenKkmError::InvalidRequest(m)) if m == ALREADY_INSTALLING_MESSAGE => {
+                return Err(SHUTDOWN_GATE_BUSY_MESSAGE)
+            }
+            Err(_) => return Err(SHUTDOWN_OPERATION_ACTIVE_MESSAGE),
+        };
+        if safety.operation_active() {
+            drop(lock);
+            return Err(SHUTDOWN_OPERATION_ACTIVE_MESSAGE);
+        }
+        self.hold_until_exit(lock);
+        Ok(())
     }
 
     /// Держать барьер закрытым до завершения процесса (остановка уже запущена).

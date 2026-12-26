@@ -2,8 +2,54 @@
 //! graceful no-op fallback on headless Linux).
 
 use crate::manager::DeviceManager;
+use crate::updater::AutoUpdater;
+use openkkm_core::api::{CommandRequest, CommandResponse, ExecuteStatus};
 use std::sync::Arc;
 use tokio::sync::watch;
+
+/// X-отчёт из меню трея — через тот же барьер, что и `/Execute`: во время установки
+/// обновления или остановки сервера команда не начинается.
+pub async fn tray_x_report(manager: &Arc<DeviceManager>, updater: &AutoUpdater) -> CommandResponse {
+    let req = CommandRequest {
+        command: "XReport".to_string(),
+        id_command: Some(format!("tray-x-{}", uuid::Uuid::new_v4())),
+        ..CommandRequest::default()
+    };
+    let Some(_permit) = updater.gate().enter() else {
+        let mut resp = CommandResponse::error(
+            req.command.clone(),
+            req.id_command.clone().unwrap_or_default(),
+            req.num_device,
+            ExecuteStatus::Error,
+            updater.gate().refusal_message(),
+        );
+        resp.error_kind = Some(openkkm_core::api::ERROR_KIND_BUSY.into());
+        return resp;
+    };
+    manager.execute_command(req).await
+}
+
+/// Поиск устройств из меню трея; `false` — барьер закрыт, поиск не запускался.
+pub async fn tray_discover(manager: &DeviceManager, updater: &AutoUpdater) -> bool {
+    let Some(_permit) = updater.gate().enter() else {
+        return false;
+    };
+    let found = manager.run_discovery_manual().await;
+    tracing::info!(count = found.len(), "Tray Plug & Play discovery completed");
+    true
+}
+
+/// «Выход» из меню трея — так же, как `/api/shutdown`: приём команд закрывается, принятые
+/// дожидаются, операции в полёте проверяются повторно. `Err` — остановка отклонена.
+pub async fn tray_exit(
+    manager: &DeviceManager,
+    updater: &AutoUpdater,
+    shutdown_tx: &watch::Sender<bool>,
+) -> std::result::Result<(), &'static str> {
+    updater.close_for_shutdown(manager).await?;
+    let _ = shutdown_tx.send(true);
+    Ok(())
+}
 
 /// On Windows, if the user double-clicked `openkkm-server.exe` in Explorer (not launched from an
 /// existing PowerShell/CMD terminal), hide the attached console window so only the native tray icon
@@ -33,6 +79,7 @@ pub fn hide_console_if_standalone() {
 pub fn spawn_tray(
     addr: std::net::SocketAddr,
     manager: Arc<DeviceManager>,
+    updater: Arc<AutoUpdater>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -42,13 +89,20 @@ pub fn spawn_tray(
         std::thread::Builder::new()
             .name("openkkm-tray".to_string())
             .spawn(move || {
-                win_tray::run_tray_loop(addr, manager, rt_handle, shutdown_tx, shutdown_rx);
+                win_tray::run_tray_loop(
+                    addr,
+                    manager,
+                    updater,
+                    rt_handle,
+                    shutdown_tx,
+                    shutdown_rx,
+                );
             })
             .ok();
     }
     #[cfg(not(windows))]
     {
-        let _ = (addr, manager, shutdown_tx, shutdown_rx);
+        let _ = (addr, manager, updater, shutdown_tx, shutdown_rx);
         tracing::debug!(
             "System tray runs natively on Windows; on Linux use Web UI at http://{addr}/"
         );
@@ -181,7 +235,7 @@ mod win_tray {
     use super::build_tray_icon_dib;
     use crate::browsers::open_settings_window;
     use crate::manager::DeviceManager;
-    use openkkm_core::api::CommandRequest;
+    use crate::updater::AutoUpdater;
     use std::sync::{Arc, OnceLock};
     use tokio::sync::watch;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -192,10 +246,11 @@ mod win_tray {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-        PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetMenuDefaultItem,
-        TrackPopupMenu, TranslateMessage, LR_DEFAULTCOLOR, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_USER, WNDCLASSW,
+        MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+        SetMenuDefaultItem, TrackPopupMenu, TranslateMessage, LR_DEFAULTCOLOR, MB_ICONWARNING,
+        MB_OK, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_RIGHTBUTTON, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+        WM_RBUTTONUP, WM_USER, WNDCLASSW,
     };
 
     const WM_TRAYICON: u32 = WM_USER + 1;
@@ -212,6 +267,7 @@ mod win_tray {
     struct TrayContext {
         addr: std::net::SocketAddr,
         manager: Arc<DeviceManager>,
+        updater: Arc<AutoUpdater>,
         rt: tokio::runtime::Handle,
         shutdown_tx: watch::Sender<bool>,
     }
@@ -225,6 +281,7 @@ mod win_tray {
     pub fn run_tray_loop(
         addr: std::net::SocketAddr,
         manager: Arc<DeviceManager>,
+        updater: Arc<AutoUpdater>,
         rt: tokio::runtime::Handle,
         shutdown_tx: watch::Sender<bool>,
         mut shutdown_rx: watch::Receiver<bool>,
@@ -232,6 +289,7 @@ mod win_tray {
         let _ = TRAY_CTX.set(TrayContext {
             addr,
             manager,
+            updater,
             rt: rt.clone(),
             shutdown_tx,
         });
@@ -439,6 +497,15 @@ mod win_tray {
         DestroyMenu(menu);
     }
 
+    /// Окно с предупреждением (вызывается в отдельном потоке: окно модальное).
+    fn show_warning(text: &str) {
+        let body = to_wide(text);
+        let title = to_wide("OpenKKM");
+        unsafe {
+            MessageBoxW(0, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
+        }
+    }
+
     fn handle_menu_command(cmd_id: usize) {
         let Some(ctx) = TRAY_CTX.get() else {
             return;
@@ -451,27 +518,36 @@ mod win_tray {
             CMD_OPEN_DRIVERS => open_settings_window(&format!("http://{addr}/#drivers")),
             CMD_DISCOVER => {
                 let mgr = ctx.manager.clone();
+                let upd = ctx.updater.clone();
                 ctx.rt.spawn(async move {
-                    let found = mgr.run_discovery_manual().await;
-                    tracing::info!(count = found.len(), "Tray Plug & Play discovery completed");
+                    if !super::tray_discover(&mgr, &upd).await {
+                        tracing::warn!(
+                            "Поиск устройств из трея не запущен: {}",
+                            upd.gate().refusal_message()
+                        );
+                    }
                 });
             }
             CMD_PRINT_X => {
                 let mgr = ctx.manager.clone();
+                let upd = ctx.updater.clone();
                 ctx.rt.spawn(async move {
-                    let req = CommandRequest {
-                        command: "XReport".to_string(),
-                        id_command: Some(format!("tray-x-{}", uuid::Uuid::new_v4())),
-                        ..CommandRequest::default()
-                    };
-                    let resp = mgr.execute_command(req).await;
+                    let resp = super::tray_x_report(&mgr, &upd).await;
                     tracing::info!(status = ?resp.status, error = %resp.error, "Tray XReport executed");
                 });
             }
             CMD_DEVELOPER => open_settings_window("https://mtkv.ru"),
             CMD_EXIT => {
                 tracing::info!("Exit requested from Windows system tray");
-                let _ = ctx.shutdown_tx.send(true);
+                let mgr = ctx.manager.clone();
+                let upd = ctx.updater.clone();
+                let tx = ctx.shutdown_tx.clone();
+                ctx.rt.spawn(async move {
+                    if let Err(msg) = super::tray_exit(&mgr, &upd, &tx).await {
+                        tracing::warn!(reason = msg, "Выход из трея отклонён");
+                        std::thread::spawn(move || show_warning(msg));
+                    }
+                });
             }
             _ => {}
         }
@@ -481,6 +557,55 @@ mod win_tray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    fn manager() -> std::result::Result<Arc<DeviceManager>, openkkm_core::OpenKkmError> {
+        let mut cfg = openkkm_core::config::AppConfig::default();
+        cfg.server.data_dir = String::new();
+        DeviceManager::new(cfg, None)
+    }
+
+    // Ревью: команды трея шли мимо барьера остановки и установки обновления.
+    #[tokio::test]
+    async fn tray_commands_respect_shutdown_gate() -> TestResult {
+        let mgr = manager()?;
+        let upd = AutoUpdater::new(Default::default());
+        let (tx, rx) = watch::channel(false);
+        assert!(tray_exit(&mgr, &upd, &tx).await.is_ok());
+        assert!(*rx.borrow());
+        let resp = tray_x_report(&mgr, &upd).await;
+        assert_eq!(resp.status, ExecuteStatus::Error);
+        assert!(resp.error.contains("останавливается"), "{}", resp.error);
+        assert_eq!(
+            resp.error_kind.as_deref(),
+            Some(openkkm_core::api::ERROR_KIND_BUSY)
+        );
+        assert!(!tray_discover(&mgr, &upd).await);
+        // Повторный выход не проходит: остановка уже идёт.
+        assert!(tray_exit(&mgr, &upd, &tx).await.is_err());
+        mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tray_exit_waits_for_accepted_command() -> TestResult {
+        let mgr = manager()?;
+        let upd = AutoUpdater::new(Default::default());
+        let (tx, rx) = watch::channel(false);
+        let permit = upd.gate().enter();
+        assert!(permit.is_some());
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(!*rx.borrow(), "остановка до завершения принятой команды");
+            drop(permit);
+        };
+        let (res, ()) = tokio::join!(tray_exit(&mgr, &upd, &tx), release);
+        assert!(res.is_ok());
+        assert!(*rx.borrow());
+        mgr.shutdown_all().await;
+        Ok(())
+    }
 
     #[test]
     fn tray_icon_dib_has_valid_win32_dimensions() {
