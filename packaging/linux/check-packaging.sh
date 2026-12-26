@@ -119,9 +119,18 @@ exit "${FAKE_READ_FAIL:-0}"
 EOF
 cat >"$FT/bin/curl" <<'EOF'
 #!/bin/sh
-for a in "$@"; do last=$a; done
-printf 'curl %s\n' "$last" >>"$FAKE_LOG"
-exit "${FAKE_CURL_RC:-0}"
+printf 'curl %s\n' "$*" >>"$FAKE_LOG"
+rc=${FAKE_CURL_RC:-0}
+[ "$rc" = 0 ] || exit "$rc"
+# Ответ HTTP 404: curl завершается с ошибкой только с ключом -f.
+if [ "${FAKE_HTTP_404:-0}" = 1 ]; then
+    case " $* " in
+    *" -f"*) exit 22 ;;
+    esac
+    printf '%s' 'Not Found'
+    exit 0
+fi
+cat "$FAKE_CURL_BODY"
 EOF
 cat >"$FT/bin/systemctl" <<'EOF'
 #!/bin/sh
@@ -143,6 +152,33 @@ port = 6000
 [[devices]]
 port = 7000
 EOF
+printf '%s' '{"status":"ok","server":"OpenKKM","version":"0.7.0"}' >"$FT/health.json"
+printf '%s' '<html><body>nginx</body></html>' >"$FT/foreign.html"
+
+# Вывод функции install.sh (для проверки разбора конфигурации).
+install_fn_out() {
+    # shellcheck disable=SC1090,SC2016
+    OPENKKM_INSTALL_SOURCE_ONLY=1 sh -c '. "$1"; shift; "$@"' sh "$INSTALL" "$@" 2>/dev/null
+}
+
+# expect_url <описание> <ожидаемый адрес> — health_url по содержимому $FT/case.toml.
+expect_url() {
+    got=$(install_fn_out health_url "$FT/case.toml")
+    if [ "$got" = "$2" ]; then
+        ok "install.sh: $1 → $2"
+    else
+        err "install.sh: $1: ожидалось $2, получено «$got»"
+    fi
+}
+
+printf '[server]\nport=6001\n' >"$FT/case.toml"
+expect_url "port=6001 без пробелов" "http://127.0.0.1:6001/health"
+printf '[server] # основной\nhttps_port = 7443\n  port   =   6002   # HTTP\nbind_addr="192.168.1.5" # LAN\n' >"$FT/case.toml"
+expect_url "пробелы, отступ, комментарии; https_port не путается с port" "http://192.168.1.5:6002/health"
+printf "[server]\r\nbind_addr = '::1'\r\nport = 6003\r\n" >"$FT/case.toml"
+expect_url "одинарные кавычки, IPv6, CRLF" "http://[::1]:6003/health"
+printf '[telemetry]\nport = 9\n[server]\n# port = 1\nbind_addr = "0.0.0.0"\n' >"$FT/case.toml"
+expect_url "port из другой секции и закомментированный не берутся" "http://127.0.0.1:5893/health"
 
 # Запуск функции install.sh в подоболочке с заглушками; код возврата — код функции.
 run_install_fn() {
@@ -150,7 +186,8 @@ run_install_fn() {
         PATH="$FT/bin:$PATH"
         FAKE_LOG="$FT/log"
         FAKE_RESTARTS="$FT/restarts"
-        export PATH FAKE_LOG FAKE_RESTARTS
+        FAKE_CURL_BODY="${FAKE_CURL_BODY:-$FT/health.json}"
+        export PATH FAKE_LOG FAKE_RESTARTS FAKE_CURL_BODY
         export OPENKKM_INSTALL_SOURCE_ONLY=1
         # shellcheck disable=SC1090,SC1091
         . "$INSTALL"
@@ -211,7 +248,19 @@ expect "нечитаемый для службы конфиг — ошибка �
 
 reset_fakes
 expect "служба активна и отвечает по HTTP — успех" 0 run_install_fn verify_service_started
-log_has "curl http://127.0.0.1:6000/health"
+log_has "curl -fsS -m 2 http://127.0.0.1:6000/health"
+
+reset_fakes
+FAKE_HTTP_404=1
+export FAKE_HTTP_404
+expect "HTTP 404/500 на /health — ошибка, а не успех" fail run_install_fn verify_service_started
+unset FAKE_HTTP_404
+
+reset_fakes
+FAKE_CURL_BODY="$FT/foreign.html"
+export FAKE_CURL_BODY
+expect "на порту отвечает не OpenKKM — ошибка" fail run_install_fn verify_service_started
+unset FAKE_CURL_BODY
 
 reset_fakes
 FAKE_ACTIVE_RC=3

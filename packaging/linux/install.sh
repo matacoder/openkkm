@@ -47,10 +47,35 @@ fix_config_access() {
     fi
 }
 
+# Значение ключа $2 из секции [server] файла $1: пробелы вокруг «=» и комментарии
+# допускаются, строка — в двойных или одинарных кавычках.
+server_value() {
+    awk -v key="$2" '
+        { line = $0; sub(/\r$/, "", line) }
+        line ~ /^[[:space:]]*\[/ {
+            h = line; sub(/#.*/, "", h); gsub(/[[:space:]]/, "", h)
+            s = (h == "[server]"); next
+        }
+        s && line ~ ("^[[:space:]]*" key "[[:space:]]*=") {
+            v = line; sub(/^[^=]*=[[:space:]]*/, "", v)
+            q = substr(v, 1, 1)
+            if (q == "\"" || q == "\047") {
+                v = substr(v, 2); i = index(v, q); if (i == 0) next
+                v = substr(v, 1, i - 1)
+            } else {
+                sub(/[[:space:]]*#.*/, "", v); sub(/[[:space:]]+$/, "", v)
+            }
+            print v; exit
+        }' "$1" 2>/dev/null || true
+}
+
 # Адрес проверки доступности из секции [server] конфигурации.
 health_url() {
-    port=$(awk '/^\[/ { s = ($0 == "[server]") } s && /^port = [0-9]+$/ { print $3; exit }' "$1" 2>/dev/null || true)
-    host=$(awk -F'"' '/^\[/ { s = ($0 == "[server]") } s && /^bind_addr = / { print $2; exit }' "$1" 2>/dev/null || true)
+    port=$(server_value "$1" port)
+    case "$port" in
+    "" | *[!0-9]*) port="" ;;
+    esac
+    host=$(server_value "$1" bind_addr)
     case "$host" in
     "" | 0.0.0.0 | :: | "[::]") host=127.0.0.1 ;;
     *:*) host="[$host]" ;;
@@ -64,6 +89,7 @@ verify_service_started() {
     attempts=${OPENKKM_VERIFY_ATTEMPTS:-30}
     url=$(health_url "$CONFIG_FILE")
     restarts_before=$(systemctl show -p NRestarts --value openkkm 2>/dev/null || true)
+    foreign=0
     i=0
     while [ "$i" -lt "$attempts" ]; do
         i=$((i + 1))
@@ -74,12 +100,23 @@ verify_service_started() {
         fi
         systemctl is-active --quiet openkkm || continue
         if command -v curl >/dev/null 2>&1; then
-            curl -s -o /dev/null -m 2 "$url" || continue
+            # -f: ответ 4xx/5xx — не успех; тело должно быть ответом OpenKKM.
+            body=$(curl -fsS -m 2 "$url" 2>/dev/null) || continue
+            case "$body" in
+            *'"server":"OpenKKM"'* | *'"server": "OpenKKM"'*) ;;
+            *)
+                foreign=1
+                continue
+                ;;
+            esac
         elif [ "$i" -lt 5 ]; then
             continue
         fi
         return 0
     done
+    if [ "$foreign" = 1 ]; then
+        fail "на $url отвечает не OpenKKM — порт занят другой программой; укажите другой port в $CONFIG_FILE"
+    fi
     fail "служба openkkm не запустилась или не отвечает на $url — см. systemctl status openkkm и journalctl -u openkkm -n 50"
 }
 
