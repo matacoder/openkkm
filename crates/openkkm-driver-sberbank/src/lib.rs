@@ -863,8 +863,10 @@ pub enum PilotVerdict {
 /// Классифицирует ответ `pilot_nt`.
 ///
 /// Финансовая операция одобрена только при `exit_code == 0` **и** `r_code == "00"`.
-/// Противоречие (`0` + код отказа, ошибка + `00`) и ошибка без кода ответа хоста (обрыв связи,
-/// неизвестный код после начала авторизации) — `Indeterminate`.
+/// Отказ — только ненулевой код библиотеки вместе с корректным двузначным кодом отказа хоста
+/// (см. [`is_host_decline_code`]). Противоречие (`0` + код отказа, ошибка + код одобрения),
+/// ошибка без кода ответа хоста (обрыв связи) и повреждённый код ответа (обрезанный «0»,
+/// мусор «?») — `Indeterminate`.
 pub fn classify_outcome(financial: bool, out: &PilotCallOutcome) -> PilotVerdict {
     let r_code = out.r_code.trim();
     let lib_ok = out.exit_code == 0;
@@ -877,9 +879,30 @@ pub fn classify_outcome(financial: bool, out: &PilotCallOutcome) -> PilotVerdict
     }
     match (lib_ok, r_code) {
         (true, "00") => PilotVerdict::Approved,
-        (false, code) if !code.is_empty() && code != "00" => PilotVerdict::Declined,
+        (false, code) if is_host_decline_code(code) => PilotVerdict::Declined,
         _ => PilotVerdict::Indeterminate,
     }
+}
+
+/// Коды ответа хоста (поле 39 ISO 8583), означающие одобрение операции.
+///
+/// Вместе с ненулевым кодом библиотеки они противоречивы, поэтому отказом не считаются.
+const HOST_APPROVAL_CODES: [&str; 7] = ["00", "08", "10", "11", "16", "Y1", "Y3"];
+
+/// Код ответа хоста — подтверждённый отказ.
+///
+/// `pilot_nt` передаёт код ответа в поле `RCode` (`char[3]`: два символа и завершающий ноль),
+/// формат поля 39 ISO 8583 — ровно два символа из цифр и заглавных латинских букв. Пустой,
+/// обрезанный («0»), более длинный или содержащий иные символы («?», пробел, кириллица) код —
+/// не ответ хоста, а повреждённые данные: исход финансовой операции неизвестен. Коды одобрения
+/// отказом тоже не считаются.
+fn is_host_decline_code(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    bytes.len() == 2
+        && bytes
+            .iter()
+            .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+        && !HOST_APPROVAL_CODES.contains(&code)
 }
 
 /// Результат операции, завершившейся на PIN-pad уже после тайм-аута ответа кассе.
@@ -1484,6 +1507,72 @@ mod tests {
         let paths = candidate_pilot_paths(Some(r"D:\custom\pilot_nt.dll"));
         assert!(!paths.is_empty());
         assert_eq!(paths[0], PathBuf::from(r"D:\custom\pilot_nt.dll"));
+    }
+
+    /// Отказ финансовой операции — только ненулевой код библиотеки и корректный двузначный код
+    /// отказа хоста; обрезанный, пустой, мусорный код или код одобрения — исход неизвестен.
+    #[test]
+    fn decline_requires_well_formed_host_decline_code() {
+        use PilotVerdict::{Approved, Declined, Indeterminate};
+        let table: &[(i32, &str, PilotVerdict)] = &[
+            (0, "00", Approved),
+            (4, "05", Declined),
+            (4, "51", Declined),
+            (2000, "91", Declined),
+            (4, "Z3", Declined),
+            (4, " 05 ", Declined),
+            // Обрезанный код ответа.
+            (4, "0", Indeterminate),
+            (4, "5", Indeterminate),
+            // Мусор вместо кода ответа.
+            (4, "?", Indeterminate),
+            (4, "??", Indeterminate),
+            (4, "0?", Indeterminate),
+            (4, "\u{FFFD}", Indeterminate),
+            (4, "ОК", Indeterminate),
+            (4, "a5", Indeterminate),
+            (4, "0 5", Indeterminate),
+            (4, "005", Indeterminate),
+            (4, "", Indeterminate),
+            // Ошибка библиотеки вместе с кодом одобрения — противоречие.
+            (4, "00", Indeterminate),
+            (4, "08", Indeterminate),
+            (4, "10", Indeterminate),
+            (4, "11", Indeterminate),
+            (4, "16", Indeterminate),
+            (4, "Y1", Indeterminate),
+            (4, "Y3", Indeterminate),
+            // Успех библиотеки без кода одобрения.
+            (0, "05", Indeterminate),
+            (0, "0", Indeterminate),
+            (0, "?", Indeterminate),
+            (0, "", Indeterminate),
+        ];
+        let d = SberbankDriver::new(cfg());
+        let pay = req("PayByPaymentCard", Some(100.0));
+        for &(exit, code, want) in table {
+            let out = outcome(exit, code);
+            assert_eq!(
+                classify_outcome(true, &out),
+                want,
+                "exit {exit}, r_code {code:?}"
+            );
+            let mapped = d.map_outcome(&pay, out);
+            match want {
+                Approved => assert!(
+                    matches!(mapped, Ok(ref r) if r.status == ExecuteStatus::Ok),
+                    "exit {exit}, r_code {code:?}: {mapped:?}"
+                ),
+                Declined => assert!(
+                    matches!(mapped, Ok(ref r) if r.status == ExecuteStatus::Error),
+                    "exit {exit}, r_code {code:?}: {mapped:?}"
+                ),
+                Indeterminate => assert!(
+                    matches!(mapped, Err(OpenKkmError::Indeterminate(_))),
+                    "exit {exit}, r_code {code:?}: {mapped:?}"
+                ),
+            }
+        }
     }
 
     #[test]
