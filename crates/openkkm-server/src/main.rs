@@ -51,6 +51,8 @@ enum Commands {
     },
     /// Generate default configuration file
     InitConfig,
+    /// Проверить файл конфигурации: существует, не пуст и разбирается (код 0 — в порядке)
+    CheckConfig,
     /// Manage user-level autostart (works without administrator rights): on | off | status
     Autostart {
         #[arg(default_value = "status")]
@@ -103,6 +105,19 @@ async fn async_main() {
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "Failed to write config");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::CheckConfig => {
+            if !config_path.is_file() {
+                eprintln!("Файл конфигурации {} не найден", config_path.display());
+                std::process::exit(1);
+            }
+            match AppConfig::load_or_default(&config_path) {
+                Ok(_) => println!("Конфигурация {} в порядке", config_path.display()),
+                Err(e) => {
+                    eprintln!("{e}");
                     std::process::exit(1);
                 }
             }

@@ -567,6 +567,18 @@ impl AppConfig {
                 path.display()
             ))
         })?;
+        // Пустой файл — признак повреждения (обнуление при потере питания или прерванная
+        // запись), а не просьба взять настройки по умолчанию: иначе сервер запустился бы без
+        // устройств и при первом сохранении затёр бы файл окончательно.
+        if raw.trim().is_empty() {
+            return Err(crate::OpenKkmError::Storage(format!(
+                "Файл конфигурации {} пуст — вероятно, повреждён при сбое питания или \
+                 прерванной записи. Восстановите его из резервной копии ({}.bak) или удалите \
+                 файл, чтобы создать конфигурацию по умолчанию",
+                path.display(),
+                path.display()
+            )));
+        }
         toml::from_str(&raw).map_err(|e| {
             crate::OpenKkmError::Storage(format!("Ошибка парсинга конфига {}: {e}", path.display()))
         })
@@ -1386,6 +1398,36 @@ mod data_dir_migration_tests {
         let abs = sb.root.join("abs").display().to_string();
         assert_eq!(resolve_data_dir(&sb.config, &abs, &sb.env), None);
         assert_eq!(resolve_data_dir(&sb.config, "", &sb.env), None);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod empty_config_tests {
+    use super::*;
+
+    // Ревью 22 п.2: пустой файл конфигурации (обнуление при потере питания) не принимается
+    // молча как конфигурация по умолчанию — иначе сервер запустился бы без устройств и при
+    // первом сохранении затёр бы файл.
+    #[test]
+    fn empty_config_file_is_an_error_not_defaults() -> std::result::Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("openkkm-empty-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join("openkkm.toml");
+        for body in ["", "  \n\r\n\t"] {
+            std::fs::write(&path, body).map_err(|e| e.to_string())?;
+            let res = AppConfig::load_or_default(&path);
+            let Err(e) = res else {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(format!("пустой файл {body:?} принят как конфигурация"));
+            };
+            let text = e.to_string();
+            assert!(text.contains("пуст"), "непонятный текст ошибки: {text}");
+        }
+        // Отсутствующий файл — по-прежнему конфигурация по умолчанию.
+        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+        assert!(AppConfig::load_or_default(&path).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }
