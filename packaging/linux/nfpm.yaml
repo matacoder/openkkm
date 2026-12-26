@@ -1,0 +1,88 @@
+# Пакеты .deb и .rpm OpenKKM (nfpm, https://nfpm.goreleaser.com).
+# Собирает scripts/build-linux-packages.sh: он запускает nfpm из временного каталога, где
+# лежат packaging/linux (копия) и build/ — бинарник openkkm-server и сжатый журнал
+# изменений changelog.gz, — и задаёт переменные окружения OPENKKM_VERSION (0.7.1) и
+# OPENKKM_RELEASE (номер сборки: для rpm «1», для deb пусто — версия без ревизии).
+#
+# Пакет не владеет ни одним файлом в /etc, /usr/local и /var: бинарник, юнит и правила udev
+# лежат в /usr/lib/openkkm, а на место (/usr/local/bin, /etc/systemd/system,
+# /etc/udev/rules.d — те же пути, что у install.sh) их ставит install.sh в режиме пакета
+# (postinst, %post). Поэтому пакет и ручная установка не конфликтуют, а переход между
+# ними — обычное обновление. Конфигурация /etc/openkkm/openkkm.toml создаётся при первой
+# установке и пакетным менеджером не перезаписывается и не удаляется (кроме apt purge).
+name: openkkm
+arch: amd64
+platform: linux
+version: ${OPENKKM_VERSION}
+version_schema: none
+release: "${OPENKKM_RELEASE}"
+section: misc
+priority: optional
+maintainer: OpenKKM <d@mtkv.ru>
+vendor: OpenKKM
+homepage: https://openkkm.ru
+license: MIT or Apache-2.0
+description: |-
+  Локальный кассовый сервер OpenKKM: ККТ, эквайринг, маркировка
+  Служба systemd openkkm (пользователь openkkm) с веб-интерфейсом на
+  http://127.0.0.1:5893/ и HTTP API для учётных систем. Правила udev дают
+  группе dialout доступ к USB-кассам АТОЛ и платёжным терминалам PAX без root.
+  Конфигурация — /etc/openkkm/openkkm.toml, данные и журнал команд —
+  /var/lib/openkkm.
+
+contents:
+  - src: build/openkkm-server
+    dst: /usr/lib/openkkm/openkkm-server
+    file_info:
+      mode: 0755
+  - src: packaging/linux/install.sh
+    dst: /usr/lib/openkkm/install.sh
+    file_info:
+      mode: 0755
+  - src: packaging/linux/openkkm.service
+    dst: /usr/lib/openkkm/openkkm.service
+    file_info:
+      mode: 0644
+  - src: packaging/linux/99-openkkm.rules
+    dst: /usr/lib/openkkm/99-openkkm.rules
+    file_info:
+      mode: 0644
+  - src: packaging/linux/package/copyright
+    dst: /usr/share/doc/openkkm/copyright
+    file_info:
+      mode: 0644
+  - src: build/changelog.gz
+    dst: /usr/share/doc/openkkm/changelog.gz
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: packaging/linux/package/postinst
+  preremove: packaging/linux/package/prerm
+  postremove: packaging/linux/package/postrm
+
+overrides:
+  deb:
+    # Только библиотеки, с которыми связан бинарник (objdump -p: NEEDED), и systemd.
+    depends:
+      - libc6 (>= 2.28)
+      - libgcc-s1 | libgcc1
+      - libudev1
+      - systemd
+  rpm:
+    # Библиотеки — по сонеймам (одинаково для RHEL, Alma, Rocky, РЕД ОС и ALT), а также
+    # useradd и groupadd (shadow-utils) и systemd.
+    depends:
+      - libc.so.6(GLIBC_2.28)(64bit)
+      - libgcc_s.so.1()(64bit)
+      - libudev.so.1()(64bit)
+      - shadow-utils
+      - systemd
+
+deb:
+  # Без release: имя openkkm_<версия>_amd64.deb, версия пакета — <версия>.
+  fields:
+    Bugs: https://github.com/matacoder/openkkm/issues
+rpm:
+  group: Applications/System
+  summary: Локальный кассовый сервер OpenKKM

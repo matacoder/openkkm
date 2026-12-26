@@ -1,0 +1,33 @@
+#!/bin/sh
+# Скрипт сопровождения пакета OpenKKM: deb — postrm, rpm — %postun.
+# Файлы пакета к этому моменту уже удалены (install.sh в том числе), поэтому очистка
+# при purge описана здесь. Пути — те же, что в install.sh (сверяет check-packaging.sh).
+#
+# purge (только deb: apt purge, dpkg --purge) удаляет конфигурацию /etc/openkkm/openkkm.toml,
+# её резервные копии и файл блокировки. Каталог данных /var/lib/openkkm с журналом
+# команд (commands_wal.jsonl), журналами и сертификатами TLS НЕ удаляется никогда: в
+# журнале — команды, исход которых нужно сверить с кассой. Удалить вручную, убедившись,
+# что сверять нечего: sudo rm -rf /var/lib/openkkm. Пользователь openkkm остаётся.
+set -e
+
+CONFIG_DIR=/etc/openkkm
+CONFIG_FILE=/etc/openkkm/openkkm.toml
+DATA_DIR=/var/lib/openkkm
+
+case "${1:-}" in
+purge)
+    rm -f "$CONFIG_FILE" "$CONFIG_FILE.lock" "$CONFIG_FILE.bak" "$CONFIG_FILE".bak.* \
+        "$CONFIG_FILE".tmp.* "$CONFIG_FILE".baktmp.*
+    # Каталог удаляется, только если он пуст (прежние версии могли держать в нём data).
+    rmdir "$CONFIG_DIR" 2>/dev/null || true
+    for d in "$DATA_DIR" "$DATA_DIR/data" "$CONFIG_DIR/data" "$CONFIG_DIR"; do
+        if [ -e "$d/commands_wal.jsonl" ] || [ -L "$d/commands_wal.jsonl" ]; then
+            printf '%s\n' "OpenKKM: ВНИМАНИЕ: журнал команд $d/commands_wal.jsonl НЕ удалён. Повторная установка без конфигурации остановится с ошибкой, пока журнал есть. Удалите его вручную, только если сверять с кассой нечего: sudo rm $d/commands_wal.jsonl" >&2
+        fi
+    done
+    if [ -d "$DATA_DIR" ]; then
+        printf '%s\n' "OpenKKM: каталог данных $DATA_DIR сохранён (журналы, сертификаты); удаление вручную: sudo rm -rf $DATA_DIR" >&2
+    fi
+    ;;
+esac
+exit 0
