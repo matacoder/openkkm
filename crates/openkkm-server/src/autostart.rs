@@ -1291,12 +1291,10 @@ pub fn enable_autostart(config_path: Option<&Path>) -> Result<AutostartStatus> {
 
 #[cfg(windows)]
 pub fn disable_autostart() -> Result<AutostartStatus> {
-    let present =
-        || -> Result<bool> { Ok(reg(&["query", RUN_KEY, "/v", "OpenKKM"])?.status.success()) };
-    if present()? {
+    if read_run_value()?.is_some() {
         let out = reg(&["delete", RUN_KEY, "/v", "OpenKKM", "/f"])?;
         // Успех подтверждается повторной проверкой: отказ ОС — ошибка, а не ложный успех.
-        if !out.status.success() || present()? {
+        if !out.status.success() || read_run_value()?.is_some() {
             return Err(OpenKkmError::Storage(format!(
                 "Не удалось удалить OpenKKM из HKCU Run: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
@@ -1318,49 +1316,18 @@ pub fn disable_autostart() -> Result<AutostartStatus> {
 
 #[cfg(windows)]
 pub fn check_autostart() -> Result<AutostartStatus> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let output = Command::new("reg")
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-            "/v",
-            "OpenKKM",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-
-    // Нет значения в реестре — автозапуск выключен; не удалось запустить reg — ошибка.
-    let output = output.map_err(|e| {
-        OpenKkmError::Storage(format!("Не удалось проверить автозапуск (reg query: {e})"))
-    })?;
-    Ok(match output {
-        out if out.status.success() => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let target = stdout
-                .lines()
-                .find(|l| l.contains("OpenKKM") && l.contains("REG_SZ"))
-                .and_then(|l| l.split("REG_SZ").nth(1))
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default();
-            AutostartStatus {
-                enabled: true,
-                method: "Windows HKCU Run (без прав администратора)".to_string(),
-                target,
-            }
-        }
-        _ => AutostartStatus {
-            enabled: false,
-            method: "Windows HKCU Run (без прав администратора)".to_string(),
-            target: String::new(),
-        },
+    let entry = read_run_value()?;
+    Ok(AutostartStatus {
+        enabled: entry.is_some(),
+        method: "Windows HKCU Run (без прав администратора)".to_string(),
+        target: entry.unwrap_or_default(),
     })
 }
 
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg_attr(not(windows), allow(dead_code))]
+const RUN_PARENT_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion";
 
 #[cfg(windows)]
 fn reg(args: &[&str]) -> Result<std::process::Output> {
@@ -1373,19 +1340,85 @@ fn reg(args: &[&str]) -> Result<std::process::Output> {
         .map_err(|e| OpenKkmError::Storage(format!("Не удалось вызвать reg.exe: {e}")))
 }
 
+/// Запуск `reg.exe` без окна консоли.
+#[cfg(windows)]
+struct RegRunner;
+
+#[cfg(windows)]
+impl CommandRunner for RegRunner {
+    fn run(&self, _program: &str, args: &[&str]) -> std::io::Result<CmdOutput> {
+        let out = reg(args).map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(CmdOutput {
+            success: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+}
+
 /// Значение `HKCU\…\Run\OpenKKM` (`None` — значения нет).
 #[cfg(windows)]
 fn read_run_value() -> Result<Option<String>> {
-    let out = reg(&["query", RUN_KEY, "/v", "OpenKKM"])?;
-    if !out.status.success() {
+    query_run_value(&RegRunner)
+}
+
+/// Есть ли в выводе `reg query` строка значения `name` (любого типа).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn lists_value(stdout: &str, name: &str) -> bool {
+    stdout
+        .lines()
+        .any(|l| l.split_whitespace().next() == Some(name))
+}
+
+/// Значение `HKCU\…\Run\OpenKKM` через `reg.exe` (`None` — значения нет).
+///
+/// Ненулевой код `reg query … /v OpenKKM` означает не только «значения нет», но и отказ
+/// доступа или сбой реестра, а текст ошибки зависит от языка системы. Поэтому отсутствие
+/// подтверждается независимо от языка: раздел `Run` читается целиком и в нём нет
+/// значения `OpenKKM`, либо раздела `Run` нет в родительском разделе. Иначе — ошибка.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn query_run_value(runner: &dyn CommandRunner) -> Result<Option<String>> {
+    let call = |args: &[&str]| {
+        runner.run("reg", args).map_err(|e| {
+            OpenKkmError::Storage(format!(
+                "Не удалось вызвать reg.exe ({}): {e}",
+                args.join(" ")
+            ))
+        })
+    };
+    let failed = |out: &CmdOutput| {
+        OpenKkmError::Storage(format!(
+            "Не удалось прочитать автозапуск OpenKKM в HKCU Run: {}",
+            out.stderr.trim()
+        ))
+    };
+    let out = call(&["query", RUN_KEY, "/v", "OpenKKM"])?;
+    if out.success {
+        return parse_run_value(&out.stdout).map(Some).ok_or_else(|| {
+            OpenKkmError::Storage(
+                "Значение автозапуска OpenKKM в HKCU Run имеет неподдерживаемый тип".into(),
+            )
+        });
+    }
+    let key = call(&["query", RUN_KEY])?;
+    if key.success {
+        return if lists_value(&key.stdout, "OpenKKM") {
+            Err(failed(&out))
+        } else {
+            Ok(None)
+        };
+    }
+    let parent = call(&["query", RUN_PARENT_KEY])?;
+    let run_listed = parent.stdout.lines().any(|l| {
+        l.trim()
+            .rsplit('\\')
+            .next()
+            .is_some_and(|tail| tail.eq_ignore_ascii_case("Run"))
+    });
+    if parent.success && !run_listed {
         return Ok(None);
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    parse_run_value(&stdout).map(Some).ok_or_else(|| {
-        OpenKkmError::Storage(
-            "Значение автозапуска OpenKKM в HKCU Run имеет неподдерживаемый тип".into(),
-        )
-    })
+    Err(failed(&out))
 }
 
 #[cfg(windows)]
@@ -1667,10 +1700,32 @@ pub fn enable_autostart(config_path: Option<&Path>) -> Result<AutostartStatus> {
     })
 }
 
+/// Удалить файл XDG-автозапуска. Файла нет — успех; прочие ошибки удаления — ошибка;
+/// успех подтверждается проверкой, что файла больше нет.
+#[cfg_attr(windows, allow(dead_code))]
+fn remove_xdg_entry(path: &Path) -> Result<()> {
+    let fail = |detail: String| {
+        OpenKkmError::Storage(format!(
+            "Не удалось удалить файл автозапуска {}: {detail}",
+            path.display()
+        ))
+    };
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(fail(e.to_string())),
+    }
+    match path.try_exists() {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(fail("файл остался на месте".into())),
+        Err(e) => Err(fail(e.to_string())),
+    }
+}
+
 #[cfg(not(windows))]
 pub fn disable_autostart() -> Result<AutostartStatus> {
     if let Ok(path) = linux_desktop_path() {
-        let _ = std::fs::remove_file(path);
+        remove_xdg_entry(&path)?;
     }
     // Включённый системный юнит запустил бы OpenKKM снова: отключаем и его.
     if systemd_unit_installed() {
@@ -2697,6 +2752,156 @@ mod tests {
             run.outcome
         );
         assert!(run.spawned.is_empty());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// Заглушка reg.exe: ответы по аргументам; неизвестный запрос — ошибка запуска.
+    struct FakeReg(Vec<(&'static str, CmdOutput)>);
+
+    impl CommandRunner for FakeReg {
+        fn run(&self, program: &str, args: &[&str]) -> std::io::Result<CmdOutput> {
+            assert_eq!(program, "reg");
+            let key = args.join(" ");
+            self.0
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, out)| out.clone())
+                .ok_or_else(|| std::io::Error::other(format!("неожиданный вызов: {key}")))
+        }
+    }
+
+    fn reg_out(success: bool, stdout: &str, stderr: &str) -> CmdOutput {
+        CmdOutput {
+            success,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+
+    const Q_VALUE: &str = r"query HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v OpenKKM";
+    const Q_KEY: &str = r"query HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const Q_PARENT: &str = r"query HKCU\Software\Microsoft\Windows\CurrentVersion";
+
+    // Ревью: любой ненулевой код `reg query` считался отсутствием записи — отказ доступа
+    // давал «автозапуск выключен» и ложный успех отключения.
+    #[test]
+    fn reg_query_failure_is_not_treated_as_missing_value() {
+        let denied = || reg_out(false, "", "ОШИБКА: Отказано в доступе.\r\n");
+        // Значение есть, но читать запрещено: раздел перечисляет OpenKKM — ошибка.
+        let listed = FakeReg(vec![
+            (Q_VALUE, denied()),
+            (
+                Q_KEY,
+                reg_out(
+                    true,
+                    "\r\nHKEY_CURRENT_USER\\...\\Run\r\n    OpenKKM    REG_SZ    x\r\n",
+                    "",
+                ),
+            ),
+        ]);
+        let err = query_run_value(&listed).err().map(|e| e.to_string());
+        assert!(
+            err.as_deref()
+                .is_some_and(|e| e.contains("Отказано в доступе")),
+            "{err:?}"
+        );
+        // Ни значение, ни раздел, ни родительский раздел не читаются — ошибка.
+        let broken = FakeReg(vec![
+            (Q_VALUE, denied()),
+            (Q_KEY, denied()),
+            (Q_PARENT, denied()),
+        ]);
+        assert!(query_run_value(&broken).is_err());
+        // Раздел Run есть в родительском, но не читается — ошибка.
+        let hidden = FakeReg(vec![
+            (Q_VALUE, denied()),
+            (Q_KEY, denied()),
+            (
+                Q_PARENT,
+                reg_out(
+                    true,
+                    "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n",
+                    "",
+                ),
+            ),
+        ]);
+        assert!(query_run_value(&hidden).is_err());
+        // reg.exe не запускается — ошибка.
+        assert!(query_run_value(&FakeReg(Vec::new())).is_err());
+    }
+
+    #[test]
+    fn reg_query_missing_value_or_key_is_none_and_present_value_is_read() -> Result<()> {
+        let missing = || {
+            reg_out(
+                false,
+                "",
+                "ERROR: The system was unable to find the specified registry key or value.\r\n",
+            )
+        };
+        let no_value = FakeReg(vec![
+            (Q_VALUE, missing()),
+            (
+                Q_KEY,
+                reg_out(
+                    true,
+                    "\r\nHKEY_CURRENT_USER\\...\\Run\r\n    OpenKKMOther    REG_SZ    x\r\n",
+                    "",
+                ),
+            ),
+        ]);
+        assert_eq!(query_run_value(&no_value)?, None);
+        let no_key = FakeReg(vec![
+            (Q_VALUE, missing()),
+            (Q_KEY, missing()),
+            (
+                Q_PARENT,
+                reg_out(
+                    true,
+                    "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\r\n",
+                    "",
+                ),
+            ),
+        ]);
+        assert_eq!(query_run_value(&no_key)?, None);
+        let present = FakeReg(vec![(
+            Q_VALUE,
+            reg_out(
+                true,
+                "    OpenKKM    REG_SZ    wscript.exe \"C:\\a b\\x.vbs\"\r\n",
+                "",
+            ),
+        )]);
+        assert_eq!(
+            query_run_value(&present)?.as_deref(),
+            Some(r#"wscript.exe "C:\a b\x.vbs""#)
+        );
+        Ok(())
+    }
+
+    // Ревью: ошибка удаления openkkm.desktop игнорировалась — отключение автозапуска
+    // сообщало об успехе, а файл оставался и запускал OpenKKM при входе.
+    #[test]
+    fn xdg_entry_removal_failure_is_an_error() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let root = std::env::temp_dir().join(format!("openkkm-xdg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root)?;
+        let entry = root.join("openkkm.desktop");
+        // Файла нет — успех.
+        remove_xdg_entry(&entry)?;
+        std::fs::write(&entry, "[Desktop Entry]\n")?;
+        remove_xdg_entry(&entry)?;
+        assert!(!entry.exists());
+        // Удалить не удаётся (на месте файла — непустой каталог) — ошибка.
+        std::fs::create_dir_all(entry.join("x"))?;
+        let err = remove_xdg_entry(&entry).err().map(|e| e.to_string());
+        assert!(
+            err.as_deref()
+                .is_some_and(|e| e.contains("openkkm.desktop")),
+            "{err:?}"
+        );
+        assert!(entry.exists());
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
