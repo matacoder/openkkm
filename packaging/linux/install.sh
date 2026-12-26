@@ -8,8 +8,8 @@
 # Повторный запуск — это обновление: новый бинарник кладётся рядом
 # (openkkm-server.new) и проверяется (--version), прежний сохраняется как
 # openkkm-server.bak, затем служба останавливается, бинарник заменяется (mv)
-# и служба запускается. Если новая версия не запустилась, возвращается
-# прежняя. Конфигурация и данные сохраняются.
+# и служба запускается. Любая ошибка или прерывание после остановки службы
+# возвращает прежнюю версию и запускает её. Конфигурация и данные сохраняются.
 set -eu
 
 SERVICE_USER=openkkm
@@ -151,44 +151,80 @@ stage_binary() {
     info "новая версия: $version"
 }
 
+# Откат обновления: 1 — с момента остановки службы до успешного запуска новой версии.
+ROLLBACK_ARMED=0
+HAD_OLD=0
+
+# Ошибка до остановки службы: подготовленный бинарник удаляется, установленная версия
+# и работающая служба не меняются.
+fail_before_stop() {
+    rm -f "$BIN_DEST.new"
+    fail "$* — служба не останавливалась, установленная версия не изменена"
+}
+
+# Единый обработчик любой ошибки после остановки службы (сбой команды, неожиданное
+# завершение, прерывание сигналом): вернуть прежний бинарник из $BIN_DEST.bak, запустить
+# службу с ним и завершить установку с ошибкой.
+rollback() {
+    ROLLBACK_ARMED=0
+    trap - EXIT HUP INT TERM
+    report "$1"
+    rm -f "$BIN_DEST.new"
+    if [ "$HAD_OLD" != 1 ]; then
+        fail "установка не выполнена — см. systemctl status openkkm и journalctl -u openkkm -n 50"
+    fi
+    report "возвращаю прежнюю версию ($BIN_DEST.bak)"
+    systemctl stop openkkm || true
+    if ! { cp -p "$BIN_DEST.bak" "$BIN_DEST.restore" && mv -f "$BIN_DEST.restore" "$BIN_DEST"; }; then
+        rm -f "$BIN_DEST.restore"
+        fail "не удалось вернуть прежний бинарник: восстановите вручную: cp -p $BIN_DEST.bak $BIN_DEST && systemctl restart openkkm"
+    fi
+    if systemctl restart openkkm && check_service_started; then
+        fail "обновление не выполнено; прежняя версия восстановлена и работает. Причина — выше и в journalctl -u openkkm -n 50"
+    fi
+    fail "обновление не выполнено, прежняя версия после восстановления тоже не отвечает — см. systemctl status openkkm и journalctl -u openkkm -n 50"
+}
+
+# Неожиданное завершение (set -e) или сигнал в период отката — откат.
+rollback_on_exit() {
+    rc=$?
+    if [ "$ROLLBACK_ARMED" = 1 ]; then
+        rollback "установка прервана после остановки службы (код $rc)"
+    fi
+}
+
 # Заменить установленный бинарник подготовленным ($BIN_DEST.new) и запустить службу.
-# Прежний бинарник сохраняется как $BIN_DEST.bak; если новая версия не запустилась,
-# возвращается прежняя и служба запускается с ней.
+# Всё, что не требует остановки (сохранение .bak, daemon-reload, enable), делается до
+# остановки: ошибка там не трогает работающую службу. Любая ошибка после остановки —
+# откат к прежнему бинарнику ($BIN_DEST.bak) и запуск службы с ним (rollback).
 replace_binary_and_start() {
-    had_old=0
+    HAD_OLD=0
     if [ -f "$BIN_DEST" ]; then
         rm -f "$BIN_DEST.bak"
         cp -p "$BIN_DEST" "$BIN_DEST.bak" ||
-            fail "не удалось сохранить прежний бинарник в $BIN_DEST.bak — служба не останавливалась"
-        had_old=1
+            fail_before_stop "не удалось сохранить прежний бинарник в $BIN_DEST.bak"
+        HAD_OLD=1
     fi
+    systemctl daemon-reload || fail_before_stop "не удалось перечитать юниты systemd (daemon-reload)"
+    systemctl enable openkkm || fail_before_stop "не удалось включить автозапуск службы openkkm"
+
+    ROLLBACK_ARMED=1
+    trap rollback_on_exit EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     if systemctl is-active --quiet openkkm 2>/dev/null; then
         info "останавливаю службу openkkm для обновления"
-        systemctl stop openkkm || fail "не удалось остановить службу openkkm"
+        systemctl stop openkkm || rollback "не удалось остановить службу openkkm"
     fi
     info "устанавливаю $BIN_DEST"
-    if ! mv -f "$BIN_DEST.new" "$BIN_DEST"; then
-        systemctl start openkkm || true
-        fail "не удалось заменить $BIN_DEST — запущена прежняя версия"
-    fi
-    systemctl enable openkkm || fail "не удалось включить автозапуск службы openkkm"
+    mv -f "$BIN_DEST.new" "$BIN_DEST" || rollback "не удалось заменить $BIN_DEST"
     # restart запускает остановленную службу и перезапускает работающую.
     info "запускаю службу и проверяю, что она отвечает"
-    if systemctl restart openkkm && check_service_started; then
-        return 0
-    fi
-    if [ "$had_old" != 1 ]; then
-        fail "служба не запустилась — см. systemctl status openkkm и journalctl -u openkkm -n 50"
-    fi
-    report "новая версия не запустилась — возвращаю прежнюю ($BIN_DEST.bak)"
-    systemctl stop openkkm || true
-    if ! { cp -p "$BIN_DEST.bak" "$BIN_DEST.restore" && mv -f "$BIN_DEST.restore" "$BIN_DEST"; }; then
-        fail "не удалось вернуть прежний бинарник: восстановите вручную: mv $BIN_DEST.bak $BIN_DEST"
-    fi
-    if systemctl restart openkkm && check_service_started; then
-        fail "новая версия не запустилась; прежняя версия восстановлена и работает. Причина — в journalctl -u openkkm -n 50"
-    fi
-    fail "новая версия не запустилась, прежняя после восстановления тоже не отвечает — см. systemctl status openkkm и journalctl -u openkkm -n 50"
+    systemctl restart openkkm || rollback "не удалось запустить службу openkkm с новой версией"
+    check_service_started || rollback "новая версия не запустилась"
+    ROLLBACK_ARMED=0
+    trap - EXIT HUP INT TERM
 }
 
 # Для проверок упаковки: только определения функций, без установки.
@@ -288,9 +324,7 @@ if command -v udevadm >/dev/null 2>&1; then
     udevadm trigger || true
 fi
 
-systemctl daemon-reload
-
-# --- Остановка службы, замена бинарника, запуск с откатом ---------------------
+# --- Перечитывание юнитов, остановка службы, замена бинарника, запуск с откатом ---
 replace_binary_and_start
 
 info "установка завершена."
