@@ -2770,7 +2770,20 @@ impl DeviceManager {
     ///    COM3 -> COM7 or DHCP changed PAX Q25 IP), hot-rebind that exact `NumDevice` slot!
     /// 2. Otherwise, auto-assign `NumDevice = 1` for the first real KKT and `NumDevice = 2`
     ///    for the first real acquiring terminal (replacing auto-managed emulators if enabled).
+    ///
+    /// Применение выполняется отвязанной задачей ([`Self::run_detached`]): отмена вызывающего
+    /// future (тайм-аут или обрыв ручного `/api/discover`) не прерывает замену актора
+    /// посередине — после остановки прежнего новый запускается или выполняется откат.
     pub async fn apply_discovered_devices(&self, discovered: &[DiscoveredDevice]) -> Vec<u32> {
+        let discovered = discovered.to_vec();
+        self.run_detached(move |mgr| async move {
+            Ok(mgr.apply_discovered_devices_inner(&discovered).await)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    async fn apply_discovered_devices_inner(&self, discovered: &[DiscoveredDevice]) -> Vec<u32> {
         let mut updated_slots = Vec::new();
         let replace_emu = self
             .config
@@ -7831,6 +7844,84 @@ mod late_result_tests {
         assert!(
             replaced,
             "после отмены запроса слот 7 остался без устройства"
+        );
+        let cfg = h.mgr.config_snapshot().await;
+        assert!(
+            cfg.devices
+                .iter()
+                .any(|d| d.num_device == 7 && d.kind == DeviceKind::KktEmulator),
+            "конфигурация не соответствует запущенному устройству"
+        );
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // Ревью 22 п.1: отмена ручного /api/discover (тайм-аут или обрыв HTTP-запроса) во время
+    // перепривязки устройства не прерывает замену актора: после остановки прежнего новый
+    // всё равно запускается.
+    #[tokio::test]
+    async fn cancelled_discovery_rebind_still_replaces_actor() -> Result<()> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let h = harness(7, DeviceKind::SberbankPilot, Some(Arc::clone(&gate)))?;
+        {
+            let mut existing = mock_cfg(7, DeviceKind::SberbankPilot);
+            existing.hardware_id = Some("test:rebind-7".into());
+            existing.auto_managed = true;
+            h.mgr.config.write().await.devices = vec![existing];
+        }
+        let tx = h
+            .mgr
+            .actors
+            .get(&7)
+            .map(|a| a.tx.clone())
+            .ok_or_else(|| OpenKkmError::Internal("нет актора".into()))?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let busy_cmd = request(serde_json::json!({"Command":"GetDataKKT","NumDevice":7}))?;
+        tx.send(ActorMsg::Execute {
+            request: Box::new(busy_cmd),
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| OpenKkmError::Internal("актор закрыт".into()))?;
+        let found = vec![DiscoveredDevice {
+            kind: DeviceKind::KktEmulator,
+            display_name: "Эмулятор".into(),
+            hardware_id: "test:rebind-7".into(),
+            transport: TransportConfig::Tcp {
+                host: "127.0.0.1".into(),
+                port: 9,
+                timeout_ms: 1000,
+            },
+            serial_number: None,
+            terminal_id: None,
+            mac_address: None,
+            usb_vid_pid: None,
+            firmware_version: None,
+        }];
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(400),
+            h.mgr.apply_discovered_devices(&found),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "перепривязка должна была ждать остановки актора: {cancelled:?}"
+        );
+        gate.notify_one();
+        let _ = reply_rx.await;
+        let mgr = Arc::clone(&h.mgr);
+        let replaced = wait_until(
+            || {
+                mgr.actors
+                    .get(&7)
+                    .is_some_and(|a| a.config.kind == DeviceKind::KktEmulator && !a.tx.is_closed())
+            },
+            5,
+        )
+        .await;
+        assert!(
+            replaced,
+            "после отмены поиска устройств слот 7 остался без устройства"
         );
         let cfg = h.mgr.config_snapshot().await;
         assert!(
