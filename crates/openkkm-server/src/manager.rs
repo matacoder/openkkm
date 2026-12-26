@@ -1877,7 +1877,25 @@ impl DeviceManager {
     /// непривилегированная служба не может выполнить `systemctl disable`, и из-за этого не
     /// сохранились бы остальные настройки). Вся операция выполняется под блокировкой
     /// автозапуска: параллельные включение и отключение не расходятся.
+    ///
+    /// Операция выполняется отвязанной задачей ([`Self::run_detached`]): отмена вызывающего
+    /// future (обрыв HTTP-соединения, тайм-аут) после изменения автозапуска в ОС не
+    /// пропускает сохранение конфигурации и откат.
     async fn change_autostart_and_save<F>(
+        &self,
+        enabled: bool,
+        patch: F,
+    ) -> Result<crate::autostart::AutostartStatus>
+    where
+        F: FnOnce(&mut AppConfig) + Send + 'static,
+    {
+        self.run_detached(move |mgr| async move {
+            mgr.change_autostart_and_save_inner(enabled, patch).await
+        })
+        .await
+    }
+
+    async fn change_autostart_and_save_inner<F>(
         &self,
         enabled: bool,
         patch: F,
@@ -2050,7 +2068,7 @@ impl DeviceManager {
         telemetry_enabled: bool,
     ) -> Result<()> {
         let instance_id = self.telemetry.instance_id().to_string();
-        self.change_autostart_and_save(auto_start, |cfg| {
+        self.change_autostart_and_save(auto_start, move |cfg| {
             cfg.updater.enabled = updater_enabled;
             cfg.telemetry.enabled = telemetry_enabled;
             cfg.telemetry.instance_id = Some(instance_id);
@@ -8028,6 +8046,50 @@ mod late_result_tests {
             }
             Ok(())
         }
+    }
+
+    // Ревью: изменение автозапуска отдельным HTTP-запросом было отменяемым — при обрыве
+    // соединения после изменения в ОС сохранение конфигурации и откат пропускались
+    // (автозапуск включён, а в конфигурации auto_start = false). Теперь операция
+    // выполняется отвязанной задачей и завершается и после отмены вызывающего future.
+    #[tokio::test]
+    async fn cancelled_autostart_change_still_saves_config() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openkkm-autostart-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let cfg_path = dir.join("openkkm.toml");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir.clear();
+        cfg.server.auto_start = false;
+        cfg.telemetry.enabled = false;
+        cfg.devices.clear();
+        let fake = FakeAutostart::new(false);
+        let mgr = DeviceManager::new(cfg, Some(cfg_path.clone()))?;
+        mgr.set_autostart_ops(fake.clone());
+        // Сохранение конфигурации ждёт блокировку: вызывающий future отменяется после
+        // изменения автозапуска в ОС, но до сохранения.
+        let guard = mgr.config.write().await;
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            mgr.set_autostart_enabled(true),
+        )
+        .await;
+        assert!(cancelled.is_err(), "операция должна была ждать сохранения");
+        assert!(fake.is_enabled());
+        drop(guard);
+        let mut saved = false;
+        for _ in 0..100 {
+            if mgr.config.read().await.server.auto_start {
+                saved = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(saved, "после отмены запроса конфигурация не сохранена");
+        let on_disk = AppConfig::load_or_default(&cfg_path)?;
+        assert!(on_disk.server.auto_start);
+        assert!(fake.is_enabled());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     // Ревью: при ошибке сохранения откат автозапуска ставил состояние, противоположное
