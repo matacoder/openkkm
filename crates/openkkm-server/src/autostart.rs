@@ -3,7 +3,9 @@
 //!
 //! - **Windows**:
 //!   - Relocates freshly downloaded `.exe` binaries from Downloads/Desktop/Temp into a permanent
-//!     `%LOCALAPPDATA%\OpenKKM\openkkm-server.exe` folder (preserving existing config/data).
+//!     `%LOCALAPPDATA%\OpenKKM\openkkm-server.exe` folder on first install only. If OpenKKM
+//!     is already installed, the downloaded copy never stops it and never serves commands
+//!     itself: it opens the running instance's web panel or launches the installed binary.
 //!   - Creates `OpenKKM.lnk` on the Desktop and in the Start Menu with our custom `.ico` icon.
 //!   - Writes a hidden UTF-16LE VBS launcher (`openkkm-autostart.vbs`) next to the executable
 //!     and registers it in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OpenKKM`.
@@ -204,29 +206,7 @@ pub fn current_exe_needs_relocation() -> bool {
 /// open its Settings window in the browser and return `true` so the caller can exit cleanly
 /// without restarting the active server or interrupting an open fiscal shift.
 pub async fn try_focus_running_same_version(port: u16) -> bool {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(350))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    let url = format!("http://127.0.0.1:{port}/health");
-    let Ok(resp) = client.get(&url).send().await else {
-        return false;
-    };
-    if !resp.status().is_success() {
-        return false;
-    }
-    let Ok(json) = resp.json::<serde_json::Value>().await else {
-        return false;
-    };
-    let is_openkkm = json
-        .get("server")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("OpenKKM"));
-    let same_ver = json
-        .get("version")
-        .and_then(|v| v.as_str())
-        .is_some_and(|v| v == env!("CARGO_PKG_VERSION"));
-    if is_openkkm && same_ver {
+    if probe_running_version(port).await.as_deref() == Some(env!("CARGO_PKG_VERSION")) {
         tracing::info!(
             version = env!("CARGO_PKG_VERSION"),
             port,
@@ -291,9 +271,9 @@ fn configured_data_dir(config: &Path) -> std::io::Result<Option<PathBuf>> {
     Ok(Some(base.join(&cfg.server.data_dir)))
 }
 
-/// Повторная установка: в каталоге установки уже есть конфигурация. Если журнал команд
-/// в исходном каталоге новее журнала установленной копии (сервер работал из исходного
-/// каталога после прежней установки), установка останавливается: молча переключиться на
+/// В каталоге установки уже есть конфигурация. Если журнал команд в исходном каталоге
+/// новее журнала установленной копии (прежние версии работали из исходного каталога
+/// после установки), запуск установленной копии отменяется: молча переключиться на
 /// установленную копию — значит потерять более новые записи журнала (повтор оплаты или
 /// чека с тем же IdCommand не был бы распознан).
 #[cfg(any(windows, test))]
@@ -323,8 +303,8 @@ fn check_reinstall_wal(config: &Path, installed_config: &Path) -> std::io::Resul
         .join("openkkm-server.exe");
     Err(std::io::Error::other(format!(
         "журнал команд в исходном каталоге {src} новее, чем в каталоге установки {dst}. \
-         Установка отменена, OpenKKM продолжает работать из исходного каталога. Чтобы перейти \
-         на установленную копию: остановите OpenKKM, сохраните копию каталога {dst}, замените \
+         Установка отменена, OpenKKM не запущен (ни скачанная, ни установленная копия). Чтобы \
+         перейти на установленную копию: сохраните копию каталога {dst}, замените \
          его содержимое содержимым {src} и запустите {exe}",
         src = source.display(),
         dst = installed.display(),
@@ -778,35 +758,170 @@ pub(crate) fn parse_run_value(stdout: &str) -> Option<String> {
     })
 }
 
-/// Токен захвата порта для переноса скачанного EXE в каталог установки. Порт обычно
-/// держит уже установленная копия, а её токен лежит в её каталоге данных (конфигурация
-/// `install_dir/openkkm.toml`), а не рядом со скачанным файлом. Если установленной копии
-/// нет или её токен недоступен — токен из каталога данных конфигурации `config_path`.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn relocation_takeover_token(
-    config_path: &Path,
-    install_dir: &Path,
-) -> crate::service::TakeoverCredential {
-    let installed = install_dir.join("openkkm.toml");
-    if installed.is_file() {
-        match crate::service::TakeoverToken::read_for_config(&installed) {
-            Ok(token) => return Ok(token),
-            Err(reason) => tracing::info!(
-                reason = %reason,
-                "Токен захвата установленной копии недоступен, используется токен рядом с запущенным файлом"
-            ),
+/// Признаки уже установленного экземпляра в каталоге установки: исполняемый файл,
+/// конфигурация или каталог данных. Ошибка проверки — ошибка, а не «не установлен».
+#[cfg(any(windows, test))]
+fn installed_instance_exists(install_dir: &Path) -> std::io::Result<bool> {
+    for name in ["openkkm-server.exe", "openkkm.toml", "data"] {
+        if install_dir.join(name).try_exists()? {
+            return Ok(true);
         }
     }
-    crate::service::TakeoverToken::read_for_config(config_path)
+    Ok(false)
 }
 
-/// On Windows, when launched from a transient folder (Downloads / Desktop / Temp) or under a
-/// release download filename (`openkkm-server-windows-x86_64 (3).exe`), automatically install into
-/// `%LOCALAPPDATA%\OpenKKM\openkkm-server.exe`, create Desktop & Start Menu shortcuts, launch the
-/// installed copy, and return `Ok(true)` so the temporary downloader binary exits cleanly.
-/// `Ok(false)` — установки не было или она откачена до того, как установленная копия начала
-/// работу: можно работать из исходного каталога. `Err` — исходная копия не должна
-/// продолжать работу (установленная копия могла принять команды); текст — для пользователя.
+/// Что сделала скачанная копия, передав работу установленному экземпляру.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum HandOver {
+    /// Установленный экземпляр работает — открыта его веб-панель. `update_hint` —
+    /// скачанная версия новее работающей (обновление — через веб-панель или трей).
+    Focused { url: String, update_hint: bool },
+    /// Установленный экземпляр не работал — запущен установленный исполняемый файл.
+    Launched(PathBuf),
+}
+
+/// Копирует исполняемый файл `current_exe` в отсутствующий `target`: через временный файл
+/// со сверкой содержимого; существующий файл не перезаписывается.
+#[cfg(any(windows, test))]
+fn place_missing_exe(current_exe: &Path, target: &Path) -> std::io::Result<()> {
+    let staging = target.with_file_name("openkkm-server.exe.new");
+    let result = (|| {
+        std::fs::copy(current_exe, &staging)?;
+        if std::fs::read(current_exe)? != std::fs::read(&staging)? {
+            return Err(std::io::Error::other(
+                "копия openkkm-server.exe не совпадает с исходным файлом",
+            ));
+        }
+        if target.try_exists()? {
+            return Err(std::io::Error::other(format!(
+                "{} уже существует",
+                target.display()
+            )));
+        }
+        std::fs::rename(&staging, target)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
+    result
+}
+
+/// OpenKKM уже установлен в `install_dir`. Скачанная копия никогда не останавливает
+/// установленный экземпляр и не работает сама (со своим журналом команд):
+/// - установленный экземпляр отвечает на `probe` — открывается его веб-панель;
+/// - не отвечает — запускается установленный исполняемый файл (не скачанный); если
+///   его нет, а конфигурация и данные есть, скачанный файл сначала копируется на его
+///   место (работающего экземпляра из этого пути нет);
+/// - журнал команд рядом со скачанным файлом новее журнала установленного (прежние
+///   версии работали из Загрузок) — ничего не запускается, ошибка с инструкцией.
+///
+/// `Err` — скачанная копия должна завершиться, не приняв ни одной команды.
+#[cfg(any(windows, test))]
+async fn hand_over_to_installed<Fut>(
+    config_path: &Path,
+    current_exe: &Path,
+    install_dir: &Path,
+    probe: impl FnOnce(u16) -> Fut,
+    open: impl FnOnce(&str),
+    spawn: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::result::Result<HandOver, String>
+where
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    let installed_config = install_dir.join("openkkm.toml");
+    let has_config = installed_config
+        .try_exists()
+        .map_err(|e| format!("не удалось проверить {}: {e}", installed_config.display()))?;
+    let port = if has_config {
+        AppConfig::load_or_default(&installed_config)
+            .map_err(|e| {
+                format!(
+                    "не удалось прочитать конфигурацию установленного OpenKKM {}: {e}",
+                    installed_config.display()
+                )
+            })?
+            .server
+            .port
+    } else {
+        AppConfig::default().server.port
+    };
+    if let Some(running) = probe(port).await {
+        let url = format!("http://127.0.0.1:{port}/");
+        let update_hint = crate::updater::is_newer_version(&running, env!("CARGO_PKG_VERSION"));
+        if update_hint {
+            tracing::info!(
+                running = %running,
+                downloaded = env!("CARGO_PKG_VERSION"),
+                "OpenKKM уже установлен и работает; скачанная версия новее — обновите его через веб-панель или меню в трее"
+            );
+        }
+        open(&url);
+        return Ok(HandOver::Focused { url, update_hint });
+    }
+    if has_config {
+        check_reinstall_wal(config_path, &installed_config).map_err(|e| e.to_string())?;
+    }
+    let target = install_dir.join("openkkm-server.exe");
+    let has_exe = target
+        .try_exists()
+        .map_err(|e| format!("не удалось проверить {}: {e}", target.display()))?;
+    if !has_exe {
+        place_missing_exe(current_exe, &target).map_err(|e| {
+            format!(
+                "не удалось восстановить установленный {}: {e}",
+                target.display()
+            )
+        })?;
+    }
+    spawn(&target, install_dir).map_err(|e| {
+        format!(
+            "не удалось запустить установленный OpenKKM {}: {e}. Запустите его вручную",
+            target.display()
+        )
+    })?;
+    Ok(HandOver::Launched(target))
+}
+
+/// Версия OpenKKM, отвечающего на `http://127.0.0.1:{port}/health` (`None` — не отвечает).
+async fn probe_running_version(port: u16) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(500))
+        .build()
+        .ok()?;
+    let json = client
+        .get(format!("http://127.0.0.1:{port}/health"))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json::<serde_json::Value>()
+        .await
+        .ok()?;
+    let is_openkkm = json
+        .get("server")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("OpenKKM"));
+    is_openkkm.then(|| {
+        json.get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    })
+}
+
+/// Скачанный EXE (Загрузки, Рабочий стол, Temp или имя файла релиза) на Windows.
+///
+/// - OpenKKM ещё не установлен (`%LOCALAPPDATA%\OpenKKM` пуст) — первая установка:
+///   копия переносится в `%LOCALAPPDATA%\OpenKKM\openkkm-server.exe`, создаются ярлыки,
+///   запускается установленная копия; `Ok(true)` — скачанная копия завершается.
+///   `Ok(false)` — установка откачена до того, как установленная копия начала работу:
+///   можно работать из исходного каталога (установленного экземпляра нет).
+/// - OpenKKM уже установлен — см. [`hand_over_to_installed`]: скачанная копия не
+///   останавливает установленный экземпляр и сама не работает; `Ok(true)` или `Err`.
+///
+/// `Err` — исходная копия не должна продолжать работу; текст — для пользователя.
 pub async fn maybe_relocate_to_install_dir(
     config_path: &Path,
     bind: &str,
@@ -824,14 +939,41 @@ pub async fn maybe_relocate_to_install_dir(
         if !current_exe_needs_relocation() {
             return Ok(false);
         }
-        let Ok(current_exe) = std::env::current_exe() else {
-            return Ok(false);
-        };
         let Some(install_dir) = default_windows_install_dir() else {
             return Ok(false);
         };
+        let current_exe = std::env::current_exe()
+            .map_err(|e| format!("не удалось определить путь к openkkm-server: {e}"))?;
         let target_exe = install_dir.join("openkkm-server.exe");
 
+        let installed = installed_instance_exists(&install_dir).map_err(|e| {
+            format!(
+                "не удалось проверить установленный OpenKKM в {}: {e}",
+                install_dir.display()
+            )
+        })?;
+        if installed {
+            let outcome = hand_over_to_installed(
+                config_path,
+                &current_exe,
+                &install_dir,
+                probe_running_version,
+                crate::browsers::open_settings_window,
+                |exe, dir| {
+                    std::process::Command::new(exe)
+                        .current_dir(dir)
+                        .args(forward_args)
+                        .spawn()
+                        .map(|_| ())
+                },
+            )
+            .await?;
+            tracing::info!(?outcome, "Работа передана установленному OpenKKM");
+            let _ = ensure_desktop_shortcuts_for(&target_exe);
+            return Ok(true);
+        }
+
+        // Первая установка: установленного экземпляра нет.
         if let Err(e) = std::fs::create_dir_all(&install_dir) {
             tracing::warn!(
                 error = %e,
@@ -846,7 +988,7 @@ pub async fn maybe_relocate_to_install_dir(
         };
         let Ok((listener, replaced)) = crate::service::graceful_bind(
             addr,
-            &relocation_takeover_token(config_path, &install_dir),
+            &crate::service::TakeoverToken::read_for_config(config_path),
         )
         .await
         else {
@@ -2362,51 +2504,199 @@ mod tests {
         assert!(d.contains("[Desktop Entry]"));
         assert!(d.contains("X-GNOME-Autostart-enabled=true"));
     }
-    // Ревью: при запуске скачанного EXE токен захвата искался только рядом с загрузкой —
-    // работающую установленную копию нельзя было штатно остановить. Сначала берётся токен
-    // из каталога данных установленной копии, при его отсутствии — рядом с загрузкой.
-    #[test]
-    fn relocation_uses_installed_instance_takeover_token(
+
+    /// Итог передачи работы установленному экземпляру в тестовом каталоге.
+    struct HandOverRun {
+        outcome: std::result::Result<HandOver, String>,
+        opened: Vec<String>,
+        spawned: Vec<PathBuf>,
+    }
+
+    async fn run_hand_over(
+        config: &Path,
+        exe: &Path,
+        dst: &Path,
+        running: Option<&str>,
+        spawn_ok: bool,
+    ) -> HandOverRun {
+        let opened = RefCell::new(Vec::new());
+        let spawned = RefCell::new(Vec::new());
+        let running = running.map(str::to_string);
+        let outcome = hand_over_to_installed(
+            config,
+            exe,
+            dst,
+            |_port| async move { running },
+            |url| opened.borrow_mut().push(url.to_string()),
+            |exe, _dir| {
+                spawned.borrow_mut().push(exe.to_path_buf());
+                if spawn_ok {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("отказано в доступе"))
+                }
+            },
+        )
+        .await;
+        HandOverRun {
+            outcome,
+            opened: opened.into_inner(),
+            spawned: spawned.into_inner(),
+        }
+    }
+
+    /// Установленный экземпляр: конфигурация, журнал и исполняемый файл в `dst`.
+    fn make_installed(
+        dst: &Path,
+        wal: &str,
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-        use crate::service::TakeoverToken;
-        let root = std::env::temp_dir().join(format!("openkkm-reloc-tok-{}", uuid::Uuid::new_v4()));
-        let downloads = root.join("Downloads");
-        let install = root.join("OpenKKM");
-        let config_for = |dir: &Path| -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
-            std::fs::create_dir_all(dir.join("data"))?;
-            let mut cfg = AppConfig::default();
-            cfg.server.data_dir = dir.join("data").display().to_string();
-            let path = dir.join("openkkm.toml");
-            cfg.save(&path)?;
-            Ok(path)
-        };
-        let download_cfg = config_for(&downloads)?;
-        // Установленной копии нет, токена у загрузки нет — причина ошибки.
-        assert!(relocation_takeover_token(&download_cfg, &install).is_err());
-        let near_download = TakeoverToken::generate();
-        near_download.publish(&downloads.join("data").display().to_string())?;
-        assert_eq!(
-            relocation_takeover_token(&download_cfg, &install).ok(),
-            Some(near_download.clone())
-        );
-        // Установленная копия есть, её токен опубликован — используется он.
-        config_for(&install)?;
-        let installed = TakeoverToken::generate();
-        installed.publish(&install.join("data").display().to_string())?;
-        assert_eq!(
-            relocation_takeover_token(&download_cfg, &install).ok(),
-            Some(installed)
-        );
-        // Токена у установленной копии нет — запасной вариант: токен рядом с загрузкой.
-        std::fs::remove_file(
-            install
-                .join("data")
-                .join(crate::service::TAKEOVER_TOKEN_FILE),
+        std::fs::create_dir_all(dst.join("data"))?;
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = dst.join("data").display().to_string();
+        cfg.server.port = 18123;
+        cfg.save(&dst.join("openkkm.toml"))?;
+        std::fs::write(
+            dst.join("data")
+                .join(openkkm_core::idempotency::WAL_FILE_NAME),
+            wal,
         )?;
+        std::fs::write(dst.join("openkkm-server.exe"), b"OLD-EXE")?;
+        Ok(())
+    }
+
+    // Ревью (критично): скачанная копия останавливала работающий установленный экземпляр
+    // по токену и при сбое продолжала работу из Загрузок со своим журналом. Теперь при
+    // установленном экземпляре она только открывает его веб-панель или запускает его.
+    #[test]
+    fn installed_instance_detected_by_exe_config_or_data(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("openkkm-inst-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root)?;
+        assert!(!installed_instance_exists(&root)?);
+        assert!(!installed_instance_exists(&root.join("нет"))?);
+        for name in ["openkkm-server.exe", "openkkm.toml"] {
+            std::fs::write(root.join(name), b"x")?;
+            assert!(installed_instance_exists(&root)?, "{name}");
+            std::fs::remove_file(root.join(name))?;
+        }
+        std::fs::create_dir(root.join("data"))?;
+        assert!(installed_instance_exists(&root)?);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn downloaded_copy_focuses_running_installed_and_never_touches_it(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (root, exe, config, dst) = install_sandbox("SRC\n")?;
+        make_installed(&dst, "A\nB\n")?;
+        let run = run_hand_over(&config, &exe, &dst, Some("0.0.1"), true).await;
         assert_eq!(
-            relocation_takeover_token(&download_cfg, &install).ok(),
-            Some(near_download)
+            run.outcome,
+            Ok(HandOver::Focused {
+                url: "http://127.0.0.1:18123/".into(),
+                update_hint: true
+            })
         );
+        assert_eq!(run.opened, vec!["http://127.0.0.1:18123/".to_string()]);
+        assert!(run.spawned.is_empty());
+        assert_eq!(std::fs::read(dst.join("openkkm-server.exe"))?, b"OLD-EXE");
+        assert_eq!(wal_of(&dst.join("data"))?, "A\nB\n");
+
+        let same = run_hand_over(&config, &exe, &dst, Some(env!("CARGO_PKG_VERSION")), true).await;
+        assert!(matches!(
+            same.outcome,
+            Ok(HandOver::Focused {
+                update_hint: false,
+                ..
+            })
+        ));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn downloaded_copy_launches_installed_exe_not_itself(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (root, exe, config, dst) = install_sandbox("SRC\n")?;
+        make_installed(&dst, "A\n")?;
+        // Журнал установленного новее журнала рядом со скачанным файлом.
+        std::fs::File::options()
+            .write(true)
+            .open(
+                dst.join("data")
+                    .join(openkkm_core::idempotency::WAL_FILE_NAME),
+            )?
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))?;
+        let target = dst.join("openkkm-server.exe");
+        let run = run_hand_over(&config, &exe, &dst, None, true).await;
+        assert_eq!(run.outcome, Ok(HandOver::Launched(target.clone())));
+        assert_eq!(run.spawned, vec![target.clone()]);
+        assert!(run.opened.is_empty());
+        // Установленный файл не подменён, данные не тронуты.
+        assert_eq!(std::fs::read(&target)?, b"OLD-EXE");
+        assert_eq!(wal_of(&dst.join("data"))?, "A\n");
+
+        // Запуск не удался — ошибка (скачанная копия не начинает работать сама).
+        let failed = run_hand_over(&config, &exe, &dst, None, false).await;
+        assert!(
+            failed
+                .outcome
+                .as_ref()
+                .is_err_and(|e| e.contains("не удалось запустить")),
+            "{:?}",
+            failed.outcome
+        );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// Конфигурация и данные установлены, исполняемого файла нет — скачанный файл
+    /// копируется на его место и запускается именно установленный путь.
+    #[tokio::test]
+    async fn missing_installed_exe_is_restored_and_launched(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (root, exe, config, dst) = install_sandbox("SRC\n")?;
+        make_installed(&dst, "A\n")?;
+        std::fs::remove_file(dst.join("openkkm-server.exe"))?;
+        std::fs::File::options()
+            .write(true)
+            .open(
+                dst.join("data")
+                    .join(openkkm_core::idempotency::WAL_FILE_NAME),
+            )?
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))?;
+        let target = dst.join("openkkm-server.exe");
+        let run = run_hand_over(&config, &exe, &dst, None, true).await;
+        assert_eq!(run.outcome, Ok(HandOver::Launched(target.clone())));
+        assert_eq!(std::fs::read(&target)?, b"NEW-EXE");
+        assert!(!dst.join("openkkm-server.exe.new").exists());
+        assert_eq!(wal_of(&dst.join("data"))?, "A\n");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// Прежние версии работали из Загрузок: журнал там новее — установленный экземпляр
+    /// не запускается (потерял бы записи), скачанная копия завершается с инструкцией.
+    #[tokio::test]
+    async fn newer_downloaded_wal_refuses_to_launch_installed(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (root, exe, config, dst) = install_sandbox("SRC\nNEW\n")?;
+        make_installed(&dst, "A\n")?;
+        std::fs::File::options()
+            .write(true)
+            .open(
+                dst.join("data")
+                    .join(openkkm_core::idempotency::WAL_FILE_NAME),
+            )?
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))?;
+        let run = run_hand_over(&config, &exe, &dst, None, true).await;
+        assert!(
+            run.outcome.as_ref().is_err_and(|e| e.contains("новее")),
+            "{:?}",
+            run.outcome
+        );
+        assert!(run.spawned.is_empty());
         std::fs::remove_dir_all(root)?;
         Ok(())
     }

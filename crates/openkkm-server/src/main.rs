@@ -215,10 +215,12 @@ async fn async_main() {
                 std::process::exit(0);
             }
 
-            // On Windows, if launched from Downloads/Desktop/Temp (e.g. freshly downloaded
-            // `openkkm-server-windows-x86_64 (3).exe`), automatically install into
-            // `%LOCALAPPDATA%\OpenKKM\openkkm-server.exe`, migrate config/data on first install,
-            // create Desktop + Start Menu shortcuts, and relaunch from the permanent folder.
+            // Скачанный EXE на Windows (Загрузки, Рабочий стол, Temp). Первая установка —
+            // перенос в `%LOCALAPPDATA%\OpenKKM` и запуск оттуда. Если OpenKKM уже
+            // установлен, скачанная копия не останавливает его и не работает сама: открывает
+            // веб-панель работающего экземпляра или запускает установленный файл и
+            // завершается (`Ok(true)`), а при любой ошибке завершается с кодом 1.
+            // `Ok(false)` возможен только когда установленного экземпляра нет.
             if !explicit_config {
                 let forward_args: Vec<String> = std::env::args().skip(1).collect();
                 match openkkm_server::autostart::maybe_relocate_to_install_dir(
