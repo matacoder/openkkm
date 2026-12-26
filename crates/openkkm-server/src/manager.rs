@@ -3270,11 +3270,7 @@ impl DeviceManager {
         if repeat_id.is_empty() || original.is_empty() || repeat_id == original {
             return previous;
         }
-        match self
-            .store
-            .register_alias(repeat_id, &original, previous.clone())
-            .await
-        {
+        match self.store.register_alias(repeat_id, &original).await {
             Ok(()) => {
                 previous.warning = format!(
                     "{}. IdCommand повтора ({repeat_id}) связан с исходной командой: \
