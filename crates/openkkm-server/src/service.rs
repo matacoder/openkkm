@@ -351,9 +351,43 @@ const TAKEOVER_ACCEPTED_WAIT: std::time::Duration = std::time::Duration::from_se
 /// Сколько ждать, если предыдущий экземпляр не ответил на команду остановки.
 const TAKEOVER_UNANSWERED_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Начало текста ошибки, когда порт занят не OpenKKM.
+const FOREIGN_PORT_OWNER: &str = "порт занят другой программой — это не OpenKKM";
+
+/// Кто занимает порт — по публичному `GET /health` без учётных данных.
+#[derive(Debug, PartialEq, Eq)]
+enum PortOwner {
+    /// Ответ OpenKKM (`"server": "OpenKKM"`).
+    OpenKkm,
+    /// Отвечает, но не OpenKKM: учётные данные ему не отправляются.
+    Foreign(String),
+    /// Не ответил по HTTP (завис или не HTTP-сервер).
+    Silent,
+}
+
+async fn identify_port_owner(client: &reqwest::Client, endpoint: SocketAddr) -> PortOwner {
+    let resp = match client.get(format!("http://{endpoint}/health")).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::debug!(error = %e, "Владелец порта не ответил на /health");
+            return PortOwner::Silent;
+        }
+    };
+    let status = resp.status();
+    if !status.is_success() {
+        return PortOwner::Foreign(format!("/health ответил HTTP {status}"));
+    }
+    match resp.json::<serde_json::Value>().await {
+        Ok(v) if v.get("server").and_then(|s| s.as_str()) == Some("OpenKKM") => PortOwner::OpenKkm,
+        Ok(_) => PortOwner::Foreign("ответ /health не от OpenKKM".into()),
+        Err(_) => PortOwner::Foreign("ответ /health не JSON OpenKKM".into()),
+    }
+}
+
 /// Привязаться к порту; если он занят предыдущим экземпляром OpenKKM — штатно попросить его
 /// остановиться (`POST /api/shutdown` с Basic Auth из конфигурации) и дождаться освобождения.
-/// Процесс-владелец порта никогда не завершается принудительно.
+/// Учётные данные отправляются только после того, как публичный `/health` подтвердил, что
+/// порт занят OpenKKM. Процесс-владелец порта никогда не завершается принудительно.
 pub(crate) async fn graceful_bind(
     addr: SocketAddr,
     auth: Option<&TakeoverAuth>,
@@ -377,6 +411,18 @@ pub(crate) async fn graceful_bind(
         .timeout(Duration::from_millis(1200))
         .build()
     {
+        match identify_port_owner(&client, endpoint).await {
+            PortOwner::OpenKkm => {}
+            PortOwner::Foreign(detail) => {
+                tracing::warn!(%addr, detail = %detail, "Порт занят другой программой");
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!("{FOREIGN_PORT_OWNER} ({detail})"),
+                ));
+            }
+            // Не отвечает: учётные данные не отправляем, ждём освобождения как раньше.
+            PortOwner::Silent => return wait_for_port(addr, TAKEOVER_UNANSWERED_WAIT).await,
+        }
         let mut req = client
             .post(format!("http://{endpoint}/api/shutdown"))
             .header("X-OpenKKM-Takeover", "1");
@@ -398,6 +444,16 @@ pub(crate) async fn graceful_bind(
             Err(e) => tracing::debug!(error = %e, "Владелец порта не ответил на /api/shutdown"),
         }
     }
+    wait_for_port(addr, wait).await
+}
+
+/// Ждать освобождения порта не дольше `wait`.
+async fn wait_for_port(
+    addr: SocketAddr,
+    wait: std::time::Duration,
+) -> std::io::Result<(tokio::net::TcpListener, bool)> {
+    use std::time::Duration;
+    use tokio::net::TcpListener;
     let started = std::time::Instant::now();
     loop {
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -424,7 +480,13 @@ async fn bind_or_replace_previous_instance(
     auth: Option<&TakeoverAuth>,
 ) -> Result<(tokio::net::TcpListener, bool)> {
     graceful_bind(addr, auth).await.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AddrInUse {
+        if e.kind() == std::io::ErrorKind::AddrInUse && e.to_string().starts_with(FOREIGN_PORT_OWNER)
+        {
+            OpenKkmError::Internal(format!(
+                "Порт {addr} занят другой программой (это не OpenKKM): {e}. Закройте её или \
+                 укажите в настройках OpenKKM другой порт (server.port), затем запустите OpenKKM снова."
+            ))
+        } else if e.kind() == std::io::ErrorKind::AddrInUse {
             OpenKkmError::Internal(port_busy_message(addr, &e.to_string()))
         } else {
             OpenKkmError::Internal(format!("Не удалось открыть HTTP-порт {addr}: {e}"))
@@ -657,6 +719,7 @@ pub mod win_service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     // Новый экземпляр ждёт WAL, который держит работающий менеджер (то же имя файла,
     // что использует DeviceManager), и продолжает запуск после его освобождения.
@@ -752,35 +815,87 @@ mod tests {
         Ok(())
     }
 
+    const OPENKKM_HEALTH: &str = r#"{"status":"ok","server":"OpenKKM","version":"0.6.12"}"#;
+
+    /// Фиктивный владелец порта: на `GET /health` отвечает `health` (`None` — 200 с телом
+    /// OpenKKM), на прочие запросы — `other_status`. Возвращает заголовки всех запросов;
+    /// завершается после первого запроса, отличного от `/health`; при ответе 2xx освобождает
+    /// порт (как остановившийся экземпляр), иначе возвращает слушатель живым.
+    fn fake_owner(
+        listener: tokio::net::TcpListener,
+        health: Option<&'static str>,
+        other_status: &'static str,
+    ) -> (
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<std::io::Result<Option<tokio::net::TcpListener>>>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&log);
+        let task = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await?;
+                let mut reader = BufReader::new(socket);
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    if reader.read_line(&mut head).await? == 0 {
+                        break;
+                    }
+                }
+                let head = head.to_ascii_lowercase();
+                let is_health = head.starts_with("get /health ");
+                if let Ok(mut l) = seen.lock() {
+                    l.push(head);
+                }
+                let resp = if is_health {
+                    match health {
+                        None => format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{OPENKKM_HEALTH}",
+                            OPENKKM_HEALTH.len()
+                        ),
+                        Some(raw) => raw.to_string(),
+                    }
+                } else {
+                    format!(
+                        "HTTP/1.1 {other_status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                };
+                reader.get_mut().write_all(resp.as_bytes()).await?;
+                if !is_health {
+                    return Ok((!other_status.starts_with('2')).then_some(listener));
+                }
+            }
+        });
+        (log, task)
+    }
+
+    fn admin_auth() -> TakeoverAuth {
+        TakeoverAuth {
+            user: "admin".into(),
+            password: "пароль".into(),
+        }
+    }
+
+    fn logged(log: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+        log.lock().map(|l| l.clone()).unwrap_or_default()
+    }
+
     #[tokio::test]
     async fn graceful_takeover_targets_only_the_bound_socket(
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let (previous, replaced) = graceful_bind("127.0.0.1:0".parse()?, None).await?;
         assert!(!replaced);
         let addr = previous.local_addr()?;
         let neighbour = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let server = tokio::spawn(async move {
-            let (socket, _) = previous.accept().await?;
-            let mut reader = BufReader::new(socket);
-            let mut headers = String::new();
-            while !headers.ends_with("\r\n\r\n") {
-                if reader.read_line(&mut headers).await? == 0 {
-                    break;
-                }
-            }
-            reader
-                .get_mut()
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await?;
-            Ok::<_, std::io::Error>(headers)
-        });
-        let auth = TakeoverAuth {
-            user: "admin".into(),
-            password: "пароль".into(),
-        };
-        let (listener, replaced) = graceful_bind(addr, Some(&auth)).await?;
-        let headers = server.await??.to_ascii_lowercase();
+        let (log, server) = fake_owner(previous, None, "200 OK");
+        let (listener, replaced) = graceful_bind(addr, Some(&admin_auth())).await?;
+        assert!(server.await??.is_none());
+        let heads = logged(&log);
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        // Сначала идентификация без учётных данных.
+        assert!(heads[0].starts_with("get /health "));
+        assert!(!heads[0].contains("authorization:"), "{}", heads[0]);
+        let headers = &heads[1];
         assert!(headers.starts_with("post /api/shutdown "));
         assert!(headers.contains("\r\nx-openkkm-takeover: 1\r\n"));
         let expected = {
@@ -797,6 +912,38 @@ mod tests {
         assert!(replaced);
         assert_eq!(listener.local_addr()?, addr);
         assert_ne!(neighbour.local_addr()?, addr);
+        Ok(())
+    }
+
+    /// Ревью: при занятом порте логин и пароль уходили любому владельцу порта. Теперь
+    /// программе, которая не подтвердила по `/health`, что она OpenKKM, они не отправляются.
+    #[tokio::test]
+    async fn credentials_are_not_sent_to_foreign_port_owner(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let foreign = [
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 13\r\nConnection: close\r\n\r\n<html></html>",
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}",
+        ];
+        for health in foreign {
+            let owner = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = owner.local_addr()?;
+            let (log, server) = fake_owner(owner, Some(health), "200 OK");
+            let started = std::time::Instant::now();
+            let err = match bind_or_replace_previous_instance(addr, Some(&admin_auth())).await {
+                Ok(_) => return Err("порт чужой программы не должен освобождаться".into()),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("другой программой"), "{err}");
+            assert!(started.elapsed() < TAKEOVER_UNANSWERED_WAIT, "без ожидания");
+            let heads = logged(&log);
+            assert!(
+                heads.iter().all(|h| !h.contains("authorization:")),
+                "учётные данные отправлены чужой программе: {heads:?}"
+            );
+            assert!(heads.iter().all(|h| !h.starts_with("post ")), "{heads:?}");
+            server.abort();
+        }
         Ok(())
     }
 
@@ -820,26 +967,15 @@ mod tests {
     #[tokio::test]
     async fn refused_takeover_reports_running_instance_and_keeps_owner(
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let owner = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = owner.local_addr()?;
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = owner.accept().await?;
-            let mut buf = [0u8; 2048];
-            let _ = socket.read(&mut buf).await?;
-            socket
-                .write_all(
-                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await?;
-            Ok::<_, std::io::Error>(owner)
-        });
+        let (_log, server) = fake_owner(owner, None, "401 Unauthorized");
         let err = match bind_or_replace_previous_instance(addr, None).await {
             Ok(_) => return Err("порт не должен был освободиться".into()),
             Err(e) => e.to_string(),
         };
         assert!(err.contains("уже запущен другой экземпляр"), "{err}");
-        let owner = server.await??;
+        let owner = server.await??.ok_or("владелец порта остановлен")?;
         assert_eq!(
             owner.local_addr()?,
             addr,
