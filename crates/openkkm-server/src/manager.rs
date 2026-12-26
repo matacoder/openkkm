@@ -983,6 +983,8 @@ pub struct DeviceManager {
     /// конфигурации (в том числе пустая) действует вместо стартовой.
     security_updated: std::sync::atomic::AtomicBool,
     started_at: DateTime<Utc>,
+    /// Токен, которым новый экземпляр просит этот освободить порт (`X-OpenKKM-Takeover`).
+    takeover_token: std::sync::OnceLock<crate::service::TakeoverToken>,
     /// Ссылка на себя: изменение набора устройств выполняется в отдельной задаче
     /// (см. [`DeviceManager::run_detached`]).
     self_ref: std::sync::Weak<DeviceManager>,
@@ -1035,6 +1037,7 @@ impl DeviceManager {
             busy_devices: Arc::new(DashMap::new()),
             security_updated: std::sync::atomic::AtomicBool::new(false),
             started_at: Utc::now(),
+            takeover_token: std::sync::OnceLock::new(),
         });
 
         for dev in config.devices {
@@ -2797,6 +2800,18 @@ impl DeviceManager {
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<LiveServerEvent> {
         self.events_tx.subscribe()
+    }
+
+    /// Токен захвата порта этого экземпляра (опубликован в каталоге данных при запуске).
+    pub fn set_takeover_token(&self, token: crate::service::TakeoverToken) {
+        let _ = self.takeover_token.set(token);
+    }
+
+    /// Предъявлен ли верный токен захвата порта; без опубликованного токена — нет.
+    pub fn takeover_token_matches(&self, presented: &str) -> bool {
+        self.takeover_token
+            .get()
+            .is_some_and(|t| t.matches(presented))
     }
 
     /// Сигнал остановки сервера: завершает потоки событий (SSE).

@@ -505,6 +505,29 @@ async fn authorize(
             );
         }
     }
+    // Захват порта новым экземпляром: вместо Basic Auth — только токен захвата этого
+    // экземпляра, только `POST /api/shutdown`, только с этой же машины и не из браузера.
+    if let Some(presented) = request.headers().get(crate::service::TAKEOVER_HEADER) {
+        let from_loopback = request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|c| c.0.ip().to_canonical().is_loopback());
+        let accepted = request.uri().path() == "/api/shutdown"
+            && *request.method() == Method::POST
+            && !request.headers().contains_key(header::ORIGIN)
+            && from_loopback
+            && presented
+                .to_str()
+                .is_ok_and(|t| state.manager.takeover_token_matches(t));
+        if !accepted {
+            state.manager.audit().log_system(
+                "WARN",
+                "Запрос захвата порта отклонён: неверный токен, не POST /api/shutdown или не с этой машины",
+            );
+            return reject(StatusCode::FORBIDDEN, "Захват порта отклонён");
+        }
+        return next.run(request).await;
+    }
     let auth_ok = (user.is_empty() && pass.is_empty())
         || basic_auth_matches(
             request

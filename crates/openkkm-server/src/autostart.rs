@@ -387,11 +387,7 @@ pub async fn maybe_relocate_to_install_dir(
         };
         let Ok((listener, replaced)) = crate::service::graceful_bind(
             addr,
-            AppConfig::load_or_default(config_path)
-                .ok()
-                .as_ref()
-                .and_then(crate::service::TakeoverAuth::from_config)
-                .as_ref(),
+            &crate::service::TakeoverToken::read_for_config(config_path),
         )
         .await
         else {

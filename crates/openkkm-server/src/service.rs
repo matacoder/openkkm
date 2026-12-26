@@ -44,9 +44,10 @@ pub async fn run_server_with_desktop(
 
     // Take over HTTP port and stop any previous OpenKKM instance BEFORE initializing hardware actors,
     // so the new instance never races with the outgoing process over ATOL USB or INPAS COM handles!
-    let takeover_auth = TakeoverAuth::from_config(&config);
+    // Работающий экземпляр останавливается только по его токену захвата из каталога данных.
+    let takeover_token = TakeoverToken::read(&config.server.data_dir);
     let (listener, replaced_prev) =
-        bind_or_replace_previous_instance(http_addr, takeover_auth.as_ref()).await?;
+        bind_or_replace_previous_instance(http_addr, &takeover_token).await?;
     if replaced_prev {
         // Brief grace window so Windows finishes releasing USB/COM handles from the terminated instance
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
@@ -56,6 +57,16 @@ pub async fn run_server_with_desktop(
     wait_for_data_dir_lock(&config.server.data_dir, DATA_DIR_LOCK_WAIT).await?;
 
     let manager = DeviceManager::new(config.clone(), config_path)?;
+    // Свой токен захвата публикуется только после получения журнала команд: прежний
+    // экземпляр к этому моменту уже остановился.
+    let own_token = TakeoverToken::generate();
+    match own_token.publish(&config.server.data_dir) {
+        Ok(true) => manager.set_takeover_token(own_token),
+        Ok(false) => {
+            tracing::info!("Каталог данных не задан: захват порта новым экземпляром недоступен")
+        }
+        Err(e) => tracing::warn!(error = %e, "Захват порта новым экземпляром будет недоступен"),
+    }
     manager.spawn_plug_and_play_watcher(shutdown_rx.clone());
     manager.telemetry().spawn_heartbeat(shutdown_rx.clone());
     let updater = AutoUpdater::new(config.updater.clone());
@@ -156,7 +167,7 @@ pub async fn run_server_with_desktop(
                     mgr_https.audit().log_system("INFO", &msg);
                     if let Err(e) = axum_server::from_tcp_rustls(socket, tls_config)
                         .handle(handle)
-                        .serve(https_router.into_make_service())
+                        .serve(https_router.into_make_service_with_connect_info::<SocketAddr>())
                         .await
                     {
                         let msg = format!("HTTPS сервер ({https_addr}) остановлен с ошибкой: {e}");
@@ -286,12 +297,16 @@ async fn serve_with_bounded_shutdown(
 ) -> std::io::Result<()> {
     use std::future::IntoFuture;
     let (fired_tx, mut fired_rx) = watch::channel(false);
-    let serve = axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            signal.await;
-            fired_tx.send_replace(true);
-        })
-        .into_future();
+    // Адрес клиента нужен для проверки, что захват порта запрошен с этой же машины.
+    let serve = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        signal.await;
+        fired_tx.send_replace(true);
+    })
+    .into_future();
     tokio::pin!(serve);
     tokio::select! {
         res = &mut serve => res,
@@ -336,22 +351,111 @@ fn desktop_addr(mut addr: SocketAddr) -> SocketAddr {
     addr
 }
 
-/// Учётные данные Basic Auth, с которыми новый экземпляр просит старый остановиться.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TakeoverAuth {
-    pub user: String,
-    pub password: String,
+/// Заголовок запроса `POST /api/shutdown`, которым новый экземпляр просит работающий
+/// освободить порт; значение — токен захвата из каталога данных.
+pub const TAKEOVER_HEADER: &str = "X-OpenKKM-Takeover";
+/// Файл токена захвата порта в каталоге данных (`0600`, владелец — пользователь службы).
+pub const TAKEOVER_TOKEN_FILE: &str = "takeover.token";
+
+/// Токен захвата порта. Работающий экземпляр при запуске записывает новый случайный токен
+/// в каталог данных; новый экземпляр читает его (если у него есть доступ к файлу) и
+/// предъявляет в [`TAKEOVER_HEADER`]. Пароль Basic Auth при захвате порта не отправляется
+/// никогда: владелец порта может оказаться чужой программой.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TakeoverToken(String);
+
+impl std::fmt::Debug for TakeoverToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TakeoverToken(…)")
+    }
 }
 
-impl TakeoverAuth {
-    /// Учётные данные из конфигурации; `None`, если авторизация не настроена.
-    pub fn from_config(config: &AppConfig) -> Option<Self> {
-        (!config.server.auth_user.is_empty() || !config.server.auth_password.is_empty()).then(
-            || Self {
-                user: config.server.auth_user.clone(),
-                password: config.server.auth_password.clone(),
-            },
+/// Токен захвата для нового экземпляра или причина, по которой его нет.
+pub type TakeoverCredential = std::result::Result<TakeoverToken, String>;
+
+impl TakeoverToken {
+    /// Новый случайный токен (256 бит).
+    pub fn generate() -> Self {
+        Self(format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        ))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Совпадает ли предъявленный токен (сравнение за постоянное время).
+    pub fn matches(&self, presented: &str) -> bool {
+        crate::http::constant_time_eq(presented.trim().as_bytes(), self.0.as_bytes())
+    }
+
+    fn path(data_dir: &str) -> Option<PathBuf> {
+        (!data_dir.is_empty()).then(|| PathBuf::from(data_dir).join(TAKEOVER_TOKEN_FILE))
+    }
+
+    /// Записать токен работающего экземпляра в каталог данных с правами `0600`.
+    /// `Ok(false)` — каталог данных не задан (журнал в памяти), захват порта невозможен.
+    pub fn publish(&self, data_dir: &str) -> Result<bool> {
+        let Some(path) = Self::path(data_dir) else {
+            return Ok(false);
+        };
+        let storage = |e: std::io::Error| {
+            OpenKkmError::Storage(format!(
+                "Не удалось записать токен захвата порта {}: {e}",
+                path.display()
+            ))
+        };
+        let tmp = path.with_extension("token.tmp");
+        // Прежний файл мог принадлежать другому пользователю: новый создаётся заново.
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(storage(e)),
+        }
+        openkkm_core::config::write_private_file(&tmp, self.0.as_bytes()).map_err(storage)?;
+        std::fs::rename(&tmp, &path).map_err(storage)?;
+        Ok(true)
+    }
+
+    /// Токен работающего экземпляра для файла конфигурации `config_path` (каталог данных
+    /// определяется так же, как при запуске сервера).
+    pub fn read_for_config(config_path: &std::path::Path) -> TakeoverCredential {
+        let cfg = AppConfig::load_or_default(config_path).map_err(|e| e.to_string())?;
+        let data_dir = openkkm_core::config::resolve_data_dir(
+            config_path,
+            &cfg.server.data_dir,
+            &openkkm_core::config::DefaultPathEnv::detect(),
         )
+        .map_or(cfg.server.data_dir, |r| r.path.display().to_string());
+        Self::read(&data_dir)
+    }
+
+    /// Прочитать токен работающего экземпляра; ошибка — понятная причина для оператора.
+    pub fn read(data_dir: &str) -> TakeoverCredential {
+        let Some(path) = Self::path(data_dir) else {
+            return Err(
+                "каталог данных (server.data_dir) не задан — токен захвата не хранится".into(),
+            );
+        };
+        let raw = std::fs::read_to_string(&path).map_err(|e| {
+            format!(
+                "нет доступа к токену захвата порта {} ({e}) — экземпляр запущен другим \
+                 пользователем или с другим каталогом данных",
+                path.display()
+            )
+        })?;
+        let token = raw.trim();
+        if token.len() < 32
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(format!("файл токена захвата {} повреждён", path.display()));
+        }
+        Ok(Self(token.to_owned()))
     }
 }
 
@@ -396,12 +500,13 @@ async fn identify_port_owner(client: &reqwest::Client, endpoint: SocketAddr) -> 
 }
 
 /// Привязаться к порту; если он занят предыдущим экземпляром OpenKKM — штатно попросить его
-/// остановиться (`POST /api/shutdown` с Basic Auth из конфигурации) и дождаться освобождения.
-/// Учётные данные отправляются только после того, как публичный `/health` подтвердил, что
-/// порт занят OpenKKM. Процесс-владелец порта никогда не завершается принудительно.
+/// остановиться (`POST /api/shutdown` с токеном захвата в [`TAKEOVER_HEADER`]) и дождаться
+/// освобождения. Токен отправляется только после того, как публичный `/health` подтвердил,
+/// что порт занят OpenKKM; пароль Basic Auth не отправляется никогда. Без токена (нет доступа
+/// к файлу) захват не выполняется. Процесс-владелец порта никогда не завершается принудительно.
 pub(crate) async fn graceful_bind(
     addr: SocketAddr,
-    auth: Option<&TakeoverAuth>,
+    token: &TakeoverCredential,
 ) -> std::io::Result<(tokio::net::TcpListener, bool)> {
     use std::time::Duration;
     use tokio::net::TcpListener;
@@ -431,15 +536,22 @@ pub(crate) async fn graceful_bind(
                     format!("{FOREIGN_PORT_OWNER} ({detail})"),
                 ));
             }
-            // Не отвечает: учётные данные не отправляем, ждём освобождения как раньше.
+            // Не отвечает: токен не отправляем, ждём освобождения как раньше.
             PortOwner::Silent => return wait_for_port(addr, TAKEOVER_UNANSWERED_WAIT).await,
         }
-        let mut req = client
+        let token = match token {
+            Ok(t) => t,
+            Err(reason) => {
+                tracing::warn!(%addr, reason = %reason, "Захват порта невозможен: нет токена захвата");
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!("захват порта не выполнялся: {reason}"),
+                ));
+            }
+        };
+        let req = client
             .post(format!("http://{endpoint}/api/shutdown"))
-            .header("X-OpenKKM-Takeover", "1");
-        if let Some(a) = auth {
-            req = req.basic_auth(&a.user, Some(&a.password));
-        }
+            .header(TAKEOVER_HEADER, token.as_str());
         match req.send().await {
             Ok(resp) if resp.status().is_success() => wait = TAKEOVER_ACCEPTED_WAIT,
             Ok(resp) => {
@@ -488,9 +600,9 @@ pub(crate) fn port_busy_message(addr: SocketAddr, detail: &str) -> String {
 
 async fn bind_or_replace_previous_instance(
     addr: SocketAddr,
-    auth: Option<&TakeoverAuth>,
+    token: &TakeoverCredential,
 ) -> Result<(tokio::net::TcpListener, bool)> {
-    graceful_bind(addr, auth).await.map_err(|e| {
+    graceful_bind(addr, token).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::AddrInUse && e.to_string().starts_with(FOREIGN_PORT_OWNER)
         {
             OpenKkmError::Internal(format!(
@@ -880,45 +992,40 @@ mod tests {
         (log, task)
     }
 
-    fn admin_auth() -> TakeoverAuth {
-        TakeoverAuth {
-            user: "admin".into(),
-            password: "пароль".into(),
-        }
+    fn test_token() -> TakeoverCredential {
+        Ok(TakeoverToken(
+            "test-token-0123456789abcdef0123456789".into(),
+        ))
     }
 
     fn logged(log: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
         log.lock().map(|l| l.clone()).unwrap_or_default()
     }
 
+    // Ревью п.3: при захвате порта Basic Auth не отправляется вовсе — только токен захвата.
     #[tokio::test]
-    async fn graceful_takeover_targets_only_the_bound_socket(
+    async fn graceful_takeover_sends_token_and_never_password(
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let (previous, replaced) = graceful_bind("127.0.0.1:0".parse()?, None).await?;
+        let (previous, replaced) = graceful_bind("127.0.0.1:0".parse()?, &test_token()).await?;
         assert!(!replaced);
         let addr = previous.local_addr()?;
         let neighbour = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let (log, server) = fake_owner(previous, None, "200 OK");
-        let (listener, replaced) = graceful_bind(addr, Some(&admin_auth())).await?;
+        let token = TakeoverToken("token-0123456789abcdef0123456789abcdef".into());
+        let (listener, replaced) = graceful_bind(addr, &Ok(token.clone())).await?;
         assert!(server.await??.is_none());
         let heads = logged(&log);
         assert_eq!(heads.len(), 2, "{heads:?}");
-        // Сначала идентификация без учётных данных.
         assert!(heads[0].starts_with("get /health "));
-        assert!(!heads[0].contains("authorization:"), "{}", heads[0]);
         let headers = &heads[1];
         assert!(headers.starts_with("post /api/shutdown "));
-        assert!(headers.contains("\r\nx-openkkm-takeover: 1\r\n"));
-        let expected = {
-            use base64::Engine;
-            base64::engine::general_purpose::STANDARD.encode("admin:пароль".as_bytes())
-        };
         assert!(
-            headers.contains(&format!(
-                "\r\nauthorization: basic {}\r\n",
-                expected.to_ascii_lowercase()
-            )),
-            "Basic Auth не передан: {headers}"
+            headers.contains(&format!("\r\nx-openkkm-takeover: {}\r\n", token.as_str())),
+            "{headers}"
+        );
+        assert!(
+            heads.iter().all(|h| !h.contains("authorization:")),
+            "Basic Auth не должен отправляться: {heads:?}"
         );
         assert!(replaced);
         assert_eq!(listener.local_addr()?, addr);
@@ -926,8 +1033,8 @@ mod tests {
         Ok(())
     }
 
-    /// Ревью: при занятом порте логин и пароль уходили любому владельцу порта. Теперь
-    /// программе, которая не подтвердила по `/health`, что она OpenKKM, они не отправляются.
+    /// Ревью: программе, которая не подтвердила по `/health`, что она OpenKKM, не уходят ни
+    /// пароль, ни токен захвата.
     #[tokio::test]
     async fn credentials_are_not_sent_to_foreign_port_owner(
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -941,7 +1048,7 @@ mod tests {
             let addr = owner.local_addr()?;
             let (log, server) = fake_owner(owner, Some(health), "200 OK");
             let started = std::time::Instant::now();
-            let err = match bind_or_replace_previous_instance(addr, Some(&admin_auth())).await {
+            let err = match bind_or_replace_previous_instance(addr, &test_token()).await {
                 Ok(_) => return Err("порт чужой программы не должен освобождаться".into()),
                 Err(e) => e.to_string(),
             };
@@ -949,7 +1056,9 @@ mod tests {
             assert!(started.elapsed() < TAKEOVER_UNANSWERED_WAIT, "без ожидания");
             let heads = logged(&log);
             assert!(
-                heads.iter().all(|h| !h.contains("authorization:")),
+                heads
+                    .iter()
+                    .all(|h| !h.contains("authorization:") && !h.contains("x-openkkm-takeover")),
                 "учётные данные отправлены чужой программе: {heads:?}"
             );
             assert!(heads.iter().all(|h| !h.starts_with("post ")), "{heads:?}");
@@ -958,30 +1067,169 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn takeover_auth_comes_from_config() {
-        let mut cfg = AppConfig::default();
-        assert_eq!(TakeoverAuth::from_config(&cfg), None);
-        cfg.server.auth_user = "kassa".into();
-        cfg.server.auth_password = "секрет".into();
-        assert_eq!(
-            TakeoverAuth::from_config(&cfg),
-            Some(TakeoverAuth {
-                user: "kassa".into(),
-                password: "секрет".into()
-            })
+    /// Ревью п.3: нет доступа к токену захвата — захват не выполняется, ошибка понятна,
+    /// запрос остановки не отправляется.
+    #[tokio::test]
+    async fn takeover_without_token_is_not_attempted(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let owner = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = owner.local_addr()?;
+        let (log, server) = fake_owner(owner, None, "200 OK");
+        let dir = std::env::temp_dir().join(format!("openkkm-tk-{}", uuid::Uuid::new_v4()));
+        let missing = TakeoverToken::read(&dir.display().to_string());
+        let err = match bind_or_replace_previous_instance(addr, &missing).await {
+            Ok(_) => return Err("порт не должен был освободиться".into()),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("токену захвата") && err.contains("уже запущен другой экземпляр"),
+            "{err}"
         );
+        assert!(logged(&log).iter().all(|h| !h.starts_with("post ")));
+        server.abort();
+        assert!(TakeoverToken::read("").is_err());
+        Ok(())
     }
 
-    /// Владелец порта отказал в остановке (например, 401 или идёт операция) — новый экземпляр
+    #[test]
+    fn takeover_token_file_roundtrip_is_private() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openkkm-tk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(|e| OpenKkmError::Storage(e.to_string()))?;
+        let data_dir = dir.display().to_string();
+        let token = TakeoverToken::generate();
+        assert!(token.publish(&data_dir)?);
+        let read = TakeoverToken::read(&data_dir).map_err(OpenKkmError::Storage)?;
+        assert!(token.matches(read.as_str()));
+        assert!(!token.matches(TakeoverToken::generate().as_str()));
+        assert!(!token.matches(""));
+        assert!(
+            !format!("{token:?}").contains(token.as_str()),
+            "токен не попадает в журнал"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(TAKEOVER_TOKEN_FILE))
+                .map_err(|e| OpenKkmError::Storage(e.to_string()))?
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Следующий запуск публикует новый токен, прежний больше не действует.
+        let next = TakeoverToken::generate();
+        assert!(next.publish(&data_dir)?);
+        let read = TakeoverToken::read(&data_dir).map_err(OpenKkmError::Storage)?;
+        assert!(next.matches(read.as_str()) && !token.matches(read.as_str()));
+        assert!(!TakeoverToken::generate().publish("")?);
+        // Повреждённый файл (не ASCII, короткий) — ошибка, а не запрос с мусором.
+        for junk in ["токен-захвата-0123456789abcdef0123456789", "short"] {
+            std::fs::write(dir.join(TAKEOVER_TOKEN_FILE), junk)
+                .map_err(|e| OpenKkmError::Storage(e.to_string()))?;
+            assert!(TakeoverToken::read(&data_dir).is_err(), "{junk}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Ревью п.3: работающий экземпляр принимает захват порта только по своему токену и
+    /// только с этой машины; Basic Auth для захвата не нужен и не помогает.
+    #[tokio::test]
+    async fn running_instance_accepts_only_its_takeover_token(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use tower::ServiceExt;
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir.clear();
+        cfg.telemetry.enabled = false;
+        cfg.devices.clear();
+        cfg.server.auth_user = "admin".into();
+        cfg.server.auth_password = "пароль".into();
+        let manager = DeviceManager::new(cfg, None)?;
+        let token = TakeoverToken::generate();
+        manager.set_takeover_token(token.clone());
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let router = build_router(AppState {
+            manager: manager.clone(),
+            updater: AutoUpdater::new(Default::default()),
+            auth_user: "admin".into(),
+            auth_password: "пароль".into(),
+            shutdown_tx: Some(shutdown_tx),
+        });
+
+        // Не с этой машины — отказ даже с верным токеном.
+        let mut remote = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/shutdown")
+            .header(TAKEOVER_HEADER, token.as_str())
+            .body(axum::body::Body::empty())?;
+        remote
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [192, 168, 1, 7],
+                50000,
+            ))));
+        let resp = router.clone().oneshot(remote).await?;
+        assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let mut stop = shutdown_rx.clone();
+        let server = tokio::spawn(serve_with_bounded_shutdown(
+            listener,
+            router,
+            async move {
+                let _ = stop.wait_for(|v| *v).await;
+            },
+            std::time::Duration::from_secs(2),
+        ));
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let url = format!("http://{addr}/api/shutdown");
+        let wrong = client
+            .post(&url)
+            .header(TAKEOVER_HEADER, TakeoverToken::generate().as_str())
+            .basic_auth("admin", Some("пароль"))
+            .send()
+            .await?;
+        assert_eq!(
+            wrong.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "чужой токен"
+        );
+        let health = client
+            .post(format!("http://{addr}/api/devices"))
+            .header(TAKEOVER_HEADER, token.as_str())
+            .send()
+            .await?;
+        assert_eq!(
+            health.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "только /api/shutdown"
+        );
+        assert!(!*shutdown_rx.borrow());
+        let ok = client
+            .post(&url)
+            .header(TAKEOVER_HEADER, token.as_str())
+            .send()
+            .await?;
+        assert!(ok.status().is_success(), "{}", ok.status());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            shutdown_rx.wait_for(|v| *v),
+        )
+        .await??;
+        tokio::time::timeout(std::time::Duration::from_secs(10), server).await???;
+        manager.shutdown_all().await;
+        Ok(())
+    }
+
+    /// Владелец порта отказал в остановке (например, 403 или идёт операция) — новый экземпляр
     /// не трогает его процесс и выходит с понятной ошибкой, а старый продолжает работать.
     #[tokio::test]
     async fn refused_takeover_reports_running_instance_and_keeps_owner(
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let owner = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = owner.local_addr()?;
-        let (_log, server) = fake_owner(owner, None, "401 Unauthorized");
-        let err = match bind_or_replace_previous_instance(addr, None).await {
+        let (_log, server) = fake_owner(owner, None, "403 Forbidden");
+        let err = match bind_or_replace_previous_instance(addr, &test_token()).await {
             Ok(_) => return Err("порт не должен был освободиться".into()),
             Err(e) => e.to_string(),
         };
@@ -1003,7 +1251,7 @@ mod tests {
         let owner = std::net::TcpListener::bind("127.0.0.1:0")?;
         let addr = owner.local_addr()?;
         let started = std::time::Instant::now();
-        let res = bind_or_replace_previous_instance(addr, None).await;
+        let res = bind_or_replace_previous_instance(addr, &test_token()).await;
         assert!(res.is_err());
         assert!(started.elapsed() < TAKEOVER_ACCEPTED_WAIT);
         assert!(owner.local_addr().is_ok());
