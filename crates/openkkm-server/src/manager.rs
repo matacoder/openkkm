@@ -1812,7 +1812,7 @@ impl DeviceManager {
         let mut candidate = app_cfg.clone();
         patch(&mut candidate);
         if let Some(ref path) = self.config_path {
-            candidate.save(path)?;
+            candidate.save_changes(&app_cfg, path)?;
         }
         *app_cfg = candidate.clone();
         // Сохранённые настройки автообновления сразу действуют в работающем экземпляре:
@@ -2115,7 +2115,7 @@ impl DeviceManager {
         let mut candidate = app_cfg.clone();
         candidate.permit_regim = next.clone();
         if let Some(ref path) = self.config_path {
-            candidate.save(path)?;
+            candidate.save_changes(&app_cfg, path)?;
         }
         *app_cfg = candidate;
         drop(app_cfg);
@@ -2153,7 +2153,7 @@ impl DeviceManager {
         next.server.allowed_origins = allowed_origins;
         next.server.https_port = https_port;
         if let Some(ref path) = self.config_path {
-            next.save(path)?;
+            next.save_changes(&app_cfg, path)?;
         }
         *app_cfg = next;
         self.security_updated.store(true, Ordering::Release);
@@ -2482,7 +2482,7 @@ impl DeviceManager {
             next.devices.extend(devices.iter().cloned());
             next.devices.sort_by_key(|d| d.num_device);
             if let Some(path) = &self.config_path {
-                next.save(path)?;
+                next.save_changes(&config, path)?;
             }
             *config = next;
             Ok(())
@@ -4927,11 +4927,12 @@ impl DeviceManager {
         let mut saved = Ok(());
         {
             let mut app_cfg = self.config.write().await;
+            let base = app_cfg.clone();
             if let Some(d) = app_cfg.devices.iter_mut().find(|d| d.num_device == num) {
                 d.enabled = enabled;
             }
             if let Some(ref path) = self.config_path {
-                saved = app_cfg.save(path);
+                saved = app_cfg.save_changes(&base, path).map(|_| ());
             }
         }
         let mut resp = CommandResponse::ok("OnOffUnut", id_cmd, num);
@@ -8046,6 +8047,39 @@ mod late_result_tests {
             }
             Ok(())
         }
+    }
+
+    // Ревью: `autostart off` из командной строки сохранял auto_start = false, а работающий
+    // сервер при следующем сохранении любой настройки записывал целиком снимок из памяти
+    // со старым auto_start = true. Теперь сохраняются только изменённые поля.
+    #[tokio::test]
+    async fn cli_autostart_change_survives_server_save() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openkkm-cfg-merge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let cfg_path = dir.join("openkkm.toml");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir.clear();
+        cfg.server.auto_start = true;
+        cfg.telemetry.enabled = false;
+        cfg.devices.clear();
+        cfg.save(&cfg_path)?;
+        let mgr = DeviceManager::new(cfg, Some(cfg_path.clone()))?;
+        // `autostart off` из командной строки — в обход работающего сервера.
+        let fake = FakeAutostart::new(true);
+        crate::autostart::change_autostart_in_config(fake.as_ref(), &cfg_path, false)?;
+        assert!(!AppConfig::load_or_default(&cfg_path)?.server.auto_start);
+
+        mgr.set_telemetry_enabled(true).await?;
+        mgr.mark_onboarding_completed().await?;
+        let saved = AppConfig::load_or_default(&cfg_path)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(saved.telemetry.enabled, "изменение телеметрии не сохранено");
+        assert!(saved.server.onboarding_completed);
+        assert!(
+            !saved.server.auto_start,
+            "сервер перезаписал auto_start, изменённый из командной строки"
+        );
+        Ok(())
     }
 
     // Ревью: изменение автозапуска отдельным HTTP-запросом было отменяемым — при обрыве

@@ -584,6 +584,43 @@ impl AppConfig {
         })
     }
 
+    /// Сохранить только изменения `self` относительно `base` (снимка до изменения) поверх
+    /// текущего файла на диске; возвращает записанную конфигурацию.
+    ///
+    /// Файл мог измениться в обход работающего сервера (например, `autostart off` из
+    /// командной строки): запись целиком снимка из памяти вернула бы прежние значения.
+    /// Поля, которые изменение не затрагивает, остаются такими, как в файле. Если файла
+    /// нет или он не читается, записывается `self` целиком.
+    pub fn save_changes(&self, base: &AppConfig, path: &Path) -> crate::Result<AppConfig> {
+        let on_disk = if path.is_file() {
+            match AppConfig::load_or_default(path) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!(error = %e, "Конфигурация на диске не читается — записывается конфигурация работающего сервера");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let Some(on_disk) = on_disk else {
+            self.save(path)?;
+            return Ok(self.clone());
+        };
+        let to_value = |c: &AppConfig| {
+            serde_json::to_value(c).map_err(|e| {
+                crate::OpenKkmError::Storage(format!("Ошибка сериализации конфига: {e}"))
+            })
+        };
+        let mut merged = to_value(&on_disk)?;
+        merge_changes(&mut merged, &to_value(base)?, &to_value(self)?);
+        let merged: AppConfig = serde_json::from_value(merged).map_err(|e| {
+            crate::OpenKkmError::Storage(format!("Ошибка объединения конфига: {e}"))
+        })?;
+        merged.save(path)?;
+        Ok(merged)
+    }
+
     pub fn save(&self, path: &Path) -> crate::Result<()> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -607,6 +644,38 @@ impl AppConfig {
             crate::OpenKkmError::Storage(format!("Ошибка сохранения конфига: {e}"))
         })?;
         Ok(())
+    }
+}
+
+/// Перенести в `target` изменения `ours` относительно `base`: изменённые поля объектов —
+/// рекурсивно, прочие значения (числа, строки, списки) — целиком.
+fn merge_changes(
+    target: &mut serde_json::Value,
+    base: &serde_json::Value,
+    ours: &serde_json::Value,
+) {
+    use serde_json::Value;
+    let (Value::Object(t), Value::Object(b), Value::Object(o)) = (&mut *target, base, ours) else {
+        if base != ours {
+            *target = ours.clone();
+        }
+        return;
+    };
+    for (k, ov) in o {
+        match (b.get(k), t.get_mut(k)) {
+            (Some(bv), _) if bv == ov => {}
+            (Some(bv @ Value::Object(_)), Some(tv @ Value::Object(_))) if ov.is_object() => {
+                merge_changes(tv, bv, ov)
+            }
+            _ => {
+                t.insert(k.clone(), ov.clone());
+            }
+        }
+    }
+    for k in b.keys() {
+        if !o.contains_key(k) {
+            t.remove(k);
+        }
     }
 }
 
