@@ -268,12 +268,80 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Время изменения журнала команд в каталоге данных (`None` — журнала нет).
 #[cfg(any(windows, test))]
-fn migrate_config_and_data_if_needed(config: &Path, dst: &Path) -> std::io::Result<()> {
+fn wal_modified(dir: &Path) -> std::io::Result<Option<std::time::SystemTime>> {
+    let wal = dir.join(openkkm_core::idempotency::WAL_FILE_NAME);
+    match std::fs::metadata(&wal) {
+        Ok(meta) if meta.is_file() => Ok(Some(meta.modified()?)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Каталог данных конфигурации `config` (`None` — данные не хранятся).
+#[cfg(any(windows, test))]
+fn configured_data_dir(config: &Path) -> std::io::Result<Option<PathBuf>> {
+    let cfg = AppConfig::load_or_default(config).map_err(std::io::Error::other)?;
+    if cfg.server.data_dir.is_empty() {
+        return Ok(None);
+    }
+    let base = config.parent().unwrap_or_else(|| Path::new("."));
+    Ok(Some(base.join(&cfg.server.data_dir)))
+}
+
+/// Повторная установка: в каталоге установки уже есть конфигурация. Если журнал команд
+/// в исходном каталоге новее журнала установленной копии (сервер работал из исходного
+/// каталога после прежней установки), установка останавливается: молча переключиться на
+/// установленную копию — значит потерять более новые записи журнала (повтор оплаты или
+/// чека с тем же IdCommand не был бы распознан).
+#[cfg(any(windows, test))]
+fn check_reinstall_wal(config: &Path, installed_config: &Path) -> std::io::Result<()> {
+    let (Some(source), Some(installed)) = (
+        configured_data_dir(config)?,
+        configured_data_dir(installed_config)?,
+    ) else {
+        return Ok(());
+    };
+    let same = match (source.canonicalize(), installed.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => source == installed,
+    };
+    if same {
+        return Ok(());
+    }
+    let Some(source_time) = wal_modified(&source)? else {
+        return Ok(());
+    };
+    if wal_modified(&installed)?.is_some_and(|t| t >= source_time) {
+        return Ok(());
+    }
+    let exe = installed_config
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("openkkm-server.exe");
+    Err(std::io::Error::other(format!(
+        "журнал команд в исходном каталоге {src} новее, чем в каталоге установки {dst}. \
+         Установка отменена, OpenKKM продолжает работать из исходного каталога. Чтобы перейти \
+         на установленную копию: остановите OpenKKM, сохраните копию каталога {dst}, замените \
+         его содержимое содержимым {src} и запустите {exe}",
+        src = source.display(),
+        dst = installed.display(),
+        exe = exe.display(),
+    )))
+}
+
+/// Копирует (не переносит) конфигурацию и данные в каталог установки `dst`, если там ещё
+/// нет конфигурации. Возвращает созданные пути — для отката, если установленная копия не
+/// запустится; исходный каталог не меняется.
+#[cfg(any(windows, test))]
+fn migrate_config_and_data_if_needed(config: &Path, dst: &Path) -> std::io::Result<Vec<PathBuf>> {
     use std::{fs, io};
     let final_config = dst.join("openkkm.toml");
     if final_config.try_exists()? {
-        return Ok(());
+        check_reinstall_wal(config, &final_config)?;
+        return Ok(Vec::new());
     }
     let base = config
         .parent()
@@ -292,7 +360,7 @@ fn migrate_config_and_data_if_needed(config: &Path, dst: &Path) -> std::io::Resu
         }
     }
     if !has_config && !copy_data {
-        return Ok(());
+        return Ok(Vec::new());
     }
     for path in [&mut cfg.server.tls_cert_path, &mut cfg.server.tls_key_path]
         .into_iter()
@@ -336,12 +404,145 @@ fn migrate_config_and_data_if_needed(config: &Path, dst: &Path) -> std::io::Resu
             }
             return Err(e);
         }
-        Ok(())
+        let mut created = vec![final_config.clone()];
+        if copy_data {
+            created.push(data.clone());
+        }
+        Ok(created)
     })();
     if let Err(e) = fs::remove_dir_all(&stage) {
         tracing::warn!(error=%e,"Не удалось удалить временный каталог миграции");
     }
     result
+}
+
+/// Установка копии в каталог `%LOCALAPPDATA%\OpenKKM` как транзакция: сначала копируется
+/// и сверяется исполняемый файл, затем копируются (не переносятся) конфигурация и данные,
+/// затем подменяется установленный исполняемый файл. Переключение на установленную копию
+/// фиксируется ([`InstallTxn::commit`]) только после её успешного запуска; при любой
+/// ошибке [`InstallTxn::rollback`] удаляет всё скопированное и возвращает прежний
+/// исполняемый файл — единственным рабочим остаётся исходный каталог.
+#[cfg(any(windows, test))]
+struct InstallTxn {
+    target_exe: PathBuf,
+    staging: PathBuf,
+    backup: PathBuf,
+    had_old: bool,
+    swapped: bool,
+    /// Созданные миграцией пути (конфигурация, каталог данных).
+    migrated: Vec<PathBuf>,
+    /// Время изменения скопированного журнала команд сразу после копирования.
+    copied_wal_time: Option<std::time::SystemTime>,
+}
+
+#[cfg(any(windows, test))]
+impl InstallTxn {
+    fn prepare(
+        current_exe: &Path,
+        config_path: &Path,
+        install_dir: &Path,
+        tag: &str,
+    ) -> std::io::Result<Self> {
+        let target_exe = install_dir.join("openkkm-server.exe");
+        let staging = install_dir.join(format!("openkkm-server.{tag}.exe.new"));
+        let backup = install_dir.join(format!("openkkm-server.{tag}.old"));
+        let mut txn = Self {
+            had_old: false,
+            swapped: false,
+            migrated: Vec::new(),
+            copied_wal_time: None,
+            target_exe,
+            staging,
+            backup,
+        };
+        let staged = (|| {
+            std::fs::copy(current_exe, &txn.staging)?;
+            if std::fs::read(current_exe)? != std::fs::read(&txn.staging)? {
+                return Err(std::io::Error::other(
+                    "копия openkkm-server.exe не совпадает с исходным файлом",
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(e) = staged {
+            txn.rollback();
+            return Err(e);
+        }
+        match migrate_config_and_data_if_needed(config_path, install_dir) {
+            Ok(created) => {
+                txn.copied_wal_time = created
+                    .iter()
+                    .filter(|p| p.is_dir())
+                    .find_map(|p| wal_modified(p).ok().flatten());
+                txn.migrated = created;
+            }
+            Err(e) => {
+                txn.rollback();
+                return Err(e);
+            }
+        }
+        Ok(txn)
+    }
+
+    /// Подмена установленного исполняемого файла подготовленной копией.
+    fn swap(&mut self) -> std::io::Result<()> {
+        self.had_old = self.target_exe.try_exists()?;
+        if self.had_old {
+            std::fs::rename(&self.target_exe, &self.backup)?;
+        }
+        if let Err(e) = std::fs::rename(&self.staging, &self.target_exe) {
+            if self.had_old {
+                std::fs::rename(&self.backup, &self.target_exe)?;
+                self.had_old = false;
+            }
+            return Err(e);
+        }
+        self.swapped = true;
+        Ok(())
+    }
+
+    fn commit(self) {
+        if self.had_old {
+            let _ = std::fs::remove_file(&self.backup);
+        }
+    }
+
+    fn rollback(&mut self) {
+        if self.swapped {
+            let restored = if self.had_old {
+                std::fs::rename(&self.backup, &self.target_exe)
+            } else {
+                std::fs::remove_file(&self.target_exe)
+            };
+            if let Err(e) = restored {
+                tracing::error!(error=%e,backup=%self.backup.display(),"Не удалось восстановить прежний openkkm-server.exe");
+            }
+            self.swapped = false;
+        }
+        let _ = std::fs::remove_file(&self.staging);
+        for path in self.migrated.drain(..).rev() {
+            let removed = if path.is_dir() {
+                // Журнал скопированных данных изменился (установленная копия успела
+                // принять команду) — каталог не удаляется, а откладывается для сверки.
+                let changed = wal_modified(&path).ok().flatten() != self.copied_wal_time;
+                if changed {
+                    let aside = path.with_file_name(format!(
+                        "data.failed-{}",
+                        chrono::Utc::now().format("%Y%m%d%H%M%S")
+                    ));
+                    tracing::error!(dir=%aside.display(),"Журнал команд установленной копии изменился; каталог сохранён для сверки");
+                    std::fs::rename(&path, &aside)
+                } else {
+                    std::fs::remove_dir_all(&path)
+                }
+            } else {
+                std::fs::remove_file(&path)
+            };
+            if let Err(e) = removed {
+                tracing::error!(error=%e,path=%path.display(),"Не удалось откатить скопированные данные установки");
+            }
+        }
+    }
 }
 
 /// On Windows, when launched from a transient folder (Downloads / Desktop / Temp) or under a
@@ -397,30 +598,16 @@ pub async fn maybe_relocate_to_install_dir(
         if replaced {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
-        if let Err(e) = migrate_config_and_data_if_needed(config_path, &install_dir) {
-            tracing::error!(error=%e,"Не удалось перенести данные, запуск из исходного каталога");
-            return false;
-        }
-
-        let pid = std::process::id();
-        let staging = install_dir.join(format!("openkkm-server.{pid}.exe.new"));
-        if let Err(e) = std::fs::copy(&current_exe, &staging) {
-            tracing::warn!(
-                error = %e,
-                "Could not stage openkkm-server.exe into LocalAppData; running in place"
-            );
-            return false;
-        }
-
-        // Резервная копия защищена от очистки обновлений дочерним процессом.
-        let old_backup = install_dir.join(format!("openkkm-server.{pid}.old"));
-        let had_old = target_exe.exists();
-        if had_old && std::fs::rename(&target_exe, &old_backup).is_err() {
-            let _ = std::fs::remove_file(&staging);
-            return false;
-        }
+        let pid = std::process::id().to_string();
+        let mut txn = match InstallTxn::prepare(&current_exe, config_path, &install_dir, &pid) {
+            Ok(txn) => txn,
+            Err(e) => {
+                tracing::error!(error=%e,"Установка в LocalAppData отменена, запуск из исходного каталога");
+                return false;
+            }
+        };
         drop(listener);
-        let launch = std::fs::rename(&staging, &target_exe).and_then(|_| {
+        let launch = txn.swap().and_then(|_| {
             std::process::Command::new(&target_exe)
                 .current_dir(&install_dir)
                 .args(forward_args)
@@ -436,28 +623,21 @@ pub async fn maybe_relocate_to_install_dir(
                         "Процесс завершился с кодом {status}"
                     ))),
                     Err(e) => {
+                        // Процесс запущен, но его состояние не читается: он, вероятно,
+                        // работает — второй экземпляр из исходного каталога не запускается.
                         tracing::warn!(error=%e,"Не удалось проверить запущенный процесс");
-                        return true;
+                        Ok(())
                     }
                 }
             }
             Err(e) => Err(e),
         };
         if let Err(e) = result {
-            tracing::error!(error=%e,"Не удалось запустить установленную копию OpenKKM");
-            if had_old {
-                if let Err(e) = std::fs::rename(&old_backup, &target_exe) {
-                    tracing::error!(error=%e,backup=%old_backup.display(),"Не удалось восстановить резервную копию");
-                }
-            } else if !staging.exists() {
-                let _ = std::fs::remove_file(&target_exe);
-            }
-            let _ = std::fs::remove_file(&staging);
+            tracing::error!(error=%e,"Не удалось запустить установленную копию OpenKKM; установка отменена, запуск из исходного каталога");
+            txn.rollback();
             return false;
         }
-        if had_old {
-            let _ = std::fs::remove_file(old_backup);
-        }
+        txn.commit();
         let _ = ensure_desktop_shortcuts_for(&target_exe);
         true
     }
@@ -1398,6 +1578,173 @@ mod tests {
             migrated.server.tls_key_path.map(PathBuf::from),
             Some(root.join("store2/key"))
         );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// Каталог с исходной установкой: исполняемый файл, конфигурация и журнал команд.
+    fn install_sandbox(
+        wal: &str,
+    ) -> std::result::Result<(PathBuf, PathBuf, PathBuf, PathBuf), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("openkkm-install-{}", uuid::Uuid::new_v4()));
+        let src = root.join("Downloads");
+        let dst = root.join("OpenKKM");
+        std::fs::create_dir_all(src.join("data"))?;
+        std::fs::create_dir_all(&dst)?;
+        let exe = src.join("openkkm-server-windows-x86_64.exe");
+        std::fs::write(&exe, b"NEW-EXE")?;
+        let config = src.join("openkkm.toml");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = "data".into();
+        cfg.save(&config)?;
+        std::fs::write(
+            src.join("data")
+                .join(openkkm_core::idempotency::WAL_FILE_NAME),
+            wal,
+        )?;
+        Ok((root, exe, config, dst))
+    }
+
+    fn wal_of(dir: &Path) -> std::io::Result<String> {
+        std::fs::read_to_string(dir.join(openkkm_core::idempotency::WAL_FILE_NAME))
+    }
+
+    /// Ревью: при неудачном запуске установленной копии конфиг и данные оставались в
+    /// LocalAppData, сервер продолжал работу из исходного каталога, а следующая установка
+    /// пропускала миграцию (две расходящиеся копии журнала). Теперь неудачная установка
+    /// откатывается целиком, а повторная копирует актуальные данные заново.
+    #[test]
+    fn failed_launch_rolls_back_install_and_next_install_copies_fresh_data(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (root, exe, config, dst) = install_sandbox("A\n")?;
+        let target = dst.join("openkkm-server.exe");
+        std::fs::write(&target, b"OLD-EXE")?;
+
+        let mut txn = InstallTxn::prepare(&exe, &config, &dst, "t1")?;
+        assert!(dst.join("openkkm.toml").exists());
+        assert_eq!(wal_of(&dst.join("data"))?, "A\n");
+        txn.swap()?;
+        assert_eq!(std::fs::read(&target)?, b"NEW-EXE");
+        // Заглушка запуска: установленная копия завершилась — откат.
+        txn.rollback();
+        assert_eq!(std::fs::read(&target)?, b"OLD-EXE");
+        assert!(!dst.join("openkkm.toml").exists());
+        assert!(!dst.join("data").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&dst)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, vec!["openkkm-server.exe".to_owned()]);
+        // Исходный каталог не тронут и остаётся единственным рабочим.
+        assert_eq!(wal_of(&config.with_file_name("data"))?, "A\n");
+        assert!(exe.exists() && config.exists());
+
+        // Сервер поработал из исходного каталога; новая установка копирует свежий журнал.
+        std::fs::write(
+            config
+                .with_file_name("data")
+                .join(openkkm_core::idempotency::WAL_FILE_NAME),
+            "A\nB\n",
+        )?;
+        let mut txn = InstallTxn::prepare(&exe, &config, &dst, "t2")?;
+        assert_eq!(wal_of(&dst.join("data"))?, "A\nB\n");
+        txn.swap()?;
+        txn.commit();
+        assert_eq!(std::fs::read(&target)?, b"NEW-EXE");
+        assert!(!dst.join("openkkm-server.t2.old").exists());
+        assert!(!dst.join("openkkm-server.t2.exe.new").exists());
+        let installed = AppConfig::load_or_default(&dst.join("openkkm.toml"))?;
+        assert_eq!(PathBuf::from(installed.server.data_dir), dst.join("data"));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// Копирование исполняемого файла выполняется до данных: если оно не удалось, данные
+    /// в каталог установки не копируются.
+    #[test]
+    fn exe_copy_failure_copies_no_data() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (root, exe, config, dst) = install_sandbox("A\n")?;
+        std::fs::remove_file(&exe)?;
+        assert!(InstallTxn::prepare(&exe, &config, &dst, "t").is_err());
+        assert_eq!(std::fs::read_dir(&dst)?.count(), 0);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// Установленная копия за время ожидания запуска успела изменить журнал — при откате
+    /// её каталог данных не удаляется, а откладывается для сверки.
+    #[test]
+    fn rollback_keeps_changed_installed_wal_aside(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (root, exe, config, dst) = install_sandbox("A\n")?;
+        let mut txn = InstallTxn::prepare(&exe, &config, &dst, "t")?;
+        txn.swap()?;
+        let wal = dst
+            .join("data")
+            .join(openkkm_core::idempotency::WAL_FILE_NAME);
+        std::fs::write(&wal, "A\nC\n")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&wal)?
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))?;
+        txn.rollback();
+        assert!(!dst.join("data").exists());
+        assert!(!dst.join("openkkm-server.exe").exists());
+        let aside = std::fs::read_dir(&dst)?
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().starts_with("data.failed-"))
+            .ok_or("каталог данных не отложен")?;
+        assert_eq!(wal_of(&aside.path())?, "A\nC\n");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// Ревью: при повторной установке, когда журнал в исходном каталоге новее журнала
+    /// установленной копии, установка не должна молча переключаться на устаревшие данные.
+    #[test]
+    fn reinstall_with_newer_source_wal_is_refused(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (root, exe, config, dst) = install_sandbox("A\nB\n")?;
+        let mut installed = AppConfig::default();
+        installed.server.data_dir = dst.join("data").display().to_string();
+        installed.save(&dst.join("openkkm.toml"))?;
+        std::fs::create_dir_all(dst.join("data"))?;
+        let installed_wal = dst
+            .join("data")
+            .join(openkkm_core::idempotency::WAL_FILE_NAME);
+        std::fs::write(&installed_wal, "A\n")?;
+        let source_wal = config
+            .with_file_name("data")
+            .join(openkkm_core::idempotency::WAL_FILE_NAME);
+        let now = std::time::SystemTime::now();
+        std::fs::File::options()
+            .write(true)
+            .open(&installed_wal)?
+            .set_modified(now - std::time::Duration::from_secs(3600))?;
+        std::fs::File::options()
+            .write(true)
+            .open(&source_wal)?
+            .set_modified(now)?;
+
+        let err = InstallTxn::prepare(&exe, &config, &dst, "t")
+            .err()
+            .map(|e| e.to_string())
+            .ok_or("установка не отменена")?;
+        assert!(
+            err.contains("новее") && err.contains("Установка отменена"),
+            "{err}"
+        );
+        assert!(!dst.join("openkkm-server.t.exe.new").exists());
+        assert_eq!(wal_of(&dst.join("data"))?, "A\n");
+
+        // Журнал установленной копии новее — обычная повторная установка без миграции.
+        std::fs::File::options()
+            .write(true)
+            .open(&installed_wal)?
+            .set_modified(now + std::time::Duration::from_secs(3600))?;
+        let txn = InstallTxn::prepare(&exe, &config, &dst, "t")?;
+        assert!(txn.migrated.is_empty());
+        assert_eq!(wal_of(&dst.join("data"))?, "A\n");
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
