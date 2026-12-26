@@ -615,6 +615,8 @@ impl InstalledChild for std::process::Child {
 /// Итог запуска установленной копии.
 #[cfg(any(windows, test))]
 #[derive(Debug)]
+// Вне Windows перечисление собирается только для тестов, и текст причины там не читается.
+#[cfg_attr(not(windows), allow(dead_code))]
 enum InstallLaunch {
     /// Установка зафиксирована, работает установленная копия.
     Committed,
