@@ -190,6 +190,20 @@ fn kkt_lock(serial: &str) -> Arc<Mutex<()>> {
 /// ККТ (сверх тайм-аута самой операции).
 const KKT_LOCK_EXTRA_WAIT: Duration = Duration::from_secs(30);
 
+/// `SessionState` «состояние смены неизвестно» (не прочитано из ККТ). Коды 1/2/3 —
+/// закрыта/открыта/истекла; неизвестное состояние не считается закрытой сменой.
+const SHIFT_UNKNOWN: u8 = 0;
+
+/// Код `SessionState` по состоянию смены ККТ (`closed`/`opened`/`expired`).
+fn shift_state_code(state: &str) -> u8 {
+    match state {
+        "closed" => 1,
+        "opened" => 2,
+        "expired" => 3,
+        _ => SHIFT_UNKNOWN,
+    }
+}
+
 /// Владение блокировкой ККТ по заводскому номеру. Блокировка освобождается, только когда
 /// отпущены все копии: операцией драйвера и каждым вызовом DLL, начатым под ней. Вызов DLL
 /// после тайм-аута ответа кассе продолжается и держит ККТ до своего фактического возврата —
@@ -705,7 +719,8 @@ impl Atol5Driver {
             ffd_version_fn: settings.ffd_version.clone(),
             ffd_version_kkt: settings.ffd_version.clone(),
             tax_variant: settings.default_tax_variant.clone(),
-            session_state: 1,
+            // Состояние смены неизвестно, пока не прочитано из ККТ (0 — не «закрыта»).
+            session_state: SHIFT_UNKNOWN,
             firmware_version: "5.x".to_string(),
             ..Default::default()
         }
@@ -2470,17 +2485,14 @@ impl Atol5Driver {
         {
             self.cached_info.paper_over = !paper;
         }
-        if let Some(shift) = status_obj
+        // Состояние смены берётся только из ответа ККТ в этом опросе: без него — «неизвестно»
+        // (а не прежнее или начальное значение), иначе непрочитанная смена сошла бы за
+        // закрытую и обновление сервера выполнилось бы при открытой смене.
+        self.cached_info.session_state = status_obj
             .get("shiftState")
             .or_else(|| status.get("shiftState"))
             .and_then(Value::as_str)
-        {
-            self.cached_info.session_state = match shift {
-                "opened" => 2,
-                "expired" => 3,
-                _ => 1,
-            };
-        }
+            .map_or(SHIFT_UNKNOWN, shift_state_code);
 
         // In DTO10 mode:
         // 1) Populate static registration/device/FN requisites once until filled (serial, INN, RegNumber, FN).
@@ -2614,11 +2626,7 @@ impl Atol5Driver {
             {
                 let s = sh.get("shiftStatus").unwrap_or(&sh);
                 if let Some(state) = s.get("state").and_then(Value::as_str) {
-                    self.cached_info.session_state = match state {
-                        "opened" => 2,
-                        "expired" => 3,
-                        _ => 1,
-                    };
+                    self.cached_info.session_state = shift_state_code(state);
                 }
             }
             if let Ok(ofd) = self
@@ -5525,6 +5533,60 @@ mod tests {
             AtolBackend::Dto10(Arc::new(Mutex::new(session))),
             Some(key),
         )
+    }
+
+    /// Ревью: начальное состояние смены было «закрыта» (1). Если getDeviceStatus не сообщал
+    /// shiftState, а getShiftStatus не ответил, GetDataKKT возвращал «закрыта», и менеджер
+    /// считал закрытие подтверждённым — обновление шло без force при открытой смене. Теперь
+    /// непрочитанное состояние — «неизвестно» (0), в том числе вместо прежнего значения.
+    #[tokio::test]
+    async fn unread_shift_state_is_unknown_not_closed() -> Result<()> {
+        const KKT: &str = "00106700000070-shift-unknown";
+        // 0 — getShiftStatus падает, 1 — «closed», 2 — «opened» в getDeviceStatus.
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let m = Arc::clone(&mode);
+        let mut drv = dto_driver("atol-shift-unknown", move |kind| {
+            let mode = m.load(Ordering::SeqCst);
+            match kind {
+                "getDeviceStatus" if mode == 2 => {
+                    Ok(json!({"deviceStatus":{"serial": KKT, "shiftState": "opened"}}))
+                }
+                "getDeviceStatus" => Ok(json!({"deviceStatus":{"serial": KKT}})),
+                "getShiftStatus" if mode == 1 => Ok(json!({"shiftStatus":{"state":"closed"}})),
+                "getShiftStatus" => Err(OpenKkmError::FiscalDevice {
+                    code: 1,
+                    message: "нет связи".into(),
+                }),
+                "getFnStatus" => {
+                    Ok(json!({"fnStatus":{"fiscalDocumentNumber": 5, "serial": FN_SERIAL}}))
+                }
+                _ => Ok(json!({})),
+            }
+        });
+        async fn state(drv: &mut Atol5Driver) -> Result<Option<u8>> {
+            let resp = drv
+                .execute(&CommandRequest {
+                    command: "GetDataKKT".into(),
+                    ..Default::default()
+                })
+                .await?;
+            assert_eq!(resp.status, ExecuteStatus::Ok, "{resp:?}");
+            Ok(resp.info.map(|i| i.session_state))
+        }
+        assert_eq!(state(&mut drv).await?, Some(0), "не прочитано — неизвестно");
+        mode.store(1, Ordering::SeqCst);
+        assert_eq!(state(&mut drv).await?, Some(1));
+        // Прежнее «закрыта» не переносится в опрос, где состояние не прочитано.
+        mode.store(0, Ordering::SeqCst);
+        assert_eq!(
+            state(&mut drv).await?,
+            Some(0),
+            "прежнее значение не используется"
+        );
+        mode.store(2, Ordering::SeqCst);
+        assert_eq!(state(&mut drv).await?, Some(2), "из getDeviceStatus");
+        drv.clear_pending();
+        Ok(())
     }
 
     /// Ревью (критично): тайм-аут ответа освобождал блокировку ККТ, хотя вызов DLL продолжал

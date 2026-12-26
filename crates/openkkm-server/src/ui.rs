@@ -1572,7 +1572,7 @@ function buildDeviceResultHtml(isFiscal, cmd, data, terminal) {
   const info = data.Info || {};
   const rows = [];
   if (typeof info.SessionState === "number") {
-    const stMap = { 1: "Закрыта", 2: "Открыта", 3: "Истекла (>24ч — нужно закрыть)" };
+    const stMap = { 0: "Неизвестно (не удалось прочитать)", 1: "Закрыта", 2: "Открыта", 3: "Истекла (>24ч — нужно закрыть)" };
     rows.push(`<div><b>Смена:</b> ${esc(stMap[info.SessionState] || ("код " + info.SessionState))}</div>`);
   }
   if (typeof info.FN_IsFiscal === "boolean") {
@@ -1857,7 +1857,7 @@ function renderParsedCommandResult(cmd, data, ms, closeOnClick) {
 
   const info = data && data.Info;
   if (info && typeof info === "object") {
-    const sessMap = { 1: "Закрыта", 2: "Открыта", 3: "Истекла (>24ч — закройте смену!)" };
+    const sessMap = { 0: "Неизвестно (не удалось прочитать)", 1: "Закрыта", 2: "Открыта", 3: "Истекла (>24ч — закройте смену!)" };
     const sessTxt = sessMap[info.SessionState] || (info.SessionState != null ? String(info.SessionState) : "");
     const sessCls = info.SessionState === 2 ? "ok" : (info.SessionState === 3 ? "err" : "");
     pushKv("Смена", sessTxt + (data.SessionNumber ? ` (№${data.SessionNumber})` : ""), sessCls);
