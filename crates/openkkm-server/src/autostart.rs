@@ -1037,10 +1037,48 @@ const PROBE_ATTEMPT: std::time::Duration = std::time::Duration::from_millis(1500
 /// Версия OpenKKM, отвечающего на `http://127.0.0.1:{port}/health` (`None` — не отвечает).
 /// Повторяет проверку в течение [`PROBE_TOTAL`]; порт никем не слушается — сразу `None`.
 async fn probe_running_version(port: u16) -> Option<String> {
-    probe_running_version_within(port, PROBE_TOTAL, PROBE_ATTEMPT).await
+    probe_running_version_within("127.0.0.1", port, PROBE_TOTAL, PROBE_ATTEMPT).await
+}
+
+/// Адрес для обращения к серверу, слушающему `bind_addr`, с этого же компьютера:
+/// `0.0.0.0` (и пустой) → `127.0.0.1`, `::` → `[::1]`, конкретный адрес — как есть
+/// (IPv6 — в квадратных скобках), имя узла — как есть.
+#[cfg(any(windows, test))]
+fn local_probe_host(bind_addr: &str) -> String {
+    let raw = bind_addr.trim();
+    let bare = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw);
+    if bare.is_empty() {
+        return "127.0.0.1".into();
+    }
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) if ip.is_unspecified() => "127.0.0.1".into(),
+        Ok(std::net::IpAddr::V4(ip)) => ip.to_string(),
+        Ok(std::net::IpAddr::V6(ip)) if ip.is_unspecified() => "[::1]".into(),
+        Ok(std::net::IpAddr::V6(ip)) => format!("[{ip}]"),
+        Err(_) => bare.to_string(),
+    }
+}
+
+/// Проверка готовности установленной копии: `/health` по адресу из конфигурации
+/// (`server.bind_addr`), а не всегда `127.0.0.1` — сервер на `::1` или конкретном адресе
+/// на `127.0.0.1` не отвечает.
+#[cfg(any(windows, test))]
+async fn installed_ready_probe(bind_addr: &str, port: u16) -> bool {
+    probe_running_version_within(
+        &local_probe_host(bind_addr),
+        port,
+        PROBE_ATTEMPT,
+        PROBE_ATTEMPT,
+    )
+    .await
+    .is_some()
 }
 
 async fn probe_running_version_within(
+    host: &str,
     port: u16,
     total: std::time::Duration,
     attempt: std::time::Duration,
@@ -1052,7 +1090,7 @@ async fn probe_running_version_within(
         .ok()?;
     let started = std::time::Instant::now();
     loop {
-        match probe_health_once(&client, port).await {
+        match probe_health_once(&client, host, port).await {
             Ok(version) => return Some(version),
             Err(ProbeMiss::NotListening) => return None,
             Err(ProbeMiss::NoAnswer) => {}
@@ -1073,10 +1111,11 @@ enum ProbeMiss {
 
 async fn probe_health_once(
     client: &reqwest::Client,
+    host: &str,
     port: u16,
 ) -> std::result::Result<String, ProbeMiss> {
     let resp = client
-        .get(format!("http://127.0.0.1:{port}/health"))
+        .get(format!("http://{host}:{port}/health"))
         .send()
         .await
         .map_err(|e| {
@@ -1244,11 +1283,7 @@ pub async fn maybe_relocate_to_install_dir(
         // с ошибкой, а не молча неработающий сервер.
         let ready = ensure_installed_ready(
             child,
-            || async move {
-                probe_running_version_within(port, PROBE_ATTEMPT, PROBE_ATTEMPT)
-                    .await
-                    .is_some()
-            },
+            || async move { installed_ready_probe(bind, port).await },
             || {
                 std::process::Command::new(&target_exe)
                     .current_dir(&install_dir)
@@ -3569,6 +3604,53 @@ mod tests {
             Some("9.9.9"),
             "медленный ответ /health принят за «не запущен»"
         );
+        Ok(())
+    }
+
+    // Ревью: проверка готовности первой установки всегда обращалась к 127.0.0.1 — при
+    // bind_addr = ::1 или конкретном адресе установка заканчивалась ложной ошибкой.
+    #[test]
+    fn probe_host_follows_bind_addr() {
+        for (bind, host) in [
+            ("0.0.0.0", "127.0.0.1"),
+            ("", "127.0.0.1"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("192.168.1.10", "192.168.1.10"),
+            ("::", "[::1]"),
+            ("[::]", "[::1]"),
+            ("::1", "[::1]"),
+            ("[::1]", "[::1]"),
+            ("fe80::1", "[fe80::1]"),
+            ("localhost", "localhost"),
+        ] {
+            assert_eq!(local_probe_host(bind), host, "bind_addr = {bind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn installed_ready_probe_uses_configured_address(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Конкретный адрес, на котором 127.0.0.1 не отвечает.
+        let listener = tokio::net::TcpListener::bind("127.0.0.2:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let body = r#"{"status":"ok","server":"OpenKKM","version":"9.9.9"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let ready = installed_ready_probe("127.0.0.2", port).await;
+        server.abort();
+        assert!(ready, "сервер на bind_addr = 127.0.0.2 не признан готовым");
         Ok(())
     }
 
