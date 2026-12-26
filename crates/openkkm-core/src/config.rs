@@ -757,10 +757,12 @@ pub fn data_base_dir_for_config(config_path: &Path, env: &DefaultPathEnv) -> Opt
 pub enum DataDirChoice {
     /// Каталог по текущему правилу: прежнего каталога с данными нет.
     Current,
-    /// Прежний каталог (рядом с конфигурацией) атомарно перенесён в новый.
-    Migrated { from: PathBuf },
-    /// Используется прежний каталог: в нём есть данные (WAL), а перенести их нельзя.
+    /// Используется прежний каталог (рядом с конфигурацией): в нём есть данные, а в новом
+    /// их нет. Каталог автоматически не переносится — прежняя версия, ещё работающая в
+    /// момент обновления, могла бы создать его заново.
     Legacy { reason: String },
+    /// Данные есть в обоих каталогах; выбран тот, где журнал команд новее.
+    Ambiguous { other: PathBuf, reason: String },
 }
 
 /// Итог выбора каталога данных.
@@ -782,14 +784,28 @@ fn dir_has_entries(dir: &Path) -> bool {
     }
 }
 
+/// Время изменения журнала команд в каталоге (`None` — журнала нет).
+fn wal_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    let meta = std::fs::metadata(dir.join(crate::idempotency::WAL_FILE_NAME)).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    // Время недоступно — считаем журнал самым старым, но существующим.
+    Some(meta.modified().unwrap_or(std::time::UNIX_EPOCH))
+}
+
 /// Абсолютный каталог данных для относительного `server.data_dir`.
 ///
 /// До v0.7.0 относительный путь всегда разрешался от каталога конфигурации (например,
 /// `/etc/openkkm/data` или `~/.config/openkkm/data`). Теперь для системной и XDG-установки
-/// используется `/var/lib/openkkm` и `~/.local/share/openkkm`. Чтобы повтор уже оплаченного
-/// чека после обновления не запустил новую операцию, прежний каталог с данными (WAL)
-/// никогда не теряется: если новый каталог пуст — прежний атомарно переносится в него,
-/// иначе (или если перенос невозможен) используется прежний каталог.
+/// используется `/var/lib/openkkm` и `~/.local/share/openkkm`, но только для чистых
+/// установок. Каталог никогда не переносится автоматически: при обновлении прежняя версия
+/// может ещё работать и при завершении создать прежний каталог заново.
+///
+/// * в прежнем каталоге есть данные, в новом нет — используется прежний;
+/// * данных нет в прежнем — используется новый;
+/// * данные в обоих — используется тот, где журнал команд (WAL) новее; если журнал только
+///   в одном — он; если журналов нет ни в одном — прежний.
 ///
 /// `None` — путь абсолютный или пустой, менять его не нужно.
 pub fn resolve_data_dir(
@@ -811,50 +827,41 @@ pub fn resolve_data_dir(
             choice: DataDirChoice::Current,
         });
     };
-    let keep_legacy = |reason: String| ResolvedDataDir {
-        path: legacy.clone(),
-        choice: DataDirChoice::Legacy { reason },
+    if !dir_has_entries(&new) {
+        return Some(ResolvedDataDir {
+            path: legacy,
+            choice: DataDirChoice::Legacy {
+                reason: format!(
+                    "в прежнем каталоге есть данные, новый каталог {} пуст",
+                    new.display()
+                ),
+            },
+        });
+    }
+    let use_new = match (wal_mtime(&legacy), wal_mtime(&new)) {
+        (Some(l), Some(n)) => n > l,
+        (None, Some(_)) => true,
+        (Some(_), None) | (None, None) => false,
     };
-    if dir_has_entries(&new) {
-        return Some(keep_legacy(format!(
-            "в новом каталоге {} уже есть файлы, перенос не выполнен",
-            new.display()
-        )));
-    }
-    if let Some(parent) = new.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            return Some(keep_legacy(format!(
-                "не удалось создать {}: {e}",
-                parent.display()
-            )));
-        }
-    }
-    if new.is_dir() {
-        if let Err(e) = std::fs::remove_dir(&new) {
-            return Some(keep_legacy(format!(
-                "не удалось освободить пустой {}: {e}",
-                new.display()
-            )));
-        }
-    }
-    if let Err(e) = std::fs::rename(&legacy, &new) {
-        return Some(keep_legacy(format!(
-            "не удалось перенести в {}: {e}",
-            new.display()
-        )));
-    }
-    if dir_has_entries(&legacy) || !dir_has_entries(&new) {
-        return Some(keep_legacy(
-            "проверка после переноса не пройдена".to_string(),
-        ));
-    }
+    let (path, other) = if use_new {
+        (new, legacy)
+    } else {
+        (legacy, new)
+    };
     Some(ResolvedDataDir {
-        path: new,
-        choice: DataDirChoice::Migrated { from: legacy },
+        path,
+        choice: DataDirChoice::Ambiguous {
+            reason: format!(
+                "данные есть в обоих каталогах; выбран тот, где журнал команд новее; \
+                 другой каталог {} не используется — проверьте и удалите его вручную",
+                other.display()
+            ),
+            other,
+        },
     })
 }
 
-/// Можно ли создать файл в каталоге.
+// Можно ли создать файл в каталоге.
 pub fn dir_is_writable(dir: &Path) -> bool {
     let probe = dir.join(format!(".openkkm-write-test-{}", std::process::id()));
     match std::fs::OpenOptions::new()
@@ -1170,52 +1177,83 @@ mod data_dir_migration_tests {
 
     fn write_wal(dir: &Path) -> Result<(), std::io::Error> {
         std::fs::create_dir_all(dir)?;
-        std::fs::write(dir.join("commands.wal"), b"paid-check")
+        std::fs::write(
+            dir.join(crate::idempotency::WAL_FILE_NAME),
+            dir.display().to_string(),
+        )
     }
 
-    #[test]
-    fn legacy_wal_is_moved_into_missing_new_dir() -> Result<(), Box<dyn std::error::Error>> {
-        let sb = sandbox("move")?;
-        write_wal(&sb.legacy)?;
-        let r = resolve_data_dir(&sb.config, "data", &sb.env).ok_or("нет результата")?;
-        assert_eq!(r.path, sb.new);
-        assert_eq!(
-            r.choice,
-            DataDirChoice::Migrated {
-                from: sb.legacy.clone()
-            }
-        );
-        assert_eq!(std::fs::read(sb.new.join("commands.wal"))?, b"paid-check");
-        assert!(!sb.legacy.exists());
+    fn set_wal_mtime(dir: &Path, secs_ago: u64) -> Result<(), Box<dyn std::error::Error>> {
+        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs_ago);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(crate::idempotency::WAL_FILE_NAME))?
+            .set_modified(t)?;
         Ok(())
     }
 
-    #[test]
-    fn legacy_wal_is_moved_into_empty_new_dir() -> Result<(), Box<dyn std::error::Error>> {
-        let sb = sandbox("empty")?;
-        write_wal(&sb.legacy)?;
-        std::fs::create_dir_all(&sb.new)?;
-        let r = resolve_data_dir(&sb.config, "data", &sb.env).ok_or("нет результата")?;
-        assert_eq!(r.path, sb.new);
-        assert!(matches!(r.choice, DataDirChoice::Migrated { .. }));
-        assert_eq!(std::fs::read(sb.new.join("commands.wal"))?, b"paid-check");
-        Ok(())
+    fn wal_of(dir: &Path) -> Result<String, std::io::Error> {
+        std::fs::read_to_string(dir.join(crate::idempotency::WAL_FILE_NAME))
     }
 
     #[test]
-    fn legacy_dir_is_kept_when_new_dir_is_not_empty() -> Result<(), Box<dyn std::error::Error>> {
-        let sb = sandbox("both")?;
+    fn legacy_wal_keeps_legacy_dir_without_moving() -> Result<(), Box<dyn std::error::Error>> {
+        let sb = sandbox("legacy")?;
         write_wal(&sb.legacy)?;
-        std::fs::create_dir_all(&sb.new)?;
-        std::fs::write(sb.new.join("other.log"), b"x")?;
         let r = resolve_data_dir(&sb.config, "data", &sb.env).ok_or("нет результата")?;
         assert_eq!(r.path, sb.legacy);
         assert!(matches!(r.choice, DataDirChoice::Legacy { .. }));
-        assert_eq!(
-            std::fs::read(sb.legacy.join("commands.wal"))?,
-            b"paid-check"
+        // Ничего не переносится: прежний каталог на месте, новый не создан.
+        assert_eq!(wal_of(&sb.legacy)?, sb.legacy.display().to_string());
+        assert!(!sb.new.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_data_without_wal_keeps_legacy_dir() -> Result<(), Box<dyn std::error::Error>> {
+        let sb = sandbox("legacy-logs")?;
+        std::fs::create_dir_all(&sb.legacy)?;
+        std::fs::write(sb.legacy.join("audit.log"), b"x")?;
+        std::fs::create_dir_all(&sb.new)?;
+        let r = resolve_data_dir(&sb.config, "data", &sb.env).ok_or("нет результата")?;
+        assert_eq!(r.path, sb.legacy);
+        Ok(())
+    }
+
+    /// Сценарий ревью: каталог уже перенесён в новое место, а прежняя версия при
+    /// завершении заново создала прежний каталог и записала туда только журналы.
+    #[test]
+    fn recreated_legacy_dir_does_not_hide_moved_wal() -> Result<(), Box<dyn std::error::Error>> {
+        let sb = sandbox("recreated")?;
+        write_wal(&sb.new)?;
+        std::fs::create_dir_all(&sb.legacy)?;
+        std::fs::write(sb.legacy.join("openkkm.log"), b"shutdown")?;
+        let r = resolve_data_dir(&sb.config, "data", &sb.env).ok_or("нет результата")?;
+        assert_eq!(r.path, sb.new);
+        assert!(
+            matches!(r.choice, DataDirChoice::Ambiguous { ref other, .. } if *other == sb.legacy)
         );
-        assert!(sb.new.join("other.log").exists());
+        assert_eq!(wal_of(&sb.new)?, sb.new.display().to_string());
+        Ok(())
+    }
+
+    #[test]
+    fn both_wal_newer_one_wins() -> Result<(), Box<dyn std::error::Error>> {
+        let sb = sandbox("both")?;
+        write_wal(&sb.legacy)?;
+        write_wal(&sb.new)?;
+        set_wal_mtime(&sb.legacy, 600)?;
+        set_wal_mtime(&sb.new, 10)?;
+        let r = resolve_data_dir(&sb.config, "data", &sb.env).ok_or("нет результата")?;
+        assert_eq!(r.path, sb.new);
+        assert!(matches!(r.choice, DataDirChoice::Ambiguous { .. }));
+
+        set_wal_mtime(&sb.legacy, 5)?;
+        let r = resolve_data_dir(&sb.config, "data", &sb.env).ok_or("нет результата")?;
+        assert_eq!(r.path, sb.legacy);
+        // Оба журнала сохранены.
+        assert_eq!(wal_of(&sb.legacy)?, sb.legacy.display().to_string());
+        assert_eq!(wal_of(&sb.new)?, sb.new.display().to_string());
         Ok(())
     }
 

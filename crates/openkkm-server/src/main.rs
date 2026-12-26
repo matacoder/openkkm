@@ -217,7 +217,8 @@ async fn async_main() {
                 }
             }
 
-            // Прежний каталог данных (рядом с конфигурацией) с WAL никогда не теряется.
+            // Каталог данных не переносится автоматически: прежний каталог с данными (WAL)
+            // используется как есть, новое расположение — только для чистых установок.
             if let Some(resolved) = openkkm_core::config::resolve_data_dir(
                 &config_path,
                 &config.server.data_dir,
@@ -226,15 +227,18 @@ async fn async_main() {
                 use openkkm_core::config::DataDirChoice;
                 match &resolved.choice {
                     DataDirChoice::Current => {}
-                    DataDirChoice::Migrated { from } => tracing::warn!(
-                        from = %from.display(),
-                        to = %resolved.path.display(),
-                        "Каталог данных (WAL, журналы, TLS) перенесён на новое место"
-                    ),
-                    DataDirChoice::Legacy { reason } => tracing::warn!(
+                    DataDirChoice::Legacy { reason } => tracing::info!(
                         path = %resolved.path.display(),
                         reason = %reason,
-                        "Используется прежний каталог данных: в нём есть журнал команд"
+                        "Используется прежнее расположение каталога данных; перенос вручную \
+                         описан в docs/LINUX.md («Перенос каталога данных»)"
+                    ),
+                    DataDirChoice::Ambiguous { other, reason } => tracing::error!(
+                        path = %resolved.path.display(),
+                        other = %other.display(),
+                        reason = %reason,
+                        "ВНИМАНИЕ: данные найдены в двух каталогах. Используется каталог с более \
+                         новым журналом команд; второй каталог проверьте и удалите вручную"
                     ),
                 }
                 config.server.data_dir = resolved.path.display().to_string();
