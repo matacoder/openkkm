@@ -44,6 +44,7 @@ const LOG_PII: &[&str] = &[
     "Иванов Иван",
     "010460406000590021N4N57RTCBUZTQ",
     "C:\\Users\\Petrov",
+    "+79991234567",
 ];
 
 fn temp_dir(tag: &str) -> Result<PathBuf, String> {
@@ -204,7 +205,10 @@ fn offline_archive_has_all_sections_and_no_secrets_or_pii() -> TestResult {
     // Полезное для поддержки остаётся.
     let config = get("config.json");
     assert!(config.contains(REDACTED) && config.contains("192.168.1.50"));
-    assert!(config.contains("http://127.0.0.1:5995/api"), "{config}");
+    assert!(
+        config.contains("http://127.0.0.1:5995/[скрыто]"),
+        "{config}"
+    );
     let log = get("logs/openkkm-2026-12-26.log");
     assert!(
         log.contains("2026-12-26 10:00:00.001") && log.contains("Ошибка ККТ"),
@@ -477,6 +481,59 @@ async fn endpoint_returns_zip_only_to_trusted_requests() -> TestResult {
         );
     }
     mgr.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Имя устройства с ФИО и телефоном не попадает ни в одну секцию архива (devices,
+/// conflicts, alerts, drivers, journal, reconciliation, config).
+#[test]
+fn device_name_is_hidden_in_every_section() -> TestResult {
+    const NAME: &str = "Иванов Иван +79991234567";
+    let dir = temp_dir("names")?;
+    let mut cfg = secret_config(&dir);
+    cfg.devices[0].name = NAME.into();
+    cfg.telemetry.endpoint = "https://collector.example/hooks/SECRET_TOKEN".into();
+    let mut snap = collect_offline(&cfg, Some(dir.clone()));
+    let device = serde_json::json!({ "num_device": 1, "name": NAME, "last_error": format!("{NAME}: нет связи") });
+    snap.devices = serde_json::json!([device]);
+    snap.conflicts = serde_json::json!({
+        "overall": "warn",
+        "checks": [{
+            "id": "offline-devices",
+            "title": "Оффлайн-устройств: 1",
+            "severity": "warn",
+            "details": format!("№1 {NAME} (нет связи с {NAME})"),
+            "recommendation": "Переподключите устройство",
+        }],
+    });
+    snap.alerts = serde_json::json!({ "device_alerts": [{
+        "num_device": 1,
+        "device_name": NAME,
+        "severity": "error",
+        "kind": "ofd",
+        "message": format!("Неотправленных документов в ОФД: 3. Ошибка ОФД у {NAME}"),
+    }]});
+    snap.drivers = serde_json::json!({ "drivers": [{ "summary": format!("Драйвер для {NAME}") }] });
+    snap.journal = serde_json::json!({ "corruption": format!("строка от {NAME}") });
+    snap.reconciliation =
+        serde_json::json!({ "atol_fiscal_blocks": [{ "operation": format!("Чек {NAME}") }] });
+    let files = unzip(&build_archive(&snap)?.bytes)?;
+    assert_no_leaks(&files);
+    for (name, text) in &files {
+        for leak in ["Иванов", "79991234567", "SECRET_TOKEN"] {
+            assert!(!text.contains(leak), "«{leak}» в {name}: {text}");
+        }
+    }
+    let conflicts = files
+        .iter()
+        .find(|(n, _)| n == "conflicts.json")
+        .map(|(_, t)| t.clone())
+        .unwrap_or_default();
+    assert!(
+        conflicts.contains("offline-devices") && conflicts.contains("Переподключите"),
+        "{conflicts}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

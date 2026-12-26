@@ -82,7 +82,8 @@ pub fn archive_file_name(now: &DateTime<Local>) -> String {
 /// Архив раскрывает сведения о рабочем месте, поэтому из браузера (есть `Origin` или
 /// `Sec-Fetch-Site`) он выдаётся только странице самого сервера или этого компьютера и только
 /// с CSRF-токеном Web UI — как изменяющие запросы. Программы без этих заголовков (curl,
-/// команда `diag`) проходят по общим правилам: Basic Auth, если задан пароль.
+/// команда `diag` — она пароль не отправляет) проходят по общим правилам: Basic Auth, если
+/// задан пароль.
 pub fn check_browser_request(headers: &HeaderMap) -> Result<(), &'static str> {
     let fetch_site = headers.get("sec-fetch-site");
     let has_origin = headers.contains_key(header::ORIGIN);
@@ -245,7 +246,9 @@ fn redact_value(key: Option<&str>, value: Value) -> Value {
     }
 }
 
-/// Убирает из URL логин, пароль, параметры запроса и фрагмент.
+/// Оставляет от URL только схему, хост и порт: логин, пароль, параметры запроса и фрагмент
+/// убираются, а непустой путь (в нём бывает токен: `/hooks/<токен>`) заменяется на
+/// `/[скрыто]`.
 fn strip_url_secrets(s: &str) -> String {
     let Some((scheme, rest)) = s.split_once("://") else {
         return s.to_string();
@@ -254,6 +257,10 @@ fn strip_url_secrets(s: &str) -> String {
     let (authority, tail) = rest.split_at(end);
     let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let path = tail.split(['?', '#']).next().unwrap_or_default();
+    let path = match path {
+        "" | "/" => path.to_string(),
+        _ => format!("/{REDACTED}"),
+    };
     format!("{scheme}://{authority}{path}")
 }
 
@@ -483,6 +490,89 @@ fn sanitize_paths(value: Value) -> Value {
         Value::String(s) if has_profile_path(&s) => Value::String(redact_profile_names(&s)),
         other => other,
     }
+}
+
+/// Ключи служебных строк, которые формирует сам сервер без данных пользователя и устройств
+/// (перечисления, шаблоны подсказок), и номера, нужные поддержке (заводской номер ККТ,
+/// версии): значения переносятся как есть.
+const SECTION_VERBATIM_KEYS: &[&str] = &[
+    "id",
+    "severity",
+    "kind",
+    "status",
+    "overall",
+    "health",
+    "command",
+    "error_kind",
+    "recommendation",
+    "unlock",
+    "kkt_number",
+    "kkt_serial",
+    "firmware_version",
+    "ffd_version",
+    "ffd_version_fn",
+    "ffd_version_kkt",
+    "type_device",
+    "id_type_device",
+    "version",
+    "openkkm_version",
+    "os",
+    "arch",
+    "vid",
+    "pid",
+];
+
+/// Предельная длина обезличенной строки секции.
+const SECTION_TEXT_MAX_CHARS: usize = 1000;
+
+/// Общий проход обезличивания секции архива перед записью: каждая строка (кроме служебных
+/// ключей [`SECTION_VERBATIM_KEYS`] и меток времени) проходит то же обезличивание, что имя
+/// устройства в `devices.json`. Пути — без имени профиля, URL — без пути и секретов.
+/// Числа, флаги и ключи объектов не меняются.
+pub fn sanitize_section(value: Value) -> Value {
+    sanitize_section_value(None, value)
+}
+
+fn sanitize_section_value(key: Option<&str>, value: Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| {
+                    let clean = sanitize_section_value(Some(&k), v);
+                    (k, clean)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|v| sanitize_section_value(key, v))
+                .collect(),
+        ),
+        Value::String(s) => Value::String(sanitize_section_text(key.unwrap_or_default(), &s)),
+        other => other,
+    }
+}
+
+fn sanitize_section_text(key: &str, s: &str) -> String {
+    if s.is_empty() || SECTION_VERBATIM_KEYS.contains(&key) || is_timestamp(s) {
+        s.to_string()
+    } else if key == "id_device" {
+        sanitize_identifier_text(s)
+    } else if key == "path" || key.ends_with("_path") {
+        redact_profile_names(s)
+    } else if s.contains("://") && !s.trim().contains(char::is_whitespace) {
+        strip_url_secrets(s.trim())
+    } else {
+        sanitize_free_text(s, SECTION_TEXT_MAX_CHARS)
+    }
+}
+
+/// Метка времени (RFC 3339, `ГГГГ-ММ-ДД ЧЧ:ММ:СС` или дата) — без персональных данных.
+fn is_timestamp(s: &str) -> bool {
+    DateTime::parse_from_rfc3339(s).is_ok()
+        || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").is_ok()
+        || chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
 }
 
 /// Строка содержит путь в профиле пользователя (имя профиля — персональные данные).
@@ -867,20 +957,25 @@ pub fn build_archive_with_limit(
     let data_dir = snap.data_dir.as_deref();
     let files = list_data_dir(data_dir);
     let full_tail = read_log_tails(data_dir, max_log_lines);
-    let mut alerts = snap.alerts.clone();
+    // Строки журналов уже обезличены (`sanitize_log_line`) и добавляются после общего
+    // прохода, чтобы не потерять метки времени.
+    let mut alerts = sanitize_section(snap.alerts.clone());
     if let Value::Object(map) = &mut alerts {
         map.insert("recent_log_errors".into(), json!(recent_errors(&full_tail)));
     }
+    // `system.json` — только сведения сборки и ОС; `config.json` обезличена по белому
+    // списку ([`redact_config`]). Остальные секции проходят общее обезличивание.
+    let section = |v: &Value| pretty(&sanitize_section(v.clone()));
     let fixed: Vec<(String, Vec<u8>)> = vec![
         ("system.json".into(), pretty(&snap.system)),
         ("config.json".into(), pretty(&snap.config)),
-        ("devices.json".into(), pretty(&snap.devices)),
-        ("drivers.json".into(), pretty(&snap.drivers)),
-        ("conflicts.json".into(), pretty(&snap.conflicts)),
+        ("devices.json".into(), section(&snap.devices)),
+        ("drivers.json".into(), section(&snap.drivers)),
+        ("conflicts.json".into(), section(&snap.conflicts)),
         ("alerts.json".into(), pretty(&alerts)),
-        ("journal.json".into(), pretty(&snap.journal)),
-        ("reconciliation.json".into(), pretty(&snap.reconciliation)),
-        ("data_dir.json".into(), pretty(&files)),
+        ("journal.json".into(), section(&snap.journal)),
+        ("reconciliation.json".into(), section(&snap.reconciliation)),
+        ("data_dir.json".into(), section(&files)),
     ];
     let total_lines: usize = full_tail.files.iter().map(|(_, l)| l.len()).sum();
     let mut keep = total_lines;
@@ -950,8 +1045,18 @@ pub fn resolve_output_path(output: Option<&Path>, file_name: &str) -> PathBuf {
     }
 }
 
-/// Архив с работающего сервера (`GET /api/diag/archive` без заголовка Origin, с Basic Auth
-/// из конфигурации). `Ok(None)` — сервер не отвечает.
+/// Сообщение команды `diag`, когда в конфигурации включена авторизация.
+pub const AUTH_OFFLINE_NOTE: &str =
+    "Авторизация включена: архив собран из файлов; полный архив — кнопкой в Web UI";
+
+/// Включена ли в конфигурации авторизация Basic Auth (задан логин или пароль).
+fn auth_enabled(cfg: &AppConfig) -> bool {
+    !(cfg.server.auth_user.is_empty() && cfg.server.auth_password.is_empty())
+}
+
+/// Архив с работающего сервера (`GET /api/diag/archive` без заголовка Origin и без
+/// авторизации: пароль не отправляется никогда — порт мог занять чужой процесс).
+/// `Ok(None)` — сервер не отвечает.
 async fn fetch_from_server(cfg: &AppConfig) -> Result<Option<Vec<u8>>, String> {
     let bind = crate::service::normalize_bind_host(&cfg.server.bind_addr);
     let host = match bind {
@@ -966,11 +1071,7 @@ async fn fetch_from_server(cfg: &AppConfig) -> Result<Option<Vec<u8>>, String> {
         .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
-    let mut req = client.get(&url);
-    if !cfg.server.auth_user.is_empty() || !cfg.server.auth_password.is_empty() {
-        req = req.basic_auth(&cfg.server.auth_user, Some(&cfg.server.auth_password));
-    }
-    let resp = match req.send().await {
+    let resp = match client.get(&url).send().await {
         Ok(r) => r,
         Err(e) if e.is_connect() || e.is_timeout() => return Ok(None),
         Err(e) => return Err(format!("Сервер {url} не ответил: {e}")),
@@ -987,16 +1088,59 @@ async fn fetch_from_server(cfg: &AppConfig) -> Result<Option<Vec<u8>>, String> {
         .map_err(|e| format!("Архив с сервера {url} получен не полностью: {e}"))
 }
 
+fn already_exists(path: &Path) -> String {
+    format!(
+        "файл {} уже существует — укажите другое имя или каталог",
+        path.display()
+    )
+}
+
+/// Записывает архив в новый файл: существующий файл не перезаписывается никогда (путь
+/// `-o` мог указать на журнал команд или конфигурацию). Недописанный файл удаляется.
+pub fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Не удалось создать каталог {}: {e}", parent.display()))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                already_exists(path)
+            } else {
+                format!("Не удалось создать {}: {e}", path.display())
+            }
+        })?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(format!("Не удалось записать {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
 /// Команда `diag`: архив с работающего сервера, а если он не запущен — из конфигурации и
-/// файлов каталога данных. Возвращает путь записанного архива и источник.
+/// файлов каталога данных. Пароль сервера не отправляется: при включённой авторизации архив
+/// сразу собирается из файлов ([`AUTH_OFFLINE_NOTE`]). Возвращает путь записанного архива
+/// и источник.
 pub async fn run_cli(
     cfg: &AppConfig,
     data_dir: Option<PathBuf>,
     output: Option<&Path>,
     offline: bool,
 ) -> Result<(PathBuf, &'static str), String> {
+    // Явно указанный существующий файл — ошибка до сбора архива.
+    if let Some(p) = output.filter(|p| p.exists() && !p.is_dir()) {
+        return Err(already_exists(p));
+    }
     let now = Local::now();
-    let (bytes, file_name, source) = match if offline {
+    let auth = auth_enabled(cfg);
+    if auth && !offline {
+        eprintln!("{AUTH_OFFLINE_NOTE}");
+    }
+    let (bytes, file_name, source) = match if offline || auth {
         Ok(None)
     } else {
         fetch_from_server(cfg).await
@@ -1012,20 +1156,16 @@ pub async fn run_cli(
             })
             .await
             .map_err(|e| format!("Формирование архива прервано: {e}"))??;
-            (
-                archive.bytes,
-                archive.file_name,
-                "файлы на диске (сервер не запущен)",
-            )
+            let source = if auth && !offline {
+                "файлы на диске (авторизация включена)"
+            } else {
+                "файлы на диске (сервер не запущен)"
+            };
+            (archive.bytes, archive.file_name, source)
         }
     };
     let path = resolve_output_path(output, &file_name);
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Не удалось создать каталог {}: {e}", parent.display()))?;
-    }
-    std::fs::write(&path, &bytes)
-        .map_err(|e| format!("Не удалось записать {}: {e}", path.display()))?;
+    write_new_file(&path, &bytes)?;
     Ok((path, source))
 }
 
@@ -1066,8 +1206,151 @@ mod tests {
     fn url_credentials_are_stripped() {
         assert_eq!(
             strip_url_secrets("http://user:pa55@127.0.0.1:5995/api?token=x#f"),
-            "http://127.0.0.1:5995/api"
+            "http://127.0.0.1:5995/[скрыто]"
         );
         assert_eq!(strip_url_secrets("COM3"), "COM3");
+    }
+
+    #[test]
+    fn url_path_with_token_is_hidden() {
+        assert_eq!(
+            strip_url_secrets("https://collector.example/hooks/SECRET_TOKEN"),
+            "https://collector.example/[скрыто]"
+        );
+        assert_eq!(
+            strip_url_secrets("https://collector.example:8443/SECRET_TOKEN?x=1"),
+            "https://collector.example:8443/[скрыто]"
+        );
+        assert_eq!(
+            strip_url_secrets("https://127.0.0.1:5995/"),
+            "https://127.0.0.1:5995/"
+        );
+        assert_eq!(
+            strip_url_secrets("http://127.0.0.1:5995"),
+            "http://127.0.0.1:5995"
+        );
+        // Тот же адрес в любой секции архива.
+        let v =
+            sanitize_section(json!({ "details": "https://collector.example/hooks/SECRET_TOKEN" }));
+        assert!(!v.to_string().contains("SECRET_TOKEN"), "{v}");
+    }
+
+    #[test]
+    fn section_pass_hides_names_but_keeps_service_fields() {
+        let v = sanitize_section(json!({
+            "id": "offline-devices",
+            "severity": "warn",
+            "details": "№1 Иванов Иван +79991234567 (нет связи)",
+            "device_name": "Иванов Иван +79991234567",
+            "checked_at": "2026-12-26T10:00:00+03:00",
+            "modified": "2026-12-26 10:00:00",
+            "kkt_number": "00106107123456",
+            "num_device": 1,
+            "nested": [{ "message": "Кассир Петров Пётр, тел. +7 999 123-45-67" }],
+        }));
+        let text = v.to_string();
+        for leak in ["Иванов", "79991234567", "Петров", "123-45-67"] {
+            assert!(!text.contains(leak), "{leak} в {text}");
+        }
+        assert_eq!(v["id"], "offline-devices");
+        assert_eq!(v["severity"], "warn");
+        assert_eq!(v["checked_at"], "2026-12-26T10:00:00+03:00");
+        assert_eq!(v["modified"], "2026-12-26 10:00:00");
+        assert_eq!(v["kkt_number"], "00106107123456");
+        assert_eq!(v["num_device"], 1);
+    }
+
+    fn temp_dir(tag: &str) -> Result<PathBuf, String> {
+        let dir =
+            std::env::temp_dir().join(format!("openkkm-diag-unit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn existing_file_is_never_overwritten() -> Result<(), String> {
+        let dir = temp_dir("exists")?;
+        let wal = dir.join("commands_wal.jsonl");
+        std::fs::write(&wal, b"WAL").map_err(|e| e.to_string())?;
+        let err = write_new_file(&wal, b"ZIP")
+            .err()
+            .ok_or("файл перезаписан")?;
+        assert!(err.contains("уже существует"), "{err}");
+        assert_eq!(std::fs::read(&wal).map_err(|e| e.to_string())?, b"WAL");
+        let fresh = dir.join("new.zip");
+        write_new_file(&fresh, b"ZIP")?;
+        assert_eq!(std::fs::read(&fresh).map_err(|e| e.to_string())?, b"ZIP");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Порт сервера занят чужим процессом: он записывает запросы и отвечает 500.
+    async fn fake_server() -> Result<
+        (
+            u16,
+            std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+            tokio::task::JoinHandle<()>,
+        ),
+        String,
+    > {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if let Ok(mut l) = log.lock() {
+                    l.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                }
+                let _ = sock
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        Ok((port, seen, task))
+    }
+
+    fn requests(seen: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+        seen.lock().map(|l| l.clone()).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn cli_never_sends_password() -> Result<(), String> {
+        let (port, seen, task) = fake_server().await?;
+        let dir = temp_dir("auth")?;
+        let mut cfg = AppConfig::default();
+        cfg.server.bind_addr = "127.0.0.1".into();
+        cfg.server.port = port;
+        cfg.server.auth_user = "kassa".into();
+        cfg.server.auth_password = "SECRET-CLI-PASS".into();
+        let (path, source) = run_cli(&cfg, None, Some(&dir), false).await?;
+        assert!(path.is_file());
+        assert!(source.contains("авторизация включена"), "{source}");
+        assert!(
+            requests(&seen).is_empty(),
+            "при включённой авторизации запросов быть не должно: {:?}",
+            requests(&seen)
+        );
+
+        // Авторизация выключена — запрос к серверу, без заголовка Authorization.
+        cfg.server.auth_user.clear();
+        cfg.server.auth_password.clear();
+        let _ = run_cli(&cfg, None, Some(&dir.join("second")), false).await?;
+        let reqs = requests(&seen);
+        assert_eq!(reqs.len(), 1, "{reqs:?}");
+        assert!(reqs[0].starts_with("GET /api/diag/archive"), "{reqs:?}");
+        assert!(
+            !reqs[0].to_ascii_lowercase().contains("authorization"),
+            "{reqs:?}"
+        );
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

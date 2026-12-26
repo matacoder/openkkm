@@ -278,6 +278,12 @@ fn diag_writes_archive_without_running_server() -> TestResult {
         .output()
         .map_err(|e| e.to_string())?;
     assert!(run.status.success(), "diag: {}", text(&run));
+    // Пароль задан — запрос к серверу не выполняется (пароль не отправляется).
+    assert!(
+        text(&run).contains("Авторизация включена: архив собран из файлов"),
+        "{}",
+        text(&run)
+    );
     let archives: Vec<PathBuf> = std::fs::read_dir(&out_dir)
         .map_err(|e| e.to_string())?
         .flatten()
@@ -329,6 +335,28 @@ fn diag_writes_archive_without_running_server() -> TestResult {
         .0
         .iter()
         .any(|n| n == "README.txt"));
+
+    // Существующий файл (архив, конфигурация) не перезаписывается: код 1, файл не изменён.
+    for target in [&file, &cfg_path] {
+        let before = std::fs::read(target).map_err(|e| e.to_string())?;
+        let again = server()
+            .arg("--config")
+            .arg(&cfg_path)
+            .arg("diag")
+            .arg("--offline")
+            .arg("-o")
+            .arg(target)
+            .output()
+            .map_err(|e| e.to_string())?;
+        assert_eq!(again.status.code(), Some(1), "{}", text(&again));
+        assert!(text(&again).contains("уже существует"), "{}", text(&again));
+        assert_eq!(
+            std::fs::read(target).map_err(|e| e.to_string())?,
+            before,
+            "{} перезаписан",
+            target.display()
+        );
+    }
 
     // Повреждённая конфигурация — ошибка, а не архив с настройками по умолчанию.
     std::fs::write(&cfg_path, "[server\nport = ").map_err(|e| e.to_string())?;
