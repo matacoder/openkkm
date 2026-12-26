@@ -630,6 +630,10 @@ fn recover_interrupted(entry: &mut IdempotencyEntry) {
         recover_charged_without_check(entry);
         return;
     }
+    if legacy_unknown_outcome(entry) {
+        recover_legacy_unknown(entry);
+        return;
+    }
     let rec = &mut entry.record;
     if !matches!(rec.status, ExecuteStatus::Run | ExecuteStatus::NotRun) {
         return;
@@ -680,6 +684,182 @@ fn money_charged_without_success(entry: &IdempotencyEntry) -> bool {
                 || !p.rrn_code.trim().is_empty()
                 || !p.authorization_code.trim().is_empty()
         })
+}
+
+/// Команды, не меняющие состояние ККТ/терминала: их ошибка в записи прежней версии
+/// журнала остаётся ошибкой.
+fn legacy_read_only_command(command: &str) -> bool {
+    matches!(
+        command,
+        "DeviceTest"
+            | "GetDataKKT"
+            | "GetLineLength"
+            | "GetCounters"
+            | "GetDataCheck"
+            | "TransactionDetails"
+            | "GetWeight"
+            | "GetDataWeight"
+            | "ReadBarcode"
+            | "GetBarcode"
+            | "GetRezult"
+            | "List"
+    )
+}
+
+/// Денежные операции на банковском терминале.
+fn legacy_card_money_command(command: &str) -> bool {
+    matches!(
+        command,
+        "PayByPaymentCard"
+            | "ReturnPaymentByPaymentCard"
+            | "CancelPaymentByPaymentCard"
+            | "AuthorisationByPaymentCard"
+            | "AuthConfirmationByPaymentCard"
+            | "CancelAuthorisationByPaymentCard"
+            | "EmergencyReversal"
+    )
+}
+
+/// Признаки неизвестного исхода в текстах выпущенных версий (до 0.6.12 включительно), где
+/// он сохранялся как `Status=2` без отдельного признака: ошибка `Indeterminate`
+/// («Исход операции неизвестен, проверьте состояние устройства: …», в том числе обёрнутые
+/// тайм-аут и сбой транспорта), «Исход операции неизвестен, требуется сверка: устройство
+/// не вернуло ответ», «…требуется сверка…» (сбой записи журнала, расхождение суммы
+/// одобрения, тайм-аут подтверждения INPAS), «Не повторяйте операцию/оплату до сверки».
+const LEGACY_UNKNOWN_MARKERS: &[&str] = &[
+    "исход операции неизвестен",
+    "неизвестен",
+    "требуется сверка",
+    "до сверки",
+    "не повторяйте",
+    "фискализация не подтверждена",
+];
+
+/// Ошибки, при которых операция заведомо не начиналась (отклонены до обращения к
+/// устройству).
+const LEGACY_NOT_STARTED_PREFIXES: &[&str] = &[
+    "Некорректные параметры команды:",
+    "Команда не поддерживается устройством:",
+    "Конфликт IdCommand:",
+    "Устройство не найдено:",
+];
+
+fn has_legacy_unknown_marker(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    LEGACY_UNKNOWN_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+fn legacy_not_started(text: &str) -> bool {
+    let text = text
+        .trim()
+        .trim_start_matches("Эквайринг перед печатью чека:")
+        .trim_start();
+    LEGACY_NOT_STARTED_PREFIXES
+        .iter()
+        .any(|p| text.starts_with(p))
+}
+
+/// Код ответа хоста банка, означающий отказ: 2–3 буквы/цифры, не код одобрения.
+fn host_decline_code(code: &str) -> bool {
+    let code = code.trim();
+    matches!(code.len(), 2 | 3)
+        && code.bytes().all(|b| b.is_ascii_alphanumeric())
+        && !matches!(code, "00" | "000" | "R00" | "r00")
+}
+
+/// Однозначный отказ банка в тексте ошибки драйвера INPAS выпущенных версий: код ответа
+/// хоста отказа в «INPAS отказ (код H/S)», «… (host=H)» или «…, host=H)».
+fn legacy_bank_declined(text: &str) -> bool {
+    let code_before = |rest: &str, end: char| {
+        rest.split_once(end)
+            .is_some_and(|(code, _)| host_decline_code(code))
+    };
+    let tail = |marker: &str| {
+        text.match_indices(marker)
+            .map(|(i, m)| &text[i + m.len()..])
+            .collect::<Vec<_>>()
+    };
+    tail("INPAS отказ (код ")
+        .into_iter()
+        .any(|rest| code_before(rest, '/'))
+        || tail("host=").into_iter().any(|rest| code_before(rest, ')'))
+}
+
+/// Запись прежней версии журнала (`fingerprint_version` 1) с `Status=2` по денежной или
+/// фискальной команде, исход которой не определён: текст содержит признак неизвестного
+/// исхода либо это операция по карте без однозначного отказа банка. Выпущенные версии
+/// сохраняли такой исход как обычную ошибку — учётная система повторила бы операцию
+/// с новым IdCommand (второе списание или второй чек).
+fn legacy_unknown_outcome(entry: &IdempotencyEntry) -> bool {
+    let rec = &entry.record;
+    let r = &rec.response;
+    if entry.fingerprint_version != 1
+        || entry.alias_of.is_some()
+        || rec.status != ExecuteStatus::Error
+        || r.is_indeterminate()
+    {
+        return false;
+    }
+    let command = if r.command.is_empty() {
+        entry.target.as_ref().map_or("", |(c, _)| c.as_str())
+    } else {
+        r.command.as_str()
+    };
+    if legacy_read_only_command(command) {
+        return false;
+    }
+    let processing_error = r
+        .rezult_processing
+        .as_ref()
+        .map_or("", |p| p.error.as_str());
+    let texts = [
+        r.error.as_str(),
+        r.warning.as_str(),
+        r.message.as_str(),
+        processing_error,
+    ];
+    if texts.iter().any(|t| has_legacy_unknown_marker(t)) {
+        return true;
+    }
+    // Операция по карте (или чек с оплатой картой, где не прошла оплата): ошибкой остаётся
+    // только явный отказ банка либо отклонение до обращения к терминалу.
+    let card = legacy_card_money_command(command)
+        || r.rezult_processing
+            .as_ref()
+            .is_some_and(|p| p.status != ExecuteStatus::Ok);
+    if !card {
+        return false;
+    }
+    let declined = [r.error.as_str(), processing_error]
+        .iter()
+        .any(|t| legacy_bank_declined(t) || legacy_not_started(t));
+    !declined
+}
+
+/// Перевод записи прежней версии журнала с неизвестным исходом в «исход неизвестен,
+/// требуется сверка»; исходная ошибка и поля ответа сохраняются.
+fn recover_legacy_unknown(entry: &mut IdempotencyEntry) {
+    let rec = &mut entry.record;
+    let original = rec.response.error.trim().to_owned();
+    let reason = if original.starts_with("Исход операции неизвестен") {
+        original
+    } else {
+        let base = "исход операции, записанной прежней версией сервера, не подтверждён — \
+                    требуется сверка с ККТ/терминалом";
+        let full = if original.is_empty() {
+            base.to_owned()
+        } else {
+            format!("{base}. Исходная ошибка: {original}")
+        };
+        OpenKkmError::Indeterminate(full).to_string()
+    };
+    tracing::warn!(
+        id_command = %rec.id_command,
+        command = %rec.response.command,
+        "Запись прежней версии журнала: ошибка без подтверждённого исхода — исход неизвестен, требуется сверка"
+    );
+    rec.response.mark_indeterminate(reason);
+    rec.status = rec.response.status;
 }
 
 /// Перевод записи «деньги, возможно, списаны, успеха нет» в «исход неизвестен, требуется
@@ -2093,6 +2273,212 @@ mod tests {
             assert_eq!(same.and_then(|r| r.response.check_number), Some(5));
         }
         drop(store);
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Ревью: v0.6.12 сохраняла неизвестный исход (потеря ответа устройства, тайм-аут,
+    /// `Indeterminate` драйвера, прерывание перезапуском) как `Status=2` без признаков, а
+    /// неоднозначный сбой оплаты по карте — как обычную ошибку. После обновления такие
+    /// записи должны стать «исход неизвестен, требуется сверка», явный отказ банка и
+    /// отклонение до обращения к устройству — остаться ошибкой.
+    #[tokio::test]
+    async fn released_unknown_outcome_errors_become_indeterminate() -> TestResult {
+        let path = path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let at = Utc::now();
+        let processing = |error: &str| {
+            serde_json::json!({
+                "Command": "PayByPaymentCard", "Status": 2, "Error": error, "UniversalID": "",
+                "Amount": 150.0, "CardNumber": "", "ReceiptNumber": "", "RRNCode": "",
+                "AuthorizationCode": "", "IdProcessing": "", "Slip": "",
+                "PrintSlipOnTerminal": false, "TerminalID": "", "TransDate": ""
+            })
+        };
+        // Строка журнала в формате v0.6.12: без fingerprint_version, ответ CommandResponse::error.
+        let line = |id: &str, command: &str, error: &str, proc: Option<serde_json::Value>| {
+            let mut response = serde_json::json!({
+                "Command": command, "Error": error, "Warning": "", "Message": "",
+                "Status": 2, "IdCommand": id, "NumDevice": 1,
+            });
+            if let (Some(p), Some(o)) = (proc, response.as_object_mut()) {
+                o.insert("RezultProcessing".into(), p);
+            }
+            serde_json::json!({
+                "id_command": id, "status": 2, "updated_at": at, "response": response,
+                "fingerprint": format!("fp-{id}"), "stage": null, "target": [command, 1],
+            })
+        };
+        let acq_fail = "Эквайринг перед печатью чека: Ошибка эквайрингового терминала (код 2): \
+                        INPAS DualConnector вернул ошибку (errorcode=2): нет связи";
+        let acq_decline = "Эквайринг перед печатью чека: INPAS отказ (код 05/16): ОТКАЗ \
+                           [39=16, 15=05, 25=1]";
+        let unknown = [
+            // manager: ответ актора потерян.
+            line(
+                "no-reply",
+                "PayByPaymentCard",
+                "Исход операции неизвестен, требуется сверка: устройство не вернуло ответ",
+                None,
+            ),
+            // manager: тайм-аут/транспорт обёрнуты в Indeterminate.
+            line(
+                "timeout",
+                "RegisterCheck",
+                "Исход операции неизвестен, проверьте состояние устройства: требуется сверка \
+                 перед повтором. Тайм-аут операции (30000 мс): ответ ККТ",
+                None,
+            ),
+            // Драйвер INPAS: тайм-аут подтверждения финансовой операции.
+            line(
+                "inpas-timeout",
+                "ReturnPaymentByPaymentCard",
+                "Исход операции неизвестен, проверьте состояние устройства: требуется сверка \
+                 перед повтором. Исход операции неизвестен, проверьте состояние устройства: \
+                 INPAS: истекло время ожидания подтверждения, требуется сверка",
+                None,
+            ),
+            // Восстановление журнала v0.6.12 после перезапуска.
+            line(
+                "restart",
+                "CloseShift",
+                "Исход операции неизвестен, проверьте состояние устройства: выполнение \
+                 прервано перезапуском сервера",
+                None,
+            ),
+            // Сбой записи результата в журнал.
+            line(
+                "wal-fail",
+                "DepositingCash",
+                "Не удалось сохранить результат в журнале. Требуется сверка: диск полон",
+                None,
+            ),
+            // Карта: неоднозначный статус терминала без кода отказа хоста.
+            line(
+                "card-53",
+                "PayByPaymentCard",
+                "Ошибка проведения транзакции: 53 - Операция прервана (host=) [39=53, 25=1]",
+                None,
+            ),
+            line(
+                "card-0",
+                "CancelPaymentByPaymentCard",
+                "INPAS операция отклонена (status=0, host=) [39=0, 25=4]",
+                None,
+            ),
+            line(
+                "sber",
+                "PayByPaymentCard",
+                "Сбербанк отклонил операцию (код 4134)",
+                None,
+            ),
+            // Чек с оплатой картой: оплата не прошла без явного отказа банка.
+            line(
+                "check-acq",
+                "RegisterCheck",
+                acq_fail,
+                Some(processing(acq_fail)),
+            ),
+        ];
+        let still_error = [
+            line(
+                "declined-host",
+                "PayByPaymentCard",
+                "INPAS отказ (код 51/16): НЕДОСТАТОЧНО СРЕДСТВ [39=16, 15=51, 25=1]",
+                None,
+            ),
+            line(
+                "declined-16",
+                "PayByPaymentCard",
+                "Ошибка проведения транзакции: 16 - Отказано (host=05) [39=16, 15=05, 25=1]",
+                None,
+            ),
+            line(
+                "invalid",
+                "PayByPaymentCard",
+                "Некорректные параметры команды: сумма оплаты должна быть больше нуля",
+                None,
+            ),
+            line(
+                "kkt-error",
+                "RegisterCheck",
+                "Ошибка ККТ (код 68): нет бумаги",
+                None,
+            ),
+            line(
+                "read-only",
+                "GetDataKKT",
+                "Исход операции неизвестен, требуется сверка: устройство не вернуло ответ",
+                None,
+            ),
+            line(
+                "check-declined",
+                "RegisterCheck",
+                acq_decline,
+                Some(processing(acq_decline)),
+            ),
+        ];
+        // Запись текущей версии журнала не переклассифицируется.
+        let mut current = line(
+            "current",
+            "PayByPaymentCard",
+            "Сбербанк отклонил операцию (код 4134)",
+            None,
+        );
+        if let Some(o) = current.as_object_mut() {
+            o.insert("fingerprint_version".into(), FINGERPRINT_VERSION.into());
+        }
+        let wal: String = unknown
+            .iter()
+            .chain(still_error.iter())
+            .chain(std::iter::once(&current))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(&path, wal)?;
+        for _ in 0..2 {
+            let store = CommandStore::open(Some(path.clone()), 50)?;
+            for id in [
+                "no-reply",
+                "timeout",
+                "inpas-timeout",
+                "restart",
+                "wal-fail",
+                "card-53",
+                "card-0",
+                "sber",
+                "check-acq",
+            ] {
+                let rec = store.get(id).ok_or("нет записи")?;
+                let r = &rec.response;
+                assert_eq!(rec.status, ExecuteStatus::Run, "{id}");
+                assert!(r.indeterminate && r.requires_reconciliation, "{id}: {r:?}");
+                assert!(
+                    r.error.starts_with("Исход операции неизвестен"),
+                    "{id}: {}",
+                    r.error
+                );
+            }
+            assert!(store.get("sber").is_some_and(|r| r
+                .response
+                .error
+                .contains("Исходная ошибка: Сбербанк отклонил")));
+            for id in [
+                "declined-host",
+                "declined-16",
+                "invalid",
+                "kkt-error",
+                "read-only",
+                "check-declined",
+                "current",
+            ] {
+                let rec = store.get(id).ok_or("нет записи")?;
+                assert_eq!(rec.status, ExecuteStatus::Error, "{id}");
+                assert!(!rec.response.indeterminate, "{id}");
+            }
+            drop(store);
+        }
         cleanup(&path);
         Ok(())
     }
