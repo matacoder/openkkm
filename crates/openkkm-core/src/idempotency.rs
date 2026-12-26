@@ -18,10 +18,12 @@ pub const MIN_DEDUP_RETENTION: usize = 10_000;
 /// в журнале сервера), а не вытесняются молча.
 pub const MAX_PROTECTED_ENTRIES: usize = 50_000;
 
-/// Наибольшее число псевдонимов одной исходной команды; самые старые вытесняются.
+/// Наибольшее число псевдонимов одной исходной команды. Псевдонимы не вытесняются (только
+/// вместе с исходной командой): сверх предела новый псевдоним отклоняется.
 pub const MAX_ALIASES_PER_COMMAND: usize = 32;
 
-/// Всего псевдонимов в журнале — не больше этого множителя от числа хранимых команд.
+/// Всего псевдонимов в журнале — не больше этого множителя от числа хранимых команд;
+/// сверх предела новый псевдоним отклоняется.
 pub const ALIAS_RETENTION_FACTOR: usize = 10;
 
 /// Текст для команды, прерванной перезапуском после одобрения оплаты банком.
@@ -379,7 +381,7 @@ impl Index {
         let seq = entry.seq;
         self.last_seq = self.last_seq.max(seq);
         if let Some(target) = &entry.alias_of {
-            self.insert_alias(&id, target, seq, bytes, retention);
+            self.insert_alias(&id, target, seq, bytes);
             return;
         }
         let old = self.detach(&id);
@@ -407,10 +409,11 @@ impl Index {
     }
 
     /// Псевдоним регистрируется, только пока в журнале есть исходная команда (и не
-    /// заменяет её запись); регистрация продлевает срок хранения исходной команды. Сверх
-    /// [`MAX_ALIASES_PER_COMMAND`] у команды и `ALIAS_RETENTION_FACTOR` × `retention` всего
-    /// вытесняются самые старые псевдонимы.
-    fn insert_alias(&mut self, id: &str, target: &str, at: u64, bytes: Vec<u8>, retention: usize) {
+    /// заменяет её запись); регистрация продлевает срок хранения исходной команды.
+    /// Псевдоним удаляется только вместе с исходной командой — пока она в журнале, повтор
+    /// с IdCommand псевдонима не может стать новой операцией. Лимиты числа псевдонимов
+    /// проверяются при регистрации ([`Index::alias_limit_error`]).
+    fn insert_alias(&mut self, id: &str, target: &str, at: u64, bytes: Vec<u8>) {
         let target_alive = self
             .entries
             .get(target)
@@ -441,25 +444,30 @@ impl Index {
         );
         self.alias_order.insert((at, id.to_owned()));
         self.lines += 1;
-        while let Some(oldest) = self
-            .aliases
-            .get(target)
-            .filter(|set| set.len() > MAX_ALIASES_PER_COMMAND)
-            .and_then(|set| {
-                set.iter()
-                    .filter_map(|a| self.entries.get(a).map(|s| (s.at, a)))
-                    .min()
-            })
-            .map(|(_, a)| a.clone())
-        {
-            self.detach(&oldest);
+    }
+
+    /// Можно ли зарегистрировать ещё один псевдоним команды `target`: псевдонимы не
+    /// вытесняются никогда (вытесненный псевдоним, уже выданный клиенту, стал бы при повторе
+    /// новой командой — повторной оплатой), поэтому сверх лимитов новый псевдоним отклоняется.
+    fn alias_limit_error(&self, alias: &str, target: &str, retention: usize) -> Option<String> {
+        let per_command = self.aliases.get(target).map_or(0, BTreeSet::len);
+        if per_command >= MAX_ALIASES_PER_COMMAND {
+            return Some(format!(
+                "у команды IdCommand={target} уже {per_command} псевдонимов (предел \
+                 {MAX_ALIASES_PER_COMMAND}): IdCommand повтора {alias} не зарегистрирован. \
+                 Повтор не выполнялся; запрашивайте результат по IdCommand={target}"
+            ));
         }
-        while self.alias_order.len() > retention.saturating_mul(ALIAS_RETENTION_FACTOR) {
-            let Some((_, oldest)) = self.alias_order.pop_first() else {
-                break;
-            };
-            self.detach(&oldest);
+        let total_limit = retention.saturating_mul(ALIAS_RETENTION_FACTOR);
+        if self.alias_order.len() >= total_limit {
+            return Some(format!(
+                "в журнале команд уже {} псевдонимов (предел {total_limit}): IdCommand повтора \
+                 {alias} не зарегистрирован. Повтор не выполнялся; запрашивайте результат по \
+                 IdCommand={target}",
+                self.alias_order.len()
+            ));
         }
+        None
     }
 
     /// Отмечает обращение к исходной команде: она вытесняется не раньше, чем через
@@ -1462,6 +1470,15 @@ impl Shared {
                  с командой IdCommand={}",
                 original.record.id_command
             )));
+        }
+        let limit = self.index.read().map_err(storage)?.alias_limit_error(
+            alias,
+            &original.record.id_command,
+            self.retention,
+        );
+        if let Some(reason) = limit {
+            tracing::error!(alias, target = %original.record.id_command, "{reason}");
+            return Err(OpenKkmError::Conflict(reason));
         }
         self.persist(&IdempotencyEntry {
             record: CommandRecord {
@@ -3780,10 +3797,10 @@ mod tests {
     }
 
     /// Ревью: каждый повтор без IdCommand создавал псевдоним с полным снимком ответа (слип,
-    /// реквизиты), псевдонимы не вытеснялись и сохранялись при сжатии — журнал рос без
-    /// ограничений. Псевдоним хранит только ссылку; у команды не больше
-    /// [`MAX_ALIASES_PER_COMMAND`] псевдонимов, всего — не больше `ALIAS_RETENTION_FACTOR`
-    /// × `retention`; вытесняются самые старые, в том числе при чтении журнала.
+    /// реквизиты), псевдонимы сохранялись при сжатии — журнал рос без ограничений.
+    /// Псевдоним хранит только ссылку; у команды не больше [`MAX_ALIASES_PER_COMMAND`]
+    /// псевдонимов, всего — не больше `ALIAS_RETENTION_FACTOR` × `retention`; сверх предела
+    /// новый псевдоним отклоняется, уже зарегистрированные не вытесняются.
     #[tokio::test]
     async fn aliases_are_bounded_and_hold_no_response() -> TestResult {
         let path = path();
@@ -3795,46 +3812,91 @@ mod tests {
         resp.slip = Some("СЛИП-ОПЛАТЫ-А".into());
         store.update("pay-a", resp).await?;
         let extra = 8;
-        for i in 0..MAX_ALIASES_PER_COMMAND + extra {
-            alias(&store, &format!("rep-a-{i:03}"), "pay-a").await?;
+        let n = MAX_ALIASES_PER_COMMAND + extra;
+        let mut refused = 0;
+        for i in 0..n {
+            if alias(&store, &format!("rep-a-{i:03}"), "pay-a")
+                .await
+                .is_err()
+            {
+                refused += 1;
+            }
         }
+        assert_eq!(refused, extra, "сверх предела псевдоним не отклонён");
         let alive = |store: &CommandStore, prefix: &str, n: usize| {
             (0..n)
                 .filter(|i| store.get(&format!("{prefix}-{i:03}")).is_some())
                 .count()
         };
-        let n = MAX_ALIASES_PER_COMMAND + extra;
         assert_eq!(alive(&store, "rep-a", n), MAX_ALIASES_PER_COMMAND);
         assert!(
-            store.get("rep-a-000").is_none(),
-            "старый псевдоним не вытеснен"
+            store.get("rep-a-000").is_some(),
+            "старый псевдоним вытеснен"
         );
-        assert!(store.get(&format!("rep-a-{:03}", n - 1)).is_some());
+        assert!(store.get(&format!("rep-a-{:03}", n - 1)).is_none());
         let wal = std::fs::read_to_string(&path)?;
         assert_eq!(
             wal.matches("СЛИП-ОПЛАТЫ-А").count(),
             1,
             "псевдонимы хранят снимок ответа"
         );
-        // Общий лимит: псевдонимы второй команды вытесняют самые старые псевдонимы первой.
+        // Общий лимит: псевдонимы второй команды сверх общего предела отклоняются,
+        // псевдонимы первой не вытесняются.
         done(&store, "pay-c", "fp-c", false).await?;
         for i in 0..total {
-            alias(&store, &format!("rep-c-{i:03}"), "pay-c").await?;
+            let _ = alias(&store, &format!("rep-c-{i:03}"), "pay-c").await;
         }
         let count = |store: &CommandStore| alive(store, "rep-a", n) + alive(store, "rep-c", total);
         assert_eq!(count(&store), total);
-        assert_eq!(
-            alive(&store, "rep-c", total),
-            MAX_ALIASES_PER_COMMAND.min(total)
-        );
+        assert_eq!(alive(&store, "rep-a", n), MAX_ALIASES_PER_COMMAND);
         drop(store);
         let reopened = CommandStore::open_with_retention(Some(path.clone()), 10, retention)?;
         assert_eq!(
             count(&reopened),
             total,
-            "лимит не соблюдается после перезапуска"
+            "после перезапуска псевдонимы изменились"
         );
         drop(reopened);
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Ревью: 33-й псевдоним незавершённой оплаты вытеснял первый, уже выданный клиенту
+    /// (Native Messaging при обрыве), — повтор с ним как с IdCommand регистрировался
+    /// заново и выполнял вторую оплату. Сверх предела новый псевдоним отклоняется,
+    /// выданные псевдонимы продолжают указывать на исходную команду.
+    #[tokio::test]
+    async fn alias_over_limit_is_refused_and_never_evicts_issued_alias() -> TestResult {
+        let path = path();
+        let store = CommandStore::open_with_retention(Some(path.clone()), 10, 100)?;
+        let opts = BeginOptions {
+            fingerprint: Some("fp-a".into()),
+            ..Default::default()
+        };
+        assert!(store
+            .try_begin_with("pay-a", "PayByPaymentCard", 1, opts.clone())
+            .await?
+            .is_none());
+        for i in 0..MAX_ALIASES_PER_COMMAND {
+            alias(&store, &format!("rep-{i:03}"), "pay-a").await?;
+        }
+        let over = store.register_alias("rep-over", "pay-a").await;
+        assert!(
+            matches!(&over, Err(OpenKkmError::Conflict(m)) if m.contains("псевдоним")),
+            "сверх предела псевдоним не отклонён: {over:?}"
+        );
+        assert!(store.get("rep-over").is_none());
+        // Первый выданный псевдоним по-прежнему указывает на незавершённую оплату:
+        // повтор с ним как с IdCommand не запускает новую операцию.
+        let replay = store
+            .try_begin_with("rep-000", "PayByPaymentCard", 1, opts)
+            .await?;
+        assert_eq!(
+            replay.map(|r| r.id_command).as_deref(),
+            Some("pay-a"),
+            "повтор с выданным псевдонимом стал новой оплатой"
+        );
+        drop(store);
         cleanup(&path);
         Ok(())
     }
