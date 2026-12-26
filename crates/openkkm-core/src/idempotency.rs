@@ -1009,8 +1009,79 @@ struct Shared {
     /// Жёсткий предел защищённых записей ([`MAX_PROTECTED_ENTRIES`]): сверх него новые
     /// команды не принимаются.
     protected_limit: usize,
+    /// Журнал повреждён в середине (текст ошибки для клиента): новые команды, меняющие
+    /// состояние, не принимаются, уплотнение не выполняется — до проверки журнала.
+    corruption: Option<String>,
     /// Эксклюзивная межпроцессная блокировка каталога данных; держится до закрытия журнала.
     _process_lock: Option<File>,
+}
+
+/// Метка времени для имени копии журнала.
+fn file_stamp() -> String {
+    Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string()
+}
+
+/// Повреждение в середине журнала: сохранить копию файла рядом и вернуть текст ошибки
+/// для новых команд. Строка могла быть записью уже проведённой команды — без неё повтор
+/// IdCommand исполнился бы второй раз, поэтому продолжать работу молча нельзя.
+fn mark_corrupted(path: &Path, line_no: usize) -> Result<String> {
+    let copy = path.with_added_extension(format!("corrupt-{}", file_stamp()));
+    std::fs::copy(path, &copy)
+        .and_then(|_| OpenOptions::new().write(true).open(&copy)?.sync_all())
+        .map_err(|e| {
+            storage(format!(
+                "журнал {} повреждён (строка {line_no}), и не удалось сохранить его копию {}: {e}",
+                path.display(),
+                copy.display()
+            ))
+        })?;
+    tracing::error!(
+        wal = %path.display(),
+        line = line_no,
+        copy = %copy.display(),
+        "Журнал команд повреждён: новые команды не принимаются до проверки"
+    );
+    Ok(format!(
+        "Журнал команд повреждён, требуется проверка: строка {line_no} файла {} не читается \
+         (копия сохранена в {}). Новые команды не принимаются, чтобы не повторить уже \
+         проведённую операцию; повторы известных IdCommand и чтение работают. Проверьте \
+         журнал, исправьте или удалите повреждённую строку и перезапустите сервер",
+        path.display(),
+        copy.display()
+    ))
+}
+
+/// Последняя строка журнала недописана (сбой питания при записи): её сырое содержимое
+/// сохраняется рядом, затем строка отрезается — иначе следующая запись оказалась бы после
+/// неё, и повреждение стало бы «в середине».
+fn drop_torn_tail(path: &Path, line_no: usize, start: u64) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let copy = path.with_added_extension(format!("torn-{}", file_stamp()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        file.seek(SeekFrom::Start(start))?;
+        let mut raw = Vec::new();
+        file.read_to_end(&mut raw)?;
+        let mut out = private_options().create_new(true).write(true).open(&copy)?;
+        out.write_all(&raw)?;
+        out.sync_all()?;
+        file.set_len(start)?;
+        file.sync_all()
+    })();
+    result.map_err(|e| {
+        storage(format!(
+            "не удалось отбросить недописанную строку {line_no} журнала {}: {e}",
+            path.display()
+        ))
+    })?;
+    tracing::warn!(
+        wal = %path.display(),
+        line = line_no,
+        copy = %copy.display(),
+        "Отброшена недописанная последняя строка журнала команд (сбой при записи); \
+         её содержимое сохранено"
+    );
+    Ok(())
 }
 
 pub struct CommandStore {
@@ -1113,6 +1184,7 @@ impl CommandStore {
         let retention = retention.max(1);
         let mut index = Index::default();
         let mut corrupted_lines = 0;
+        let mut corruption = None;
         let mut process_lock = None;
         if let Some(path) = &wal_path {
             if let Some(parent) = path.parent() {
@@ -1121,16 +1193,27 @@ impl CommandStore {
             process_lock = Some(acquire_process_lock(path)?);
             if path.try_exists().map_err(storage)? {
                 let reader = BufReader::new(File::open(path).map_err(storage)?);
+                // Повреждённая строка, после которой ещё не было корректной: если она
+                // окажется последней — это недописанная при сбое питания запись.
+                let mut pending: Option<(usize, u64)> = None;
+                let mut middle_line: Option<usize> = None;
+                let mut offset: u64 = 0;
                 for (n, line) in reader.split(b'\n').enumerate() {
                     let bytes = line.map_err(storage)?;
+                    let start = offset;
+                    offset += bytes.len() as u64 + 1;
                     if bytes.iter().all(u8::is_ascii_whitespace) {
                         continue;
+                    }
+                    if let Some((line_no, _)) = pending.take() {
+                        middle_line.get_or_insert(line_no);
                     }
                     let mut entry = match serde_json::from_slice::<IdempotencyEntry>(&bytes) {
                         Ok(entry) => entry,
                         Err(err) => {
                             corrupted_lines += 1;
                             tracing::warn!(line=n+1, corrupted_lines, %err, "Повреждена строка журнала команд");
+                            pending = Some((n + 1, start));
                             continue;
                         }
                     };
@@ -1140,6 +1223,11 @@ impl CommandStore {
                     }
                     let bytes = serde_json::to_vec(&entry).map_err(storage)?;
                     index.insert(&entry, bytes, recent_limit, retention);
+                }
+                if let Some(line_no) = middle_line {
+                    corruption = Some(mark_corrupted(path, line_no)?);
+                } else if let Some((line_no, start)) = pending {
+                    drop_torn_tail(path, line_no, start)?;
                 }
             }
         }
@@ -1151,6 +1239,7 @@ impl CommandStore {
                 recent_limit,
                 retention,
                 protected_limit,
+                corruption,
                 _process_lock: process_lock,
             }),
             corrupted_lines,
@@ -1298,6 +1387,11 @@ impl CommandStore {
             .await
     }
 
+    /// Текст ошибки, если журнал повреждён в середине и новые команды не принимаются.
+    pub fn corruption(&self) -> Option<&str> {
+        self.shared.corruption.as_deref()
+    }
+
     /// Число команд в индексе дедупликации (псевдонимы не учитываются).
     pub fn len(&self) -> usize {
         self.shared
@@ -1437,6 +1531,12 @@ impl Shared {
             }
             return Ok(Some(old.record));
         }
+        if let Some(reason) = &self.corruption {
+            if !legacy_read_only_command(&target.0) {
+                tracing::error!(id_command = id, command = %target.0, "Журнал команд повреждён — новая команда отклонена");
+                return Err(OpenKkmError::Storage(reason.clone()));
+            }
+        }
         let protected = self.index.read().map_err(storage)?.protected_count();
         if protected >= self.protected_limit {
             tracing::error!(
@@ -1548,8 +1648,11 @@ impl Shared {
         let snapshot = {
             let mut index = self.index.write().map_err(storage)?;
             index.insert(entry, bytes, self.recent_limit, self.retention);
-            let needs_compaction =
-                self.wal_path.is_some() && (index.lines > index.entries.len() * 2 + 1024);
+            // Повреждённый журнал не уплотняется: уплотнение уничтожило бы остатки
+            // нечитаемых строк, по которым ещё можно восстановить проведённые команды.
+            let needs_compaction = self.wal_path.is_some()
+                && self.corruption.is_none()
+                && (index.lines > index.entries.len() * 2 + 1024);
             needs_compaction.then(|| index.snapshot())
         };
         if let (Some(lines), Some(path)) = (snapshot, &self.wal_path) {
@@ -1626,7 +1729,22 @@ fn compact(path: &Path, lines: &[Vec<u8>]) -> std::io::Result<()> {
     file.flush()?;
     file.get_ref().sync_all()?;
     drop(file);
-    std::fs::rename(tmp, path)
+    std::fs::rename(&tmp, path)?;
+    sync_parent_dir(path)
+}
+
+/// Синхронизировать каталог после переименования (Unix): иначе при сбое питания
+/// переименование может не сохраниться. На Windows `rename` уже фиксирует запись каталога.
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            File::open(dir)?.sync_all()?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1683,9 +1801,9 @@ mod tests {
         OpenOptions::new()
             .append(true)
             .open(&path)?
-            .write_all(b"\xff\n{")?;
+            .write_all(b"{\"record\":")?;
         let reopened = CommandStore::open(Some(path.clone()), 1)?;
-        assert_eq!(reopened.corrupted_lines, 2);
+        assert_eq!(reopened.corrupted_lines, 1);
         assert_eq!(reopened.recent(10).len(), 1);
         assert_eq!(
             reopened
@@ -3873,6 +3991,146 @@ mod tests {
             reopened.get("rep-b").map(|r| r.id_command).as_deref(),
             Some("pay-a")
         );
+        drop(reopened);
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Копии журнала рядом с ним: `commands_wal.jsonl.<kind>-<время>`.
+    fn wal_copies(path: &Path, kind: &str) -> std::io::Result<Vec<PathBuf>> {
+        let prefix = format!("{WAL_FILE_NAME}.{kind}-");
+        let mut out = Vec::new();
+        if let Some(dir) = path.parent() {
+            for e in std::fs::read_dir(dir)? {
+                let p = e?.path();
+                if p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&prefix))
+                {
+                    out.push(p);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn legacy_done_line(id: &str) -> std::result::Result<String, serde_json::Error> {
+        serde_json::to_string(&CommandRecord {
+            id_command: id.into(),
+            status: ExecuteStatus::Ok,
+            updated_at: Utc::now(),
+            response: CommandResponse::ok("RegisterCheck", id, 1),
+        })
+    }
+
+    // Ревью: повреждённая строка в середине журнала пропускалась молча — запись проведённой
+    // команды терялась, и повтор её IdCommand исполнялся второй раз.
+    #[tokio::test]
+    async fn corrupted_middle_line_blocks_new_commands() -> TestResult {
+        let path = path();
+        let store = CommandStore::open(Some(path.clone()), 10)?;
+        store.try_begin("a", "RegisterCheck", 1).await?;
+        store
+            .update("a", CommandResponse::ok("RegisterCheck", "a", 1))
+            .await?;
+        drop(store);
+        let good = std::fs::read_to_string(&path)?;
+        let original = format!("{good}{{\"record\":{{\"id_command\":\"lost\n{good}");
+        std::fs::write(&path, &original)?;
+        let store = CommandStore::open(Some(path.clone()), 10)?;
+        assert_eq!(store.corrupted_lines, 1);
+        let reason = store.corruption().ok_or("журнал не помечен повреждённым")?;
+        assert!(reason.contains("повреждён, требуется проверка"), "{reason}");
+        // Новая денежная/фискальная команда отклоняется.
+        for (id, cmd) in [("lost", "RegisterCheck"), ("new", "PayByPaymentCard")] {
+            match store.try_begin(id, cmd, 1).await {
+                Err(OpenKkmError::Storage(m)) => assert!(m.contains("повреждён"), "{m}"),
+                other => return Err(format!("{cmd}: команда принята: {other:?}").into()),
+            }
+        }
+        // Повтор известного IdCommand и чтение работают.
+        assert!(store.try_begin("a", "RegisterCheck", 1).await?.is_some());
+        assert!(store.try_begin("read", "GetDataKKT", 1).await?.is_none());
+        // Копия исходного файла сохранена рядом.
+        let copies = wal_copies(&path, "corrupt")?;
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(std::fs::read_to_string(&copies[0])?, original);
+        drop(store);
+        cleanup(&path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn corrupted_journal_is_not_compacted() -> TestResult {
+        let path = path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut wal = String::new();
+        for i in 0..1100 {
+            wal.push_str(&legacy_done_line(&format!("c-{i}"))?);
+            wal.push('\n');
+            if i == 3 {
+                wal.push_str("{\"record\":broken\n");
+            }
+        }
+        std::fs::write(&path, &wal)?;
+        let store = CommandStore::open_with_retention(Some(path.clone()), 10, 5)?;
+        assert!(store.corruption().is_some());
+        store
+            .update("c-1099", CommandResponse::ok("RegisterCheck", "c-1099", 1))
+            .await?;
+        let content = std::fs::read_to_string(&path)?;
+        assert!(
+            content.contains("{\"record\":broken"),
+            "уплотнение удалило повреждённую строку"
+        );
+        assert!(content.contains("\"c-0\""), "уплотнение удалило записи");
+        let copies = wal_copies(&path, "corrupt")?;
+        assert_eq!(copies.len(), 1);
+        assert_eq!(std::fs::read_to_string(&copies[0])?, wal);
+        drop(store);
+        cleanup(&path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn torn_last_line_is_dropped_and_saved() -> TestResult {
+        let path = path();
+        let store = CommandStore::open(Some(path.clone()), 10)?;
+        store.try_begin("a", "RegisterCheck", 1).await?;
+        store
+            .update("a", CommandResponse::ok("RegisterCheck", "a", 1))
+            .await?;
+        drop(store);
+        let before = std::fs::read(&path)?;
+        let torn = b"{\"record\":{\"id_command\":\"b\",\"sta";
+        OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(torn)?;
+
+        let store = CommandStore::open(Some(path.clone()), 10)?;
+        assert_eq!(store.corrupted_lines, 1);
+        assert!(
+            store.corruption().is_none(),
+            "недописанная строка заблокировала журнал"
+        );
+        assert_eq!(
+            std::fs::read(&path)?,
+            before,
+            "недописанная строка не отрезана"
+        );
+        let copies = wal_copies(&path, "torn")?;
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(std::fs::read(&copies[0])?, torn);
+        assert!(store.try_begin("b", "RegisterCheck", 1).await?.is_none());
+        assert!(store.try_begin("a", "RegisterCheck", 1).await?.is_some());
+        drop(store);
+        let reopened = CommandStore::open(Some(path.clone()), 10)?;
+        assert_eq!(reopened.corrupted_lines, 0);
+        assert!(reopened.corruption().is_none());
+        assert!(reopened.get("b").is_some());
         drop(reopened);
         cleanup(&path);
         Ok(())
