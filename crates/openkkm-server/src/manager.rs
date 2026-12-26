@@ -281,6 +281,73 @@ fn validate_client_id_command(id_cmd: &str) -> Result<()> {
     Ok(())
 }
 
+/// Части составных команд, чей поздний результат относится к родительской команде:
+/// суффикс внутреннего идентификатора части и имя родительской команды.
+const COMPOSITE_PARTS: [(&str, &str); 2] = [
+    ("acq", "RegisterCheck"),
+    ("settlement", "CloseShiftWithSettlement"),
+];
+
+/// IdCommand записи журнала, к которой относится поздний результат с идентификатором
+/// `late_id`, и имя родительской команды (`None` — самостоятельная банковская команда).
+fn late_result_target(late_id: &str) -> (&str, Option<&'static str>) {
+    for (part, parent) in COMPOSITE_PARTS {
+        if let Some(id) = late_id.strip_suffix(sub_command_id("", part).as_str()) {
+            return (id, Some(parent));
+        }
+    }
+    (late_id, None)
+}
+
+/// Начало текста «исход неизвестен» составной команды закрытия смены, когда смена на ККТ
+/// закрыта и неизвестен только исход сверки итогов: лишь такую запись поздний результат
+/// сверки делает завершённой.
+const SHIFT_CLOSED_SETTLEMENT_UNKNOWN: &str =
+    "Смена на ККТ закрыта, исход сверки итогов на банковском терминале неизвестен";
+
+/// Объединяет запись «исход неизвестен» `CloseShiftWithSettlement` с поздним результатом
+/// сверки итогов. Если исход закрытия смены не подтверждён, запись остаётся «требуется
+/// сверка» — поздний результат лишь дописывается в предупреждение.
+fn merge_late_settlement(current: &CommandResponse, late: &CommandResponse) -> CommandResponse {
+    let mut resp = current.clone();
+    let late_text = if late.status == ExecuteStatus::Ok {
+        "сверка итогов выполнена".to_owned()
+    } else {
+        format!("сверка итогов: {}", late.error)
+    };
+    if late.indeterminate || !current.error.starts_with(SHIFT_CLOSED_SETTLEMENT_UNKNOWN) {
+        resp.warning = format!(
+            "Поздний результат терминала: {late_text}. {}",
+            current.warning
+        )
+        .trim()
+        .to_owned();
+        return resp;
+    }
+    resp.status = ExecuteStatus::Ok;
+    resp.indeterminate = false;
+    resp.requires_reconciliation = false;
+    resp.error_kind = None;
+    resp.error = String::new();
+    resp.terminal_id = late.terminal_id.clone().or(resp.terminal_id);
+    if late.status == ExecuteStatus::Ok {
+        resp.message = "Смена закрыта на ККТ и выполнена сверка итогов на банковском терминале \
+                        (результат сверки получен после тайм-аута)"
+            .into();
+        resp.warning = String::new();
+        if let Some(slip) = late.slip.clone().filter(|s| !s.trim().is_empty()) {
+            resp.slip = Some(slip);
+            resp.warning =
+                "Слип сверки итогов получен после тайм-аута и на ККТ не напечатан — он есть в ответе (Slip)"
+                    .into();
+        }
+    } else {
+        resp.message = "Смена на ККТ закрыта, но сверка итогов на терминале не удалась".into();
+        resp.warning = format!("Ошибка сверки итогов на терминале: {}", late.error);
+    }
+    resp
+}
+
 /// Точный ключ позднего результата: идентификатор операции у драйвера и, для самостоятельной
 /// банковской команды, её имя. Устройство задаётся выбором актора в `collect_late_result`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,6 +382,9 @@ fn merge_late_result(
             resp.amount = current.amount;
         }
         return resp;
+    }
+    if current.command == "CloseShiftWithSettlement" {
+        return merge_late_settlement(current, &late);
     }
     let mut resp = current.clone();
     let proc_res = processing_from_response(&late.command, &late);
@@ -913,19 +983,15 @@ async fn try_persist_late_result(
     num: u32,
     late: &CommandResponse,
 ) -> LatePersist {
-    let suffix = sub_command_id("", "acq");
-    let (id_cmd, standalone) = match late.id_command.strip_suffix(suffix.as_str()) {
-        Some(check_id) => (check_id, false),
-        None => (late.id_command.as_str(), true),
-    };
+    let (id_cmd, parent) = late_result_target(&late.id_command);
+    let standalone = parent.is_none();
     let Some(rec) = store.get(id_cmd) else {
         return LatePersist::NoRecord;
     };
     let current = rec.response;
-    let same_command = if standalone {
-        current.command == late.command && current.num_device == num
-    } else {
-        current.command == "RegisterCheck"
+    let same_command = match parent {
+        None => current.command == late.command && current.num_device == num,
+        Some(parent) => current.command == parent,
     };
     if !same_command {
         return LatePersist::NoRecord;
@@ -4420,6 +4486,30 @@ impl DeviceManager {
             t1.elapsed().as_millis() as u64,
         );
 
+        // Исход сверки неизвестен — неизвестен исход всей команды: Status=1 «требуется
+        // сверка», поздний результат терминала привязывается к этой команде.
+        if set_resp.indeterminate {
+            let reason = if kkt_resp.status == ExecuteStatus::Ok && !kkt_resp.indeterminate {
+                format!("{SHIFT_CLOSED_SETTLEMENT_UNKNOWN}: {}", set_resp.error)
+            } else if kkt_resp.indeterminate {
+                format!(
+                    "Исход закрытия смены на ККТ и сверки итогов на банковском терминале неизвестен: {} | {}",
+                    kkt_resp.error, set_resp.error
+                )
+            } else {
+                format!(
+                    "Смена на ККТ не закрыта: {}. Исход сверки итогов на банковском терминале неизвестен: {}",
+                    kkt_resp.error, set_resp.error
+                )
+            };
+            kkt_resp.terminal_id = set_resp.terminal_id.or(kkt_resp.terminal_id);
+            kkt_resp.mark_indeterminate(reason);
+            kkt_resp.warning = "Не повторяйте сверку итогов до проверки терминала: запросите \
+                                GetRezult по этому IdCommand"
+                .into();
+            return kkt_resp;
+        }
+
         if set_resp.status == ExecuteStatus::Ok {
             if let Some(ref slip) = set_resp.slip {
                 if !slip.trim().is_empty()
@@ -4566,19 +4656,27 @@ impl DeviceManager {
         // Оплата в составе чека ищется по внутреннему идентификатору на любом терминале
         // (номер терминала в записи чека не хранится); самостоятельная банковская команда —
         // по своему IdCommand и имени команды только на своём устройстве.
-        let standalone = current.command != "RegisterCheck";
-        let (key, device) = if standalone {
-            let key = LateResultKey {
-                id_command: id_cmd.to_owned(),
-                command: Some(current.command.clone()),
-            };
-            (key, Some(current.num_device))
-        } else {
-            let key = LateResultKey {
-                id_command: acquiring_id_for(id_cmd),
-                command: None,
-            };
-            (key, None)
+        // Сверка итогов в составе закрытия смены — так же, по внутреннему идентификатору.
+        let part = COMPOSITE_PARTS
+            .iter()
+            .find(|(_, parent)| *parent == current.command)
+            .map(|(part, _)| *part);
+        let standalone = part.is_none();
+        let (key, device) = match part {
+            None => {
+                let key = LateResultKey {
+                    id_command: id_cmd.to_owned(),
+                    command: Some(current.command.clone()),
+                };
+                (key, Some(current.num_device))
+            }
+            Some(part) => {
+                let key = LateResultKey {
+                    id_command: sub_command_id(id_cmd, part),
+                    command: None,
+                };
+                (key, None)
+            }
         };
         let Some(late) = self.collect_late_result(&key, device).await else {
             // Актор мог только что записать поздний результат в журнал сам — берём
@@ -5746,6 +5844,74 @@ mod late_result_tests {
         let r = get_rezult(&h.mgr, "sale-3").await?;
         assert!(r.requires_reconciliation, "{r:?}");
         assert_eq!(r.rrn_code.as_deref(), Some("RRN-777"));
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    fn close_with_settlement(id: &str) -> Result<CommandRequest> {
+        request(serde_json::json!({
+            "Command":"CloseShiftWithSettlement","NumDevice":1,
+            "NumDeviceByProcessing":7,"IdCommand":id
+        }))
+    }
+
+    // Ревью: смена закрыта, а сверка итогов не ответила — исход всей команды неизвестен
+    // (Status=1, «требуется сверка»), а не Status=0. Поздний результат сверки (внутренний
+    // идентификатор `X␟settlement`) привязывается к родительской команде — и через
+    // GetRezult, и при сборе актором.
+    #[tokio::test]
+    async fn close_shift_with_unknown_settlement_is_indeterminate_and_late_result_binds(
+    ) -> Result<()> {
+        let h = harness(7, DeviceKind::SberbankPilot, None)?;
+        for _ in 0..2 {
+            push(
+                &h.script,
+                Err(OpenKkmError::Indeterminate("тайм-аут PIN-pad".into())),
+            );
+        }
+        let open = |id: &str| {
+            request(serde_json::json!({"Command":"OpenShift","NumDevice":1,"IdCommand":id}))
+        };
+        let opened = h.mgr.execute_command(open("eod-open-1")?).await;
+        assert_eq!(opened.status, ExecuteStatus::Ok, "{opened:?}");
+        let r = h.mgr.execute_command(close_with_settlement("eod-1")?).await;
+        assert_eq!(r.status, ExecuteStatus::Run, "{r:?}");
+        assert!(r.indeterminate && r.requires_reconciliation, "{r:?}");
+        assert!(
+            r.error.starts_with(SHIFT_CLOSED_SETTLEMENT_UNKNOWN),
+            "{}",
+            r.error
+        );
+        assert_eq!(r.command, "CloseShiftWithSettlement");
+
+        let mut done = CommandResponse::ok("Settlement", sub_command_id("eod-1", "settlement"), 7);
+        done.slip = Some("СВЕРКА ИТОГОВ".into());
+        push_late(&h.late, done);
+        let r = get_rezult(&h.mgr, "eod-1").await?;
+        assert_eq!(r.status, ExecuteStatus::Ok, "{r:?}");
+        assert!(!r.indeterminate && !r.requires_reconciliation, "{r:?}");
+        assert_eq!(r.slip.as_deref(), Some("СВЕРКА ИТОГОВ"));
+
+        // Сбор позднего результата актором: запись обновляется без GetRezult.
+        let opened = h.mgr.execute_command(open("eod-open-2")?).await;
+        assert_eq!(opened.status, ExecuteStatus::Ok, "{opened:?}");
+        let r = h.mgr.execute_command(close_with_settlement("eod-2")?).await;
+        assert!(r.indeterminate, "{r:?}");
+        let failed = CommandResponse::error(
+            "Settlement",
+            sub_command_id("eod-2", "settlement"),
+            7,
+            ExecuteStatus::Error,
+            "нет связи с банком",
+        );
+        assert!(persist_late_result(&h.mgr.store, &h.mgr.audit, 7, &failed).await);
+        let rec = h.mgr.store.get("eod-2").map(|r| r.response);
+        assert!(
+            rec.as_ref().is_some_and(|r| r.status == ExecuteStatus::Ok
+                && !r.indeterminate
+                && r.warning.contains("нет связи с банком")),
+            "{rec:?}"
+        );
         h.mgr.shutdown_all().await;
         Ok(())
     }
