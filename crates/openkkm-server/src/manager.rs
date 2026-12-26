@@ -119,13 +119,11 @@ fn legacy_key(req: &CommandRequest, body: &serde_json::Value, device: u32) -> Le
 }
 
 /// Восстанавливает после перезапуска связь «отпечаток запроса без IdCommand → IdCommand»:
-/// незавершённые и «исход неизвестен» (не старше суток), а при
-/// `dedup_completed_without_id` — и успешно завершённые в окне дедупликации.
-fn restore_auto_ids(
-    store: &CommandStore,
-    window: Duration,
-    dedup_completed: bool,
-) -> DashMap<String, AutoIdSlot> {
+/// незавершённые и «исход неизвестен» (не старше суток) и завершённые в окне дедупликации.
+/// Завершённые восстанавливаются всегда, как и в работающем сервере: при
+/// `dedup_completed_without_id` успешная операция не повторяется, иначе повтор выполняется
+/// с предупреждением о возможном дубле (решение — в `dedup_without_id`).
+fn restore_auto_ids(store: &CommandStore, window: Duration) -> DashMap<String, AutoIdSlot> {
     let now_utc = Utc::now();
     let now = std::time::Instant::now();
     let mut best: std::collections::HashMap<String, CommandRecord> = Default::default();
@@ -138,7 +136,7 @@ fn restore_auto_ids(
         let keep = if is_unresolved(&rec) {
             age < AUTO_ID_UNRESOLVED_RETENTION
         } else {
-            dedup_completed && age < window && is_completed_ok(&rec)
+            age < window
         };
         if !keep {
             continue;
@@ -1009,7 +1007,7 @@ impl DeviceManager {
         let (events_tx, _) = broadcast::channel(128);
         let auto_id_dedup_window = Duration::from_secs(config.server.auto_id_dedup_window_secs);
         let dedup_completed_without_id = config.server.dedup_completed_without_id;
-        let auto_ids = restore_auto_ids(&store, auto_id_dedup_window, dedup_completed_without_id);
+        let auto_ids = restore_auto_ids(&store, auto_id_dedup_window);
 
         let mgr = Arc::new_cyclic(|self_ref| Self {
             self_ref: self_ref.clone(),
@@ -5807,6 +5805,76 @@ mod late_result_tests {
         assert_eq!(seen_count(&plain), 1);
         plain.mgr.shutdown_all().await;
         drop(plain);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    // Ревью п.4: при `dedup_completed_without_id = false` повтор завершённой операции без
+    // IdCommand после перезапуска (в окне) по-прежнему выполняется, но с предупреждением
+    // о возможном дубле — как и без перезапуска.
+    #[tokio::test]
+    async fn completed_repeat_after_restart_keeps_duplicate_warning() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openkkm-autoid-{}", uuid::Uuid::new_v4()));
+        let h = harness_with(
+            7,
+            DeviceKind::SberbankPilot,
+            None,
+            temp_data_dir(&dir),
+            |_| {},
+        )?;
+        let first = h
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({}))?)
+            .await;
+        assert_eq!(first.status, ExecuteStatus::Ok, "{first:?}");
+        h.mgr.shutdown_all().await;
+        drop(h);
+
+        let restarted = harness_with(
+            7,
+            DeviceKind::SberbankPilot,
+            None,
+            temp_data_dir(&dir),
+            |_| {},
+        )?;
+        let repeat = restarted
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({}))?)
+            .await;
+        assert_eq!(repeat.status, ExecuteStatus::Ok, "{repeat:?}");
+        assert_ne!(repeat.id_command, first.id_command);
+        assert_eq!(seen_count(&restarted), 1, "повтор выполняется");
+        assert!(
+            repeat.warning.contains("возможен дубль") && repeat.warning.contains(&first.id_command),
+            "{}",
+            repeat.warning
+        );
+        restarted.mgr.shutdown_all().await;
+        drop(restarted);
+
+        // За пределами окна предупреждения нет.
+        let late = harness_with(
+            7,
+            DeviceKind::SberbankPilot,
+            None,
+            |cfg: &mut AppConfig| {
+                cfg.server.data_dir = dir.to_string_lossy().into_owned();
+                cfg.server.auto_id_dedup_window_secs = 0;
+            },
+            |_| {},
+        )?;
+        let fresh = late
+            .mgr
+            .execute_command(pay_without_id(serde_json::json!({"Amount":10.0}))?)
+            .await;
+        assert_eq!(fresh.status, ExecuteStatus::Ok, "{fresh:?}");
+        assert!(
+            !fresh.warning.contains("возможен дубль"),
+            "{}",
+            fresh.warning
+        );
+        late.mgr.shutdown_all().await;
+        drop(late);
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }
