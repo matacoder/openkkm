@@ -762,7 +762,8 @@ impl ConfigLock {
 }
 
 /// Файл блокировки пустой (секретов в нём нет) — `0644`: служба и администратор (`sudo`)
-/// блокируют один и тот же файл; без права записи он открывается только для чтения.
+/// блокируют один и тот же файл; без права записи он открывается только для чтения
+/// (блокировка берётся и на дескрипторе только для чтения).
 fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).write(true).create(true).truncate(false);
@@ -772,9 +773,39 @@ fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
         opts.mode(0o644);
     }
     match opts.open(path) {
-        Ok(f) => Ok(f),
+        Ok(f) => {
+            #[cfg(unix)]
+            share_lock_file(&f, path);
+            Ok(f)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => std::fs::File::open(path),
         Err(e) => Err(e),
+    }
+}
+
+/// Права `0644` задаются явно (режим при создании урезается umask: под root с umask 0077
+/// файл получился бы `0600`, и служба под своим пользователем не открыла бы его), а
+/// владелец и группа — как у файла конфигурации рядом (сменить их может только root;
+/// иначе ошибка не мешает блокировке).
+#[cfg(unix)]
+fn share_lock_file(file: &std::fs::File, lock_path: &Path) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    if meta.mode() & 0o444 != 0o444 {
+        let mode = (meta.mode() & 0o777) | 0o644;
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(mode)) {
+            tracing::debug!(error = %e, path = %lock_path.display(), "Не удалось открыть файл блокировки конфигурации для чтения другим пользователям");
+        }
+    }
+    let config = lock_path.with_extension("");
+    if let Ok(cfg) = std::fs::metadata(&config) {
+        if (cfg.uid(), cfg.gid()) != (meta.uid(), meta.gid()) {
+            if let Err(e) = std::os::unix::fs::fchown(file, Some(cfg.uid()), Some(cfg.gid())) {
+                tracing::debug!(error = %e, path = %lock_path.display(), "Не удалось передать файл блокировки владельцу конфигурации");
+            }
+        }
     }
 }
 
@@ -1840,6 +1871,48 @@ mod save_with_tests {
             }
         }
         assert_eq!(leftovers, 0, "временные файлы остались");
+        Ok(())
+    }
+
+    /// Ревью: файл блокировки создавался с правами по umask — под root с umask 0077 он
+    /// получался `0600`, и служба под своим пользователем не могла его открыть (отказ
+    /// сохранения настроек). Права `0644` задаются явно, владелец — как у конфигурации.
+    #[cfg(unix)]
+    #[test]
+    fn lock_file_is_readable_despite_umask_and_owned_like_config(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::MetadataExt;
+        const CHILD: &str = "OPENKKM_LOCK_UMASK_CHILD";
+        if let Ok(path) = std::env::var(CHILD) {
+            // Дочерний процесс под umask 0077: только создаёт блокировку.
+            ConfigLock::acquire(Path::new(&path))?;
+            return Ok(());
+        }
+        let path = temp_config("umask")?;
+        std::fs::write(&path, "")?;
+        // Под root конфигурация принадлежит службе (здесь — nobody): блокировка тоже.
+        let owner = (std::fs::metadata(&path)?.uid() == 0).then_some(65534u32);
+        if let Some(uid) = owner {
+            std::os::unix::fs::chown(&path, Some(uid), Some(uid))?;
+        }
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("umask 077 && exec \"$0\" --exact config::save_with_tests::lock_file_is_readable_despite_umask_and_owned_like_config --test-threads=1 -q")
+            .arg(std::env::current_exe()?)
+            .env(CHILD, &path)
+            .status()?;
+        let meta = std::fs::metadata(path.with_added_extension("lock"));
+        cleanup(&path);
+        assert!(status.success(), "дочерний процесс: {status}");
+        let meta = meta?;
+        assert_eq!(meta.mode() & 0o777, 0o644, "права файла блокировки");
+        if let Some(uid) = owner {
+            assert_eq!(
+                (meta.uid(), meta.gid()),
+                (uid, uid),
+                "владелец файла блокировки"
+            );
+        }
         Ok(())
     }
 
