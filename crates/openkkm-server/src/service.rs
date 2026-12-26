@@ -988,6 +988,9 @@ pub mod win_service {
             SERVICE_CFG_EXPLICIT.load(std::sync::atomic::Ordering::SeqCst),
             &openkkm_core::config::DefaultPathEnv::detect(),
         )?;
+        // Чистая установка: файл конфигурации создаётся до открытия журнала команд, чтобы
+        // следующий запуск службы не зависел от того, успел ли пользователь пройти мастер.
+        openkkm_core::AppConfig::create_default_if_missing(&cfg_path)?;
         if !config.server.data_dir.is_empty() {
             if let Some(dir) = cfg_path.parent() {
                 config.server.data_dir = dir.join(&config.server.data_dir).display().to_string();
