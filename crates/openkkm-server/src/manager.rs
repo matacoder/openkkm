@@ -3285,7 +3285,8 @@ impl DeviceManager {
             Err(e) => {
                 tracing::warn!(%e, repeat_id, original, "Не удалось связать IdCommand повтора с исходной командой");
                 previous.warning = format!(
-                    "{}. Используйте для GetRezult IdCommand={original}",
+                    "{}. IdCommand повтора ({repeat_id}) не связан с исходной командой ({e}). \
+                     Используйте для GetRezult IdCommand={original}",
                     previous.warning
                 );
             }

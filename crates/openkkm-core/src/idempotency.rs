@@ -795,7 +795,8 @@ impl CommandStore {
     /// Регистрирует `alias` как псевдоним команды `target`: GetRezult и повтор с IdCommand
     /// псевдонима получают актуальную запись исходной команды. `snapshot` — ответ на момент
     /// регистрации. Псевдоним живёт, пока в журнале есть исходная команда; уже существующая
-    /// запись с IdCommand псевдонима не заменяется.
+    /// запись с IdCommand псевдонима не заменяется: если это не псевдоним той же исходной
+    /// команды (или не она сама) — ошибка `Conflict`.
     pub async fn register_alias(
         &self,
         alias: &str,
@@ -851,9 +852,6 @@ impl Shared {
 
     fn register_alias(&self, alias: &str, target: &str, snapshot: CommandResponse) -> Result<()> {
         let _w = self.writer.lock().map_err(storage)?;
-        if self.get_own_entry(alias)?.is_some() {
-            return Ok(());
-        }
         // Ссылка всегда на исходную команду, а не на другой псевдоним.
         let not_found = || {
             OpenKkmError::Storage(format!(
@@ -867,6 +865,17 @@ impl Shared {
         };
         if original.record.id_command == alias {
             return Ok(());
+        }
+        // Занятый IdCommand: успех, только если это уже псевдоним той же исходной команды.
+        if let Some(existing) = self.get_own_entry(alias)? {
+            if existing.alias_matches(&original) {
+                return Ok(());
+            }
+            return Err(OpenKkmError::Conflict(format!(
+                "IdCommand={alias} уже использован для другой команды и не может быть связан \
+                 с командой IdCommand={}",
+                original.record.id_command
+            )));
         }
         self.persist(&IdempotencyEntry {
             record: CommandRecord {
@@ -2203,6 +2212,36 @@ mod tests {
         );
         assert!(reopened.get("pay-x").is_some());
         drop(reopened);
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Ревью: уже занятый IdCommand принимался за успешно зарегистрированный псевдоним, даже
+    /// если под ним записана другая операция или псевдоним другой команды. Успех — только
+    /// если запись — сама исходная команда или псевдоним той же исходной команды.
+    #[tokio::test]
+    async fn alias_on_taken_id_must_point_to_same_original() -> TestResult {
+        let path = path();
+        let store = CommandStore::open_with_retention(Some(path.clone()), 10, 10)?;
+        done(&store, "pay-a", "fp-a", false).await?;
+        done(&store, "pay-c", "fp-c", false).await?;
+        alias(&store, "rep-b", "pay-a").await?;
+        alias(&store, "rep-d", "pay-a").await?;
+        // Повторная регистрация той же связи и связь через другой псевдоним той же команды.
+        alias(&store, "rep-b", "pay-a").await?;
+        alias(&store, "rep-b", "rep-d").await?;
+        // IdCommand занят псевдонимом другой команды или другой исходной командой.
+        assert!(alias(&store, "rep-b", "pay-c").await.is_err());
+        assert!(alias(&store, "pay-c", "pay-a").await.is_err());
+        assert_eq!(
+            store.get("rep-b").map(|r| r.id_command).as_deref(),
+            Some("pay-a")
+        );
+        assert_eq!(
+            store.get("pay-c").map(|r| r.id_command).as_deref(),
+            Some("pay-c")
+        );
+        drop(store);
         cleanup(&path);
         Ok(())
     }
