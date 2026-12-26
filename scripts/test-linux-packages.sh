@@ -87,7 +87,8 @@ pkg_install() {
     if [ "$KIND" = deb ]; then
         DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends "$1"
     else
-        "$PM" install -y -q "$1"
+        # Без -q: вывод %post (например, причина отказа установки) должен быть виден.
+        "$PM" install -y "$1"
     fi
 }
 pkg_reinstall() {

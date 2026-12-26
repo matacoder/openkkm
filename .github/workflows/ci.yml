@@ -170,7 +170,7 @@ jobs:
         include:
           - image: ubuntu:22.04
             kind: deb
-          - image: debian:11
+          - image: debian:12
             kind: deb
           - image: rockylinux:8
             kind: rpm
