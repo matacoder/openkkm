@@ -295,6 +295,59 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     res
 }
 
+/// Права на запуск нового бинарника (0755) и проверка, что он запускается и сообщает
+/// версию релиза (`--version`). Любая ошибка отменяет установку.
+#[cfg(unix)]
+async fn prepare_unix_binary(new_exe: &Path, release_tag: Option<&str>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(new_exe, std::fs::Permissions::from_mode(0o755)).map_err(|e| {
+        OpenKkmError::Storage(format!(
+            "Не удалось выставить права на запуск нового бинарника ({}): {e}. Обновление отменено",
+            new_exe.display()
+        ))
+    })?;
+    let Some(tag) = release_tag else {
+        return Err(OpenKkmError::Storage(
+            "Неизвестна версия релиза — проверить новый бинарник нельзя. Обновление отменено"
+                .into(),
+        ));
+    };
+    verify_binary_version(new_exe, tag, Duration::from_secs(15)).await
+}
+
+/// Новый бинарник запускается с `--version` и сообщает версию релиза `tag` (без «v»).
+#[cfg_attr(not(unix), allow(dead_code))]
+async fn verify_binary_version(exe: &Path, tag: &str, limit: Duration) -> Result<()> {
+    let expected = tag.trim().trim_start_matches('v');
+    let fail = |reason: String| {
+        OpenKkmError::Storage(format!(
+            "Новый бинарник не прошёл проверку запуска: {reason}. Обновление отменено"
+        ))
+    };
+    let run = tokio::process::Command::new(exe)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(limit, run)
+        .await
+        .map_err(|_| fail(format!("нет ответа на --version за {} с", limit.as_secs())))?
+        .map_err(|e| fail(format!("не запускается ({e})")))?;
+    if !out.status.success() {
+        return Err(fail(format!("--version завершился с кодом {}", out.status)));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let reported = text.split_whitespace().last().unwrap_or_default();
+    if reported != expected {
+        return Err(fail(format!(
+            "сообщает версию «{}», ожидалась {expected}",
+            text.trim()
+        )));
+    }
+    Ok(())
+}
+
 /// Clean up leftover temporary files from a previous self-update (`.old.*.exe`, `.exe.bak`, `.exe.new`).
 pub fn cleanup_old_update_artifacts() {
     let Ok(exe) = std::env::current_exe() else {
@@ -1108,10 +1161,12 @@ impl AutoUpdater {
             }
         })?;
 
+        // Без прав на запуск или если новый бинарник не запускается и не сообщает версию
+        // релиза, рабочий бинарник не заменяется: после перезапуска служба не поднялась бы.
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&new_exe, std::fs::Permissions::from_mode(0o755));
+        if let Err(e) = prepare_unix_binary(&new_exe, st.latest_version.as_deref()).await {
+            let _ = std::fs::remove_file(&new_exe);
+            return Err(e);
         }
 
         // Повторная проверка под барьером: новые команды с этого момента отклоняются.
@@ -1238,6 +1293,43 @@ impl AutoUpdater {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Ревью: новый бинарник, который не запускается или не сообщает версию релиза, не
+    /// должен заменять рабочий.
+    #[tokio::test]
+    async fn new_binary_that_fails_version_check_is_rejected() {
+        let missing =
+            std::env::temp_dir().join(format!("openkkm-missing-{}", uuid::Uuid::new_v4()));
+        let err = verify_binary_version(&missing, "v9.9.9", Duration::from_secs(5)).await;
+        assert!(err.is_err_and(|e| e.to_string().contains("не запускается")));
+        // Тестовый бинарник не понимает --version и завершается с ошибкой.
+        if let Ok(exe) = std::env::current_exe() {
+            let err = verify_binary_version(&exe, "v9.9.9", Duration::from_secs(30)).await;
+            assert!(err.is_err_and(|e| e.to_string().contains("Обновление отменено")));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_binary_requires_permissions_and_matching_version() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("openkkm-upd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        // Ошибка выставления прав (файла нет) — отмена установки.
+        let err = prepare_unix_binary(&dir.join("absent"), Some("v9.9.9")).await;
+        assert!(err.is_err_and(|e| e.to_string().contains("права на запуск")));
+
+        let script = dir.join("openkkm-server.new");
+        std::fs::write(&script, "#!/bin/sh\necho \"openkkm-server 9.9.9\"\n")?;
+        prepare_unix_binary(&script, Some("v9.9.9")).await?;
+        let mode = std::fs::metadata(&script)?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+        let err = prepare_unix_binary(&script, Some("v9.9.10")).await;
+        assert!(err.is_err_and(|e| e.to_string().contains("ожидалась 9.9.10")));
+        assert!(prepare_unix_binary(&script, None).await.is_err());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[derive(Default)]
     struct FakeSafety {

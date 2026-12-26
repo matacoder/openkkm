@@ -1708,14 +1708,30 @@ impl DeviceManager {
         &self.telemetry
     }
 
-    pub async fn set_telemetry_enabled(&self, enabled: bool) -> Result<()> {
-        self.telemetry.set_enabled(enabled);
-        let mut cfg = self.config.write().await;
-        cfg.telemetry.enabled = enabled;
-        cfg.telemetry.instance_id = Some(self.telemetry.instance_id().to_string());
+    /// Сохраняет кандидата конфигурации на диск и только после успешной записи применяет
+    /// его в памяти: при ошибке записи настройки не меняются (ни в памяти, ни на диске).
+    async fn save_config_with<F>(&self, patch: F) -> Result<AppConfig>
+    where
+        F: FnOnce(&mut AppConfig),
+    {
+        let mut app_cfg = self.config.write().await;
+        let mut candidate = app_cfg.clone();
+        patch(&mut candidate);
         if let Some(ref path) = self.config_path {
-            cfg.save(path)?;
+            candidate.save(path)?;
         }
+        *app_cfg = candidate.clone();
+        Ok(candidate)
+    }
+
+    pub async fn set_telemetry_enabled(&self, enabled: bool) -> Result<()> {
+        let instance_id = self.telemetry.instance_id().to_string();
+        self.save_config_with(|cfg| {
+            cfg.telemetry.enabled = enabled;
+            cfg.telemetry.instance_id = Some(instance_id);
+        })
+        .await?;
+        self.telemetry.set_enabled(enabled);
         Ok(())
     }
 
@@ -1728,10 +1744,20 @@ impl DeviceManager {
         } else {
             crate::autostart::disable_autostart()?
         };
-        let mut cfg = self.config.write().await;
-        cfg.server.auto_start = enabled;
-        if let Some(ref path) = self.config_path {
-            cfg.save(path)?;
+        if let Err(e) = self
+            .save_config_with(|cfg| cfg.server.auto_start = enabled)
+            .await
+        {
+            // Настройка не сохранена — автозапуск в системе возвращается к прежнему.
+            let revert = if enabled {
+                crate::autostart::disable_autostart().map(|_| ())
+            } else {
+                crate::autostart::enable_autostart(self.config_path.as_deref()).map(|_| ())
+            };
+            if let Err(revert) = revert {
+                tracing::error!(error = %revert, "Не удалось вернуть прежнее состояние автозапуска");
+            }
+            return Err(e);
         }
         Ok(status)
     }
@@ -1839,31 +1865,27 @@ impl DeviceManager {
         updater_enabled: bool,
         telemetry_enabled: bool,
     ) -> Result<()> {
+        let instance_id = self.telemetry.instance_id().to_string();
+        self.save_config_with(|cfg| {
+            cfg.server.auto_start = auto_start;
+            cfg.updater.enabled = updater_enabled;
+            cfg.telemetry.enabled = telemetry_enabled;
+            cfg.telemetry.instance_id = Some(instance_id);
+        })
+        .await?;
         if auto_start {
             let _ = crate::autostart::enable_autostart(self.config_path.as_deref());
         } else {
             let _ = crate::autostart::disable_autostart();
         }
         self.telemetry.set_enabled(telemetry_enabled);
-
-        let mut app_cfg = self.config.write().await;
-        app_cfg.server.auto_start = auto_start;
-        app_cfg.updater.enabled = updater_enabled;
-        app_cfg.telemetry.enabled = telemetry_enabled;
-        app_cfg.telemetry.instance_id = Some(self.telemetry.instance_id().to_string());
-        if let Some(ref path) = self.config_path {
-            app_cfg.save(path)?;
-        }
         Ok(())
     }
 
     /// Mark first-run onboarding wizard as completed and persist `openkkm.toml`.
     pub async fn mark_onboarding_completed(&self) -> Result<()> {
-        let mut app_cfg = self.config.write().await;
-        app_cfg.server.onboarding_completed = true;
-        if let Some(ref path) = self.config_path {
-            app_cfg.save(path)?;
-        }
+        self.save_config_with(|cfg| cfg.server.onboarding_completed = true)
+            .await?;
         Ok(())
     }
 
@@ -1955,13 +1977,12 @@ impl DeviceManager {
             }
         };
         let res = crate::tls::install_trusted_localhost_cert(&data_dir, https_port)?;
-        let mut app_cfg = self.config.write().await;
-        app_cfg.server.https_port = Some(https_port);
-        app_cfg.server.tls_cert_path = Some(res.cert_path.clone());
-        app_cfg.server.tls_key_path = Some(res.key_path.clone());
-        if let Some(ref path) = self.config_path {
-            app_cfg.save(path)?;
-        }
+        self.save_config_with(|cfg| {
+            cfg.server.https_port = Some(https_port);
+            cfg.server.tls_cert_path = Some(res.cert_path.clone());
+            cfg.server.tls_key_path = Some(res.key_path.clone());
+        })
+        .await?;
         Ok(res)
     }
 
@@ -2297,11 +2318,26 @@ impl DeviceManager {
     }
 
     async fn remove_locked(&self, num_device: u32) -> Result<bool> {
+        let previous = self
+            .config
+            .read()
+            .await
+            .devices
+            .iter()
+            .find(|d| d.num_device == num_device)
+            .cloned();
         let existed = self.stop_slot(num_device).await?;
-        let mut app_cfg = self.config.write().await;
-        app_cfg.devices.retain(|d| d.num_device != num_device);
-        if let Some(ref path) = self.config_path {
-            app_cfg.save(path)?;
+        if let Err(e) = self
+            .save_config_with(|cfg| cfg.devices.retain(|d| d.num_device != num_device))
+            .await
+        {
+            // Удаление не сохранено — устройство возвращается в работу, как в конфигурации.
+            if let Some(old) = previous.filter(|_| existed) {
+                if let Err(err) = self.spawn_device_actor(old) {
+                    tracing::error!(num_device, %err, "Откат удаления: не удалось вернуть устройство");
+                }
+            }
+            return Err(e);
         }
         Ok(existed)
     }
@@ -2954,12 +2990,10 @@ impl DeviceManager {
         self.allow_emulator || !matches!(d.kind, DeviceKind::KktEmulator | DeviceKind::GateEmulator)
     }
 
+    /// Сохраняет настройки автообновления (сначала на диск, затем в память). Применять их
+    /// к модулю обновления можно только после успешного сохранения.
     pub async fn update_updater_config(&self, next: UpdateConfig) -> Result<()> {
-        let mut app_cfg = self.config.write().await;
-        app_cfg.updater = next;
-        if let Some(ref path) = self.config_path {
-            app_cfg.save(path)?;
-        }
+        self.save_config_with(|cfg| cfg.updater = next).await?;
         Ok(())
     }
 
@@ -4635,15 +4669,26 @@ impl DeviceManager {
             handle.config.enabled = enabled;
         }
 
-        let mut app_cfg = self.config.write().await;
-        if let Some(d) = app_cfg.devices.iter_mut().find(|d| d.num_device == num) {
-            d.enabled = enabled;
+        // Состояние устройства уже изменено — оно отражается в памяти, даже если запись
+        // на диск не удалась; ошибка записи не скрывается.
+        let mut saved = Ok(());
+        {
+            let mut app_cfg = self.config.write().await;
+            if let Some(d) = app_cfg.devices.iter_mut().find(|d| d.num_device == num) {
+                d.enabled = enabled;
+            }
+            if let Some(ref path) = self.config_path {
+                saved = app_cfg.save(path);
+            }
         }
-        if let Some(ref path) = self.config_path {
-            let _ = app_cfg.save(path);
+        let mut resp = CommandResponse::ok("OnOffUnut", id_cmd, num);
+        if let Err(e) = saved {
+            tracing::error!(num_device = num, error = %e, "Состояние устройства не сохранено в конфигурации");
+            resp.warning = format!(
+                "Состояние устройства изменено, но не сохранено в конфигурации и сбросится после перезапуска: {e}"
+            );
         }
-
-        CommandResponse::ok("OnOffUnut", id_cmd, num)
+        resp
     }
 }
 
@@ -6340,6 +6385,54 @@ mod late_result_tests {
         let res = mgr.update_permit_regim(next).await;
         assert!(res.is_err(), "запись в каталог должна завершиться ошибкой");
         assert_eq!(mgr.config_snapshot().await.permit_regim.enabled, before);
+        mgr.shutdown_all().await;
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Ревью: обработчики сохранения настроек меняли конфигурацию в памяти (и применяли её)
+    /// до записи на диск — при ошибке записи сервер работал с несохранёнными настройками.
+    #[tokio::test]
+    async fn settings_are_not_applied_when_save_fails() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openkkm-settings-{}", uuid::Uuid::new_v4()));
+        let cfg_path = dir.join("openkkm.toml");
+        std::fs::create_dir_all(&cfg_path).map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let mut cfg = AppConfig::default();
+        cfg.server.allow_emulator = true;
+        cfg.server.data_dir.clear();
+        cfg.telemetry.enabled = false;
+        cfg.updater.auto_apply = false;
+        let mut emu = mock_cfg(4, DeviceKind::KktEmulator);
+        emu.id_device = "emu-4".into();
+        cfg.devices = vec![emu];
+        let mgr = DeviceManager::new(cfg, Some(cfg_path))?;
+
+        assert!(mgr.set_telemetry_enabled(true).await.is_err());
+        assert!(!mgr.config_snapshot().await.telemetry.enabled);
+        assert!(!mgr.telemetry().is_enabled());
+
+        assert!(mgr.mark_onboarding_completed().await.is_err());
+        assert!(!mgr.config_snapshot().await.server.onboarding_completed);
+
+        let mut upd = mgr.config_snapshot().await.updater;
+        upd.auto_apply = true;
+        assert!(mgr.update_updater_config(upd).await.is_err());
+        assert!(!mgr.config_snapshot().await.updater.auto_apply);
+
+        // Удаление устройства не сохранено — устройство остаётся в конфигурации и в работе.
+        assert!(mgr.actors.contains_key(&4));
+        assert!(mgr.remove_device(4).await.is_err());
+        assert!(mgr
+            .config_snapshot()
+            .await
+            .devices
+            .iter()
+            .any(|d| d.num_device == 4));
+        assert!(
+            mgr.actors.get(&4).is_some_and(|a| !a.tx.is_closed()),
+            "устройство не возвращено в работу"
+        );
         mgr.shutdown_all().await;
         drop(mgr);
         let _ = std::fs::remove_dir_all(dir);
