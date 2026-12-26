@@ -2317,7 +2317,9 @@ async function loadSystemPanel() {
       apiFetch("/api/update/status").then(r => r.json())
     ]);
     document.getElementById("sys-autostart").checked = !!asD.enabled;
-    document.getElementById("sys-autostart-desc").textContent = (asD.enabled ? "Включён · " : "Отключён · ") + (asD.method || "");
+    document.getElementById("sys-autostart-desc").textContent = asD.error
+      ? "Состояние неизвестно · " + asD.error
+      : (asD.enabled ? "Включён · " : "Отключён · ") + (asD.method || "");
     if (scD) {
       const scEl = document.getElementById("sys-shortcuts-desc");
       const scBtn = document.getElementById("btn-create-shortcut");

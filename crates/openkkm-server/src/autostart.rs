@@ -750,7 +750,7 @@ pub fn disable_autostart() -> Result<AutostartStatus> {
 }
 
 #[cfg(windows)]
-pub fn check_autostart() -> AutostartStatus {
+pub fn check_autostart() -> Result<AutostartStatus> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -765,8 +765,12 @@ pub fn check_autostart() -> AutostartStatus {
         .creation_flags(CREATE_NO_WINDOW)
         .output();
 
-    match output {
-        Ok(out) if out.status.success() => {
+    // Нет значения в реестре — автозапуск выключен; не удалось запустить reg — ошибка.
+    let output = output.map_err(|e| {
+        OpenKkmError::Storage(format!("Не удалось проверить автозапуск (reg query: {e})"))
+    })?;
+    Ok(match output {
+        out if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let target = stdout
                 .lines()
@@ -785,7 +789,7 @@ pub fn check_autostart() -> AutostartStatus {
             method: "Windows HKCU Run (без прав администратора)".to_string(),
             target: String::new(),
         },
-    }
+    })
 }
 
 #[cfg(not(windows))]
@@ -832,35 +836,83 @@ impl CommandRunner for SystemRunner {
 pub const SYSTEMD_UNIT: &str = "openkkm.service";
 const SYSTEMD_METHOD: &str = "systemd (openkkm.service)";
 
-/// Включён ли автозапуск юнита (`systemctl is-enabled`). Ошибка запуска — «не включён».
-pub fn systemd_unit_enabled(runner: &dyn CommandRunner) -> bool {
-    runner
+/// Включён ли постоянный автозапуск юнита (`systemctl is-enabled`).
+///
+/// Включённым считается только `enabled`: юнит запускается при каждой загрузке.
+/// Остальные известные состояния — «не включён»:
+/// - `enabled-runtime`, `linked-runtime` — включение действует только до перезагрузки;
+/// - `static` — у юнита нет секции `[Install]`: включить автозапуск нельзя, юнит
+///   запускается только как зависимость другого юнита;
+/// - `alias` — `openkkm.service` лишь псевдоним другого юнита: автозапуск определяется
+///   основным юнитом и по псевдониму не подтверждается;
+/// - `linked`, `indirect`, `generated`, `transient`, `masked`, `masked-runtime`,
+///   `disabled`, `not-found`.
+///
+/// Ошибка запуска `systemctl` или непонятный ответ (systemd не запущен, нет доступа к
+/// менеджеру служб) — ошибка, а не «выключен»: иначе отключение автозапуска сообщило бы
+/// об успехе, не проверив юнит.
+pub fn systemd_unit_enabled(runner: &dyn CommandRunner) -> Result<bool> {
+    let out = runner
         .run("systemctl", &["is-enabled", SYSTEMD_UNIT])
-        .is_ok_and(|o| matches!(o.stdout.trim(), "enabled" | "enabled-runtime" | "alias"))
+        .map_err(|e| {
+            OpenKkmError::Storage(format!(
+                "Не удалось проверить автозапуск службы systemd openkkm.service \
+                 (systemctl is-enabled не запустился: {e})"
+            ))
+        })?;
+    parse_is_enabled(&out)
 }
 
-/// Состояние автозапуска через systemd, если юнит установлен.
+fn parse_is_enabled(out: &CmdOutput) -> Result<bool> {
+    match out.stdout.trim() {
+        "enabled" => Ok(true),
+        "enabled-runtime" | "linked" | "linked-runtime" | "alias" | "masked" | "masked-runtime"
+        | "static" | "indirect" | "generated" | "transient" | "disabled" | "not-found" => Ok(false),
+        other => {
+            let detail = [other, out.stderr.trim()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("; ");
+            let detail = if detail.is_empty() {
+                "пустой ответ".to_string()
+            } else {
+                detail
+            };
+            Err(OpenKkmError::Storage(format!(
+                "Не удалось определить состояние автозапуска службы systemd openkkm.service \
+                 (systemctl is-enabled: {detail})"
+            )))
+        }
+    }
+}
+
+/// Состояние автозапуска через systemd, если юнит установлен; ошибка — состояние
+/// определить не удалось.
 pub fn systemd_autostart_status(
     unit_installed: bool,
     runner: &dyn CommandRunner,
-) -> Option<AutostartStatus> {
-    unit_installed.then(|| AutostartStatus {
-        enabled: systemd_unit_enabled(runner),
-        method: SYSTEMD_METHOD.to_string(),
-        target: "systemctl enable --now openkkm".to_string(),
+) -> Option<Result<AutostartStatus>> {
+    unit_installed.then(|| {
+        Ok(AutostartStatus {
+            enabled: systemd_unit_enabled(runner)?,
+            method: SYSTEMD_METHOD.to_string(),
+            target: "systemctl enable --now openkkm".to_string(),
+        })
     })
 }
 
-/// Отключить автозапуск юнита. Без прав (не root, polkit не разрешил) — понятная
-/// ошибка, а не ложный успех; успех подтверждается повторной проверкой.
+/// Отключить автозапуск юнита. Без прав (не root, polkit не разрешил) или без ответа
+/// `systemctl` — понятная ошибка, а не ложный успех; успех подтверждается повторной
+/// проверкой.
 pub fn disable_systemd_autostart(runner: &dyn CommandRunner) -> Result<()> {
-    if !systemd_unit_enabled(runner) {
+    if !systemd_unit_enabled(runner)? {
         return Ok(());
     }
     let out = runner
         .run("systemctl", &["--no-ask-password", "disable", SYSTEMD_UNIT])
         .map_err(|e| OpenKkmError::Storage(format!("Не удалось вызвать systemctl: {e}")))?;
-    if out.success && !systemd_unit_enabled(runner) {
+    if out.success && !systemd_unit_enabled(runner)? {
         tracing::info!("Автозапуск службы systemd openkkm.service отключён");
         return Ok(());
     }
@@ -894,13 +946,13 @@ pub fn enable_systemd_autostart(
                 .into(),
         ));
     }
-    if systemd_unit_enabled(runner) {
+    if systemd_unit_enabled(runner)? {
         return Ok(status());
     }
     let out = runner
         .run("systemctl", &["--no-ask-password", "enable", SYSTEMD_UNIT])
         .map_err(|e| OpenKkmError::Storage(format!("Не удалось вызвать systemctl: {e}")))?;
-    if out.success && systemd_unit_enabled(runner) {
+    if out.success && systemd_unit_enabled(runner)? {
         tracing::info!("Автозапуск службы systemd openkkm.service включён");
         return Ok(status());
     }
@@ -1003,14 +1055,15 @@ pub fn disable_autostart() -> Result<AutostartStatus> {
 }
 
 #[cfg(not(windows))]
-pub fn check_autostart() -> AutostartStatus {
+pub fn check_autostart() -> Result<AutostartStatus> {
     let xdg = linux_desktop_path().ok().filter(|p| p.exists());
     if let Some(st) = systemd_autostart_status(systemd_unit_installed(), &SystemRunner) {
+        let st = st?;
         if st.enabled || xdg.is_none() {
-            return st;
+            return Ok(st);
         }
     }
-    match xdg {
+    Ok(match xdg {
         Some(p) => AutostartStatus {
             enabled: true,
             method: "Linux XDG Autostart (~/.config/autostart)".to_string(),
@@ -1021,7 +1074,7 @@ pub fn check_autostart() -> AutostartStatus {
             method: "Linux XDG Autostart (~/.config/autostart)".to_string(),
             target: String::new(),
         },
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1108,13 +1161,110 @@ mod tests {
     fn systemd_check_reports_enabled_unit_as_autostart_on() {
         let on = FakeSystemctl::new("enabled", true);
         let st = systemd_autostart_status(true, &on);
-        assert!(st
+        assert!(st.as_ref().is_some_and(|s| s
             .as_ref()
-            .is_some_and(|s| s.enabled && s.method.starts_with("systemd")));
+            .is_ok_and(|s| s.enabled && s.method.starts_with("systemd"))));
         let off = FakeSystemctl::new("disabled", true);
-        assert!(systemd_autostart_status(true, &off).is_some_and(|s| !s.enabled));
+        assert!(systemd_autostart_status(true, &off).is_some_and(|s| s.is_ok_and(|s| !s.enabled)));
         assert!(systemd_autostart_status(false, &on).is_none());
-        assert!(systemd_autostart_status(true, &NoSystemctl).is_some_and(|s| !s.enabled));
+    }
+
+    /// systemctl, отвечающий как без запущенного systemd (WSL, контейнер): пустой stdout,
+    /// текст ошибки в stderr.
+    struct NoSystemdManager;
+    impl CommandRunner for NoSystemdManager {
+        fn run(&self, _: &str, _: &[&str]) -> std::io::Result<CmdOutput> {
+            Ok(CmdOutput {
+                success: false,
+                stdout: String::new(),
+                stderr: "System has not been booted with systemd as init system (PID 1). Can't operate.\n"
+                    .into(),
+            })
+        }
+    }
+
+    // Ревью п.5: ошибка выполнения `systemctl is-enabled` трактовалась как «выключен», и
+    // отключение автозапуска сообщало об успехе, не проверив юнит.
+    #[test]
+    fn systemctl_failure_is_an_error_not_disabled() {
+        for runner in [&NoSystemctl as &dyn CommandRunner, &NoSystemdManager] {
+            let status = systemd_autostart_status(true, runner);
+            assert!(
+                matches!(status, Some(Err(_))),
+                "состояние неизвестно, а не «выключен»: {status:?}"
+            );
+            let err = disable_systemd_autostart(runner)
+                .err()
+                .map(|e| e.to_string());
+            assert!(
+                err.as_deref()
+                    .is_some_and(|e| e.contains("openkkm.service") && e.contains("is-enabled")),
+                "{err:?}"
+            );
+            assert!(enable_systemd_autostart(true, runner).is_err());
+        }
+        let detail = disable_systemd_autostart(&NoSystemdManager)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            detail.contains("has not been booted with systemd"),
+            "{detail}"
+        );
+    }
+
+    // Ревью п.6: включённым считается только постоянный `enabled`; `enabled-runtime`
+    // (до перезагрузки), `static` (нет [Install]) и `alias` автозапуск не подтверждают.
+    #[test]
+    fn only_persistent_enabled_counts_as_autostart() -> Result<()> {
+        assert!(parse_is_enabled(&CmdOutput {
+            success: true,
+            stdout: "enabled\n".into(),
+            stderr: String::new(),
+        })?);
+        for state in [
+            "enabled-runtime",
+            "static",
+            "alias",
+            "linked",
+            "linked-runtime",
+            "indirect",
+            "generated",
+            "transient",
+            "masked",
+            "masked-runtime",
+            "disabled",
+            "not-found",
+        ] {
+            let out = CmdOutput {
+                success: false,
+                stdout: format!("{state}\n"),
+                stderr: String::new(),
+            };
+            assert!(!parse_is_enabled(&out)?, "{state}");
+        }
+        assert!(parse_is_enabled(&CmdOutput::default()).is_err());
+        assert!(parse_is_enabled(&CmdOutput {
+            success: false,
+            stdout: "bad\n".into(),
+            stderr: String::new(),
+        })
+        .is_err());
+
+        // Юнит включён только до перезагрузки — включение выполняет постоянный enable.
+        let runtime = FakeSystemctl::new("enabled-runtime", true);
+        let st = enable_systemd_autostart(true, &runtime)?;
+        assert!(st.enabled);
+        assert!(runtime
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| c == "systemctl --no-ask-password enable openkkm.service"));
+        let runtime = FakeSystemctl::new("enabled-runtime", true);
+        assert!(
+            systemd_autostart_status(true, &runtime).is_some_and(|s| s.is_ok_and(|s| !s.enabled))
+        );
+        Ok(())
     }
 
     #[test]
@@ -1126,7 +1276,7 @@ mod tests {
             .borrow()
             .iter()
             .any(|c| c == "systemctl --no-ask-password disable openkkm.service"));
-        assert!(!systemd_unit_enabled(&ok));
+        assert!(!systemd_unit_enabled(&ok)?);
 
         let already = FakeSystemctl::new("disabled", true);
         disable_systemd_autostart(&already)?;
@@ -1167,7 +1317,7 @@ mod tests {
             .borrow()
             .iter()
             .any(|c| c == "systemctl --no-ask-password enable openkkm.service"));
-        assert!(systemd_unit_enabled(&off));
+        assert!(systemd_unit_enabled(&off)?);
 
         let on = FakeSystemctl::new("enabled", true);
         enable_systemd_autostart(true, &on)?;

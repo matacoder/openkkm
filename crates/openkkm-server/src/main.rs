@@ -137,7 +137,13 @@ async fn async_main() {
                 }
             },
             _ => {
-                let st = openkkm_server::autostart::check_autostart();
+                let st = match openkkm_server::autostart::check_autostart() {
+                    Ok(st) => st,
+                    Err(e) => {
+                        eprintln!("Автозапуск: состояние неизвестно — {e}");
+                        std::process::exit(1);
+                    }
+                };
                 println!(
                     "Автозапуск: {} ({}) {}",
                     if st.enabled {

@@ -1152,8 +1152,21 @@ async fn set_telemetry(
     }
 }
 
-async fn get_autostart() -> impl IntoResponse {
-    Json(crate::autostart::check_autostart())
+async fn get_autostart() -> Response {
+    // Состояние, которое не удалось определить, — ошибка, а не «выключен».
+    match tokio::task::spawn_blocking(crate::autostart::check_autostart).await {
+        Ok(Ok(st)) => Json(st).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("Проверка автозапуска прервана: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 async fn set_autostart(
