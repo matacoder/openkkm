@@ -724,18 +724,38 @@ fn legacy_read_only_command(command: &str) -> bool {
     )
 }
 
-/// Фискальные и денежные команды ККТ: повтор после неизвестного исхода даёт второй
-/// фискальный документ (чек, внесение, выплату, открытие/закрытие смены, регистрацию).
+/// Фискальные и денежные команды ККТ выпущенных версий, включая составные, ответ которых
+/// сервер сохранял под именем составной команды: повтор после неизвестного исхода даёт
+/// второй фискальный документ (чек, внесение, выплату, открытие/закрытие смены,
+/// регистрацию). `CloseShiftWithSettlement` — закрытие смены на ККТ и сверка итогов на
+/// терминале, в журнале — ответ закрытия смены.
+const LEGACY_FISCAL_COMMANDS: &[&str] = &[
+    "RegisterCheck",
+    "DepositingCash",
+    "PaymentCash",
+    "OpenShift",
+    "CloseShift",
+    "CloseShiftWithSettlement",
+    "KkmRegOfd",
+];
+
 fn legacy_fiscal_command(command: &str) -> bool {
-    matches!(
-        command,
-        "RegisterCheck"
-            | "DepositingCash"
-            | "PaymentCash"
-            | "OpenShift"
-            | "CloseShift"
-            | "KkmRegOfd"
-    )
+    LEGACY_FISCAL_COMMANDS.contains(&command)
+}
+
+/// Хвост, который `CloseShiftWithSettlement` выпущенных версий добавлял к ошибке закрытия
+/// смены при неудачной сверке итогов на терминале. Сбой обмена в сверке не делает исход
+/// закрытия смены неизвестным (повтор сверки безопасен), поэтому хвост не учитывается.
+const LEGACY_SETTLEMENT_ERROR_SUFFIX: &str = " | Ошибка сверки итогов на терминале:";
+
+/// Текст ошибки, по которому определяется исход фискальной части команды.
+fn legacy_fiscal_part<'a>(command: &str, text: &'a str) -> &'a str {
+    if command == "CloseShiftWithSettlement" {
+        text.split_once(LEGACY_SETTLEMENT_ERROR_SUFFIX)
+            .map_or(text, |(kkt, _)| kkt)
+    } else {
+        text
+    }
 }
 
 /// Ошибки выпущенных версий, после которых исход отправленной устройству команды не
@@ -757,17 +777,18 @@ fn legacy_exchange_failure(text: &str) -> bool {
 }
 
 /// Денежные операции на банковском терминале.
+const LEGACY_CARD_MONEY_COMMANDS: &[&str] = &[
+    "PayByPaymentCard",
+    "ReturnPaymentByPaymentCard",
+    "CancelPaymentByPaymentCard",
+    "AuthorisationByPaymentCard",
+    "AuthConfirmationByPaymentCard",
+    "CancelAuthorisationByPaymentCard",
+    "EmergencyReversal",
+];
+
 fn legacy_card_money_command(command: &str) -> bool {
-    matches!(
-        command,
-        "PayByPaymentCard"
-            | "ReturnPaymentByPaymentCard"
-            | "CancelPaymentByPaymentCard"
-            | "AuthorisationByPaymentCard"
-            | "AuthConfirmationByPaymentCard"
-            | "CancelAuthorisationByPaymentCard"
-            | "EmergencyReversal"
-    )
+    LEGACY_CARD_MONEY_COMMANDS.contains(&command)
 }
 
 /// Признаки неизвестного исхода в текстах выпущенных версий (до 0.6.12 включительно), где
@@ -893,7 +914,8 @@ fn legacy_unknown_outcome(entry: &IdempotencyEntry) -> bool {
         r.warning.as_str(),
         r.message.as_str(),
         processing_error,
-    ];
+    ]
+    .map(|t| legacy_fiscal_part(command, t));
     if texts.iter().any(|t| has_legacy_unknown_marker(t)) {
         return true;
     }
@@ -2845,6 +2867,129 @@ mod tests {
                 "eof-card",
             ],
             &["kkt-code", "invalid", "read-only", "x-report"],
+        )?;
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Все команды, которые принимает v0.6.12 (включая составные и переименованные
+    /// обработчиком сервера), и признак «может менять фискальное или денежное состояние»:
+    /// повтор такой команды после неизвестного исхода даёт второй фискальный документ или
+    /// второе движение денег.
+    const RELEASED_COMMANDS: &[(&str, bool)] = &[
+        ("List", false),
+        ("GetServerData", false),
+        ("GetRezult", false),
+        ("GetGoodCodeData", false),
+        ("ValidationMarkingCode", false),
+        ("OnOffUnut", false),
+        // Составная: CloseShift на ККТ + Settlement на терминале, ответ CloseShift
+        // переименован в CloseShiftWithSettlement.
+        ("CloseShiftWithSettlement", true),
+        // Нефискальная печать (PrintDocument с IsFiscalCheck=false), ответ переименован.
+        ("PrintSlip", false),
+        ("PrintSbpQr", false),
+        ("RegisterCheck", true),
+        ("PrintDocument", false),
+        ("OpenShift", true),
+        ("CloseShift", true),
+        ("XReport", false),
+        ("ReportX", false),
+        ("OfdReport", false),
+        ("GetDataKKT", false),
+        ("GetCounters", false),
+        ("GetDataCheck", false),
+        ("OpenCashDrawer", false),
+        ("PrintOpenCashDrawer", false),
+        ("DepositingCash", true),
+        ("PaymentCash", true),
+        ("CancelOpenedCheck", false),
+        ("ClearCheck", false),
+        ("GetLineLength", false),
+        ("PrintLineLength", false),
+        ("KkmRegOfd", true),
+        ("RestartKKT", false),
+        ("DeviceTest", false),
+        ("GetWeight", false),
+        ("GetDataWeight", false),
+        ("ReadBarcode", false),
+        ("GetBarcode", false),
+        ("PrintSlipOnTerminal", false),
+        ("PayByPaymentCard", true),
+        ("ReturnPaymentByPaymentCard", true),
+        ("CancelPaymentByPaymentCard", true),
+        ("Settlement", false),
+        ("TerminalReport", false),
+        ("AuthorisationByPaymentCard", true),
+        ("AuthConfirmationByPaymentCard", true),
+        ("CancelAuthorisationByPaymentCard", true),
+        ("DoAdditionalAction", false),
+        ("EmergencyReversal", true),
+        ("TransactionDetails", false),
+        ("PlugAndPlay", false),
+    ];
+
+    /// Ревью: каждая команда выпущенной версии, меняющая фискальное или денежное
+    /// состояние, — в списке фискальных или денежных; команды только для чтения — нет.
+    #[test]
+    fn every_released_state_changing_command_is_classified() {
+        for &(command, changes_state) in RELEASED_COMMANDS {
+            let fiscal = legacy_fiscal_command(command);
+            let card = legacy_card_money_command(command);
+            assert_eq!(fiscal || card, changes_state, "{command}");
+            assert!(!(fiscal && card), "{command} в обоих списках");
+            if changes_state {
+                assert!(!legacy_read_only_command(command), "{command}");
+            }
+        }
+        for command in LEGACY_FISCAL_COMMANDS
+            .iter()
+            .chain(LEGACY_CARD_MONEY_COMMANDS)
+        {
+            assert!(
+                RELEASED_COMMANDS.iter().any(|&(c, s)| c == *command && s),
+                "{command} нет в списке команд выпущенной версии"
+            );
+        }
+    }
+
+    /// Ревью: v0.6.12 выполняла CloseShiftWithSettlement как CloseShift на ККТ и
+    /// переименовывала ответ. Сбой обмена с ККТ после отправки закрытия смены сохранялся как
+    /// `Status=2` — повтор закрыл бы следующую смену. Исход неизвестен. Ошибка ККТ с кодом
+    /// остаётся ошибкой, даже если затем не удалась сверка итогов на терминале (её повтор
+    /// безопасен).
+    #[tokio::test]
+    async fn released_close_shift_with_settlement_exchange_failure_is_indeterminate() -> TestResult
+    {
+        let path = path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let lrc = "Ошибка протокола (ShtrihM): Ошибка LRC кадра Штрих-М: получено 0x1A, \
+                   ожидалось 0x2B";
+        let eof = "Ошибка транспорта (COM3@115200): Соединение разорвано удаленной стороной";
+        let settlement_eof = format!("Ошибка сверки итогов на терминале: {eof}");
+        let lines = [
+            released_error_line("cs-lrc", "CloseShiftWithSettlement", lrc),
+            released_error_line(
+                "cs-eof-both",
+                "CloseShiftWithSettlement",
+                &format!("{eof} | {settlement_eof}"),
+            ),
+            released_error_line(
+                "cs-kkt-code",
+                "CloseShiftWithSettlement",
+                &format!("Ошибка ККТ (код 22): смена не открыта | {settlement_eof}"),
+            ),
+            released_error_line("settle-eof", "Settlement", eof),
+            released_error_line("sbp-lrc", "PrintSbpQr", lrc),
+        ];
+        let wal: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&path, wal)?;
+        assert_recovered(
+            &path,
+            &["cs-lrc", "cs-eof-both"],
+            &["cs-kkt-code", "settle-eof", "sbp-lrc"],
         )?;
         cleanup(&path);
         Ok(())

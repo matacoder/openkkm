@@ -142,9 +142,22 @@ fi
 cat "$FAKE_CURL_BODY"
 EOF
 # Заглушка systemctl. С FAKE_STATE (файл с кодом is-active) моделирует службу:
-# start/restart запускают бинарник FAKE_BIN — бинарник с меткой BROKEN не стартует.
+# start/restart запускают бинарник FAKE_BIN — бинарник с меткой BROKEN не стартует;
+# в FAKE_RUNNING — версия работающей службы (пусто, если служба остановлена).
+# FAKE_FAIL_ONCE=<подкоманда> — первый её вызов завершается ошибкой; FAKE_KILL_ONCE —
+# первый вызов прерывает установщик сигналом TERM (как Ctrl+C или обрыв SSH).
 cat >"$FT/bin/systemctl" <<'EOF'
 #!/bin/sh
+if [ "$1" = "${FAKE_FAIL_ONCE:-}" ] && [ ! -e "$FAKE_FAIL_MARK" ]; then
+    : >"$FAKE_FAIL_MARK"
+    printf 'systemctl %s FAILED\n' "$1" >>"$FAKE_LOG"
+    exit 1
+fi
+if [ "$1" = "${FAKE_KILL_ONCE:-}" ] && [ ! -e "$FAKE_FAIL_MARK" ]; then
+    : >"$FAKE_FAIL_MARK"
+    printf 'systemctl %s KILLED\n' "$1" >>"$FAKE_LOG"
+    kill -TERM "$PPID"
+fi
 case "$1" in
 show)
     n=$(cat "$FAKE_RESTARTS" 2>/dev/null || echo 0)
@@ -157,22 +170,37 @@ is-active)
     fi
     exit "${FAKE_ACTIVE_RC:-0}"
     ;;
-start | restart | stop | enable)
+start | restart | stop | enable | daemon-reload)
     ver=$(sed -n 2p "${FAKE_BIN:-/dev/null}" 2>/dev/null)
-    printf 'systemctl %s %s (%s)\n' "$1" "$2" "$ver" >>"$FAKE_LOG"
+    printf 'systemctl %s %s (%s)\n' "$1" "${2:-}" "$ver" >>"$FAKE_LOG"
     [ -n "${FAKE_STATE:-}" ] || exit 0
     case "$1" in
-    stop) printf '3\n' >"$FAKE_STATE" ;;
+    stop)
+        printf '3\n' >"$FAKE_STATE"
+        : >"$FAKE_RUNNING"
+        ;;
     start | restart)
         if grep -q BROKEN "$FAKE_BIN"; then
             printf '3\n' >"$FAKE_STATE"
+            : >"$FAKE_RUNNING"
         else
             printf '0\n' >"$FAKE_STATE"
+            printf '%s\n' "$ver" >"$FAKE_RUNNING"
         fi
         ;;
     esac
     ;;
 esac
+EOF
+# Заглушка mv: с FAKE_FAIL_ONCE=mv первый вызов завершается ошибкой.
+cat >"$FT/bin/mv" <<'EOF'
+#!/bin/sh
+if [ "${FAKE_FAIL_ONCE:-}" = mv ] && [ ! -e "$FAKE_FAIL_MARK" ]; then
+    : >"$FAKE_FAIL_MARK"
+    printf 'mv FAILED\n' >>"$FAKE_LOG"
+    exit 1
+fi
+exec /bin/mv "$@"
 EOF
 # Заглушка install: копирует файл (владелец и права в проверке не важны).
 cat >"$FT/bin/install" <<'EOF'
@@ -234,8 +262,10 @@ run_install_fn() {
         PATH="$FT/bin:$PATH"
         FAKE_LOG="$FT/log"
         FAKE_RESTARTS="$FT/restarts"
+        FAKE_FAIL_MARK="$FT/failmark"
+        FAKE_RUNNING="$FT/running"
         FAKE_CURL_BODY="${FAKE_CURL_BODY:-$FT/health.json}"
-        export PATH FAKE_LOG FAKE_RESTARTS FAKE_CURL_BODY
+        export PATH FAKE_LOG FAKE_RESTARTS FAKE_CURL_BODY FAKE_FAIL_MARK FAKE_RUNNING
         export OPENKKM_INSTALL_SOURCE_ONLY=1
         # shellcheck disable=SC1090,SC1091
         . "$INSTALL"
@@ -255,7 +285,7 @@ expect() {
     want=$2
     shift 2
     : >"$FT/log"
-    rm -f "$FT/restarts"
+    rm -f "$FT/restarts" "$FT/failmark"
     if "$@"; then got=0; else got=fail; fi
     if [ "$got" = "$want" ]; then
         ok "install.sh: $what"
@@ -275,7 +305,8 @@ log_has() {
 # Сбросить параметры заглушек перед очередным случаем.
 reset_fakes() {
     FAKE_OWNER=root FAKE_READ_FAIL=0 FAKE_CURL_RC=0 FAKE_ACTIVE_RC=0 FAKE_CRASH=0
-    export FAKE_OWNER FAKE_READ_FAIL FAKE_CURL_RC FAKE_ACTIVE_RC FAKE_CRASH
+    FAKE_FAIL_ONCE='' FAKE_KILL_ONCE=''
+    export FAKE_OWNER FAKE_READ_FAIL FAKE_CURL_RC FAKE_ACTIVE_RC FAKE_CRASH FAKE_FAIL_ONCE FAKE_KILL_ONCE
 }
 
 reset_fakes
@@ -356,8 +387,10 @@ run_update() {
     if [ "${2:-}" = old ]; then
         fake_bin "$FT/dest/openkkm-server" 0.6.12
         printf '0\n' >"$FT/state"
+        sed -n 2p "$FT/dest/openkkm-server" >"$FT/running"
     else
         printf '3\n' >"$FT/state"
+        : >"$FT/running"
     fi
     FAKE_STATE="$FT/state" FAKE_BIN="$FT/dest/openkkm-server" TEST_BIN_DEST="$FT/dest/openkkm-server" \
         run_install_fn update_binary "$1"
@@ -433,6 +466,40 @@ fi
 
 reset_fakes
 expect "первая установка: служба не стартует — ошибка" fail run_update "$FT/new-broken"
+
+# Работает прежняя версия, установлена прежняя, .new не остался.
+previous_restored() {
+    installed_is 0.6.12
+    if grep -q "^# 0.6.12" "$FT/running" 2>/dev/null; then
+        ok "install.sh: $1: работает прежняя версия"
+    else
+        err "install.sh: $1: прежняя версия не работает (работает «$(cat "$FT/running")»): $(tr '\n' ';' <"$FT/log")"
+    fi
+    service_state_is 0 "$1: служба активна"
+    if [ -e "$FT/dest/openkkm-server.new" ]; then
+        err "install.sh: $1: остался $FT/dest/openkkm-server.new"
+    fi
+}
+
+# Каждая точка отказа обновления: ошибка установки и работающая прежняя версия.
+for point in daemon-reload enable stop mv restart; do
+    reset_fakes
+    FAKE_FAIL_ONCE=$point
+    export FAKE_FAIL_ONCE
+    expect "обновление: сбой «$point» — ошибка установки" fail run_update "$FT/new-ok" old
+    log_has "$point FAILED"
+    previous_restored "сбой «$point»"
+done
+
+# Прерывание установщика (SIGTERM) после остановки службы и замены бинарника.
+reset_fakes
+FAKE_KILL_ONCE=restart
+export FAKE_KILL_ONCE
+expect "обновление: прерывание после остановки службы — ошибка установки" fail \
+    run_update "$FT/new-ok" old
+log_has "restart KILLED"
+previous_restored "прерывание после остановки службы"
+reset_fakes
 rm -rf "$FT"
 
 # Сверка тега релиза с версией workspace: скрипт и его вызов в release.yml.
