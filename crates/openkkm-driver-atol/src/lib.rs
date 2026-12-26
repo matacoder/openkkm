@@ -1296,6 +1296,28 @@ impl Atol5Driver {
         total_timeout: Duration,
         operation: impl FnOnce(&T) -> Result<Value> + Send + 'static,
     ) -> Result<Value> {
+        Self::run_dto_call_until(
+            session,
+            busy,
+            hold,
+            total_timeout,
+            tokio::time::sleep(total_timeout),
+            operation,
+        )
+        .await
+    }
+
+    /// Как [`Self::run_dto_call`], но тайм-аут наступает по завершении `deadline`
+    /// (`total_timeout` — только для текста ошибки). Тесты задают момент тайм-аута событием,
+    /// а не временем, и не зависят от скорости машины.
+    async fn run_dto_call_until<T: Send + ?Sized + 'static>(
+        session: &Arc<Mutex<T>>,
+        busy: &Arc<AtomicBool>,
+        hold: Option<KktHold>,
+        total_timeout: Duration,
+        deadline: impl std::future::Future<Output = ()>,
+        operation: impl FnOnce(&T) -> Result<Value> + Send + 'static,
+    ) -> Result<Value> {
         let guard = Arc::clone(session).try_lock_owned().map_err(|_| {
             OpenKkmError::InvalidRequest(
                 "Предыдущий вызов АТОЛ ещё выполняется, дождитесь завершения".into(),
@@ -1315,12 +1337,17 @@ impl Atol5Driver {
             drop(call);
             result
         });
-        match tokio::time::timeout(total_timeout, &mut join).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(e)) => Err(OpenKkmError::Internal(format!(
+        let finished = tokio::select! {
+            biased;
+            res = &mut join => Some(res),
+            () = deadline => None,
+        };
+        match finished {
+            Some(Ok(res)) => res,
+            Some(Err(e)) => Err(OpenKkmError::Internal(format!(
                 "Сбой задачи АТОЛ DTO10: {e}"
             ))),
-            Err(_) => {
+            None => {
                 // Отменяет ещё не начатую задачу. Запущенная DLL удержит сессию и блокировку
                 // ККТ до возврата; до него operation_in_flight() сообщает, что устройство
                 // занято, а другие экземпляры драйвера этой ККТ — что ККТ занята.
@@ -3107,18 +3134,37 @@ mod tests {
         Atol5Driver::new(cfg, Box::new(MockTransport::new("mock-atol")))
     }
 
+    /// Тайм-аут, который наступает только после того, как вызов DLL действительно начался
+    /// (событие `started`), — тест не зависит от скорости запуска блокирующей задачи.
+    fn started_then_timeout() -> (
+        impl std::future::Future<Output = ()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        (
+            async move {
+                let _ = started_rx.await;
+            },
+            started_tx,
+        )
+    }
+
     #[tokio::test]
     async fn timed_out_dll_keeps_exclusive_session() {
         let session = Arc::new(Mutex::new(()));
         let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (deadline, started) = started_then_timeout();
         let busy = Arc::new(AtomicBool::new(false));
-        let result = Atol5Driver::run_dto_call(
+        let result = Atol5Driver::run_dto_call_until(
             &session,
             &busy,
             None,
             Duration::from_millis(20),
+            deadline,
             move |_| {
-                let _ = wait.recv_timeout(Duration::from_secs(2));
+                let _ = started.send(());
+                // Вызов DLL «завис» до сигнала теста (или до завершения теста).
+                let _ = wait.recv();
                 Ok(json!({}))
             },
         )
@@ -3133,48 +3179,58 @@ mod tests {
             .is_err()
         );
         let _ = release.send(());
-        assert!(tokio::time::timeout(Duration::from_secs(1), session.lock())
-            .await
-            .is_ok());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(30), session.lock())
+                .await
+                .is_ok()
+        );
     }
 
     /// Тайм-аут во время вызова DLL: вызов продолжается, и до его возврата драйвер сообщает
     /// об операции на устройстве — сервер не разрешит замену/остановку устройства.
+    /// Порядок задан событиями (вызов начался → тайм-аут → проверка → освобождение), а не
+    /// задержками: тест детерминирован на любой загрузке машины.
     #[tokio::test]
     async fn timed_out_dll_call_keeps_operation_in_flight() {
         let drv = test_driver();
         let session = Arc::new(Mutex::new(()));
         let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (deadline, started) = started_then_timeout();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
         assert!(!drv.operation_in_flight());
-        let result = Atol5Driver::run_dto_call(
+        let result = Atol5Driver::run_dto_call_until(
             &session,
             &drv.dll_busy,
             None,
             Duration::from_millis(20),
+            deadline,
             move |_| {
-                let _ = wait.recv_timeout(Duration::from_secs(5));
+                let _ = started.send(());
+                let _ = wait.recv();
+                let _ = finished_tx.send(());
                 Ok(json!({}))
             },
         )
         .await;
         assert!(matches!(result, Err(OpenKkmError::Timeout { .. })));
         assert!(drv.operation_in_flight(), "вызов DLL ещё идёт");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
         assert!(drv.operation_in_flight(), "вызов DLL ещё идёт");
         let _ = release.send(());
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while drv.operation_in_flight() && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        // Вызов DLL вернулся; признак снимается при освобождении сессии сразу после возврата.
+        assert!(tokio::time::timeout(Duration::from_secs(30), finished_rx)
+            .await
+            .is_ok_and(|r| r.is_ok()));
+        let freed = tokio::time::timeout(Duration::from_secs(30), session.lock()).await;
+        assert!(freed.is_ok(), "сессия освобождена после возврата DLL");
+        drop(freed);
         assert!(!drv.operation_in_flight(), "вызов DLL завершился");
-        // Сессия освобождена после сброса признака.
-        assert!(session.try_lock().is_ok());
         // Успешный вызов не оставляет признак.
         let ok = Atol5Driver::run_dto_call(
             &session,
             &drv.dll_busy,
             None,
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             |_| Ok(json!({})),
         )
         .await;
