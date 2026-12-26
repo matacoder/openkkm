@@ -1,7 +1,7 @@
 use crate::autostart;
 use crate::browsers;
 use crate::http::{build_router, AppState};
-use crate::manager::DeviceManager;
+use crate::manager::{DeviceManager, SHUTDOWN_DRAIN_LIMIT};
 use crate::tray;
 use crate::updater::AutoUpdater;
 use openkkm_core::{AppConfig, OpenKkmError, Result};
@@ -24,7 +24,7 @@ pub async fn run_server_with_desktop(
     config_path: Option<PathBuf>,
     silent: bool,
     tray_shutdown_tx: Option<watch::Sender<bool>>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     crate::updater::cleanup_old_update_artifacts();
 
@@ -112,6 +112,11 @@ pub async fn run_server_with_desktop(
         }
     }
 
+    // HTTP(S) останавливается не по сигналу остановки, а после того, как завершились все
+    // принятые команды (см. [`stop_gracefully`]): до этого клиенты получают отказ
+    // «сервер останавливается» и могут узнать результат через GetRezult.
+    let (http_stop_tx, http_stop_rx) = watch::channel(false);
+
     // Optional HTTPS server with rustls (uses configured cert/key or auto-generated self-signed localhost cert)
     let mut https_handle = None;
     if let Some(https_port) = config.server.https_port {
@@ -127,7 +132,7 @@ pub async fn run_server_with_desktop(
                 let https_router = router.clone();
                 let handle = axum_server::Handle::new();
                 let handle_for_stop = handle.clone();
-                let mut sd = shutdown_rx.clone();
+                let mut sd = http_stop_rx.clone();
                 tokio::spawn(async move {
                     let _ = sd.wait_for(|v| *v).await;
                     handle_for_stop.graceful_shutdown(Some(std::time::Duration::from_secs(5)));
@@ -194,23 +199,33 @@ pub async fn run_server_with_desktop(
         }
     }
 
-    // Сигнал остановки сразу завершает потоки событий (SSE) Web UI.
-    let mgr_stop = manager.clone();
-    let mut stop_rx = shutdown_rx.clone();
-    tokio::spawn(async move {
-        if stop_rx.wait_for(|v| *v).await.is_ok() {
-            mgr_stop.begin_shutdown();
-        }
-    });
+    // Единая процедура остановки для всех путей: сигнал SIGTERM/Ctrl+C, остановка службы
+    // Windows, /api/shutdown, «Выход» в трее, установка обновления — все они приходят сюда
+    // через `shutdown_rx`. Если HTTP-сервер завершился сам, устройства останавливаются так же.
+    let (died_tx, mut died_rx) = watch::channel(false);
+    let stopper = {
+        let manager = manager.clone();
+        let gate = updater.gate().clone();
+        let mut stop_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = stop_rx.wait_for(|v| *v) => {}
+                _ = died_rx.wait_for(|v| *v) => {}
+            }
+            stop_gracefully(&manager, &gate, SHUTDOWN_DRAIN_LIMIT, &http_stop_tx).await;
+        })
+    };
+    let mut http_stop = http_stop_rx.clone();
     let http_res = serve_with_bounded_shutdown(
         listener,
         router,
         async move {
-            let _ = shutdown_rx.wait_for(|v| *v).await;
+            let _ = http_stop.wait_for(|v| *v).await;
         },
         GRACEFUL_SHUTDOWN_LIMIT,
     )
     .await;
+    died_tx.send_replace(true);
 
     if let Some(h) = https_handle {
         // HTTPS останавливается с graceful-ожиданием 5 с; зависшее соединение не должно
@@ -223,13 +238,45 @@ pub async fn run_server_with_desktop(
         }
     }
 
+    if let Err(e) = stopper.await {
+        tracing::error!(error = %e, "Задача остановки устройств завершилась сбоем");
+    }
+
+    http_res.map_err(|e| OpenKkmError::Internal(format!("HTTP server error: {e}")))
+}
+
+/// Штатная остановка сервера (общая для всех путей остановки):
+/// 1. закрыть приём новых команд — они получают отказ `DeviceBusy` «сервер останавливается»;
+/// 2. дождаться завершения всех принятых команд, включая асинхронные (`Status=1`) и фоновые
+///    операции на устройствах, не дольше `limit` (ход ожидания — в журнале каждые 10 с);
+/// 3. остановить HTTP(S) (`http_stop`) и акторы устройств.
+///
+/// Актор ККТ не получает `Shutdown`, пока выполняется команда, которая будет его
+/// использовать: чек с оплатой картой, ждущий одобрения на терминале, будет пробит.
+pub async fn stop_gracefully(
+    manager: &DeviceManager,
+    gate: &crate::updater::InstallGate,
+    limit: std::time::Duration,
+    http_stop: &watch::Sender<bool>,
+) {
+    manager.begin_shutdown();
+    tracing::info!(
+        limit_secs = limit.as_secs(),
+        "Остановка OpenKKM: приём новых команд закрыт, ожидание завершения принятых"
+    );
+    manager.audit().log_system(
+        "INFO",
+        "Остановка OpenKKM: приём новых команд закрыт, ожидание завершения принятых",
+    );
+    manager
+        .drain_for_shutdown(gate, limit, crate::manager::SHUTDOWN_DRAIN_LOG_EVERY)
+        .await;
+    http_stop.send_replace(true);
     tracing::info!("Shutting down device actors and releasing COM/TCP ports...");
     manager
         .audit()
         .log_system("INFO", "OpenKKM завершает работу");
     manager.shutdown_all().await;
-
-    http_res.map_err(|e| OpenKkmError::Internal(format!("HTTP server error: {e}")))
 }
 
 /// Сколько новый экземпляр ждёт, пока прежний освободит каталог данных: штатная остановка
@@ -773,6 +820,10 @@ pub mod win_service {
         }
     }
 
+    /// Дескриптор состояния службы: обработчик команд SCM сообщает «останавливается».
+    static STATUS_HANDLE: OnceLock<windows_service::service_control_handler::ServiceStatusHandle> =
+        OnceLock::new();
+
     fn run_windows_service() -> openkkm_core::Result<()> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let status_handle =
@@ -780,6 +831,20 @@ pub mod win_service {
                 SERVICE_NAME,
                 move |control_event| match control_event {
                     ServiceControl::Stop | ServiceControl::Shutdown => {
+                        // Остановка ждёт завершения принятых команд (до SHUTDOWN_DRAIN_LIMIT):
+                        // SCM получает «останавливается» с запасом по времени.
+                        if let Some(h) = STATUS_HANDLE.get() {
+                            let _ = h.set_service_status(ServiceStatus {
+                                service_type: ServiceType::OWN_PROCESS,
+                                current_state: ServiceState::StopPending,
+                                controls_accepted: ServiceControlAccept::empty(),
+                                exit_code: ServiceExitCode::Win32(0),
+                                checkpoint: 1,
+                                wait_hint: crate::manager::SHUTDOWN_DRAIN_LIMIT
+                                    + Duration::from_secs(30),
+                                process_id: None,
+                            });
+                        }
                         let _ = shutdown_tx.send(true);
                         ServiceControlHandlerResult::NoError
                     }
@@ -790,6 +855,7 @@ pub mod win_service {
             .map_err(|e| {
                 openkkm_core::OpenKkmError::Internal(format!("SCM handler register failed: {e}"))
             })?;
+        let _ = STATUS_HANDLE.set(status_handle);
 
         let _ = status_handle.set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,

@@ -998,7 +998,10 @@ async fn execute_handler(
 
     // Во время установки обновления или остановки сервера новые команды не начинаются:
     // проверка «нет операций в полёте» уже выполнена.
-    let Some(_permit) = state.updater.gate().enter() else {
+    // GetRezult только читает журнал команд: во время остановки (пока сервер дожидается
+    // принятых команд) учётная система узнаёт по нему результат асинхронной команды.
+    let permit = state.updater.gate().enter();
+    if permit.is_none() && req.command != "GetRezult" {
         let mut resp = CommandResponse::error(
             req.command.clone(),
             req.id_command.clone().unwrap_or_default(),
@@ -1008,7 +1011,7 @@ async fn execute_handler(
         );
         resp.error_kind = Some(openkkm_core::api::ERROR_KIND_BUSY.into());
         return (StatusCode::OK, Json(resp)).into_response();
-    };
+    }
     if uri.path() == "/Execute/async" {
         req.wait_timeout = Some(0);
     }

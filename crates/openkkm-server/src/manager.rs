@@ -810,6 +810,44 @@ const IN_FLIGHT_POLL: Duration = Duration::from_secs(1);
 
 /// Сколько остановка сервера ждёт завершения фоновых операций на устройствах.
 const IN_FLIGHT_SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+/// Сколько штатная остановка сервера ждёт завершения уже принятых команд (оплата на
+/// PIN-pad с вводом ПИН-кода и последующий чек). Юнит systemd даёт процессу больше
+/// (`TimeoutStopSec=330`), чтобы остановка не прерывалась принудительно.
+pub const SHUTDOWN_DRAIN_LIMIT: Duration = Duration::from_secs(300);
+/// Как часто остановка пишет в журнал, чего она ждёт.
+pub const SHUTDOWN_DRAIN_LOG_EVERY: Duration = Duration::from_secs(10);
+/// Период проверки завершения команд при остановке.
+const SHUTDOWN_DRAIN_POLL: Duration = Duration::from_millis(50);
+
+/// Незавершённая работа, которой ждёт остановка сервера.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingWork {
+    /// Команды, прошедшие барьер приёма.
+    entered: usize,
+    /// Меняющие состояние команды (включая асинхронные).
+    active: usize,
+    /// Команды, переданные акторам устройств.
+    on_devices: usize,
+    /// Устройства с фоновой операцией.
+    in_flight: usize,
+}
+
+impl PendingWork {
+    fn is_idle(&self) -> bool {
+        self.entered == 0 && self.active == 0 && self.on_devices == 0 && self.in_flight == 0
+    }
+}
+
+impl std::fmt::Display for PendingWork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "принято команд: {}, меняющих состояние: {}, у устройств: {}, фоновых операций: {}",
+            self.entered, self.active, self.on_devices, self.in_flight
+        )
+    }
+}
+
 /// Период проверки операции на устройстве, пока актор ждёт её завершения перед остановкой.
 const SHUTDOWN_IN_FLIGHT_POLL: Duration = Duration::from_millis(100);
 
@@ -1540,6 +1578,74 @@ impl DeviceManager {
     pub async fn shutdown_all(&self) {
         self.begin_shutdown();
         self.shutdown_all_within(IN_FLIGHT_SHUTDOWN_WAIT).await;
+    }
+
+    /// Что ещё выполняется: команды, прошедшие барьер `gate`, меняющие состояние команды
+    /// (в том числе асинхронные, ответившие `Status=1`), команды у акторов и фоновые
+    /// операции на устройствах (оплата на PIN-pad после тайм-аута ответа).
+    fn pending_work(&self, gate: &crate::updater::InstallGate) -> PendingWork {
+        PendingWork {
+            entered: gate.entered(),
+            active: self.active_commands.load(Ordering::SeqCst),
+            on_devices: self.busy_devices.iter().map(|e| *e.value()).sum(),
+            in_flight: self
+                .actors
+                .iter()
+                .filter(|e| e.in_flight.load(Ordering::SeqCst))
+                .count(),
+        }
+    }
+
+    /// Первый шаг штатной остановки сервера — общий для всех путей (сигнал SIGTERM/Ctrl+C,
+    /// остановка службы Windows, `/api/shutdown`, «Выход» в трее, установка обновления):
+    /// закрыть приём новых команд (они получают отказ `DeviceBusy` «сервер
+    /// останавливается») и дождаться завершения всех уже принятых, включая асинхронные и
+    /// фоновые операции на устройствах. Только после этого останавливаются акторы
+    /// ([`Self::shutdown_all`]): например, чек с оплатой картой, ждущий одобрения на
+    /// терминале, после оплаты будет пробит на ККТ, а не потерян.
+    ///
+    /// Ожидание ограничено `limit`, ход ожидания пишется в журнал каждые `log_every`.
+    /// `false` — предел истёк: незавершённые команды остаются в журнале команд (WAL) в
+    /// состоянии «выполняется», и при следующем запуске восстанавливаются как «исход
+    /// неизвестен» (с данными оплаты, если она была одобрена).
+    pub async fn drain_for_shutdown(
+        &self,
+        gate: &crate::updater::InstallGate,
+        limit: Duration,
+        log_every: Duration,
+    ) -> bool {
+        gate.close_for_exit();
+        let start = tokio::time::Instant::now();
+        let mut next_log = start + log_every;
+        loop {
+            let pending = self.pending_work(gate);
+            if pending.is_idle() {
+                if start.elapsed() >= SHUTDOWN_DRAIN_POLL {
+                    tracing::info!("Остановка: все принятые команды завершены");
+                }
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= start + limit {
+                let msg = format!(
+                    "Остановка: команды не завершились за {} с ({pending}) — сервер останавливается без них. \
+                     После запуска их исход будет «неизвестен»: выполните сверку (GetRezult, GetDataKKT)",
+                    limit.as_secs()
+                );
+                tracing::error!("{msg}");
+                self.audit.log_system("ERROR", &msg);
+                return false;
+            }
+            if now >= next_log {
+                tracing::warn!(
+                    waited_secs = (now - start).as_secs(),
+                    limit_secs = limit.as_secs(),
+                    "Остановка: ожидание завершения принятых команд ({pending})"
+                );
+                next_log += log_every;
+            }
+            tokio::time::sleep(SHUTDOWN_DRAIN_POLL).await;
+        }
     }
 
     /// Остановка акторов. Устройство с фоновой операцией ждём не дольше `wait`;
@@ -6247,6 +6353,152 @@ mod late_result_tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         cond()
+    }
+
+    async fn post_execute(
+        app: &axum::Router,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<CommandResponse> {
+        use tower::ServiceExt;
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let resp = match app.clone().oneshot(req).await {
+            Ok(resp) => resp,
+            Err(never) => match never {},
+        };
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        serde_json::from_slice(&bytes).map_err(|e| OpenKkmError::Internal(e.to_string()))
+    }
+
+    // Ревью п.1 (критично): остановка по SIGTERM/Ctrl+C/systemctl stop шла в обход барьера
+    // приёма команд — свободный актор ККТ сразу получал Shutdown, пока терминал ждал оплату
+    // асинхронного чека, и после одобрения чек пробить было некому. Теперь общая процедура
+    // остановки закрывает приём, дожидается принятой команды (чек пробит) и только потом
+    // останавливает устройства; новые команды во время остановки получают DeviceBusy.
+    #[tokio::test]
+    async fn sigterm_stop_waits_for_async_card_check_and_refuses_new_commands() -> Result<()> {
+        let h = harness_with(
+            1,
+            DeviceKind::KktEmulator,
+            None,
+            |cfg| cfg.devices.clear(),
+            |_| {},
+        )?;
+        let pinpad = Arc::new(tokio::sync::Notify::new());
+        let terminal_seen: Arc<Mutex<Vec<CommandRequest>>> = Arc::default();
+        let cfg7 = mock_cfg(7, DeviceKind::SberbankPilot);
+        h.mgr.spawn_actor_with_driver(
+            cfg7.clone(),
+            Box::new(MockDriver {
+                cfg: cfg7,
+                script: Arc::default(),
+                late: Arc::default(),
+                gate: Some(Arc::clone(&pinpad)),
+                seen: Arc::clone(&terminal_seen),
+                validator: Arc::default(),
+                busy: Arc::default(),
+            }),
+        )?;
+        let updater = crate::updater::AutoUpdater::new(Default::default());
+        let app = crate::http::build_router(crate::http::AppState {
+            manager: Arc::clone(&h.mgr),
+            updater: Arc::clone(&updater),
+            auth_user: String::new(),
+            auth_password: String::new(),
+            shutdown_tx: None,
+        });
+        let mut body = serde_json::to_value(sale("async-sale")?)
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        body["Timeout"] = serde_json::json!(60);
+        let accepted = post_execute(&app, "/Execute/async", body).await?;
+        assert_eq!(accepted.status, ExecuteStatus::Run, "{accepted:?}");
+        let seen = Arc::clone(&terminal_seen);
+        assert!(
+            wait_until(|| seen.lock().map(|s| s.len()).unwrap_or(0) == 1, 10).await,
+            "терминал ждёт оплату"
+        );
+
+        // Сигнал остановки: та же функция, что вызывается по SIGTERM.
+        let (http_stop_tx, http_stop_rx) = watch::channel(false);
+        let stop = {
+            let mgr = Arc::clone(&h.mgr);
+            let gate = updater.gate().clone();
+            tokio::spawn(async move {
+                crate::service::stop_gracefully(
+                    &mgr,
+                    &gate,
+                    Duration::from_secs(60),
+                    &http_stop_tx,
+                )
+                .await;
+            })
+        };
+        let gate = updater.gate().clone();
+        assert!(
+            wait_until(|| gate.enter().is_none(), 10).await,
+            "приём команд закрыт"
+        );
+        // Новая команда во время остановки — DeviceBusy, до устройства не доходит.
+        let refused = post_execute(
+            &app,
+            "/Execute",
+            serde_json::json!({"Command":"XReport","NumDevice":1,"IdCommand":"during-stop"}),
+        )
+        .await?;
+        assert_eq!(refused.status, ExecuteStatus::Error, "{refused:?}");
+        assert_eq!(
+            refused.error_kind.as_deref(),
+            Some(openkkm_core::api::ERROR_KIND_BUSY)
+        );
+        assert_eq!(refused.error, crate::updater::SHUTDOWN_IN_PROGRESS_MESSAGE);
+        // Результат принятой команды можно запросить, пока остановка ждёт.
+        let polled = post_execute(
+            &app,
+            "/Execute",
+            serde_json::json!({"Command":"GetRezult","IdCommand":"async-sale"}),
+        )
+        .await?;
+        assert_ne!(
+            polled.error_kind.as_deref(),
+            Some(openkkm_core::api::ERROR_KIND_BUSY)
+        );
+        // Пока терминал ждёт ПИН-код, ни устройства, ни HTTP не останавливаются.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!stop.is_finished(), "остановка ждёт принятую команду");
+        assert!(!*http_stop_rx.borrow());
+        let kkt_alive = h.mgr.actors.get(&1).map(|a| !a.tx.is_closed());
+        assert_eq!(kkt_alive, Some(true), "актор ККТ не получил Shutdown");
+
+        // Покупатель ввёл ПИН-код: оплата одобрена, чек пробивается, затем остановка.
+        pinpad.notify_one();
+        tokio::time::timeout(Duration::from_secs(30), stop)
+            .await
+            .map_err(|_| OpenKkmError::Internal("остановка не завершилась".into()))?
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let fiscal: Vec<String> = h
+            .seen
+            .lock()
+            .map(|s| s.iter().map(|r| r.command.clone()).collect())
+            .unwrap_or_default();
+        assert_eq!(fiscal, vec!["RegisterCheck".to_string()], "чек пробит");
+        let record = h.mgr.store.get("async-sale");
+        assert!(
+            record
+                .as_ref()
+                .is_some_and(|r| r.status == ExecuteStatus::Ok && !r.response.indeterminate),
+            "{record:?}"
+        );
+        assert!(*http_stop_rx.borrow(), "HTTP останавливается после команд");
+        let all_stopped = h.mgr.actors.iter().all(|a| a.tx.is_closed());
+        assert!(all_stopped, "устройства остановлены после чека");
+        Ok(())
     }
 
     async fn shutdown_status(app: &axum::Router) -> Result<axum::http::StatusCode> {

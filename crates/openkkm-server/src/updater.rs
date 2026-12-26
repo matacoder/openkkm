@@ -590,6 +590,9 @@ const SHUTDOWN_GATE_BUSY_MESSAGE: &str = "OpenKKM уже останавлива�
 #[derive(Default)]
 struct GateInner {
     installing: std::sync::atomic::AtomicBool,
+    /// Сервер останавливается: барьер закрыт до выхода процесса и не открывается снова,
+    /// даже если параллельная установка обновления отпустит свою блокировку.
+    exiting: std::sync::atomic::AtomicBool,
     entered: std::sync::atomic::AtomicUsize,
     /// Почему барьер закрыт (обновление или остановка) — текст отказа командам.
     reason: Mutex<&'static str>,
@@ -634,10 +637,24 @@ impl InstallGate {
         use std::sync::atomic::Ordering::SeqCst;
         self.inner.entered.fetch_add(1, SeqCst);
         let permit = CommandPermit(Arc::clone(&self.inner));
-        if self.inner.installing.load(SeqCst) {
+        if self.inner.installing.load(SeqCst) || self.inner.exiting.load(SeqCst) {
             return None;
         }
         Some(permit)
+    }
+
+    /// Закрыть барьер до завершения процесса (остановка сервера): новые команды сразу
+    /// получают отказ «сервер останавливается». Уже принятые команды не прерываются —
+    /// их завершения ждёт [`crate::manager::DeviceManager::drain_for_shutdown`].
+    pub fn close_for_exit(&self) {
+        self.inner
+            .exiting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Сколько команд прошло барьер и ещё выполняется.
+    pub fn entered(&self) -> usize {
+        self.inner.entered.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Закрыть барьер и дождаться завершения принятых команд (не дольше `wait`).
@@ -648,6 +665,11 @@ impl InstallGate {
     /// Как [`InstallGate::lock`], но новые команды получают отказ с текстом `reason`.
     pub async fn lock_for(&self, wait: Duration, reason: &'static str) -> Result<InstallLock> {
         use std::sync::atomic::Ordering::SeqCst;
+        if self.inner.exiting.load(SeqCst) {
+            return Err(OpenKkmError::InvalidRequest(
+                SHUTDOWN_IN_PROGRESS_MESSAGE.into(),
+            ));
+        }
         if self.inner.installing.swap(true, SeqCst) {
             return Err(OpenKkmError::InvalidRequest(
                 ALREADY_INSTALLING_MESSAGE.into(),
@@ -669,6 +691,9 @@ impl InstallGate {
 
     /// Текст отказа команде, не прошедшей барьер.
     pub fn refusal_message(&self) -> &'static str {
+        if !self.is_installing() && self.inner.exiting.load(std::sync::atomic::Ordering::SeqCst) {
+            return SHUTDOWN_IN_PROGRESS_MESSAGE;
+        }
         match self.inner.reason.lock() {
             Ok(r) if !r.is_empty() => *r,
             _ => UPDATE_IN_PROGRESS_MESSAGE,
@@ -829,7 +854,9 @@ impl AutoUpdater {
             .await
         {
             Ok(lock) => lock,
-            Err(OpenKkmError::InvalidRequest(m)) if m == ALREADY_INSTALLING_MESSAGE => {
+            Err(OpenKkmError::InvalidRequest(m))
+                if m == ALREADY_INSTALLING_MESSAGE || m == SHUTDOWN_IN_PROGRESS_MESSAGE =>
+            {
                 return Err(SHUTDOWN_GATE_BUSY_MESSAGE)
             }
             Err(_) => return Err(SHUTDOWN_OPERATION_ACTIVE_MESSAGE),

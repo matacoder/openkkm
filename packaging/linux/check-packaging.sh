@@ -60,6 +60,15 @@ for d in \
     require_line "$UNIT" "$d"
 done
 
+# Сервер ждёт завершения принятых команд до 300 с (SHUTDOWN_DRAIN_LIMIT): systemd не
+# должен завершить его принудительно раньше.
+stop_sec=$(grep -v '^[[:space:]]*#' "$UNIT" | sed -n 's/^TimeoutStopSec=\([0-9][0-9]*\)$/\1/p' | head -n 1)
+if [ -n "$stop_sec" ] && [ "$stop_sec" -gt 300 ]; then
+    ok "openkkm.service: TimeoutStopSec=$stop_sec больше предела ожидания команд (300 с)"
+else
+    err "openkkm.service: TimeoutStopSec должен быть числом больше 300 (сейчас «${stop_sec}»)"
+fi
+
 if grep -v '^[[:space:]]*#' "$UNIT" | grep -E '^ReadWritePaths=' | grep -qF '/var/lib/openkkm'; then
     ok "openkkm.service: ReadWritePaths содержит /var/lib/openkkm"
 else
