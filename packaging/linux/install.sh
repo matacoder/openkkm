@@ -11,7 +11,11 @@
 # в конфигурации выставляется auto_start = true и служба запускается. Любая ошибка
 # или прерывание после остановки службы возвращает прежние бинарник, юнит, правила
 # udev, конфигурацию и состояния автозапуска и работы службы (остановленная до
-# установки служба после отката не запускается). Конфигурация переписывается только
+# установки служба после отката не запускается). Файлы откат возвращает только под
+# остановленной службой (systemctl stop, при необходимости systemctl kill); служба не
+# останавливается — файлы не трогаются, установка завершается ошибкой с инструкцией.
+# Готовность проверяется по /health: для bind_addr = "::" — сначала [::1], затем
+# 127.0.0.1. Конфигурация переписывается только
 # атомарно (временный файл, sync, mv); перед каждым обновлением её копия сохраняется
 # в openkkm.toml.bak.<дата-время> (хранятся 5 последних, прежние копии не
 # перезаписываются). Пустая или повреждённая конфигурация до начала обновления
@@ -88,7 +92,10 @@ server_value() {
         }' "$1" 2>/dev/null || true
 }
 
-# Адрес проверки доступности из секции [server] конфигурации.
+# Адреса проверки доступности из секции [server] конфигурации, по одному в строке, в
+# порядке проверки: «::» (все адреса IPv6; на системе только с IPv6 петля IPv4 может не
+# отвечать) — сначала [::1], затем 127.0.0.1; «0.0.0.0» или пусто — 127.0.0.1;
+# конкретный адрес — он сам.
 health_url() {
     port=$(server_value "$1" port)
     case "$port" in
@@ -100,17 +107,26 @@ health_url() {
     \[*\]) host=${host#\[} && host=${host%\]} ;;
     esac
     case "$host" in
-    "" | 0.0.0.0 | ::) host=127.0.0.1 ;;
-    *:*) host="[$host]" ;;
+    ::) hosts="[::1] 127.0.0.1" ;;
+    "" | 0.0.0.0) hosts=127.0.0.1 ;;
+    *:*) hosts="[$host]" ;;
+    *) hosts=$host ;;
     esac
-    printf 'http://%s:%s/health\n' "$host" "${port:-5893}"
+    for h in $hosts; do
+        printf 'http://%s:%s/health\n' "$h" "${port:-5893}"
+    done
 }
 
 # Служба должна быть активна, не перезапускаться после сбоя и отвечать по HTTP
 # (без curl — продержаться активной несколько секунд). Ошибка — код 1 и сообщение.
 check_service_started() {
     attempts=${OPENKKM_VERIFY_ATTEMPTS:-30}
-    url=$(health_url "$CONFIG_FILE")
+    urls=$(health_url "$CONFIG_FILE")
+    # Для сообщений: адреса через «или».
+    url=""
+    for u in $urls; do
+        url=${url:+$url или }$u
+    done
     restarts_before=$(systemctl show -p NRestarts --value openkkm 2>/dev/null || true)
     foreign=0
     i=0
@@ -124,15 +140,20 @@ check_service_started() {
         fi
         systemctl is-active --quiet openkkm || continue
         if command -v curl >/dev/null 2>&1; then
-            # -f: ответ 4xx/5xx — не успех; тело должно быть ответом OpenKKM.
-            body=$(curl -fsS -m 2 "$url" 2>/dev/null) || continue
-            case "$body" in
-            *'"server":"OpenKKM"'* | *'"server": "OpenKKM"'*) ;;
-            *)
-                foreign=1
-                continue
-                ;;
-            esac
+            # Успех — ответ OpenKKM хотя бы по одному адресу (по порядку health_url).
+            answered=0
+            for u in $urls; do
+                # -f: ответ 4xx/5xx — не успех; тело должно быть ответом OpenKKM.
+                body=$(curl -fsS -m 2 "$u" 2>/dev/null) || continue
+                case "$body" in
+                *'"server":"OpenKKM"'* | *'"server": "OpenKKM"'*)
+                    answered=1
+                    break
+                    ;;
+                *) foreign=1 ;;
+                esac
+            done
+            [ "$answered" = 1 ] || continue
         elif [ "$i" -lt 5 ]; then
             continue
         fi
@@ -393,6 +414,19 @@ service_stays_stopped() {
     done
 }
 
+# Остановка службы при откате: systemctl stop и проверка (service_stays_stopped). Не
+# остановилась — принудительное завершение процессов (systemctl kill --signal=SIGKILL),
+# снова systemctl stop (отменяет перезапуск по Restart=always) и проверка. Код 1 — служба
+# так и работает.
+rollback_stop_service() {
+    systemctl stop openkkm || report "systemctl stop openkkm завершился с ошибкой"
+    service_stays_stopped && return 0
+    report "служба openkkm не остановилась — принудительно завершаю её процессы (systemctl kill --signal=SIGKILL openkkm)"
+    systemctl kill --signal=SIGKILL openkkm || report "systemctl kill openkkm завершился с ошибкой"
+    systemctl stop openkkm || report "повторный systemctl stop openkkm завершился с ошибкой"
+    service_stays_stopped
+}
+
 # Выставить auto_start = true в секции [server] файла $1 (юнит включается установщиком,
 # конфигурация должна это отражать). Остальные строки не меняются; ключа нет — он
 # добавляется в [server], секции нет — она добавляется в конец. Владелец и права файла
@@ -478,8 +512,12 @@ rollback() {
     trap - EXIT HUP INT TERM
     report "$1"
     rm -f "$BIN_DEST.new" "$UNIT_DEST.new" "$RULES_DEST.new"
+    # Файлы возвращаются только под остановленной службой: иначе работающая служба могла
+    # бы перезаписать возвращённую конфигурацию или работать с юнитом, которого уже нет.
+    if ! rollback_stop_service; then
+        fail "КРИТИЧНО: служба openkkm не останавливается (systemctl stop, затем systemctl kill) — прежние бинарник, юнит, правила udev и конфигурация НЕ возвращены, чтобы не менять их под работающей службой; сейчас на месте файлы новой версии (или частично заменённые). Остановите службу вручную: systemctl stop openkkm; если не помогло — systemctl kill --signal=SIGKILL openkkm и снова systemctl stop openkkm; убедитесь, что systemctl is-active openkkm выводит inactive или failed. Затем восстановите файлы из $BIN_DEST.bak, $UNIT_DEST.bak, $RULES_DEST.bak (если они есть) и ${CONFIG_BAK:-$CONFIG_FILE.bak.*}, выполните systemctl daemon-reload и systemctl start openkkm"
+    fi
     report "возвращаю прежнее состояние (бинарник, юнит, правила udev, конфигурация, автозапуск)"
-    systemctl stop openkkm || true
     restored=1
     # Отключать нужно до возврата файлов: без юнита systemctl disable не снимет ссылки.
     if [ "$WAS_ENABLED" != 1 ] && [ -f "$UNIT_DEST" ]; then
