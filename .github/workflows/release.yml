@@ -12,9 +12,21 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Тег релиза должен совпадать с версией workspace: иначе опубликованный бинарник
+  # сообщал бы другую версию и ломал самообновление.
+  version:
+    name: Сверка тега с версией workspace
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Тег == v<версия из Cargo.toml>
+        run: sh scripts/check-release-version.sh "$GITHUB_REF_NAME"
+
   # Обязательные проверки перед релизом (AGENTS.md, п. 3): clippy и тесты.
   verify:
     name: Clippy и тесты (${{ matrix.os }})
+    needs: version
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: true

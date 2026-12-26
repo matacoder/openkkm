@@ -227,6 +227,48 @@ FAKE_CRASH=1
 expect "служба падает и перезапускается — ошибка" fail run_install_fn verify_service_started
 rm -rf "$FT"
 
+# Сверка тега релиза с версией workspace: скрипт и его вызов в release.yml.
+RELEASE_CHECK=$DIR/../../scripts/check-release-version.sh
+RELEASE_YML=$DIR/../../.github/workflows/release.yml
+echo "Сверка версии релиза: $RELEASE_CHECK"
+RT=$(mktemp -d)
+cat >"$RT/Cargo.toml" <<'EOF2'
+[workspace]
+members = ["a"]
+
+[workspace.dependencies]
+version = "9.9.9"
+
+[workspace.package]
+version = "1.2.3"
+edition = "2021"
+EOF2
+if sh "$RELEASE_CHECK" v1.2.3 "$RT/Cargo.toml" >/dev/null 2>&1; then
+    ok "check-release-version.sh: v1.2.3 совпадает с 1.2.3"
+else
+    err "check-release-version.sh: отклонён совпадающий тег"
+fi
+for bad in v1.2.4 1.2.3 v9.9.9 v1.2.3-rc1 ""; do
+    if sh "$RELEASE_CHECK" "$bad" "$RT/Cargo.toml" >/dev/null 2>&1; then
+        err "check-release-version.sh: принят несовпадающий тег «$bad»"
+    else
+        ok "check-release-version.sh: отклонён тег «$bad»"
+    fi
+done
+rm -rf "$RT"
+if [ -f "$RELEASE_YML" ] && grep -v '^[[:space:]]*#' "$RELEASE_YML" |
+    grep -F 'scripts/check-release-version.sh' | grep -qF 'GITHUB_REF_NAME'; then
+    ok "release.yml: тег сверяется с версией workspace"
+else
+    err "release.yml: нет вызова scripts/check-release-version.sh с GITHUB_REF_NAME"
+fi
+if awk '/^  verify:/ { s = 1; next } /^  [a-z]/ { s = 0 } s && /needs: version/ { f = 1 }
+    END { exit !f }' "$RELEASE_YML"; then
+    ok "release.yml: проверки и сборка начинаются только после сверки версии"
+else
+    err "release.yml: задача verify не зависит от сверки версии (needs: version)"
+fi
+
 # Проверка юнита средствами systemd (если доступно). Бинарника в CI нет, поэтому
 # ExecStart подменяется на /bin/true — проверяется синтаксис остальных директив.
 if command -v systemd-analyze >/dev/null 2>&1; then
@@ -262,7 +304,7 @@ if command -v udevadm >/dev/null 2>&1 && udevadm verify --help >/dev/null 2>&1; 
 fi
 
 if command -v shellcheck >/dev/null 2>&1; then
-    if shellcheck -s sh "$INSTALL" "$SELF"; then
+    if shellcheck -s sh "$INSTALL" "$SELF" "$RELEASE_CHECK"; then
         ok "shellcheck"
     else
         err "shellcheck нашёл замечания"
