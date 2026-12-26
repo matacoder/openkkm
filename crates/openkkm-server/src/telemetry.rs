@@ -233,13 +233,19 @@ fn redact_codes_and_quotes(raw: &str, truncated: bool) -> String {
 /// Вход сначала ограничивается [`SANITIZE_INPUT_LIMIT`] символами, затем обрабатывается
 /// за линейное время.
 pub fn sanitize_error_message(raw: &str) -> String {
+    sanitize_free_text(raw, 300)
+}
+
+/// То же обезличивание, что у [`sanitize_error_message`], с другим пределом длины
+/// результата (`max_chars`). Используется диагностическим архивом для строк журнала.
+pub fn sanitize_free_text(raw: &str, max_chars: usize) -> String {
     let (head, truncated) = truncate_for_sanitize(raw);
     redact_sensitive(&redact_codes_and_quotes(head, truncated))
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
-        .take(300)
+        .take(max_chars)
         .collect()
 }
 

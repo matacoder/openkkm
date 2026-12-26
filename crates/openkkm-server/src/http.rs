@@ -591,6 +591,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/discover", post(discover_now))
         .route("/api/diagnostics", get(get_diagnostics))
         .route("/api/diagnostics/fix", post(fix_diagnostics))
+        .route("/api/diag/archive", get(diag_archive_handler))
         .route("/api/drivers", get(get_drivers))
         .route("/api/browsers", get(get_browsers))
         .route("/api/browsers/install", post(install_browsers))
@@ -1113,6 +1114,47 @@ async fn get_logs(State(state): State<AppState>, Query(q): Query<LogsQuery>) -> 
         q.limit.unwrap_or(300),
     );
     Json(snap).into_response()
+}
+
+/// Диагностический архив (UX-01). Кроме общей защиты API, из браузера — только со страницы
+/// OpenKKM этого компьютера и с CSRF-токеном (см. [`crate::diag_archive::check_browser_request`]).
+async fn diag_archive_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(message) = crate::diag_archive::check_browser_request(&headers) {
+        state.manager.audit().log_system(
+            "WARN",
+            &format!("Запрос диагностического архива отклонён: {message}"),
+        );
+        return reject(StatusCode::FORBIDDEN, message);
+    }
+    match crate::diag_archive::build_for_manager(&state.manager).await {
+        Ok(archive) => {
+            state.manager.audit().log_system(
+                "INFO",
+                &format!(
+                    "Сформирован диагностический архив {} ({} байт)",
+                    archive.file_name,
+                    archive.bytes.len()
+                ),
+            );
+            (
+                [
+                    (header::CONTENT_TYPE, "application/zip".to_string()),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{}\"", archive.file_name),
+                    ),
+                    (header::CACHE_CONTROL, "no-store".to_string()),
+                ],
+                archive.bytes,
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
 }
 
 async fn download_log_file(State(state): State<AppState>, Path(file): Path<String>) -> Response {

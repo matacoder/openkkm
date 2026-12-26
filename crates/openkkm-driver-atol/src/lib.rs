@@ -174,6 +174,33 @@ fn pending_registry() -> std::sync::MutexGuard<'static, PendingRegistry> {
     }
 }
 
+/// Блокировка фискальных операций ККТ до ручной сверки (для диагностики, только чтение).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingReconciliation {
+    /// Заводской номер ККТ.
+    pub kkt_serial: String,
+    /// Тип неподтверждённого задания (если известен), без реквизитов документа.
+    pub operation: Option<String>,
+    /// Известен ли номер последнего ФД до операции (без него нужна ConfirmFiscalReconciled).
+    pub fd_before_known: bool,
+}
+
+/// Текущие блокировки фискальных операций до сверки, по заводскому номеру ККТ.
+pub fn pending_reconciliations() -> Vec<PendingReconciliation> {
+    let reg = pending_registry();
+    let mut out: Vec<PendingReconciliation> = reg
+        .by_kkt
+        .iter()
+        .map(|(serial, snap)| PendingReconciliation {
+            kkt_serial: serial.clone(),
+            operation: snap.op.as_ref().map(|op| op.kind.clone()),
+            fd_before_known: snap.fd_before.is_some(),
+        })
+        .collect();
+    out.sort_by(|a, b| a.kkt_serial.cmp(&b.kkt_serial));
+    out
+}
+
 /// Процессный реестр взаимного исключения фискальных операций по заводскому номеру ККТ:
 /// несколько экземпляров драйвера одной ККТ (разные NumDevice, перенос порта) не выполняют
 /// «проверка реестра → отправка → запись результата» одновременно.

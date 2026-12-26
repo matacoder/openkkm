@@ -227,3 +227,125 @@ fn run_with_missing_explicit_config_fails_instead_of_using_defaults() -> TestRes
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+/// Свободный TCP-порт, на котором никто не слушает (сервер «не запущен»).
+fn free_port() -> Result<u16, String> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    l.local_addr().map(|a| a.port()).map_err(|e| e.to_string())
+}
+
+fn zip_names_and_text(path: &Path) -> Result<(Vec<String>, String), String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let (mut names, mut all) = (Vec::new(), String::new());
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
+        names.push(f.name().map_err(|e| e.to_string())?.to_string());
+        f.read_to_string(&mut all).map_err(|e| e.to_string())?;
+    }
+    Ok((names, all))
+}
+
+// UX-01: команда diag собирает архив без работающего сервера; секреты в него не попадают.
+#[test]
+fn diag_writes_archive_without_running_server() -> TestResult {
+    let dir = temp_dir("diag")?;
+    let cfg_path = dir.join("openkkm.toml");
+    let data = dir.join("data");
+    std::fs::create_dir_all(data.join("logs")).map_err(|e| e.to_string())?;
+    std::fs::write(
+        data.join("logs").join("openkkm-2026-12-26.log"),
+        "2026-12-26 10:00:00.000 [ERROR  ] ERR    err=\"ИНН 500100732259\"\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let mut cfg = openkkm_core::config::AppConfig::default();
+    cfg.server.port = free_port()?;
+    cfg.server.data_dir = data.display().to_string();
+    cfg.server.auth_password = "CLI-SECRET-PASS".into();
+    cfg.permit_regim.lm_chz_password = "CLI-SECRET-LM".into();
+    cfg.save(&cfg_path).map_err(|e| e.to_string())?;
+
+    // Без --offline: сервер не отвечает — архив собирается с диска; вывод в каталог.
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let run = server()
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("diag")
+        .arg("--output")
+        .arg(&out_dir)
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(run.status.success(), "diag: {}", text(&run));
+    let archives: Vec<PathBuf> = std::fs::read_dir(&out_dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(archives.len(), 1, "{archives:?}");
+    let name = archives[0]
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    assert!(
+        name.starts_with("openkkm-diag-") && name.ends_with(".zip"),
+        "{name}"
+    );
+    let (names, all) = zip_names_and_text(&archives[0])?;
+    for expected in [
+        "config.json",
+        "system.json",
+        "data_dir.json",
+        "logs/openkkm-2026-12-26.log",
+    ] {
+        assert!(
+            names.iter().any(|n| n == expected),
+            "нет {expected}: {names:?}"
+        );
+    }
+    for leak in ["CLI-SECRET-PASS", "CLI-SECRET-LM", "500100732259"] {
+        assert!(!all.contains(leak), "{leak} в архиве");
+    }
+
+    // --offline и явное имя файла.
+    let file = dir.join("support.zip");
+    let offline = server()
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("diag")
+        .arg("--offline")
+        .arg("-o")
+        .arg(&file)
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        offline.status.success(),
+        "diag --offline: {}",
+        text(&offline)
+    );
+    assert!(text(&offline).contains("support.zip"), "{}", text(&offline));
+    assert!(zip_names_and_text(&file)?
+        .0
+        .iter()
+        .any(|n| n == "README.txt"));
+
+    // Повреждённая конфигурация — ошибка, а не архив с настройками по умолчанию.
+    std::fs::write(&cfg_path, "[server\nport = ").map_err(|e| e.to_string())?;
+    let broken = server()
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("diag")
+        .arg("--offline")
+        .arg("-o")
+        .arg(dir.join("broken.zip"))
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        !broken.status.success(),
+        "архив собран по повреждённой конфигурации"
+    );
+    assert!(!dir.join("broken.zip").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

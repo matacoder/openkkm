@@ -521,6 +521,29 @@ paths:
           $ref: '#/components/responses/InternalError'
         '404':
           $ref: '#/components/responses/InternalError'
+  /api/diag/archive:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: diagArchive
+      summary: Диагностический архив (ZIP) для поддержки
+      description: >-
+        Сведения о системе, конфигурация без секретов, состояние устройств и драйверов,
+        сводка журнала команд без содержимого чеков, обезличенные журналы. Размер не больше
+        10 МБ. Из браузера — только со страницы самого сервера (Sec-Fetch-Site: same-origin)
+        с заголовком X-OpenKKM-CSRF; программы без Origin — по Basic Auth, если задан пароль.
+      responses:
+        '200':
+          description: ZIP-архив (Content-Disposition attachment, openkkm-diag-ГГГГ-ММ-ДД-ЧЧММСС.zip)
+          content:
+            application/zip:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
   /api/logs/open-folder:
     post:
       x-internal: true

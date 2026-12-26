@@ -155,3 +155,37 @@ test("Ошибка проверки обновлений не выдаётся �
     /^Установлена актуальная версия v0\.8\.0$/);
   assert.doesNotMatch(ui.updateCheckSummary({update_available:false,current_version:"0.8.0"}),/актуальная/);
 });
+
+test("Диагностический архив скачивается с CSRF-запросом и именем из Content-Disposition",async()=>{
+  vm.runInContext([
+    section("function fmtSize(","let logLines ="),
+    section("function diagFileName(","async function bootstrap(")
+  ].join("\n"),ui);
+  const calls=[], clicked=[], toasts=[];
+  const btn={disabled:false,textContent:"Собрать диагностический архив"};
+  ui.apiFetch=async(url,opts)=>{
+    calls.push(url);
+    assert.equal(btn.disabled,true);
+    assert.equal(opts.cache,"no-store");
+    return {headers:{get:h=>h==="Content-Disposition"?'attachment; filename="openkkm-diag-2026-12-26-101010.zip"':null},
+      blob:async()=>({size:2048})};
+  };
+  ui.URL={createObjectURL:()=>"blob:diag",revokeObjectURL(){}};
+  ui.document={createElement:()=>({click(){clicked.push(this.download)},remove(){}}),body:{appendChild(){}}};
+  ui.toast=m=>toasts.push(m);
+  ui.showFailure=e=>{throw e;};
+  await ui.downloadDiagArchive(btn);
+  assert.deepEqual(calls,["/api/diag/archive"]);
+  assert.deepEqual(clicked,["openkkm-diag-2026-12-26-101010.zip"]);
+  assert.match(toasts[0],/openkkm-diag-2026-12-26-101010\.zip \(2,0 КБ\)/);
+  assert.equal(btn.disabled,false);
+  assert.equal(btn.textContent,"Собрать диагностический архив");
+  assert.equal(ui.diagFileName(null),"openkkm-diag.zip");
+  // Ошибка сервера показывается, кнопка разблокируется.
+  const failures=[];
+  ui.showFailure=e=>failures.push(String(e));
+  ui.apiFetch=async()=>{throw new Error("Неверный CSRF-токен");};
+  await ui.downloadDiagArchive(btn);
+  assert.match(failures[0],/CSRF/);
+  assert.equal(btn.disabled,false);
+});
