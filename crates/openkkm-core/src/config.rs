@@ -200,8 +200,9 @@ pub struct ServerConfig {
     /// Сколько ждать (мс) завершения выполняющихся команд перед OnOffUnut.
     #[serde(default = "default_lifecycle_lock_timeout_ms")]
     pub lifecycle_lock_timeout_ms: u64,
-    /// Минимальное число записей журнала команд, по которым гарантируется дедупликация
-    /// IdCommand (даже если `max_command_history` меньше).
+    /// Минимальное число последних завершённых команд, по которым гарантируется дедупликация
+    /// IdCommand (даже если `max_command_history` меньше); незавершённые и требующие сверки
+    /// команды хранятся сверх этого числа.
     #[serde(default = "default_min_dedup_retention")]
     pub min_dedup_retention: usize,
     /// Политика повтора ЗАВЕРШЁННОЙ денежной операции по карте без IdCommand в окне

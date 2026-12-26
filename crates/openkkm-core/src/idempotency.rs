@@ -12,6 +12,11 @@ use std::sync::{Arc, Mutex, RwLock};
 /// даже если `max_command_history` (размер истории для UI) задан меньше.
 pub const MIN_DEDUP_RETENTION: usize = 10_000;
 
+/// Жёсткий предел числа незавершённых и требующих сверки команд в журнале. Такие записи
+/// не вытесняются никогда; при достижении предела новые команды не принимаются (с ошибкой
+/// в журнале сервера), а не вытесняются молча.
+pub const MAX_PROTECTED_ENTRIES: usize = 50_000;
+
 /// Наибольшее число псевдонимов одной исходной команды; самые старые вытесняются.
 pub const MAX_ALIASES_PER_COMMAND: usize = 32;
 
@@ -325,7 +330,6 @@ struct Slot {
     /// (порядок вытеснения).
     used_at: DateTime<Utc>,
     bytes: Vec<u8>,
-    protected: bool,
     alias_of: Option<String>,
 }
 
@@ -333,8 +337,12 @@ struct Slot {
 struct Index {
     // Только последняя строка на команду (исходные команды и псевдонимы).
     entries: HashMap<String, Slot>,
-    /// Исходные команды в порядке вытеснения; псевдонимы место в лимите не занимают.
+    /// Исходные команды в порядке обращения; псевдонимы место в лимите не занимают.
     order: BTreeSet<(DateTime<Utc>, String)>,
+    /// Завершённые (не защищённые) исходные команды в порядке вытеснения: только они
+    /// учитываются в лимите `retention`. Незавершённые и требующие сверки записи в лимите
+    /// не учитываются и не вытесняют завершённые внутри окна дедупликации.
+    evictable: BTreeSet<(DateTime<Utc>, String)>,
     /// История команд для UI — только исходные команды.
     recent: BTreeSet<(DateTime<Utc>, String)>,
     /// Псевдонимы каждой исходной команды: удаляются вместе с ней.
@@ -366,18 +374,21 @@ impl Index {
         let used_at = old
             .as_ref()
             .map_or(rec.updated_at, |o| o.used_at.max(rec.updated_at));
+        let protected = entry.protected();
         self.entries.insert(
             id.clone(),
             Slot {
                 at: rec.updated_at,
                 used_at,
                 bytes,
-                protected: entry.protected(),
                 alias_of: None,
             },
         );
         self.recent.insert((rec.updated_at, id.clone()));
         self.order.insert((used_at, id.clone()));
+        if !protected {
+            self.evictable.insert((used_at, id.clone()));
+        }
         while self.recent.len() > recent_limit {
             self.recent.pop_first();
         }
@@ -422,7 +433,6 @@ impl Index {
                 at,
                 used_at: at,
                 bytes,
-                protected: false,
                 alias_of: Some(target.to_owned()),
             },
         );
@@ -459,8 +469,16 @@ impl Index {
             return;
         }
         self.order.remove(&(slot.used_at, id.to_owned()));
+        if self.evictable.remove(&(slot.used_at, id.to_owned())) {
+            self.evictable.insert((at, id.to_owned()));
+        }
         slot.used_at = at;
         self.order.insert((at, id.to_owned()));
+    }
+
+    /// Число защищённых от вытеснения исходных команд (незавершённых и требующих сверки).
+    fn protected_count(&self) -> usize {
+        self.order.len().saturating_sub(self.evictable.len())
     }
 
     /// Убирает запись из индекса, не трогая её псевдонимы (запись будет заменена).
@@ -478,6 +496,7 @@ impl Index {
             }
             None => {
                 self.order.remove(&(slot.used_at, id.to_owned()));
+                self.evictable.remove(&(slot.used_at, id.to_owned()));
                 self.recent.remove(&(slot.at, id.to_owned()));
             }
         }
@@ -495,14 +514,15 @@ impl Index {
     }
 
     /// Вытесняет самые старые (по последнему обращению) завершённые команды сверх
-    /// `retention` вместе с их псевдонимами. Незавершённые и требующие сверки записи не
-    /// удаляются никогда.
+    /// `retention` завершённых вместе с их псевдонимами: последние `retention` завершённых
+    /// команд хранятся всегда, сколько бы ни было незавершённых. Незавершённые и требующие
+    /// сверки записи не удаляются никогда и в лимите не учитываются.
     fn evict(&mut self, retention: usize, keep: &str) {
-        while self.order.len() > retention {
+        while self.evictable.len() > retention {
             let victim = self
-                .order
+                .evictable
                 .iter()
-                .find(|(_, id)| id != keep && self.entries.get(id).is_some_and(|s| !s.protected))
+                .find(|(_, id)| id != keep)
                 .map(|(_, id)| id.clone());
             let Some(id) = victim else { break };
             self.remove(&id);
@@ -695,6 +715,9 @@ struct Shared {
     wal_path: Option<PathBuf>,
     recent_limit: usize,
     retention: usize,
+    /// Жёсткий предел защищённых записей ([`MAX_PROTECTED_ENTRIES`]): сверх него новые
+    /// команды не принимаются.
+    protected_limit: usize,
     /// Эксклюзивная межпроцессная блокировка каталога данных; держится до закрытия журнала.
     _process_lock: Option<File>,
 }
@@ -779,10 +802,22 @@ impl CommandStore {
         Self::open_with_retention(wal_path, max_entries, max_entries.max(MIN_DEDUP_RETENTION))
     }
 
+    /// `retention` — сколько последних завершённых команд хранится для дедупликации;
+    /// незавершённые и требующие сверки команды хранятся сверх него (до
+    /// [`MAX_PROTECTED_ENTRIES`]).
     pub fn open_with_retention(
         wal_path: Option<PathBuf>,
         recent_limit: usize,
         retention: usize,
+    ) -> Result<Self> {
+        Self::open_with_limits(wal_path, recent_limit, retention, MAX_PROTECTED_ENTRIES)
+    }
+
+    fn open_with_limits(
+        wal_path: Option<PathBuf>,
+        recent_limit: usize,
+        retention: usize,
+        protected_limit: usize,
     ) -> Result<Self> {
         let retention = retention.max(1);
         let mut index = Index::default();
@@ -821,6 +856,7 @@ impl CommandStore {
                 wal_path,
                 recent_limit,
                 retention,
+                protected_limit,
                 _process_lock: process_lock,
             }),
             corrupted_lines,
@@ -1105,6 +1141,21 @@ impl Shared {
                 return Err(conflict());
             }
             return Ok(Some(old.record));
+        }
+        let protected = self.index.read().map_err(storage)?.protected_count();
+        if protected >= self.protected_limit {
+            tracing::error!(
+                protected,
+                limit = self.protected_limit,
+                id_command = id,
+                "Журнал команд переполнен незавершёнными и требующими сверки командами — новая команда отклонена"
+            );
+            return Err(OpenKkmError::Storage(format!(
+                "Журнал команд переполнен: {protected} незавершённых и требующих сверки команд \
+                 (предел {}). Новые команды не принимаются, чтобы не потерять защиту от \
+                 повтора — выполните сверку с ККТ и терминалом и обратитесь в поддержку",
+                self.protected_limit
+            )));
         }
         let mut response = CommandResponse::ok(&target.0, id, device);
         response.status = ExecuteStatus::Run;
@@ -2236,19 +2287,79 @@ mod tests {
                 .update(&id, CommandResponse::ok("RegisterCheck", &id, 1))
                 .await?;
         }
-        assert_eq!(store.len(), 3);
+        // Две защищённые записи сверх лимита и три последние завершённые.
+        assert_eq!(store.len(), 5);
         assert!(store.get("pending").is_some());
         assert!(store.get("unknown").is_some());
-        assert!(store.get("done-49").is_some());
+        for i in 47..50 {
+            assert!(store.get(&format!("done-{i}")).is_some(), "done-{i}");
+        }
+        assert!(store.get("done-46").is_none());
         assert!(store.get("done-0").is_none());
         drop(store);
         let reopened = CommandStore::open_with_retention(Some(path.clone()), 10, 3)?;
-        assert_eq!(reopened.len(), 3);
+        assert_eq!(reopened.len(), 5);
+        assert!(reopened.get("done-47").is_some());
         assert!(reopened
             .get("pending")
             .is_some_and(|r| r.response.indeterminate));
         drop(reopened);
         cleanup(&path);
+        Ok(())
+    }
+
+    /// Ревью: защищённые записи учитывались в общем лимите — одна старая незавершённая
+    /// команда вытесняла завершённую внутри окна дедупликации (повтор её IdCommand
+    /// выполнился бы второй раз). Теперь последние `retention` завершённых хранятся всегда.
+    #[tokio::test]
+    async fn protected_entries_do_not_shrink_dedup_window() -> TestResult {
+        let path = path();
+        let store = CommandStore::open_with_retention(Some(path.clone()), 10, 3)?;
+        store.try_begin("old-pending", "RegisterCheck", 1).await?;
+        for id in ["c1", "c2", "c3"] {
+            done(&store, id, id, false).await?;
+        }
+        for id in ["c1", "c2", "c3"] {
+            assert!(store.get(id).is_some(), "{id} вытеснена внутри окна");
+            assert!(store
+                .try_begin_with_fingerprint(id, "PayByPaymentCard", 1, Some(id.into()))
+                .await?
+                .is_some_and(|r| r.status == ExecuteStatus::Ok));
+        }
+        done(&store, "c4", "c4", false).await?;
+        assert!(store.get("c1").is_none(), "за пределами окна вытесняется");
+        assert!(store.get("old-pending").is_some());
+        drop(store);
+        let reopened = CommandStore::open_with_retention(Some(path.clone()), 10, 3)?;
+        for id in ["c2", "c3", "c4", "old-pending"] {
+            assert!(reopened.get(id).is_some(), "{id} после перезапуска");
+        }
+        drop(reopened);
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Ревью: защищённые записи не вытесняются; при достижении жёсткого предела новая
+    /// команда отклоняется с понятной ошибкой, а не вытесняет записи молча.
+    #[tokio::test]
+    async fn protected_limit_rejects_new_commands() -> TestResult {
+        let store = CommandStore::open_with_limits(None, 10, 3, 2)?;
+        store.try_begin("p1", "RegisterCheck", 1).await?;
+        store.try_begin("p2", "RegisterCheck", 1).await?;
+        let err = store.try_begin("p3", "RegisterCheck", 1).await;
+        assert!(
+            matches!(&err, Err(OpenKkmError::Storage(m)) if m.contains("Журнал команд переполнен")),
+            "{err:?}"
+        );
+        assert!(store.get("p3").is_none());
+        // Повтор уже зарегистрированной команды по-прежнему получает её запись.
+        assert!(store.try_begin("p1", "RegisterCheck", 1).await?.is_some());
+        // После завершения одной из команд новые снова принимаются.
+        store
+            .update("p1", CommandResponse::ok("RegisterCheck", "p1", 1))
+            .await?;
+        assert!(store.try_begin("p3", "RegisterCheck", 1).await?.is_none());
+        assert!(store.get("p1").is_some() && store.get("p2").is_some());
         Ok(())
     }
 
