@@ -18,8 +18,10 @@
 # восстанавливается из самой новой пригодной копии, и установка останавливается с
 # ошибкой; отсутствующая — восстанавливается из копии, а не создаётся заново.
 # Состояние службы (systemctl is-enabled/is-active) читается до любых изменений:
-# неизвестный ответ systemctl прекращает установку. Остальная конфигурация и данные
-# сохраняются.
+# неизвестный ответ systemctl прекращает установку, переходное состояние (activating,
+# deactivating, reloading) — ожидание до 30 с, затем ошибка без изменений. Перед заменой
+# файлов служба останавливается (systemctl stop) и проверяется, что она остановлена и не
+# запустилась снова. Остальная конфигурация и данные сохраняются.
 set -eu
 
 SERVICE_USER=openkkm
@@ -329,7 +331,10 @@ prepare_config() {
 # Состояние службы до установки — до любых изменений: автозапуск юнита (is-enabled) и
 # работа (is-active) разбираются по тексту ответа systemctl. Неизвестный ответ или сбой
 # systemctl (пустой вывод) — установка прекращается: иначе откат вернул бы неверное
-# состояние (например, не запустил бы работавшую службу).
+# состояние (например, не запустил бы работавшую службу). Работающей считается служба
+# в любом состоянии, кроме inactive и failed; переходные состояния (activating,
+# deactivating, reloading, refreshing, maintenance) — ожидание стабильного до
+# $OPENKKM_STATE_WAIT секунд (по умолчанию 30), затем ошибка без изменений.
 query_service_state() {
     enabled=$(systemctl is-enabled openkkm 2>/dev/null || true)
     case "$enabled" in
@@ -346,14 +351,46 @@ query_service_state() {
         ;;
     *) fail_before_stop "systemctl is-enabled openkkm вернул неизвестное состояние «$enabled» — проверьте systemctl status openkkm" ;;
     esac
-    active=$(systemctl is-active openkkm 2>/dev/null || true)
-    case "$active" in
-    active | reloading | refreshing) WAS_ACTIVE=1 ;;
-    inactive | failed | activating | deactivating | maintenance) WAS_ACTIVE=0 ;;
-    "") fail_before_stop "systemctl is-active openkkm не вернул состояние службы (systemd недоступен?) — проверьте systemctl status openkkm" ;;
-    *) fail_before_stop "systemctl is-active openkkm вернул неизвестное состояние «$active» — проверьте systemctl status openkkm" ;;
-    esac
+    state_wait=${OPENKKM_STATE_WAIT:-30}
+    waited=0
+    while :; do
+        active=$(systemctl is-active openkkm 2>/dev/null || true)
+        case "$active" in
+        active)
+            WAS_ACTIVE=1
+            break
+            ;;
+        inactive | failed)
+            WAS_ACTIVE=0
+            break
+            ;;
+        activating | deactivating | reloading | refreshing | maintenance)
+            [ "$waited" -lt "$state_wait" ] ||
+                fail_before_stop "служба openkkm не вышла из переходного состояния «$active» за $state_wait с — повторите установку позже, см. systemctl status openkkm"
+            waited=$((waited + 1))
+            sleep "${OPENKKM_STATE_SLEEP:-1}"
+            ;;
+        "") fail_before_stop "systemctl is-active openkkm не вернул состояние службы (systemd недоступен?) — проверьте systemctl status openkkm" ;;
+        *) fail_before_stop "systemctl is-active openkkm вернул неизвестное состояние «$active» — проверьте systemctl status openkkm" ;;
+        esac
+    done
     SERVICE_STATE_KNOWN=1
+}
+
+# Служба остановлена: is-active = inactive или failed, и через паузу — по-прежнему (служба
+# с Restart=always или активацией по сокету не запустилась снова сама). Код 1 — иначе.
+service_stays_stopped() {
+    for check in 1 2; do
+        [ "$check" = 1 ] || sleep "${OPENKKM_STATE_SLEEP:-1}"
+        st=$(systemctl is-active openkkm 2>/dev/null || true)
+        case "$st" in
+        inactive | failed) ;;
+        *)
+            report "служба openkkm после остановки в состоянии «${st:-нет ответа}»"
+            return 1
+            ;;
+        esac
+    done
 }
 
 # Выставить auto_start = true в секции [server] файла $1 (юнит включается установщиком,
@@ -519,10 +556,15 @@ replace_binary_and_start() {
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    if [ "$WAS_ACTIVE" = 1 ]; then
+    # Установленный юнит останавливается всегда, даже если служба была остановлена: с
+    # Restart=always она могла запуститься сама. Файлы заменяются, только если служба
+    # остановлена (inactive/failed) и не запустилась снова.
+    if [ "$WAS_ACTIVE" = 1 ] || [ "$HAD_UNIT" = 1 ]; then
         info "останавливаю службу openkkm для обновления"
         systemctl stop openkkm || rollback "не удалось остановить службу openkkm"
     fi
+    service_stays_stopped ||
+        rollback "служба openkkm не остановилась или запустилась снова — файлы не заменены"
     # Копия конфигурации — после остановки: работающая служба могла её изменить. Каждое
     # обновление пишет новую копию с меткой времени (атомарно: временный файл, sync, mv);
     # прежние копии не перезаписываются и не удаляются до успешной установки.
