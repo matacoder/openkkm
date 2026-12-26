@@ -387,6 +387,96 @@ fn unsupported_xml_markup(xml: &str) -> Option<&'static str> {
     .map(|(_, name)| name)
 }
 
+/// Содержимое единственного корневого элемента `response` ответа DualConnector (ответ на
+/// `<request>` — один элемент `<response>`). До и после корня допускаются только пробельные
+/// символы; теги должны быть сбалансированы; элементы `field` и `errorcode` допускаются
+/// только непосредственно внутри корня. Иначе — `Err` с причиной. Комментарии, CDATA и
+/// инструкции обработки к этому моменту уже отклонены ([`unsupported_xml_markup`]).
+fn response_root_content(xml: &str) -> std::result::Result<&str, String> {
+    let bytes = xml.as_bytes();
+    let mut stack: Vec<&str> = Vec::new();
+    let mut roots = 0usize;
+    let mut content_start = 0usize;
+    let mut content: Option<&str> = None;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] != b'<' {
+            if stack.is_empty() && !bytes[pos].is_ascii_whitespace() {
+                return Err("текст вне корневого элемента".into());
+            }
+            pos += 1;
+            continue;
+        }
+        // Конец тега: «>» вне значения атрибута; «<» внутри тега недопустим.
+        let mut end = pos + 1;
+        let mut quote: Option<u8> = None;
+        loop {
+            match (quote, bytes.get(end)) {
+                (_, None) => return Err("тег не закрыт".into()),
+                (_, Some(b'<')) => return Err("символ «<» внутри тега".into()),
+                (None, Some(b'>')) => break,
+                (None, Some(&q @ (b'"' | b'\''))) => quote = Some(q),
+                (Some(q), Some(&c)) if c == q => quote = None,
+                _ => {}
+            }
+            end += 1;
+        }
+        let tag = &xml[pos + 1..end];
+        let (closing, body) = match tag.strip_prefix('/') {
+            Some(rest) => (true, rest),
+            None => (false, tag),
+        };
+        let self_closing = !closing && body.ends_with('/');
+        let name_end = body
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(body.len());
+        let name = &body[..name_end];
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+        {
+            return Err("некорректное имя элемента".into());
+        }
+        if closing {
+            if !body[name_end..].trim().is_empty() {
+                return Err(format!("некорректный закрывающий тег {name}"));
+            }
+            if stack.pop() != Some(name) {
+                return Err(format!("закрывающий тег {name} без открывающего"));
+            }
+            if stack.is_empty() {
+                content = Some(&xml[content_start..pos]);
+            }
+        } else {
+            if stack.is_empty() {
+                roots += 1;
+                if roots > 1 {
+                    return Err("несколько корневых элементов".into());
+                }
+                if name != "response" || self_closing {
+                    return Err(format!("корневой элемент {name}, а не response"));
+                }
+                content_start = end + 1;
+            } else if stack.len() > 1
+                && (name.eq_ignore_ascii_case("field") || name.eq_ignore_ascii_case("errorcode"))
+            {
+                return Err(format!(
+                    "элемент {name} вложен не непосредственно в response"
+                ));
+            }
+            if !self_closing {
+                stack.push(name);
+            }
+        }
+        pos = end + 1;
+    }
+    match content {
+        Some(c) if stack.is_empty() => Ok(c),
+        _ => Err("элемент response не закрыт".into()),
+    }
+}
+
 /// Parse an INPAS DualConnector 2.0 XML `<response>` into `SmartSaleMessage`.
 pub fn parse_xml_response(raw_bytes: &[u8]) -> Result<SmartSaleMessage> {
     if raw_bytes.is_empty() {
@@ -422,6 +512,15 @@ pub fn parse_xml_response(raw_bytes: &[u8]) -> Result<SmartSaleMessage> {
             });
         }
     };
+    // Поля и код ошибки читаются только непосредственно из единственного корневого
+    // элемента <response>: два склеенных ответа или поле во вложенном элементе — ошибка.
+    let xml = response_root_content(xml).map_err(|reason| OpenKkmError::Protocol {
+        protocol: "INPAS-DC-HTTP".into(),
+        message: format!(
+            "XML-ответ DualConnector не является единственным элементом response ({reason}) — \
+             ответ не может быть разобран однозначно"
+        ),
+    })?;
 
     let err_code = response_errorcode(xml)?;
 
@@ -1109,6 +1208,61 @@ mod tests {
             parse_xml_response(b"<response><errorcode>4</errorcode></response>"),
             Err(OpenKkmError::AcquiringDevice { ref code, .. }) if code == "4"
         ));
+        Ok(())
+    }
+
+    /// Ревью: поля собирались из всего документа — два склеенных ответа (одобрение и отказ)
+    /// или поле во вложенном элементе проходили как один ответ. Документ — ровно один
+    /// корневой `<response>`, вокруг только пробелы, поля — непосредственно внутри корня;
+    /// иначе ошибка протокола, для оплаты и сверки — исход неизвестен.
+    #[test]
+    fn xml_response_must_be_single_root_with_direct_fields() -> Result<()> {
+        let approved = r#"<field id="00">15050</field><field id="25">1</field><field id="15">00</field><field id="39">1</field>"#;
+        let declined = r#"<field id="00">15050</field><field id="25">1</field><field id="15">51</field><field id="39">16</field>"#;
+        for xml in [
+            format!("<response>{approved}</response><response>{declined}</response>"),
+            format!("<response>{declined}</response>\n<response>{approved}</response>"),
+            format!("ok<response>{approved}</response>"),
+            format!("<other/><response>{approved}</response>"),
+            format!("<response>{approved}</response>x</response>"),
+            format!("<response><response>{approved}</response></response>"),
+            format!("<response>{approved}<x><field id=\"39\">16</field></x></response>"),
+            format!("<response>{approved}<x><errorcode>4</errorcode></x></response>"),
+            format!("<response>{approved}<x></response>"),
+            format!("<response>{approved}</x></response>"),
+            format!("<response>{approved}<x a=\"<field id='39'>16</field>\"/></response>"),
+            format!(
+                r#"<?xml version="1.0"?><response>{approved}</response><response>{declined}</response>"#
+            ),
+        ] {
+            let parse = || {
+                parse_xml_response(xml.as_bytes())
+                    .err()
+                    .ok_or_else(|| OpenKkmError::Internal(format!("разобран: {xml}")))
+            };
+            let err = parse()?;
+            assert!(
+                matches!(err, OpenKkmError::Protocol { .. }),
+                "{xml}: {err:?}"
+            );
+            for op in [ops::SALE, ops::SETTLEMENT] {
+                assert!(
+                    matches!(
+                        escalate_for_financial(op, parse()?),
+                        OpenKkmError::Indeterminate(_)
+                    ),
+                    "{op} {xml}"
+                );
+            }
+        }
+        // Единственный корень с пробелами вокруг и вложенными элементами без полей — ответ.
+        for xml in [
+            format!("\r\n  <response>\n{approved}\n</response>\r\n"),
+            format!("<?xml version=\"1.0\"?>\n<response>{approved}<extra a=\"1\"><b/>t</extra></response>"),
+        ] {
+            let reply = parse_xml_response(xml.as_bytes())?;
+            assert_eq!(reply.get_str(tags::STATUS).as_deref(), Some("1"), "{xml}");
+        }
         Ok(())
     }
 
