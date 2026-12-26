@@ -4,8 +4,8 @@ use crate::telemetry::TelemetryReporter;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use openkkm_core::api::{
-    CheckString, CommandRequest, CommandResponse, ExecuteStatus, PrintBarcode, PrintString,
-    ProcessingResult, ServerData, UnitListItem,
+    CheckString, CommandRequest, CommandResponse, ExecuteStatus, NonCashPaymentDetail,
+    PrintBarcode, PrintString, ProcessingResult, ServerData, UnitListItem,
 };
 use openkkm_core::config::{AppConfig, DeviceConfig, DeviceKind, TransportConfig, UpdateConfig};
 use openkkm_core::driver::{DeviceDriver, DeviceHealth, DeviceStatusSnapshot};
@@ -462,6 +462,72 @@ fn mirror_processing(resp: &mut CommandResponse, proc_res: &ProcessingResult) {
     resp.receipt_number = non_empty(&proc_res.receipt_number).or(resp.receipt_number.take());
     resp.terminal_id = non_empty(&proc_res.terminal_id).or(resp.terminal_id.take());
     resp.slip = non_empty(&proc_res.slip).or(resp.slip.take());
+}
+
+/// Предельная длина (в байтах UTF-8) идентификатора безналичной оплаты (тег 1237: RRN,
+/// идентификатор операции СБП), подставляемого из одобренной оплаты.
+const NON_CASH_ID_MAX: usize = 64;
+/// Предельные длины кода авторизации и идентификатора терминала в теге 1238.
+const NON_CASH_AUTH_MAX: usize = 32;
+const NON_CASH_TID_MAX: usize = 32;
+
+/// Значение реквизита оплаты для документа: без управляющих символов, кавычек и обратной
+/// косой черты (их сериализация длиннее самого символа), не длиннее `max` байт UTF-8.
+fn clip_payment_field(value: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in value
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '"' | '\\'))
+    {
+        if out.len() + c.len_utf8() > max {
+            tracing::warn!(
+                max,
+                "Реквизит одобренной оплаты длиннее допустимого — урезан"
+            );
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Детализация безналичной оплаты (теги 1234–1238) из одобренной оплаты. Длина реквизитов
+/// ограничена, поэтому заглушка максимального размера ([`reserved_non_cash_detail`]) при
+/// проверке чека до оплаты не меньше фактической детализации после одобрения.
+fn approved_non_cash_detail(proc_res: &ProcessingResult, sbp: bool) -> NonCashPaymentDetail {
+    let rrn = clip_payment_field(&proc_res.rrn_code, NON_CASH_ID_MAX);
+    let auth = clip_payment_field(&proc_res.authorization_code, NON_CASH_AUTH_MAX);
+    let tid = clip_payment_field(&proc_res.terminal_id, NON_CASH_TID_MAX);
+    let mut add_parts = Vec::new();
+    if !auth.is_empty() {
+        add_parts.push(format!("AUTH={auth}"));
+    }
+    if !tid.is_empty() {
+        add_parts.push(format!("TID={tid}"));
+    }
+    NonCashPaymentDetail {
+        sum: proc_res.amount,
+        method: if sbp { 2 } else { 1 },
+        id: (!rrn.is_empty()).then_some(rrn),
+        additional_info: (!add_parts.is_empty()).then(|| add_parts.join(" ")),
+    }
+}
+
+/// Заглушка детализации оплаты максимального размера для проверки чека драйвером ККТ до
+/// оплаты: те же поля, что подставляются после одобрения, с предельными длинами.
+fn reserved_non_cash_detail(amount: f64, sbp: bool) -> NonCashPaymentDetail {
+    let filler = |n: usize| "9".repeat(n);
+    approved_non_cash_detail(
+        &ProcessingResult {
+            amount,
+            rrn_code: filler(NON_CASH_ID_MAX),
+            authorization_code: filler(NON_CASH_AUTH_MAX),
+            terminal_id: filler(NON_CASH_TID_MAX),
+            ..Default::default()
+        },
+        sbp,
+    )
 }
 
 /// Текст блокировки разрешительным режимом для телеметрии: без названия товара.
@@ -3250,10 +3316,29 @@ impl DeviceManager {
         } else {
             0.0
         };
+        // Банковская часть чека: только приход (0), возврат прихода (1) и возврат расхода
+        // (11) — никогда для коррекции (2/3/12/13) и расхода (10).
+        let acq_cmd_for_type = match req.type_check.unwrap_or(0) {
+            0 | 11 => Some("PayByPaymentCard"),
+            1 => Some("ReturnPaymentByPaymentCard"),
+            _ => None,
+        };
+        let will_acquire = fiscal
+            && req.pay_by_processing.unwrap_or(false)
+            && req.electronic_payment.unwrap_or(0.0) > 0.0
+            && acq_cmd_for_type.is_some();
         // Проверка чека драйвером ККТ до эквайринга: ошибки сборки документа (признак
-        // агента, длина TLV и т. п.) не должны обнаруживаться после списания денег с карты.
+        // агента, длина TLV, лимит кадра и т. п.) не должны обнаруживаться после списания
+        // денег с карты. Детализация оплаты, которая добавится после одобрения, учитывается
+        // заглушкой максимального размера.
         let probe_of = |req: &CommandRequest| {
             let mut probe = req.clone();
+            if will_acquire && probe.non_cash_payments.as_ref().is_none_or(Vec::is_empty) {
+                probe.non_cash_payments = Some(vec![reserved_non_cash_detail(
+                    req.electronic_payment.unwrap_or_default(),
+                    req.on_sbp == Some(true),
+                )]);
+            }
             probe.electronic_payment = Some(electronic_total);
             probe.cash_less_type1 = None;
             probe.cash_less_type2 = None;
@@ -3337,17 +3422,7 @@ impl DeviceManager {
         // Only run terminal payment/refund for Sale (0), SaleReturn (1), or BuyReturn (11) —
         // NEVER trigger a bank charge for correction receipts (2/3/12/13) or Buy (10).
         let mut processing_result: Option<ProcessingResult> = None;
-        let check_type = req.type_check.unwrap_or(0);
-        let acq_cmd_for_type = match check_type {
-            0 | 11 => Some("PayByPaymentCard"),
-            1 => Some("ReturnPaymentByPaymentCard"),
-            _ => None,
-        };
-        if fiscal
-            && req.pay_by_processing.unwrap_or(false)
-            && req.electronic_payment.unwrap_or(0.0) > 0.0
-            && acq_cmd_for_type.is_some()
-        {
+        if will_acquire {
             let acq_cmd = acq_cmd_for_type.unwrap_or("PayByPaymentCard");
             let acq_num = self.resolve_acquiring_slot(req.num_device_by_processing);
             let Some(acq_num) = acq_num else {
@@ -3469,21 +3544,13 @@ impl DeviceManager {
             }
             // STD-02 (FNS Order ЕД-7-20/236@): automatically populate non-cash payment tags 1234-1238
             // from the approved acquiring transaction (bank card = 1, SBP = 2, RRN in tag 1237).
+            // Длины реквизитов ограничены так же, как в заглушке проверки до оплаты.
             let nc_list = req.non_cash_payments.get_or_insert_with(Vec::new);
             if nc_list.is_empty() && proc_res.amount > 0.0 {
-                let mut add_parts = Vec::new();
-                if !proc_res.authorization_code.is_empty() {
-                    add_parts.push(format!("AUTH={}", proc_res.authorization_code));
-                }
-                if !proc_res.terminal_id.is_empty() {
-                    add_parts.push(format!("TID={}", proc_res.terminal_id));
-                }
-                nc_list.push(openkkm_core::api::NonCashPaymentDetail {
-                    sum: proc_res.amount,
-                    method: if req.on_sbp == Some(true) { 2 } else { 1 },
-                    id: (!proc_res.rrn_code.is_empty()).then(|| proc_res.rrn_code.clone()),
-                    additional_info: (!add_parts.is_empty()).then(|| add_parts.join(" ")),
-                });
+                nc_list.push(approved_non_cash_detail(
+                    &proc_res,
+                    req.on_sbp == Some(true),
+                ));
             }
             processing_result = Some(proc_res);
         }
@@ -5786,6 +5853,132 @@ mod late_result_tests {
         assert!(resp.rezult_processing.is_some());
         assert_eq!(resp.rrn_code.as_deref(), Some("RRN-777"));
         h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    /// Проверка чека драйвером АТОЛ прямого протокола (сборка задания и лимит кадра).
+    fn atol_frame_check(req: &CommandRequest) -> Result<()> {
+        let drv = openkkm_driver_atol::Atol5Driver::new(
+            mock_cfg(1, DeviceKind::Atol5),
+            Box::new(openkkm_transport::mock::MockTransport::new("frame-probe")),
+        );
+        drv.validate_check(req)
+    }
+
+    /// Размер JSON-задания АТОЛ из сообщения об отказе по лимиту кадра.
+    fn atol_task_len(req: &CommandRequest) -> Option<usize> {
+        let msg = atol_frame_check(req).err()?.to_string();
+        let start = msg.find("задание (")? + "задание (".len();
+        msg[start..].split(' ').next()?.parse().ok()
+    }
+
+    // Ревью: лимит кадра проверялся до оплаты без детализации оплаты (теги 1234–1238), которая
+    // добавляется после одобрения: чек у границы лимита проходил проверку, деньги списывались,
+    // затем задание не помещалось в кадр. Теперь проверка до оплаты учитывает заглушку
+    // детализации максимального размера — такой чек отклоняется до оплаты.
+    #[tokio::test]
+    async fn receipt_at_frame_limit_is_rejected_before_card_payment() -> Result<()> {
+        let pad = 20_000;
+        let with_text = |n: usize| -> Result<CommandRequest> {
+            let mut req = sale("frame-limit")?;
+            if let Some(lines) = req.check_strings.as_mut() {
+                lines.insert(
+                    0,
+                    CheckString {
+                        print_text: Some(PrintString {
+                            text: "x".repeat(n),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                );
+            }
+            Ok(req)
+        };
+        // Запрос, каким его проверял драйвер до оплаты прежде (без детализации оплаты).
+        let probe_without_details = |mut req: CommandRequest| {
+            req.pay_by_processing = None;
+            req
+        };
+        let base = atol_task_len(&probe_without_details(with_text(pad)?))
+            .map(|len| len - pad)
+            .ok_or_else(|| OpenKkmError::Internal("нет размера задания".into()))?;
+        // Чек ровно по лимиту кадра без детализации оплаты.
+        let fit = openkkm_driver_atol::protocol::MAX_TASK_LEN - base;
+        assert!(atol_frame_check(&probe_without_details(with_text(fit)?)).is_ok());
+        // После одобрения детализация оплаты не поместилась бы в кадр.
+        let mut paid = probe_without_details(with_text(fit)?);
+        paid.non_cash_payments = Some(vec![approved_non_cash_detail(
+            &processing_from_response("PayByPaymentCard", &approved("x", 7)),
+            false,
+        )]);
+        assert!(atol_frame_check(&paid).is_err());
+
+        let h = harness_with(
+            1,
+            DeviceKind::KktEmulator,
+            None,
+            |cfg| cfg.devices.clear(),
+            |_| {},
+        )?;
+        let acquiring: Arc<Mutex<Vec<CommandRequest>>> = Arc::default();
+        let cfg7 = mock_cfg(7, DeviceKind::SberbankPilot);
+        h.mgr.spawn_actor_with_driver(
+            cfg7.clone(),
+            Box::new(MockDriver {
+                cfg: cfg7,
+                script: Arc::default(),
+                late: Arc::default(),
+                gate: None,
+                seen: Arc::clone(&acquiring),
+                validator: Arc::default(),
+                busy: Arc::default(),
+            }),
+        )?;
+        if let Ok(mut v) = h.validator.lock() {
+            *v = Some(atol_frame_check);
+        }
+        let resp = h.mgr.execute_command(with_text(fit)?).await;
+        assert_eq!(resp.status, ExecuteStatus::Error, "{resp:?}");
+        assert!(resp.error.contains("лимит кадра"), "{}", resp.error);
+        assert!(!resp.indeterminate);
+        assert_eq!(
+            acquiring.lock().map(|s| s.len()).unwrap_or(usize::MAX),
+            0,
+            "оплата по карте не запускалась"
+        );
+        assert_eq!(seen_count(&h), 0, "чек не отправлялся");
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // Детализация оплаты после одобрения не длиннее заглушки, с которой чек проверялся до
+    // оплаты, даже при чрезмерно длинных реквизитах от терминала.
+    #[test]
+    fn approved_payment_details_fit_reserved_placeholder() -> Result<()> {
+        let size = |d: &NonCashPaymentDetail| {
+            serde_json::to_vec(&serde_json::json!({
+                "sum": d.sum, "method": d.method, "id": d.id, "additionalInfo": d.additional_info
+            }))
+            .map(|v| v.len())
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))
+        };
+        let reserved = size(&reserved_non_cash_detail(12345.67, true))?;
+        let huge = ProcessingResult {
+            amount: 12345.67,
+            rrn_code: format!("{}\"\\\u{1}", "Ж".repeat(200)),
+            authorization_code: "A".repeat(500),
+            terminal_id: "Т\"".repeat(100),
+            ..Default::default()
+        };
+        let actual = approved_non_cash_detail(&huge, true);
+        assert!(size(&actual)? <= reserved, "{actual:?}");
+        let normal = approved_non_cash_detail(
+            &processing_from_response("PayByPaymentCard", &approved("x", 7)),
+            false,
+        );
+        assert_eq!(normal.id.as_deref(), Some("RRN-777"));
+        assert_eq!(normal.additional_info.as_deref(), Some("AUTH=AUTH1"));
         Ok(())
     }
 
