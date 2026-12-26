@@ -1192,9 +1192,12 @@ impl CommandStore {
             }
             process_lock = Some(acquire_process_lock(path)?);
             if path.try_exists().map_err(storage)? {
-                let reader = BufReader::new(File::open(path).map_err(storage)?);
-                // Повреждённая строка, после которой ещё не было корректной: если она
-                // окажется последней — это недописанная при сбое питания запись.
+                let file = File::open(path).map_err(storage)?;
+                let file_len = file.metadata().map_err(storage)?.len();
+                let reader = BufReader::new(file);
+                // Недописанной (сбой питания при записи) считается только последняя строка
+                // без завершающего перевода строки. Строка с переводом строки записана
+                // целиком: если она не читается — это повреждение, где бы она ни стояла.
                 let mut pending: Option<(usize, u64)> = None;
                 let mut middle_line: Option<usize> = None;
                 let mut offset: u64 = 0;
@@ -1202,18 +1205,20 @@ impl CommandStore {
                     let bytes = line.map_err(storage)?;
                     let start = offset;
                     offset += bytes.len() as u64 + 1;
+                    let terminated = offset <= file_len;
                     if bytes.iter().all(u8::is_ascii_whitespace) {
                         continue;
-                    }
-                    if let Some((line_no, _)) = pending.take() {
-                        middle_line.get_or_insert(line_no);
                     }
                     let mut entry = match serde_json::from_slice::<IdempotencyEntry>(&bytes) {
                         Ok(entry) => entry,
                         Err(err) => {
                             corrupted_lines += 1;
                             tracing::warn!(line=n+1, corrupted_lines, %err, "Повреждена строка журнала команд");
-                            pending = Some((n + 1, start));
+                            if terminated {
+                                middle_line.get_or_insert(n + 1);
+                            } else {
+                                pending = Some((n + 1, start));
+                            }
                             continue;
                         }
                     };
@@ -4132,6 +4137,39 @@ mod tests {
         assert!(reopened.corruption().is_none());
         assert!(reopened.get("b").is_some());
         drop(reopened);
+        cleanup(&path);
+        Ok(())
+    }
+
+    /// Последняя строка с переводом строки записана целиком: если она не читается, это
+    /// повреждение (могла быть записью проведённой команды), а не недописанная запись.
+    #[tokio::test]
+    async fn corrupted_terminated_last_line_blocks_journal() -> TestResult {
+        let path = path();
+        let store = CommandStore::open(Some(path.clone()), 10)?;
+        store.try_begin("a", "RegisterCheck", 1).await?;
+        store
+            .update("a", CommandResponse::ok("RegisterCheck", "a", 1))
+            .await?;
+        drop(store);
+        let broken = b"{\"record\":{\"id_command\":\"b\",\"sta\n";
+        OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(broken)?;
+        let with_broken = std::fs::read(&path)?;
+
+        let store = CommandStore::open(Some(path.clone()), 10)?;
+        assert_eq!(store.corrupted_lines, 1);
+        assert!(
+            store.corruption().is_some(),
+            "повреждённая завершённая строка отброшена как недописанная"
+        );
+        assert_eq!(std::fs::read(&path)?, with_broken, "строка отрезана");
+        assert!(wal_copies(&path, "torn")?.is_empty());
+        assert_eq!(wal_copies(&path, "corrupt")?.len(), 1);
+        assert!(store.try_begin("b", "RegisterCheck", 1).await.is_err());
+        drop(store);
         cleanup(&path);
         Ok(())
     }
