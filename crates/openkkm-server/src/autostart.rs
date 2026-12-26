@@ -592,6 +592,102 @@ impl InstalledChild for std::process::Child {
     }
 }
 
+/// Установленная копия, запущенная после фиксации установки (для проверки её готовности).
+#[cfg(any(windows, test))]
+struct CommittedChild(Box<dyn InstalledChild>);
+
+#[cfg(any(windows, test))]
+impl std::fmt::Debug for CommittedChild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CommittedChild")
+    }
+}
+
+/// Сколько ждать готовности (`/health`) установленной копии после фиксации первой установки.
+#[cfg(windows)]
+const INSTALLED_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// После фиксации первой установки исходная копия уже не может продолжать работу (данные
+/// перенесены), поэтому установленная копия обязана заработать. Ждёт её готовности
+/// (`ready` — ответ на `/health`) до `wait`. Копия завершилась, не став готовой (например,
+/// журнал команд или порт недоступны), — установленный файл запускается ещё раз
+/// (`relaunch`). Не заработала и после этого или работает, но не отвечает — `Err` с
+/// понятным текстом и путём установки: сервер не остаётся неработающим молча.
+#[cfg(any(windows, test))]
+async fn ensure_installed_ready<F, Fut>(
+    first: CommittedChild,
+    mut ready: F,
+    relaunch: impl FnOnce() -> std::io::Result<Box<dyn InstalledChild>>,
+    target_exe: &Path,
+    wait: std::time::Duration,
+    poll: std::time::Duration,
+) -> std::result::Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let manual = format!(
+        "Сервер OpenKKM сейчас не работает. Запустите {} вручную (ярлык «OpenKKM» на \
+         рабочем столе); если он снова не запустится, проверьте, не занят ли порт другой \
+         программой и доступен ли каталог данных рядом с ним",
+        target_exe.display()
+    );
+    let mut child = first.0;
+    let mut relaunch = Some(relaunch);
+    loop {
+        let deadline = tokio::time::Instant::now() + wait;
+        let exited = loop {
+            if ready().await {
+                return Ok(());
+            }
+            if let Ok(Some(code)) = child.try_wait() {
+                break code;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "Установленный OpenKKM запущен, но не ответил за {} с. {manual}",
+                    wait.as_secs()
+                ));
+            }
+            tokio::time::sleep(poll).await;
+        };
+        let Some(again) = relaunch.take() else {
+            return Err(format!(
+                "Установленный OpenKKM завершился при запуске (код {exited}), повторный \
+                 запуск тоже не удался. {manual}"
+            ));
+        };
+        tracing::warn!(
+            code = %exited,
+            "Установленный OpenKKM завершился, не начав работу; запускаю его ещё раз"
+        );
+        child = again().map_err(|e| {
+            format!(
+                "Установленный OpenKKM завершился при запуске (код {exited}), повторно \
+                 запустить его не удалось: {e}. {manual}"
+            )
+        })?;
+    }
+}
+
+/// Окно с ошибкой для пользователя (Windows); текст также пишется в журнал вызывающим.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn show_error_window(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let wide = |s: &str| {
+        s.encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let body = wide(text);
+    let title = wide("OpenKKM");
+    // SAFETY: обе строки — корректные UTF-16 с завершающим нулём, живут до конца вызова.
+    unsafe {
+        MessageBoxW(0, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
 /// Итог запуска установленной копии.
 #[cfg(any(windows, test))]
 #[derive(Debug)]
@@ -599,7 +695,7 @@ impl InstalledChild for std::process::Child {
 #[cfg_attr(not(windows), allow(dead_code))]
 enum InstallLaunch {
     /// Установка зафиксирована, работает установленная копия.
-    Committed,
+    Committed(CommittedChild),
     /// Установленная копия не запустилась до фиксации и ничего не обслужила; установка
     /// откачена, можно продолжать работу из исходного каталога.
     RolledBack(String),
@@ -668,7 +764,7 @@ async fn launch_installed_copy(
         return InstallLaunch::RolledBack(format!("не удалось подтвердить установку: {e}"));
     }
     txn.commit();
-    InstallLaunch::Committed
+    InstallLaunch::Committed(CommittedChild(child))
 }
 
 /// Исходная запись автозапуска целиком — для точного отката: не только «включён ли»,
@@ -979,7 +1075,9 @@ fn installed_instance_command(exe: &Path, dir: &Path, args: &[String]) -> std::p
 /// - OpenKKM уже установлен — см. [`hand_over_to_installed`]: скачанная копия не
 ///   останавливает установленный экземпляр и сама не работает; `Ok(true)` или `Err`.
 ///
-/// `Err` — исходная копия не должна продолжать работу; текст — для пользователя.
+/// `Err` — исходная копия не должна продолжать работу; текст — для пользователя. После
+/// фиксации первой установки установленная копия должна ответить на `/health` (упавшая
+/// до готовности запускается ещё раз); не ответила — окно с ошибкой и `Err`.
 pub async fn maybe_relocate_to_install_dir(
     config_path: &Path,
     bind: &str,
@@ -1079,15 +1177,42 @@ pub async fn maybe_relocate_to_install_dir(
             },
         )
         .await;
-        match launch {
-            InstallLaunch::Committed => {}
+        let child = match launch {
+            InstallLaunch::Committed(child) => child,
             InstallLaunch::RolledBack(reason) => {
                 tracing::error!(error=%reason,"Не удалось запустить установленную копию OpenKKM; установка отменена, запуск из исходного каталога");
                 return Ok(false);
             }
             InstallLaunch::Fatal(reason) => return Err(reason),
-        }
+        };
         let _ = ensure_desktop_shortcuts_for(&target_exe);
+        // После фиксации отката нет: установленная копия обязана заработать, иначе — окно
+        // с ошибкой, а не молча неработающий сервер.
+        let ready = ensure_installed_ready(
+            child,
+            || async move {
+                probe_running_version_within(port, PROBE_ATTEMPT, PROBE_ATTEMPT)
+                    .await
+                    .is_some()
+            },
+            || {
+                std::process::Command::new(&target_exe)
+                    .current_dir(&install_dir)
+                    .args(forward_args)
+                    .env("OPENKKM_RELOCATED", "1")
+                    .spawn()
+                    .map(|c| Box::new(c) as Box<dyn InstalledChild>)
+            },
+            &target_exe,
+            INSTALLED_READY_TIMEOUT,
+            std::time::Duration::from_millis(500),
+        )
+        .await;
+        if let Err(reason) = ready {
+            tracing::error!(error = %reason, "Установленный OpenKKM не начал работу");
+            show_error_window(&reason);
+            return Err(reason);
+        }
         Ok(true)
     }
 }
@@ -2496,6 +2621,110 @@ mod tests {
         }
     }
 
+    /// Установленная копия для проверки готовности: `exited` — уже завершилась.
+    fn ready_child(exited: bool) -> Box<dyn InstalledChild> {
+        Box::new(FakeInstalled {
+            exited: std::sync::Arc::new(std::sync::Mutex::new(exited.then(|| "1".to_string()))),
+            killed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            wait_fails: false,
+        })
+    }
+
+    /// Ревью: после фиксации первой установки установленная копия упала до готовности
+    /// (журнал или порт недоступны) — родитель запускает её ещё раз; заработала — успех.
+    #[tokio::test]
+    async fn first_install_relaunches_installed_copy_that_exited_before_ready() {
+        let relaunched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = relaunched.clone();
+        let probe_flag = relaunched.clone();
+        let res = ensure_installed_ready(
+            CommittedChild(ready_child(true)),
+            move || {
+                let up = probe_flag.load(std::sync::atomic::Ordering::SeqCst);
+                async move { up }
+            },
+            move || {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(ready_child(false))
+            },
+            Path::new(r"C:\OpenKKM\openkkm-server.exe"),
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_millis(10),
+        )
+        .await;
+        assert!(res.is_ok(), "{res:?}");
+        assert!(relaunched.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// Ревью: установленная копия не заработала и после повторного запуска (или жива, но не
+    /// отвечает) — ошибка с путём установки, а не молча неработающий сервер.
+    #[tokio::test]
+    async fn first_install_reports_error_when_installed_copy_never_becomes_ready() {
+        let target = Path::new(r"C:\OpenKKM\openkkm-server.exe");
+        let relaunches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = relaunches.clone();
+        let res = ensure_installed_ready(
+            CommittedChild(ready_child(true)),
+            || async { false },
+            move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(ready_child(true))
+            },
+            target,
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_millis(10),
+        )
+        .await;
+        let err = res.err().unwrap_or_default();
+        assert!(err.contains("не работает"), "{err}");
+        assert!(err.contains(&target.display().to_string()), "{err}");
+        assert_eq!(relaunches.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Повторный запуск невозможен — ошибка.
+        let res = ensure_installed_ready(
+            CommittedChild(ready_child(true)),
+            || async { false },
+            || Err(std::io::Error::other("файл заблокирован")),
+            target,
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_millis(10),
+        )
+        .await;
+        assert!(
+            res.as_ref().is_err_and(|e| e.contains("файл заблокирован")),
+            "{res:?}"
+        );
+
+        // Жива, но не отвечает до тайм-аута — ошибка без повторного запуска.
+        let started = std::time::Instant::now();
+        let res = ensure_installed_ready(
+            CommittedChild(ready_child(false)),
+            || async { false },
+            || Err(std::io::Error::other("не должен вызываться")),
+            target,
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(10),
+        )
+        .await;
+        assert!(
+            res.as_ref().is_err_and(|e| e.contains("не ответил")),
+            "{res:?}"
+        );
+        assert!(started.elapsed() >= std::time::Duration::from_millis(200));
+
+        // Готова сразу — успех без повторного запуска.
+        let res = ensure_installed_ready(
+            CommittedChild(ready_child(false)),
+            || async { true },
+            || Err(std::io::Error::other("не должен вызываться")),
+            target,
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(10),
+        )
+        .await;
+        assert!(res.is_ok(), "{res:?}");
+    }
+
     fn failed_dirs(dst: &Path) -> std::io::Result<usize> {
         Ok(std::fs::read_dir(dst)?
             .filter_map(|e| e.ok())
@@ -2523,7 +2752,10 @@ mod tests {
             fake_installed(wal.clone(), false, false),
         )
         .await;
-        assert!(matches!(outcome, InstallLaunch::Committed), "{outcome:?}");
+        assert!(
+            matches!(outcome, InstallLaunch::Committed(_)),
+            "{outcome:?}"
+        );
         // Копия выполнила команду после фиксации и упала — её данные остаются рабочими.
         for _ in 0..100 {
             if wal_of(&dst.join("data"))? == "A\nPAY-1\n" {
