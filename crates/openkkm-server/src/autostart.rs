@@ -682,6 +682,10 @@ pub(crate) struct AutostartSnapshot {
     pub(crate) file: Option<Vec<u8>>,
     /// Автозапуск юнита systemd, если юнит установлен (Linux).
     pub(crate) systemd_enabled: Option<bool>,
+    /// Windows: запись `entry` действительно запустит OpenKKM — указывает на существующий
+    /// VBS-скрипт, а он на существующий исполняемый файл ([`run_entry_launches`]). Запись
+    /// без скрипта — «отключён (повреждён)». На Linux не используется.
+    pub(crate) launches: bool,
 }
 
 /// Операции с автозапуском текущего пользователя (в тестах подменяются, чтобы не менять
@@ -745,16 +749,6 @@ fn write_optional(path: &Path, content: Option<&[u8]>) -> Result<()> {
     };
     result.map_err(|e| {
         OpenKkmError::Storage(format!("Не удалось восстановить {}: {e}", path.display()))
-    })
-}
-
-/// Данные значения `OpenKKM` из вывода `reg query …\Run /v OpenKKM`.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn parse_run_value(stdout: &str) -> Option<String> {
-    stdout.lines().find_map(|line| {
-        let rest = line.trim_start().strip_prefix("OpenKKM")?;
-        let rest = rest.trim_start().strip_prefix("REG_SZ")?;
-        Some(rest.trim().to_string())
     })
 }
 
@@ -1299,12 +1293,10 @@ pub fn ensure_desktop_shortcuts_for(exe_path: &Path) -> Result<ShortcutStatus> {
     }
 }
 
+const WINDOWS_AUTOSTART_METHOD: &str = "Windows HKCU Run (без прав администратора)";
+
 #[cfg(windows)]
 pub fn enable_autostart(config_path: Option<&Path>) -> Result<AutostartStatus> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
     let (exe_dir, exe, cfg) = resolve_paths(config_path)?;
     let vbs_path = exe_dir.join("openkkm-autostart.vbs");
     let vbs_content = build_windows_vbs(&exe_dir, &exe, &cfg);
@@ -1316,29 +1308,7 @@ pub fn enable_autostart(config_path: Option<&Path>) -> Result<AutostartStatus> {
     })?;
 
     let cmd_value = format!("wscript.exe \"{}\"", vbs_path.display());
-    let output = Command::new("reg")
-        .args([
-            "add",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-            "/v",
-            "OpenKKM",
-            "/t",
-            "REG_SZ",
-            "/d",
-            &cmd_value,
-            "/f",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| OpenKkmError::Storage(format!("Не удалось вызвать reg.exe: {e}")))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(OpenKkmError::Storage(format!(
-            "Ошибка записи HKCU Run: {}",
-            stderr.trim()
-        )));
-    }
+    write_run_entry(&HkcuValue::run(), &cmd_value)?;
 
     tracing::info!(
         target = %vbs_path.display(),
@@ -1346,23 +1316,14 @@ pub fn enable_autostart(config_path: Option<&Path>) -> Result<AutostartStatus> {
     );
     Ok(AutostartStatus {
         enabled: true,
-        method: "Windows HKCU Run (без прав администратора)".to_string(),
+        method: WINDOWS_AUTOSTART_METHOD.to_string(),
         target: cmd_value,
     })
 }
 
 #[cfg(windows)]
 pub fn disable_autostart() -> Result<AutostartStatus> {
-    if read_run_value()?.is_some() {
-        let out = reg(&["delete", RUN_KEY, "/v", "OpenKKM", "/f"])?;
-        // Успех подтверждается повторной проверкой: отказ ОС — ошибка, а не ложный успех.
-        if !out.status.success() || read_run_value()?.is_some() {
-            return Err(OpenKkmError::Storage(format!(
-                "Не удалось удалить OpenKKM из HKCU Run: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-    }
+    remove_run_entry(&HkcuValue::run())?;
 
     if let Ok((exe_dir, _, _)) = resolve_paths(None) {
         let _ = std::fs::remove_file(exe_dir.join("openkkm-autostart.vbs"));
@@ -1371,116 +1332,301 @@ pub fn disable_autostart() -> Result<AutostartStatus> {
     tracing::info!("OpenKKM removed from Windows HKCU autostart");
     Ok(AutostartStatus {
         enabled: false,
-        method: "Windows HKCU Run (без прав администратора)".to_string(),
+        method: WINDOWS_AUTOSTART_METHOD.to_string(),
         target: String::new(),
     })
 }
 
+/// Состояние автозапуска на Windows: включён, только если запись Run указывает на
+/// существующий VBS, а VBS — на существующий исполняемый файл ([`run_entry_launches`]).
+/// Запись без скрипта или скрипт без исполняемого файла — «отключён (повреждён)»:
+/// включение восстанавливает её.
 #[cfg(windows)]
 pub fn check_autostart() -> Result<AutostartStatus> {
-    let entry = read_run_value()?;
+    let entry = read_run_entry(&HkcuValue::run())?;
+    let launches = entry.as_deref().is_some_and(run_entry_launches);
+    let method = if entry.is_some() && !launches {
+        format!(
+            "{WINDOWS_AUTOSTART_METHOD}; запись повреждена — скрипт или исполняемый файл не найден"
+        )
+    } else {
+        WINDOWS_AUTOSTART_METHOD.to_string()
+    };
     Ok(AutostartStatus {
-        enabled: entry.is_some(),
-        method: "Windows HKCU Run (без прав администратора)".to_string(),
+        enabled: launches,
+        method,
         target: entry.unwrap_or_default(),
     })
 }
 
+/// Раздел автозапуска текущего пользователя (относительно `HKEY_CURRENT_USER`).
 #[cfg_attr(not(windows), allow(dead_code))]
-const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// Имя значения OpenKKM в разделе `Run`.
 #[cfg_attr(not(windows), allow(dead_code))]
-const RUN_PARENT_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion";
+const RUN_VALUE_NAME: &str = "OpenKKM";
 
-#[cfg(windows)]
-fn reg(args: &[&str]) -> Result<std::process::Output> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    std::process::Command::new("reg")
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| OpenKkmError::Storage(format!("Не удалось вызвать reg.exe: {e}")))
+/// Строковое значение реестра автозапуска (`HKCU\…\Run\OpenKKM`); в тестах подменяется.
+/// Строки передаются в UTF-16 без перекодирования: кириллица в путях не искажается.
+#[cfg_attr(not(windows), allow(dead_code))]
+trait RunValueStore {
+    /// `Ok(None)` — нет значения или раздела. Отказ доступа, значение не типа `REG_SZ`
+    /// и прочие сбои — ошибка, а не «нет значения».
+    fn get(&self) -> std::io::Result<Option<String>>;
+    /// Записать значение `REG_SZ` (раздел создаётся при необходимости).
+    fn set(&self, value: &str) -> std::io::Result<()>;
+    /// Удалить значение; если его нет — успех.
+    fn delete(&self) -> std::io::Result<()>;
 }
 
-/// Запуск `reg.exe` без окна консоли.
-#[cfg(windows)]
-struct RegRunner;
-
-#[cfg(windows)]
-impl CommandRunner for RegRunner {
-    fn run(&self, _program: &str, args: &[&str]) -> std::io::Result<CmdOutput> {
-        let out = reg(args).map_err(|e| std::io::Error::other(e.to_string()))?;
-        Ok(CmdOutput {
-            success: out.status.success(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
-    }
-}
-
-/// Значение `HKCU\…\Run\OpenKKM` (`None` — значения нет).
-#[cfg(windows)]
-fn read_run_value() -> Result<Option<String>> {
-    query_run_value(&RegRunner)
-}
-
-/// Есть ли в выводе `reg query` строка значения `name` (любого типа).
+/// Текущее значение автозапуска (`None` — нет).
 #[cfg_attr(not(windows), allow(dead_code))]
-fn lists_value(stdout: &str, name: &str) -> bool {
-    stdout
-        .lines()
-        .any(|l| l.split_whitespace().next() == Some(name))
-}
-
-/// Значение `HKCU\…\Run\OpenKKM` через `reg.exe` (`None` — значения нет).
-///
-/// Ненулевой код `reg query … /v OpenKKM` означает не только «значения нет», но и отказ
-/// доступа или сбой реестра, а текст ошибки зависит от языка системы. Поэтому отсутствие
-/// подтверждается независимо от языка: раздел `Run` читается целиком и в нём нет
-/// значения `OpenKKM`, либо раздела `Run` нет в родительском разделе. Иначе — ошибка.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn query_run_value(runner: &dyn CommandRunner) -> Result<Option<String>> {
-    let call = |args: &[&str]| {
-        runner.run("reg", args).map_err(|e| {
-            OpenKkmError::Storage(format!(
-                "Не удалось вызвать reg.exe ({}): {e}",
-                args.join(" ")
-            ))
-        })
-    };
-    let failed = |out: &CmdOutput| {
+fn read_run_entry(store: &dyn RunValueStore) -> Result<Option<String>> {
+    store.get().map_err(|e| {
         OpenKkmError::Storage(format!(
-            "Не удалось прочитать автозапуск OpenKKM в HKCU Run: {}",
-            out.stderr.trim()
+            "Не удалось прочитать автозапуск OpenKKM в HKCU Run: {e}"
         ))
+    })
+}
+
+/// Записать значение автозапуска; успех подтверждается повторным чтением.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn write_run_entry(store: &dyn RunValueStore, value: &str) -> Result<()> {
+    store
+        .set(value)
+        .map_err(|e| OpenKkmError::Storage(format!("Ошибка записи HKCU Run: {e}")))?;
+    if read_run_entry(store)?.as_deref() != Some(value) {
+        return Err(OpenKkmError::Storage(
+            "Ошибка записи HKCU Run: после записи значение отличается от записанного".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Удалить значение автозапуска; успех подтверждается повторным чтением: отказ ОС —
+/// ошибка, а не ложный успех.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn remove_run_entry(store: &dyn RunValueStore) -> Result<()> {
+    if read_run_entry(store)?.is_none() {
+        return Ok(());
+    }
+    store.delete().map_err(|e| {
+        OpenKkmError::Storage(format!("Не удалось удалить OpenKKM из HKCU Run: {e}"))
+    })?;
+    if read_run_entry(store)?.is_some() {
+        return Err(OpenKkmError::Storage(
+            "Не удалось удалить OpenKKM из HKCU Run: значение осталось".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Путь к VBS-скрипту из значения автозапуска `wscript.exe "<путь>"`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn vbs_path_from_run_entry(entry: &str) -> Option<PathBuf> {
+    const HOST: &str = "wscript.exe";
+    let entry = entry.trim();
+    let pos = entry.to_ascii_lowercase().find(HOST)?;
+    let rest = entry.get(pos + HOST.len()..)?;
+    // Путь к wscript.exe может быть в кавычках: «"C:\…\wscript.exe" "скрипт.vbs"».
+    let rest = rest.strip_prefix('"').unwrap_or(rest).trim_start();
+    let path = match rest.strip_prefix('"') {
+        Some(quoted) => &quoted[..quoted.find('"')?],
+        None => rest.split_whitespace().next()?,
     };
-    let out = call(&["query", RUN_KEY, "/v", "OpenKKM"])?;
-    if out.success {
-        return parse_run_value(&out.stdout).map(Some).ok_or_else(|| {
-            OpenKkmError::Storage(
-                "Значение автозапуска OpenKKM в HKCU Run имеет неподдерживаемый тип".into(),
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// Путь к исполняемому файлу из VBS-скрипта автозапуска ([`build_windows_vbs`]):
+/// строка `ws.Run """<exe>"" …`. Скрипт — UTF-16LE с BOM (или UTF-8).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn exe_path_from_vbs(bytes: &[u8]) -> Option<PathBuf> {
+    let text = match bytes {
+        [0xFF, 0xFE, rest @ ..] => {
+            let units: Vec<u16> = rest
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            String::from_utf16(&units).ok()?
+        }
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    };
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().to_ascii_lowercase().starts_with("ws.run"))?;
+    let start = line.find("\"\"\"")? + 3;
+    let rest = line.get(start..)?;
+    let exe = &rest[..rest.find("\"\"")?];
+    (!exe.is_empty()).then(|| PathBuf::from(exe))
+}
+
+/// Запись автозапуска действительно запустит OpenKKM: значение Run указывает на
+/// существующий VBS-скрипт, а он — на существующий исполняемый файл.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn run_entry_launches(entry: &str) -> bool {
+    let Some(vbs) = vbs_path_from_run_entry(entry) else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(&vbs) else {
+        return false;
+    };
+    exe_path_from_vbs(&bytes).is_some_and(|exe| exe.is_file())
+}
+
+/// Строковое значение в разделе `HKEY_CURRENT_USER` через WinAPI (UTF-16), без reg.exe:
+/// вывод reg.exe в кодировке OEM искажал кириллицу в путях.
+#[cfg(windows)]
+struct HkcuValue {
+    subkey: String,
+    name: String,
+}
+
+#[cfg(windows)]
+impl HkcuValue {
+    fn run() -> Self {
+        Self {
+            subkey: RUN_SUBKEY.to_string(),
+            name: RUN_VALUE_NAME.to_string(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl RunValueStore for HkcuValue {
+    fn get(&self) -> std::io::Result<Option<String>> {
+        win_registry::get_string(&self.subkey, &self.name)
+    }
+    fn set(&self, value: &str) -> std::io::Result<()> {
+        win_registry::set_string(&self.subkey, &self.name, value)
+    }
+    fn delete(&self) -> std::io::Result<()> {
+        win_registry::delete_value(&self.subkey, &self.name)
+    }
+}
+
+/// Тонкая обёртка над функциями реестра WinAPI для `HKEY_CURRENT_USER`.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win_registry {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegGetValueW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+    };
+
+    pub(super) fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn os_error(code: u32) -> std::io::Error {
+        std::io::Error::from_raw_os_error(code as i32)
+    }
+
+    /// Значение `REG_SZ`; `Ok(None)` — нет значения или раздела.
+    pub(super) fn get_string(subkey: &str, name: &str) -> std::io::Result<Option<String>> {
+        let subkey_w = wide(subkey);
+        let name_w = wide(name);
+        let mut buf: Vec<u16> = vec![0; 260];
+        loop {
+            let mut bytes = u32::try_from(buf.len() * 2)
+                .map_err(|_| std::io::Error::other("слишком длинное значение реестра"))?;
+            // SAFETY: строки завершены нулём и живут до конца вызова; буфер `buf` длиной
+            // `bytes` байт принадлежит нам, `bytes` — его размер.
+            let rc = unsafe {
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    subkey_w.as_ptr(),
+                    name_w.as_ptr(),
+                    RRF_RT_REG_SZ,
+                    std::ptr::null_mut(),
+                    buf.as_mut_ptr().cast(),
+                    &mut bytes,
+                )
+            };
+            match rc {
+                ERROR_SUCCESS => {
+                    let units = (bytes as usize / 2).min(buf.len());
+                    let mut value = &buf[..units];
+                    while let [rest @ .., 0] = value {
+                        value = rest;
+                    }
+                    return String::from_utf16(value)
+                        .map(Some)
+                        .map_err(|_| std::io::Error::other("значение реестра — не UTF-16"));
+                }
+                ERROR_FILE_NOT_FOUND => return Ok(None),
+                ERROR_MORE_DATA => {
+                    let need = (bytes as usize).div_ceil(2) + 1;
+                    if need <= buf.len() || need > 64 * 1024 {
+                        return Err(std::io::Error::other("слишком длинное значение реестра"));
+                    }
+                    buf = vec![0; need];
+                }
+                other => return Err(os_error(other)),
+            }
+        }
+    }
+
+    /// Записать значение `REG_SZ`, создав раздел при необходимости.
+    pub(super) fn set_string(subkey: &str, name: &str, value: &str) -> std::io::Result<()> {
+        let subkey_w = wide(subkey);
+        let name_w = wide(name);
+        let value_w = wide(value);
+        let bytes = u32::try_from(value_w.len() * 2)
+            .map_err(|_| std::io::Error::other("слишком длинное значение реестра"))?;
+        let mut key: HKEY = 0;
+        // SAFETY: строки завершены нулём; `key` — выходной параметр.
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut key,
+                std::ptr::null_mut(),
             )
-        });
-    }
-    let key = call(&["query", RUN_KEY])?;
-    if key.success {
-        return if lists_value(&key.stdout, "OpenKKM") {
-            Err(failed(&out))
-        } else {
-            Ok(None)
         };
+        if rc != ERROR_SUCCESS {
+            return Err(os_error(rc));
+        }
+        // SAFETY: `key` открыт выше; данные — `bytes` байт строки UTF-16 с нулём в конце.
+        let rc = unsafe {
+            RegSetValueExW(
+                key,
+                name_w.as_ptr(),
+                0,
+                REG_SZ,
+                value_w.as_ptr().cast(),
+                bytes,
+            )
+        };
+        // SAFETY: `key` открыт выше и закрывается один раз.
+        unsafe {
+            RegCloseKey(key);
+        }
+        if rc != ERROR_SUCCESS {
+            return Err(os_error(rc));
+        }
+        Ok(())
     }
-    let parent = call(&["query", RUN_PARENT_KEY])?;
-    let run_listed = parent.stdout.lines().any(|l| {
-        l.trim()
-            .rsplit('\\')
-            .next()
-            .is_some_and(|tail| tail.eq_ignore_ascii_case("Run"))
-    });
-    if parent.success && !run_listed {
-        return Ok(None);
+
+    /// Удалить значение; нет значения или раздела — успех.
+    pub(super) fn delete_value(subkey: &str, name: &str) -> std::io::Result<()> {
+        let subkey_w = wide(subkey);
+        let name_w = wide(name);
+        // SAFETY: строки завершены нулём и живут до конца вызова.
+        let rc =
+            unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, subkey_w.as_ptr(), name_w.as_ptr()) };
+        match rc {
+            ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => Ok(()),
+            other => Err(os_error(other)),
+        }
     }
-    Err(failed(&out))
 }
 
 #[cfg(windows)]
@@ -1491,8 +1637,10 @@ fn autostart_vbs_path() -> Result<PathBuf> {
 
 #[cfg(windows)]
 fn snapshot_autostart() -> Result<AutostartSnapshot> {
+    let entry = read_run_entry(&HkcuValue::run())?;
     Ok(AutostartSnapshot {
-        entry: read_run_value()?,
+        launches: entry.as_deref().is_some_and(run_entry_launches),
+        entry,
         file: read_optional(&autostart_vbs_path()?)?,
         systemd_enabled: None,
     })
@@ -1501,24 +1649,12 @@ fn snapshot_autostart() -> Result<AutostartSnapshot> {
 #[cfg(windows)]
 fn restore_autostart(snapshot: &AutostartSnapshot) -> Result<()> {
     write_optional(&autostart_vbs_path()?, snapshot.file.as_deref())?;
-    let out = match &snapshot.entry {
-        Some(value) => reg(&[
-            "add", RUN_KEY, "/v", "OpenKKM", "/t", "REG_SZ", "/d", value, "/f",
-        ])?,
-        None => {
-            if read_run_value()?.is_none() {
-                return Ok(());
-            }
-            reg(&["delete", RUN_KEY, "/v", "OpenKKM", "/f"])?
-        }
-    };
-    if !out.status.success() {
-        return Err(OpenKkmError::Storage(format!(
-            "Не удалось восстановить HKCU Run: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
+    let store = HkcuValue::run();
+    match &snapshot.entry {
+        Some(value) => write_run_entry(&store, value),
+        None => remove_run_entry(&store),
     }
-    Ok(())
+    .map_err(|e| OpenKkmError::Storage(format!("Не удалось восстановить HKCU Run: {e}")))
 }
 
 #[cfg(not(windows))]
@@ -1839,6 +1975,7 @@ fn snapshot_autostart() -> Result<AutostartSnapshot> {
         entry: None,
         file: read_optional(&linux_desktop_path()?)?,
         systemd_enabled,
+        launches: false,
     })
 }
 
@@ -2516,22 +2653,189 @@ mod tests {
         Ok(())
     }
 
-    /// Значение HKCU Run читается целиком (путь с пробелами и аргументами) — для точного
-    /// восстановления исходной записи автозапуска.
+    /// Значение реестра автозапуска в памяти: отказ чтения, «молчаливый» отказ записи
+    /// (вызов успешен, значение не изменилось) и отказ удаления — по запросу.
+    #[derive(Default)]
+    struct FakeRunValue {
+        value: RefCell<Option<String>>,
+        deny_get: bool,
+        ignore_set: bool,
+        ignore_delete: bool,
+    }
+
+    impl RunValueStore for FakeRunValue {
+        fn get(&self) -> std::io::Result<Option<String>> {
+            if self.deny_get {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            Ok(self.value.borrow().clone())
+        }
+        fn set(&self, value: &str) -> std::io::Result<()> {
+            if !self.ignore_set {
+                *self.value.borrow_mut() = Some(value.to_string());
+            }
+            Ok(())
+        }
+        fn delete(&self) -> std::io::Result<()> {
+            if !self.ignore_delete {
+                *self.value.borrow_mut() = None;
+            }
+            Ok(())
+        }
+    }
+
+    // Ревью 22 п.5: значение читается и записывается целиком, кириллица в пути не
+    // искажается; запись и удаление подтверждаются повторным чтением.
     #[test]
-    fn parses_run_value_with_spaces_and_arguments() {
-        let out = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    \
-                   OpenKKM    REG_SZ    wscript.exe \"C:\\Users\\Иван Петров\\OpenKKM\\openkkm-autostart.vbs\" --silent\r\n\r\n";
+    fn run_entry_roundtrip_and_verification() -> Result<()> {
+        let value = r#"wscript.exe "C:\Users\Иван Петров\OpenKKM\openkkm-autostart.vbs""#;
+        let store = FakeRunValue::default();
+        assert_eq!(read_run_entry(&store)?, None);
+        write_run_entry(&store, value)?;
+        assert_eq!(read_run_entry(&store)?.as_deref(), Some(value));
+        remove_run_entry(&store)?;
+        assert_eq!(read_run_entry(&store)?, None);
+        // Удаление отсутствующего значения — успех.
+        remove_run_entry(&store)?;
+
+        let silent = FakeRunValue {
+            ignore_set: true,
+            ..FakeRunValue::default()
+        };
+        assert!(
+            write_run_entry(&silent, value).is_err(),
+            "ложный успех записи"
+        );
+
+        let stuck = FakeRunValue {
+            value: RefCell::new(Some(value.into())),
+            ignore_delete: true,
+            ..FakeRunValue::default()
+        };
+        assert!(remove_run_entry(&stuck).is_err(), "ложный успех удаления");
+
+        // Отказ доступа — ошибка, а не «автозапуска нет».
+        let denied = FakeRunValue {
+            deny_get: true,
+            ..FakeRunValue::default()
+        };
+        assert!(read_run_entry(&denied).is_err());
+        assert!(remove_run_entry(&denied).is_err());
+        Ok(())
+    }
+
+    // Ревью 22 п.5: настоящий реестр через WinAPI во временном разделе
+    // HKCU\Software\OpenKKM-test-<pid> (удаляется после теста).
+    #[cfg(windows)]
+    #[test]
+    #[allow(unsafe_code)]
+    fn hkcu_value_roundtrip_with_cyrillic_in_real_registry() -> Result<()> {
+        struct TempKey(String);
+        impl Drop for TempKey {
+            #[allow(unsafe_code)]
+            fn drop(&mut self) {
+                let w = win_registry::wide(&self.0);
+                // SAFETY: строка завершена нулём и живёт до конца вызова.
+                unsafe {
+                    windows_sys::Win32::System::Registry::RegDeleteTreeW(
+                        windows_sys::Win32::System::Registry::HKEY_CURRENT_USER,
+                        w.as_ptr(),
+                    );
+                }
+            }
+        }
+        let key = TempKey(format!(
+            r"Software\OpenKKM-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let store = HkcuValue {
+            subkey: key.0.clone(),
+            name: RUN_VALUE_NAME.into(),
+        };
+        // Раздела ещё нет — значения нет.
+        assert_eq!(read_run_entry(&store)?, None);
+        let value =
+            r#"wscript.exe "C:\Users\Иван Петров\Рабочий стол\ОпенККМ\openkkm-autostart.vbs""#;
+        write_run_entry(&store, value)?;
+        assert_eq!(read_run_entry(&store)?.as_deref(), Some(value));
+        // Длинное значение (больше начального буфера чтения).
+        let long = format!("wscript.exe \"C:\\{}\\x.vbs\"", "Каталог".repeat(80));
+        write_run_entry(&store, &long)?;
+        assert_eq!(read_run_entry(&store)?.as_deref(), Some(long.as_str()));
+        remove_run_entry(&store)?;
+        assert_eq!(read_run_entry(&store)?, None);
+        remove_run_entry(&store)?;
+        // Значение другого типа — ошибка, а не «нет значения».
+        {
+            let sub = win_registry::wide(&key.0);
+            let name = win_registry::wide(RUN_VALUE_NAME);
+            let data: u32 = 1;
+            // SAFETY: строки завершены нулём; данные — 4 байта `data`.
+            let rc = unsafe {
+                windows_sys::Win32::System::Registry::RegSetKeyValueW(
+                    windows_sys::Win32::System::Registry::HKEY_CURRENT_USER,
+                    sub.as_ptr(),
+                    name.as_ptr(),
+                    windows_sys::Win32::System::Registry::REG_DWORD,
+                    std::ptr::from_ref(&data).cast(),
+                    4,
+                )
+            };
+            assert_eq!(rc, 0, "не удалось записать тестовое значение DWORD");
+        }
+        assert!(
+            read_run_entry(&store).is_err(),
+            "значение DWORD принято за строку"
+        );
+        drop(key);
+        Ok(())
+    }
+
+    // Ревью 22 п.6: запись Run считается включённым автозапуском, только если указывает на
+    // существующий VBS, а VBS — на существующий исполняемый файл.
+    #[test]
+    fn run_entry_launches_only_when_vbs_and_exe_exist(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("openkkm-runvbs-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("Иван Петров").join("OpenKKM");
+        std::fs::create_dir_all(&dir)?;
+        let exe = dir.join("openkkm-server.exe");
+        let vbs = dir.join("openkkm-autostart.vbs");
+        std::fs::write(&exe, b"MZ")?;
+        write_utf16le_with_bom(
+            &vbs,
+            &build_windows_vbs(&dir, &exe, &dir.join("openkkm.toml")),
+        )?;
+        let entry = format!("wscript.exe \"{}\"", vbs.display());
         assert_eq!(
-            parse_run_value(out).as_deref(),
-            Some(r#"wscript.exe "C:\Users\Иван Петров\OpenKKM\openkkm-autostart.vbs" --silent"#)
+            vbs_path_from_run_entry(&entry).as_deref(),
+            Some(vbs.as_path())
         );
         assert_eq!(
-            parse_run_value("    OpenKKM    REG_EXPAND_SZ    %APPDATA%\\x"),
-            None
+            exe_path_from_vbs(&std::fs::read(&vbs)?).as_deref(),
+            Some(exe.as_path())
         );
-        assert_eq!(parse_run_value("    OpenKKMOther    REG_SZ    x"), None);
-        assert_eq!(parse_run_value(""), None);
+        assert!(
+            run_entry_launches(&entry),
+            "исправная запись не признана включённой"
+        );
+
+        std::fs::remove_file(&exe)?;
+        assert!(
+            !run_entry_launches(&entry),
+            "VBS указывает на удалённый exe"
+        );
+        std::fs::write(&exe, b"MZ")?;
+        std::fs::remove_file(&vbs)?;
+        assert!(
+            !run_entry_launches(&entry),
+            "запись указывает на удалённый VBS"
+        );
+        assert!(!run_entry_launches("wscript.exe"));
+        assert!(!run_entry_launches(""));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -2818,130 +3122,6 @@ mod tests {
         Ok(())
     }
 
-    /// Заглушка reg.exe: ответы по аргументам; неизвестный запрос — ошибка запуска.
-    struct FakeReg(Vec<(&'static str, CmdOutput)>);
-
-    impl CommandRunner for FakeReg {
-        fn run(&self, program: &str, args: &[&str]) -> std::io::Result<CmdOutput> {
-            assert_eq!(program, "reg");
-            let key = args.join(" ");
-            self.0
-                .iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, out)| out.clone())
-                .ok_or_else(|| std::io::Error::other(format!("неожиданный вызов: {key}")))
-        }
-    }
-
-    fn reg_out(success: bool, stdout: &str, stderr: &str) -> CmdOutput {
-        CmdOutput {
-            success,
-            stdout: stdout.into(),
-            stderr: stderr.into(),
-        }
-    }
-
-    const Q_VALUE: &str = r"query HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v OpenKKM";
-    const Q_KEY: &str = r"query HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-    const Q_PARENT: &str = r"query HKCU\Software\Microsoft\Windows\CurrentVersion";
-
-    // Ревью: любой ненулевой код `reg query` считался отсутствием записи — отказ доступа
-    // давал «автозапуск выключен» и ложный успех отключения.
-    #[test]
-    fn reg_query_failure_is_not_treated_as_missing_value() {
-        let denied = || reg_out(false, "", "ОШИБКА: Отказано в доступе.\r\n");
-        // Значение есть, но читать запрещено: раздел перечисляет OpenKKM — ошибка.
-        let listed = FakeReg(vec![
-            (Q_VALUE, denied()),
-            (
-                Q_KEY,
-                reg_out(
-                    true,
-                    "\r\nHKEY_CURRENT_USER\\...\\Run\r\n    OpenKKM    REG_SZ    x\r\n",
-                    "",
-                ),
-            ),
-        ]);
-        let err = query_run_value(&listed).err().map(|e| e.to_string());
-        assert!(
-            err.as_deref()
-                .is_some_and(|e| e.contains("Отказано в доступе")),
-            "{err:?}"
-        );
-        // Ни значение, ни раздел, ни родительский раздел не читаются — ошибка.
-        let broken = FakeReg(vec![
-            (Q_VALUE, denied()),
-            (Q_KEY, denied()),
-            (Q_PARENT, denied()),
-        ]);
-        assert!(query_run_value(&broken).is_err());
-        // Раздел Run есть в родительском, но не читается — ошибка.
-        let hidden = FakeReg(vec![
-            (Q_VALUE, denied()),
-            (Q_KEY, denied()),
-            (
-                Q_PARENT,
-                reg_out(
-                    true,
-                    "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n",
-                    "",
-                ),
-            ),
-        ]);
-        assert!(query_run_value(&hidden).is_err());
-        // reg.exe не запускается — ошибка.
-        assert!(query_run_value(&FakeReg(Vec::new())).is_err());
-    }
-
-    #[test]
-    fn reg_query_missing_value_or_key_is_none_and_present_value_is_read() -> Result<()> {
-        let missing = || {
-            reg_out(
-                false,
-                "",
-                "ERROR: The system was unable to find the specified registry key or value.\r\n",
-            )
-        };
-        let no_value = FakeReg(vec![
-            (Q_VALUE, missing()),
-            (
-                Q_KEY,
-                reg_out(
-                    true,
-                    "\r\nHKEY_CURRENT_USER\\...\\Run\r\n    OpenKKMOther    REG_SZ    x\r\n",
-                    "",
-                ),
-            ),
-        ]);
-        assert_eq!(query_run_value(&no_value)?, None);
-        let no_key = FakeReg(vec![
-            (Q_VALUE, missing()),
-            (Q_KEY, missing()),
-            (
-                Q_PARENT,
-                reg_out(
-                    true,
-                    "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\r\n",
-                    "",
-                ),
-            ),
-        ]);
-        assert_eq!(query_run_value(&no_key)?, None);
-        let present = FakeReg(vec![(
-            Q_VALUE,
-            reg_out(
-                true,
-                "    OpenKKM    REG_SZ    wscript.exe \"C:\\a b\\x.vbs\"\r\n",
-                "",
-            ),
-        )]);
-        assert_eq!(
-            query_run_value(&present)?.as_deref(),
-            Some(r#"wscript.exe "C:\a b\x.vbs""#)
-        );
-        Ok(())
-    }
-
     // Ревью: ошибка удаления openkkm.desktop игнорировалась — отключение автозапуска
     // сообщало об успехе, а файл оставался и запускал OpenKKM при входе.
     #[test]
@@ -3004,8 +3184,8 @@ mod tests {
 
     // Порт никем не слушается — проверка ограничена по времени (~3 с).
     #[tokio::test]
-    async fn probe_of_free_port_is_bounded(
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    async fn probe_of_free_port_is_bounded() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         drop(listener);

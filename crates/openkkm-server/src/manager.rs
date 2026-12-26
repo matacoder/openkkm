@@ -1048,11 +1048,17 @@ async fn stash_late_results(
 }
 
 /// Включён ли автозапуск по записи, прочитанной из ОС (как в `autostart::check_autostart`):
-/// включённый юнит systemd; на Windows — значение HKCU Run, на Linux — файл XDG Autostart.
+/// включённый юнит systemd; на Windows — значение HKCU Run, которое указывает на
+/// существующий VBS-скрипт, а тот на существующий исполняемый файл (запись без скрипта —
+/// «отключён», включение её восстанавливает); на Linux — файл XDG Autostart.
 fn autostart_active(s: &crate::autostart::AutostartSnapshot) -> bool {
+    autostart_active_on(s, cfg!(windows))
+}
+
+fn autostart_active_on(s: &crate::autostart::AutostartSnapshot, windows: bool) -> bool {
     s.systemd_enabled == Some(true)
-        || if cfg!(windows) {
-            s.entry.is_some()
+        || if windows {
+            s.entry.is_some() && s.launches
         } else {
             s.file.is_some()
         }
@@ -7952,6 +7958,7 @@ mod late_result_tests {
                     entry: enabled.then(|| FOREIGN_TARGET.to_string()),
                     file: enabled.then(|| b"--config C:\\old\\openkkm.toml".to_vec()),
                     systemd_enabled: None,
+                    launches: enabled,
                 }),
                 calls: std::sync::Mutex::new(Vec::new()),
                 refuse: std::sync::atomic::AtomicBool::new(false),
@@ -7982,6 +7989,7 @@ mod late_result_tests {
                 if self.refuse.load(Ordering::SeqCst) {
                     return Err(OpenKkmError::Storage("Отказано в доступе".into()));
                 }
+                s.launches = entry.is_some();
                 s.entry = entry;
             }
             let state = self.state();
@@ -8105,6 +8113,58 @@ mod late_result_tests {
                 original
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    // Ревью 22 п.6: на Windows запись HKCU Run без VBS-скрипта (или со скриптом без
+    // исполняемого файла) считалась включённым автозапуском. Теперь это «отключён», и
+    // включение восстанавливает запись.
+    #[test]
+    fn windows_run_entry_without_launcher_is_not_active() {
+        let broken = crate::autostart::AutostartSnapshot {
+            entry: Some(FOREIGN_TARGET.into()),
+            file: None,
+            systemd_enabled: None,
+            launches: false,
+        };
+        assert!(!autostart_active_on(&broken, true));
+        let intact = crate::autostart::AutostartSnapshot {
+            launches: true,
+            ..broken.clone()
+        };
+        assert!(autostart_active_on(&intact, true));
+        // Linux: по-прежнему по файлу XDG Autostart или юниту systemd.
+        assert!(!autostart_active_on(&broken, false));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn enabling_repairs_run_entry_whose_vbs_is_missing() -> Result<()> {
+        let (dir, cfg) = autostart_test_config("autostart-repair")?;
+        let cfg_path = dir.join("openkkm.toml");
+        cfg.save(&cfg_path)?;
+        let fake = FakeAutostart::new(true);
+        if let Ok(mut s) = fake.state.lock() {
+            // VBS удалён: запись Run осталась, но ничего не запустит.
+            s.file = None;
+            s.launches = false;
+        }
+        let mgr = DeviceManager::new(cfg, Some(cfg_path.clone()))?;
+        mgr.set_autostart_ops(fake.clone());
+        assert!(
+            !mgr.autostart_actual()?,
+            "повреждённая запись показана включённой"
+        );
+        let status = mgr.set_autostart_enabled(true).await?;
+        assert!(status.enabled);
+        let calls = fake.calls.lock().map(|c| c.clone()).unwrap_or_default();
+        assert!(
+            calls.contains(&"enable"),
+            "запись не восстановлена: {calls:?}"
+        );
+        assert!(mgr.autostart_actual()?);
+        assert!(AppConfig::load_or_default(&cfg_path)?.server.auto_start);
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }
