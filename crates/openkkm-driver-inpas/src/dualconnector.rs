@@ -783,24 +783,23 @@ impl DualConnectorHttpClient {
 /// код ответа хоста (поле 15) и результат команды (поле 67) согласованно говорят
 /// «одобрено», отказом — согласованный отказ. Ответ без статуса или с противоречием
 /// (39 = 1 и 15 = 51, 39 = 16 и 15 = 00 и т. п.) — `Indeterminate`: банк мог провести
-/// операцию. Логика та же, что и в варианте через DualConnector.dll.
+/// операцию.
 ///
 /// Для сверки итогов (Settlement) ответ может не содержать статуса (только итоги или
 /// результат команды), поэтому `Indeterminate` — только при противоречии полей результата
-/// (39 = 1 и 15 = 00, но 67 = 16 и т. п.): сверка могла пройти, а могла и нет.
+/// (39 = 1 и 15 = 00, но 67 = 16; 39 = 16 и 15 = 51, но 67 = 0 и т. п.): сверка могла
+/// пройти, а могла и нет.
+///
+/// Классификация — единая для SA-протокола, DualConnector HTTP и DualConnector.dll:
+/// [`crate::protocol::classify_operation_reply`].
 pub(crate) fn require_explicit_outcome(
     req: &SmartSaleMessage,
     reply: &SmartSaleMessage,
 ) -> Result<()> {
     use crate::protocol::tags;
     let op = req.get_str(tags::OPERATION_CODE).unwrap_or_default();
-    if op == crate::protocol::ops::SETTLEMENT {
-        if !crate::protocol::settlement_reply_is_contradictory(reply) {
-            return Ok(());
-        }
-    } else if !crate::protocol::is_financial_op(&op)
-        || crate::protocol::classify_financial_reply(reply)
-            != crate::protocol::FinancialOutcome::Ambiguous
+    if crate::protocol::classify_operation_reply(&op, reply)
+        != Some(crate::protocol::FinancialOutcome::Ambiguous)
     {
         return Ok(());
     }

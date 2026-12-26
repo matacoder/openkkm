@@ -51,6 +51,39 @@ pub fn classify_financial_codes(
     }
 }
 
+/// Исход сверки итогов (Settlement) по статусу (тег 39), коду хоста (тег 15) и результату
+/// команды (тег 67). Ответ на сверку может не содержать статуса (только итоги или результат
+/// команды), поэтому каждое присутствующее поле — отдельный признак «успешно»/«ошибка»:
+/// - одни признаки говорят «успешно», другие — «ошибка» (39 = 16, 15 = 51, но 67 = 0;
+///   39 = 1, 15 = 00, но 67 = 16) — `Ambiguous`: сверка могла пройти, а могла и нет;
+/// - есть хотя бы один признак ошибки и нет признаков успеха — `Declined`;
+/// - признаков ошибки нет — `Approved` (успех сверки подтверждает ли ответ, решает
+///   разбор итогов; исход здесь не неизвестен).
+///
+/// Пустые значения считаются отсутствующими.
+pub fn classify_settlement_codes(
+    status: Option<&str>,
+    host: Option<&str>,
+    cmd_res: Option<&str>,
+) -> FinancialOutcome {
+    fn norm(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|v| !v.is_empty())
+    }
+    let signals = [
+        norm(status).map(|s| matches!(s, "1" | "17")),
+        norm(host).map(host_code_is_ok),
+        norm(cmd_res).map(|c| c == "0"),
+    ];
+    match (
+        signals.contains(&Some(true)),
+        signals.contains(&Some(false)),
+    ) {
+        (true, true) => FinancialOutcome::Ambiguous,
+        (_, true) => FinancialOutcome::Declined,
+        _ => FinancialOutcome::Approved,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,6 +106,29 @@ mod tests {
         ] {
             assert_eq!(
                 classify_financial_codes(st, host, cr),
+                expected,
+                "{st:?}/{host:?}/{cr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn settlement_codes_contradiction_decline_and_success() {
+        use FinancialOutcome::*;
+        for (st, host, cr, expected) in [
+            (Some("16"), Some("51"), Some("0"), Ambiguous),
+            (Some("1"), Some("00"), Some("16"), Ambiguous),
+            (Some("1"), Some("51"), None, Ambiguous),
+            (None, Some("00"), Some("3"), Ambiguous),
+            (Some("16"), Some("51"), Some("16"), Declined),
+            (Some("16"), None, None, Declined),
+            (Some("1"), Some("00"), Some("0"), Approved),
+            (Some("17"), None, None, Approved),
+            (None, None, Some("0"), Approved),
+            (None, Some(" "), None, Approved),
+        ] {
+            assert_eq!(
+                classify_settlement_codes(st, host, cr),
                 expected,
                 "{st:?}/{host:?}/{cr:?}"
             );

@@ -455,8 +455,14 @@ impl DualConnectorDllClient {
         }
         validate_reply(req, &out).map_err(|e| if is_financial { failure() } else { e })?;
         if is_financial {
-            use crate::protocol::{classify_financial_reply, FinancialOutcome};
-            let outcome = classify_financial_reply(&out);
+            use crate::protocol::{
+                classify_financial_reply, classify_operation_reply, FinancialOutcome,
+            };
+            // Та же классификация, что у SA-протокола и DualConnector HTTP (оплата, возврат,
+            // отмена — по правилам финансовой операции, сверка — по правилам сверки).
+            // Прочие коды операций — как финансовые: неизвестный исход не считается отказом.
+            let outcome = classify_operation_reply(&op, &out)
+                .unwrap_or_else(|| classify_financial_reply(&out));
             let approved = resp.ok && resp.code == 0 && outcome == FinancialOutcome::Approved;
             // При отмене и отказе терминал может заполнить SAPacket даже при ошибке Exchange.
             let clear_decline = outcome == FinancialOutcome::Declined;
@@ -655,6 +661,35 @@ impl DualConnectorDllClient {
                 )),
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl DualConnectorDllClient {
+    /// Для тестов: разбор ответа моста, как после `exchange`, — обмен завершён с кодом
+    /// `code` (0 — успешно), SAPacket содержит поля `reply`.
+    pub(crate) fn parse_exchange_reply_for_test(
+        req: &SmartSaleMessage,
+        code: i32,
+        reply: &SmartSaleMessage,
+    ) -> Result<SmartSaleMessage> {
+        let op = req.get_str(tags::OPERATION_CODE).unwrap_or_default();
+        let fields = reply
+            .fields
+            .keys()
+            .filter_map(|&tag| reply.get_str(tag).map(|v| (tag.to_string(), v)))
+            .collect();
+        Self::parse_bridge_response(
+            req,
+            BridgeResponse {
+                ok: code == 0,
+                code,
+                stage: "exchange".into(),
+                bad_image_format: false,
+                fields,
+            },
+            !matches!(op.as_str(), ops::SERVICE | ops::TEST_LINK),
+        )
     }
 }
 

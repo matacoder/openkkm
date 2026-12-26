@@ -108,18 +108,32 @@ pub fn is_outcome_sensitive_op(op: &str) -> bool {
 /// результата команды (67) одни говорят «успешно», другие — «ошибка» (например, 39 = 1 и
 /// 15 = 00, но 67 = 16). Такой ответ не подтверждает ни успех, ни отказ сверки.
 pub fn settlement_reply_is_contradictory(reply: &SmartSaleMessage) -> bool {
-    let field = |tag| {
-        reply
-            .get_str(tag)
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-    };
-    let signals = [
-        field(tags::STATUS).map(|s| matches!(s.as_str(), "1" | "17")),
-        field(tags::RESPONSE_CODE_HOST).map(|h| host_code_is_ok(&h)),
-        field(tags::COMMAND_RESULT).map(|c| c == "0"),
-    ];
-    signals.contains(&Some(true)) && signals.contains(&Some(false))
+    classify_settlement_reply(reply) == FinancialOutcome::Ambiguous
+}
+
+/// Классификация ответа на сверку итогов — правила в
+/// [`openkkm_core::acquiring::classify_settlement_codes`].
+pub fn classify_settlement_reply(reply: &SmartSaleMessage) -> FinancialOutcome {
+    openkkm_core::acquiring::classify_settlement_codes(
+        reply.get_str(tags::STATUS).as_deref(),
+        reply.get_str(tags::RESPONSE_CODE_HOST).as_deref(),
+        reply.get_str(tags::COMMAND_RESULT).as_deref(),
+    )
+}
+
+/// Единственная точка классификации ответа операции `op` для всех вариантов подключения
+/// (SA-протокол, DualConnector HTTP, DualConnector.dll): финансовые операции (оплата,
+/// возврат, отмена, преавторизация, аварийная отмена) — по [`classify_financial_reply`],
+/// сверка итогов — по [`classify_settlement_reply`]. `None` — операция, исход которой не
+/// классифицируется (тест связи, сервисные команды).
+pub fn classify_operation_reply(op: &str, reply: &SmartSaleMessage) -> Option<FinancialOutcome> {
+    if is_financial_op(op) {
+        Some(classify_financial_reply(reply))
+    } else if op == ops::SETTLEMENT {
+        Some(classify_settlement_reply(reply))
+    } else {
+        None
+    }
 }
 
 pub use openkkm_core::acquiring::{host_code_is_ok, FinancialOutcome};

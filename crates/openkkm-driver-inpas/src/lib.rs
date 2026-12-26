@@ -2592,4 +2592,125 @@ mod tests {
             "{res:?}"
         );
     }
+
+    /// Ревью: путь DualConnector.dll классифицировал ответ на сверку по правилам оплаты —
+    /// противоречивая сверка (39 = 16, 15 = 51, но 67 = 0) проходила как определённый отказ.
+    /// Один и тот же набор ответов на оплату, возврат, отмену и сверку прогоняется через все
+    /// три пути (SA-протокол, DualConnector HTTP, DualConnector.dll) с одинаковым исходом.
+    #[tokio::test]
+    async fn same_reply_gives_same_outcome_on_all_three_paths() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Want {
+            Approved,
+            Declined,
+            Indeterminate,
+        }
+        use Want::*;
+        let financial = [
+            ("1", "00", "0", Approved),
+            ("1", "00", "", Approved),
+            ("17", "", "", Approved),
+            ("16", "51", "", Declined),
+            ("16", "51", "16", Declined),
+            ("53", "", "", Declined),
+            ("1", "51", "", Indeterminate),
+            ("16", "00", "", Indeterminate),
+            ("1", "00", "16", Indeterminate),
+            ("0", "51", "", Indeterminate),
+            ("", "", "", Indeterminate),
+        ];
+        let settlement = [
+            ("1", "00", "0", Approved),
+            ("1", "00", "", Approved),
+            ("16", "51", "16", Declined),
+            ("16", "51", "0", Indeterminate),
+            ("1", "00", "16", Indeterminate),
+            ("1", "51", "", Indeterminate),
+            ("", "00", "3", Indeterminate),
+        ];
+        let mut cases = Vec::new();
+        for op in [ops::SALE, ops::RETURN, ops::CANCEL] {
+            cases.extend(financial.iter().map(|&(st, h, cr, w)| (op, st, h, cr, w)));
+        }
+        cases.extend(
+            settlement
+                .iter()
+                .map(|&(st, h, cr, w)| (ops::SETTLEMENT, st, h, cr, w)),
+        );
+
+        let verdict = |op: &str, res: &Result<SmartSaleMessage>| match res {
+            Ok(r) if InpasDriver::is_reply_approved(op, r) => Some(Approved),
+            Ok(_) => Some(Declined),
+            Err(OpenKkmError::Indeterminate(_)) => Some(Indeterminate),
+            Err(_) => None,
+        };
+        for (op, st, host, cr, want) in cases {
+            let financial_op = op != ops::SETTLEMENT;
+            let mut reply = SmartSaleMessage::new();
+            reply.set_str(tags::OPERATION_CODE, op);
+            reply.set_str(tags::TERMINAL_ID, "95039854");
+            if financial_op {
+                reply.set_str(tags::AMOUNT, "1000");
+                reply.set_str(tags::RECEIPT_DATA_90, "СЛИП");
+            }
+            for (tag, v) in [
+                (tags::STATUS, st),
+                (tags::RESPONSE_CODE_HOST, host),
+                (tags::COMMAND_RESULT, cr),
+            ] {
+                if !v.is_empty() {
+                    reply.set_str(tag, v);
+                }
+            }
+            let case = format!("op={op} 39={st:?} 15={host:?} 67={cr:?}");
+            let request = |drv: &InpasDriver| {
+                let mut msg = drv.base_message(op);
+                if financial_op {
+                    msg.set_str(tags::AMOUNT, "1000");
+                }
+                msg
+            };
+            let timeout = Duration::from_millis(800);
+
+            // SA-протокол (прямое подключение).
+            let frame = reply.clone();
+            let mock = MockTransport::with_responder("inpas-three-paths", move |written| {
+                if written.len() == 1 && written[0] == protocol::ACK {
+                    return vec![];
+                }
+                let mut bytes = vec![protocol::ACK];
+                bytes.extend_from_slice(&frame.encode_frame().unwrap_or_default());
+                vec![MockAction::Bytes(bytes)]
+            });
+            let mut cfg = test_inpas_cfg("95039854");
+            if let Some(ref mut s) = cfg.inpas {
+                s.command_timeout_ms = 800;
+            }
+            let mut sa = InpasDriver::new(cfg, Box::new(mock));
+            let msg = request(&sa);
+            let sa_res = sa.exchange(&msg, timeout).await;
+
+            // DualConnector HTTP.
+            let mut body = String::from("<response>");
+            for &tag in reply.fields.keys() {
+                if let Some(v) = reply.get_str(tag) {
+                    body.push_str(&format!("<field id=\"{tag:02}\">{v}</field>"));
+                }
+            }
+            body.push_str("</response>");
+            let body: &'static str = Box::leak(body.into_boxed_str());
+            let mut http = dc_driver(dc_http_server(body, 1).await);
+            let msg = request(&http);
+            let http_res = http.exchange(&msg, timeout).await;
+
+            // DualConnector.dll (обмен завершён успешно, поля SAPacket — те же).
+            let dll_res = dualconnector_dll::DualConnectorDllClient::parse_exchange_reply_for_test(
+                &msg, 0, &reply,
+            );
+
+            for (path, res) in [("SA", &sa_res), ("HTTP", &http_res), ("DLL", &dll_res)] {
+                assert_eq!(verdict(op, res), Some(want), "{path} {case}: {res:?}");
+            }
+        }
+    }
 }
