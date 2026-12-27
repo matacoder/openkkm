@@ -78,7 +78,10 @@ impl KktEmulatorDriver {
 
     fn next_fd(&mut self) -> (u64, String) {
         self.fiscal_doc_number += 1;
-        let fpd = format!("{:010}", (self.fiscal_doc_number * 2_654_435_761) % 4_294_967_295);
+        let fpd = format!(
+            "{:010}",
+            (self.fiscal_doc_number * 2_654_435_761) % 4_294_967_295
+        );
         (self.fiscal_doc_number, fpd)
     }
 
@@ -98,6 +101,15 @@ impl KktEmulatorDriver {
     }
 }
 
+/// Тег 1234 — сведения обо всех безналичных оплатах: эмулятор, как и ФН, не принимает
+/// запись 1235 без обязательного тега 1237 и состав, сумма которого не равна тегу 1081.
+fn non_cash_details_problem(request: &CommandRequest) -> Option<String> {
+    let list = request.non_cash_payments.as_deref()?;
+    let elec = openkkm_core::money::to_kopecks(request.electronic_payment.unwrap_or(0.0))?;
+    openkkm_core::digital_ruble::composition_problem(list, elec)
+        .map(|p| format!("ККТ отклонила сведения об оплатах безналичными (тег 1234): {p}"))
+}
+
 #[async_trait]
 impl DeviceDriver for KktEmulatorDriver {
     fn config(&self) -> &DeviceConfig {
@@ -106,6 +118,15 @@ impl DeviceDriver for KktEmulatorDriver {
 
     async fn init(&mut self) -> Result<()> {
         Ok(())
+    }
+
+    fn validate_check(&self, request: &CommandRequest) -> Result<()> {
+        match non_cash_details_problem(request) {
+            Some(problem) if request.command == "RegisterCheck" => {
+                Err(OpenKkmError::InvalidRequest(problem))
+            }
+            _ => Ok(()),
+        }
     }
 
     async fn execute(&mut self, request: &CommandRequest) -> Result<CommandResponse> {
@@ -179,7 +200,9 @@ impl DeviceDriver for KktEmulatorDriver {
             "DepositingCash" => {
                 let amount = request.amount.unwrap_or(0.0);
                 if amount < 0.0 {
-                    return Err(OpenKkmError::InvalidRequest("Сумма внесения не может быть отрицательной".into()));
+                    return Err(OpenKkmError::InvalidRequest(
+                        "Сумма внесения не может быть отрицательной".into(),
+                    ));
                 }
                 self.info.balance_cash += amount;
                 let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
@@ -206,8 +229,8 @@ impl DeviceDriver for KktEmulatorDriver {
                 Ok(resp)
             }
             "RegisterCheck" | "PrintDocument" => {
-                let is_fiscal = request.is_fiscal_check.unwrap_or(true)
-                    && request.command == "RegisterCheck";
+                let is_fiscal =
+                    request.is_fiscal_check.unwrap_or(true) && request.command == "RegisterCheck";
                 if !is_fiscal {
                     let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
                     resp.session_number = Some(self.session_number);
@@ -290,6 +313,16 @@ impl DeviceDriver for KktEmulatorDriver {
                     ));
                 }
 
+                if let Some(problem) = non_cash_details_problem(request) {
+                    return Ok(CommandResponse::error(
+                        &request.command,
+                        id_cmd,
+                        num,
+                        ExecuteStatus::Error,
+                        problem,
+                    ));
+                }
+
                 if items_total > 0.0 && paid_total + 0.009 < items_total {
                     return Ok(CommandResponse::error(
                         &request.command,
@@ -302,7 +335,11 @@ impl DeviceDriver for KktEmulatorDriver {
                     ));
                 }
 
-                let effective_sum = if items_total > 0.0 { items_total } else { paid_total };
+                let effective_sum = if items_total > 0.0 {
+                    items_total
+                } else {
+                    paid_total
+                };
                 self.session_check_number += 1;
                 let (fd, fpd) = self.next_fd();
 
@@ -363,7 +400,12 @@ impl DeviceDriver for KktEmulatorDriver {
                     let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
                     resp.check_number = Some(chk.fiscal_number);
                     resp.check = Some(chk.clone());
-                    let qr = self.build_qr(chk.fiscal_number, &chk.fiscal_sign, chk.amount, chk.type_check);
+                    let qr = self.build_qr(
+                        chk.fiscal_number,
+                        &chk.fiscal_sign,
+                        chk.amount,
+                        chk.type_check,
+                    );
                     resp.qr_code = Some(qr.clone());
                     resp.url = Some(format!("{}?{qr}", self.info.url_ofd));
                     Ok(resp)
@@ -538,12 +580,48 @@ mod tests {
                 ..Default::default()
             })
             .await?;
-        let chk = stored.check.ok_or_else(|| OpenKkmError::Internal("нет чека".into()))?;
+        let chk = stored
+            .check
+            .ok_or_else(|| OpenKkmError::Internal("нет чека".into()))?;
         assert_eq!(chk.digital_ruble, 200.0);
         assert_eq!(chk.cash, 100.0);
         assert_eq!(chk.non_cash_payments.len(), 1);
         assert_eq!(chk.non_cash_payments[0].method, 3);
         assert_eq!(chk.non_cash_payments[0].id.as_deref(), Some("DR-77"));
+        Ok(())
+    }
+
+    // Ревью п.4/п.5: эмулятор, как ФН, не принимает 1235 без 1237 и неполный тег 1234 —
+    // и при проверке до оплаты (validate_check), и при пробитии.
+    #[tokio::test]
+    async fn incomplete_tag_1234_or_missing_1237_is_rejected() -> Result<()> {
+        let mut drv = driver();
+        // Карта 100 + цифровой рубль 200, сведения только о цифровом рубле.
+        let incomplete = check(300.0, 200.0);
+        assert!(drv.validate_check(&incomplete).is_err());
+        let resp = drv.execute(&incomplete).await?;
+        assert_eq!(resp.status, ExecuteStatus::Error);
+        assert!(resp.error.contains("тег 1081"), "{}", resp.error);
+
+        let mut no_id = check(300.0, 200.0);
+        if let Some(list) = no_id.non_cash_payments.as_mut() {
+            list.push(NonCashPaymentDetail {
+                sum: 100.0,
+                method: 1,
+                id: None,
+                additional_info: None,
+            });
+        }
+        assert!(drv.validate_check(&no_id).is_err());
+        let resp = drv.execute(&no_id).await?;
+        assert!(resp.error.contains("1237"), "{}", resp.error);
+
+        if let Some(card) = no_id.non_cash_payments.as_mut().and_then(|l| l.get_mut(1)) {
+            card.id = Some("RRN-1".into());
+        }
+        assert!(drv.validate_check(&no_id).is_ok());
+        let resp = drv.execute(&no_id).await?;
+        assert_eq!(resp.status, ExecuteStatus::Ok, "{}", resp.error);
         Ok(())
     }
 

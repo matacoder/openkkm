@@ -688,6 +688,45 @@ fn reserved_non_cash_detail(amount: f64, sbp: bool) -> NonCashPaymentDetail {
     )
 }
 
+/// Варианты чека для проверки драйвером ККТ до эквайринга — те, что могут быть отправлены
+/// после одобрения. Состав тега 1234 собирается
+/// [`openkkm_core::digital_ruble::finalize_details`] — той же функцией, что и после оплаты, —
+/// с заглушкой записи терминала максимального размера и в строгом режиме: чек с цифровым
+/// рублём и неполным составом (нет записи об оплате, нет тега 1237) отклоняется до списания
+/// денег. При оплате через терминал проверяется и вариант без тега 1234: терминал может
+/// одобрить оплату без RRN, и тогда сведения не передаются (тег 1237 обязателен).
+fn receipt_probes(
+    req: &CommandRequest,
+    will_acquire: bool,
+    electronic_total: f64,
+) -> Result<Vec<CommandRequest>> {
+    let mut probe = req.clone();
+    let terminal = will_acquire.then(|| {
+        reserved_non_cash_detail(
+            req.electronic_payment.unwrap_or_default(),
+            req.on_sbp == Some(true),
+        )
+    });
+    openkkm_core::digital_ruble::finalize_details(
+        &mut probe,
+        terminal,
+        kopecks(electronic_total)?,
+        true,
+    )?;
+    probe.electronic_payment = Some(electronic_total);
+    probe.cash_less_type1 = None;
+    probe.cash_less_type2 = None;
+    probe.cash_less_type3 = None;
+    let mut probes = Vec::with_capacity(2);
+    if will_acquire && probe.non_cash_payments.is_some() {
+        let mut without = probe.clone();
+        without.non_cash_payments = None;
+        probes.push(without);
+    }
+    probes.push(probe);
+    Ok(probes)
+}
+
 /// Текст блокировки разрешительным режимом для телеметрии: без названия товара.
 fn permit_block_telemetry_message(reason: &str) -> String {
     format!("Разрешительный режим ЧЗ заблокировал продажу позиции: {reason}")
@@ -3937,26 +3976,14 @@ impl DeviceManager {
             && req.electronic_payment.unwrap_or(0.0) > 0.0
             && acq_cmd_for_type.is_some();
         // Проверка чека драйвером ККТ до эквайринга: ошибки сборки документа (признак
-        // агента, длина TLV, лимит кадра и т. п.) не должны обнаруживаться после списания
-        // денег с карты. Детализация оплаты, которая добавится после одобрения, учитывается
-        // заглушкой максимального размера.
-        let probe_of = |req: &CommandRequest| {
-            let mut probe = req.clone();
-            if will_acquire && probe.non_cash_payments.as_ref().is_none_or(Vec::is_empty) {
-                probe.non_cash_payments = Some(vec![reserved_non_cash_detail(
-                    req.electronic_payment.unwrap_or_default(),
-                    req.on_sbp == Some(true),
-                )]);
-            }
-            openkkm_core::digital_ruble::append_detail(&mut probe);
-            probe.electronic_payment = Some(electronic_total);
-            probe.cash_less_type1 = None;
-            probe.cash_less_type2 = None;
-            probe.cash_less_type3 = None;
-            probe
-        };
+        // агента, длина TLV, лимит кадра, состав тега 1234 и т. п.) не должны обнаруживаться
+        // после списания денег с карты. Состав сведений о безналичных оплатах собирается той
+        // же функцией, что и после одобрения (см. [`receipt_probes`]).
         if fiscal {
-            if let Err(e) = self.validate_on_actor(target_num, probe_of(&req)).await {
+            if let Err(e) = self
+                .validate_probes(target_num, &req, will_acquire, electronic_total)
+                .await
+            {
                 return CommandResponse::from_error(&req.command, &id_cmd, target_num, &e);
             }
         }
@@ -4023,7 +4050,10 @@ impl DeviceManager {
         if fiscal && !pr_results.is_empty() {
             // Коды маркировки и реквизиты разрешительного режима (тег 1265) изменили документ —
             // повторная проверка до эквайринга (у ККТ ограничена длина TLV реквизитов).
-            if let Err(e) = self.validate_on_actor(target_num, probe_of(&req)).await {
+            if let Err(e) = self
+                .validate_probes(target_num, &req, will_acquire, electronic_total)
+                .await
+            {
                 return CommandResponse::from_error(&req.command, &id_cmd, target_num, &e);
             }
         }
@@ -4032,6 +4062,7 @@ impl DeviceManager {
         // Only run terminal payment/refund for Sale (0), SaleReturn (1), or BuyReturn (11) —
         // NEVER trigger a bank charge for correction receipts (2/3/12/13) or Buy (10).
         let mut processing_result: Option<ProcessingResult> = None;
+        let mut terminal_detail: Option<NonCashPaymentDetail> = None;
         if will_acquire {
             let acq_cmd = acq_cmd_for_type.unwrap_or("PayByPaymentCard");
             let acq_num = self.resolve_acquiring_slot(req.num_device_by_processing);
@@ -4155,20 +4186,30 @@ impl DeviceManager {
             // STD-02 (FNS Order ЕД-7-20/236@): automatically populate non-cash payment tags 1234-1238
             // from the approved acquiring transaction (bank card = 1, SBP = 2, RRN in tag 1237).
             // Длины реквизитов ограничены так же, как в заглушке проверки до оплаты.
-            let nc_list = req.non_cash_payments.get_or_insert_with(Vec::new);
-            if nc_list.is_empty() && proc_res.amount > 0.0 {
-                nc_list.push(approved_non_cash_detail(
-                    &proc_res,
-                    req.on_sbp == Some(true),
-                ));
-            }
+            terminal_detail = Some(approved_non_cash_detail(
+                &proc_res,
+                req.on_sbp == Some(true),
+            ));
             processing_result = Some(proc_res);
         }
 
         if fiscal {
-            // PAY-02: сведения об оплате цифровыми рублями (1235: 1082, 1236 = 3, 1237) — после
-            // эквайринга, чтобы не отменять автозаполнение сведений об оплате картой.
-            openkkm_core::digital_ruble::append_detail(&mut req);
+            // PAY-02: окончательный состав тега 1234 (запись терминала, если клиент не передал
+            // запись этого способа оплаты, и запись цифрового рубля) — той же функцией, что и
+            // при проверке до оплаты. После списания денег чек не отклоняется: неполный состав
+            // (например, терминал не вернул RRN — тег 1237) не передаётся, сумма — в теге 1081.
+            let finalized = kopecks(electronic_total).and_then(|total| {
+                openkkm_core::digital_ruble::finalize_details(
+                    &mut req,
+                    terminal_detail,
+                    total,
+                    false,
+                )
+            });
+            if let Err(e) = finalized {
+                tracing::warn!(error = %e, "Сведения об оплатах безналичными (тег 1234) не переданы");
+                req.non_cash_payments = None;
+            }
             // Для ККТ объединяем все безналичные оплаты ровно один раз.
             req.electronic_payment = Some(electronic_total);
             req.cash_less_type1 = None;
@@ -4436,6 +4477,21 @@ impl DeviceManager {
                 ),
             ),
         }
+    }
+
+    /// Проверка драйвером ККТ всех вариантов чека, которые могут быть отправлены после
+    /// эквайринга (см. [`receipt_probes`]).
+    async fn validate_probes(
+        &self,
+        num_device: u32,
+        req: &CommandRequest,
+        will_acquire: bool,
+        electronic_total: f64,
+    ) -> Result<()> {
+        for probe in receipt_probes(req, will_acquire, electronic_total)? {
+            self.validate_on_actor(num_device, probe).await?;
+        }
+        Ok(())
     }
 
     /// Проверка готовности к фискальному документу драйвером (`prepare_check`) до эквайринга.
@@ -6841,6 +6897,192 @@ mod late_result_tests {
         );
         assert_eq!(normal.id.as_deref(), Some("RRN-777"));
         assert_eq!(normal.additional_info.as_deref(), Some("AUTH=AUTH1"));
+        Ok(())
+    }
+
+    /// Проверка ККТ, как у ФН: тег 1234 полон (сумма 1082 = 1081) и в каждой 1235 есть 1237.
+    fn strict_tag_1234_check(req: &CommandRequest) -> Result<()> {
+        let Some(list) = req.non_cash_payments.as_deref() else {
+            return Ok(());
+        };
+        let total = kopecks(req.electronic_payment.unwrap_or_default())?;
+        match openkkm_core::digital_ruble::composition_problem(list, total) {
+            Some(p) => Err(OpenKkmError::InvalidRequest(p)),
+            None => Ok(()),
+        }
+    }
+
+    /// ККТ-заглушка №1 со строгой проверкой тега 1234 и терминал-заглушка №7 с ответом
+    /// `terminal` (по умолчанию — одобрение без RRN).
+    fn kkt_with_terminal(
+        terminal: Option<CommandResponse>,
+    ) -> Result<(Harness, Arc<Mutex<Vec<CommandRequest>>>)> {
+        let h = harness_with(
+            1,
+            DeviceKind::KktEmulator,
+            None,
+            |cfg| cfg.devices.clear(),
+            |_| {},
+        )?;
+        let acquiring: Arc<Mutex<Vec<CommandRequest>>> = Arc::default();
+        let script: Script = Arc::default();
+        if let Some(r) = terminal {
+            push(&script, Ok(r));
+        }
+        let cfg7 = mock_cfg(7, DeviceKind::SberbankPilot);
+        h.mgr.spawn_actor_with_driver(
+            cfg7.clone(),
+            Box::new(MockDriver {
+                cfg: cfg7,
+                script,
+                late: Arc::default(),
+                gate: None,
+                seen: Arc::clone(&acquiring),
+                validator: Arc::default(),
+                busy: Arc::default(),
+            }),
+        )?;
+        if let Ok(mut v) = h.validator.lock() {
+            *v = Some(strict_tag_1234_check);
+        }
+        Ok((h, acquiring))
+    }
+
+    /// Чек 300 ₽: карта 100 через терминал №7 и цифровой рубль 200 (+ `extra`).
+    fn mixed_digital_ruble_check(id: &str, extra: serde_json::Value) -> Result<CommandRequest> {
+        let mut v = serde_json::json!({
+            "Command":"RegisterCheck","NumDevice":1,"IdCommand":id,
+            "PayByProcessing":true,"NumDeviceByProcessing":7,"TaxVariant":0,
+            "ElectronicPayment":100.0,"DigitalRuble":200.0,"PrintSlipAfterCheck":false,
+            "CheckStrings":[{"Register":{"Name":"Товар","Quantity":1,"Price":300,"Tax":22}}]
+        });
+        if let (Some(obj), Some(add)) = (v.as_object_mut(), extra.as_object()) {
+            obj.extend(add.clone());
+        }
+        request(v)
+    }
+
+    fn card_approval(rrn: Option<&str>) -> CommandResponse {
+        let mut r = CommandResponse::ok("PayByPaymentCard", "x", 7);
+        r.rrn_code = rrn.map(str::to_string);
+        r.authorization_code = Some("AUTH1".into());
+        r.amount = Some(100.0);
+        r
+    }
+
+    fn sent_check(h: &Harness) -> Option<CommandRequest> {
+        h.seen
+            .lock()
+            .ok()?
+            .iter()
+            .rev()
+            .find(|r| r.command == "RegisterCheck")
+            .cloned()
+    }
+
+    fn methods(req: &CommandRequest) -> Vec<(u8, f64)> {
+        req.non_cash_payments
+            .iter()
+            .flatten()
+            .map(|d| (d.method, d.sum))
+            .collect()
+    }
+
+    // Ревью п.4: клиент передал в NonCashPayments только запись цифрового рубля, карта
+    // проведена через терминал — запись карты добавляется, тег 1234 = тегу 1081 = 300.
+    #[tokio::test]
+    async fn terminal_card_record_is_added_next_to_client_digital_ruble_record() -> Result<()> {
+        let (h, acquiring) = kkt_with_terminal(Some(card_approval(Some("RRN-1"))))?;
+        let req = mixed_digital_ruble_check(
+            "dr-mixed-1",
+            serde_json::json!({"NonCashPayments":[{"Sum":200,"Method":3,"Id":"DR-1"}]}),
+        )?;
+        let resp = h.mgr.execute_command(req).await;
+        assert_eq!(resp.status, ExecuteStatus::Ok, "{}", resp.error);
+        assert_eq!(acquiring.lock().map(|s| s.len()).unwrap_or_default(), 1);
+        let sent = sent_check(&h).ok_or_else(|| OpenKkmError::Internal("нет чека".into()))?;
+        assert_eq!(sent.electronic_payment, Some(300.0));
+        assert_eq!(methods(&sent), vec![(3, 200.0), (1, 100.0)]);
+        assert_eq!(
+            sent.non_cash_payments
+                .as_ref()
+                .and_then(|l| l[1].id.as_deref()),
+            Some("RRN-1")
+        );
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // Ревью п.4: неполный тег 1234 с цифровым рублём (CashLessType1 без записи) отклоняется
+    // до оплаты по карте и до ККТ.
+    #[tokio::test]
+    async fn incomplete_tag_1234_is_rejected_before_card_payment() -> Result<()> {
+        let (h, acquiring) = kkt_with_terminal(Some(card_approval(Some("RRN-1"))))?;
+        let req = mixed_digital_ruble_check(
+            "dr-mixed-2",
+            serde_json::json!({"DigitalRubleId":"DR-2","CashLessType1":50.0,
+                "CheckStrings":[{"Register":{"Name":"Товар","Quantity":1,"Price":350,"Tax":22}}]}),
+        )?;
+        let resp = h.mgr.execute_command(req).await;
+        assert_eq!(resp.status, ExecuteStatus::Error, "{resp:?}");
+        assert!(resp.error.contains("тег 1081"), "{}", resp.error);
+        assert!(resp.rezult_processing.is_none());
+        assert_eq!(acquiring.lock().map(|s| s.len()).unwrap_or(usize::MAX), 0);
+        assert_eq!(seen_count(&h), 0);
+        // Запись карты от клиента без RRN (тег 1237) — тоже до оплаты.
+        let req = mixed_digital_ruble_check(
+            "dr-mixed-3",
+            serde_json::json!({"DigitalRubleId":"DR-3",
+                "NonCashPayments":[{"Sum":100,"Method":1}]}),
+        )?;
+        let resp = h.mgr.execute_command(req).await;
+        assert_eq!(resp.status, ExecuteStatus::Error, "{resp:?}");
+        assert!(resp.error.contains("1237"), "{}", resp.error);
+        assert_eq!(acquiring.lock().map(|s| s.len()).unwrap_or(usize::MAX), 0);
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // Ревью п.5: терминал одобрил оплату без RRN — запись 1235 без 1237 не отправляется,
+    // весь тег 1234 не передаётся (сумма — в теге 1081), ККТ принимает чек.
+    #[tokio::test]
+    async fn approval_without_rrn_sends_check_without_tag_1234() -> Result<()> {
+        let (h, acquiring) = kkt_with_terminal(Some(card_approval(None)))?;
+        let req =
+            mixed_digital_ruble_check("dr-mixed-4", serde_json::json!({"DigitalRubleId":"DR-4"}))?;
+        let resp = h.mgr.execute_command(req).await;
+        assert_eq!(resp.status, ExecuteStatus::Ok, "{}", resp.error);
+        assert_eq!(acquiring.lock().map(|s| s.len()).unwrap_or_default(), 1);
+        let sent = sent_check(&h).ok_or_else(|| OpenKkmError::Internal("нет чека".into()))?;
+        assert_eq!(sent.electronic_payment, Some(300.0));
+        assert!(
+            sent.non_cash_payments.is_none(),
+            "{:?}",
+            sent.non_cash_payments
+        );
+        assert!(strict_tag_1234_check(&sent).is_ok());
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    // Ревью п.5: до оплаты проверяется и вариант чека без тега 1234 (если терминал не вернёт
+    // RRN): ККТ, не принимающая такой вариант, отклоняет чек до списания денег.
+    #[tokio::test]
+    async fn check_without_tag_1234_is_validated_before_card_payment() -> Result<()> {
+        let (h, acquiring) = kkt_with_terminal(Some(card_approval(Some("RRN-1"))))?;
+        if let Ok(mut v) = h.validator.lock() {
+            *v = Some(|r: &CommandRequest| match r.non_cash_payments {
+                None => Err(OpenKkmError::InvalidRequest("вариант без тега 1234".into())),
+                Some(_) => Ok(()),
+            });
+        }
+        let req =
+            mixed_digital_ruble_check("dr-mixed-5", serde_json::json!({"DigitalRubleId":"DR-5"}))?;
+        let resp = h.mgr.execute_command(req).await;
+        assert_eq!(resp.status, ExecuteStatus::Error, "{resp:?}");
+        assert!(resp.error.contains("без тега 1234"), "{}", resp.error);
+        assert_eq!(acquiring.lock().map(|s| s.len()).unwrap_or(usize::MAX), 0);
+        h.mgr.shutdown_all().await;
         Ok(())
     }
 

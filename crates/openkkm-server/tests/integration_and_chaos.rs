@@ -1104,6 +1104,68 @@ async fn digital_ruble_check_via_execute() -> openkkm_core::Result<()> {
     );
     assert_eq!(chk.non_cash_payments[1].id.as_deref(), Some("DR-2026-77"));
 
+    // Ревью п.4: в NonCashPayments только запись цифрового рубля, карта — через терминал.
+    // Тег 1234 полон: запись карты (с RRN терминала) добавлена, 1082 в сумме = 1081 = 300.
+    let mixed = post_execute(
+        &app,
+        json!({"Command":"RegisterCheck","NumDevice":1,"IdCommand":"pay02-mixed-2",
+            "TypeCheck":0,"ElectronicPayment":100,"PayByProcessing":true,
+            "PrintSlipAfterCheck":false,"DigitalRuble":200,
+            "NonCashPayments":[{"Sum":200,"Method":3,"Id":"DR-2026-78"}],
+            "CheckStrings":[{"Register":{"Name":"Хлеб","Quantity":1,"Price":300,"Tax":22}}]}),
+    )
+    .await;
+    assert_eq!(mixed.status, ExecuteStatus::Ok, "{}", mixed.error);
+    let rrn = mixed
+        .rezult_processing
+        .as_ref()
+        .map(|p| p.rrn_code.clone())
+        .unwrap_or_default();
+    assert!(!rrn.is_empty());
+    let stored = post_execute(
+        &app,
+        json!({"Command":"GetDataCheck","NumDevice":1,"FiscalNumber":mixed.check_number}),
+    )
+    .await;
+    let chk = stored
+        .check
+        .ok_or_else(|| openkkm_core::OpenKkmError::Internal("нет чека".into()))?;
+    assert_eq!(chk.electronic_payment, 300.0);
+    let methods: Vec<(u8, f64, Option<String>)> = chk
+        .non_cash_payments
+        .iter()
+        .map(|d| (d.method, d.sum, d.id.clone()))
+        .collect();
+    assert_eq!(
+        methods,
+        vec![(3, 200.0, Some("DR-2026-78".into())), (1, 100.0, Some(rrn))]
+    );
+
+    // Неполный тег 1234 с цифровым рублём — отказ до терминала.
+    let terminal_before = mgr
+        .snapshots()
+        .iter()
+        .find(|d| d.num_device == 2)
+        .map_or(0, |d| d.total_commands);
+    let partial = post_execute(
+        &app,
+        json!({"Command":"RegisterCheck","NumDevice":1,"ElectronicPayment":100,
+            "PayByProcessing":true,"CashLessType1":50,"DigitalRuble":200,"DigitalRubleId":"DR-9",
+            "CheckStrings":[{"Register":{"Name":"Хлеб","Quantity":1,"Price":350,"Tax":22}}]}),
+    )
+    .await;
+    assert_eq!(partial.status, ExecuteStatus::Error);
+    assert!(partial.error.contains("тег 1081"), "{}", partial.error);
+    assert!(partial.rezult_processing.is_none());
+    assert_eq!(
+        mgr.snapshots()
+            .iter()
+            .find(|d| d.num_device == 2)
+            .map_or(0, |d| d.total_commands),
+        terminal_before,
+        "терминал не вызывался"
+    );
+
     // Только цифровые рубли без идентификатора — тег 1081 без сведений 1234.
     let only = post_execute(
         &app,

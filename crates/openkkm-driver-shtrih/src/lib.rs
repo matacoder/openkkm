@@ -177,37 +177,32 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 
 /// «Сведения обо всех оплатах по чеку безналичными» (тег 1234, приказ ФНС ЕД-7-20/236@,
 /// таблицы 11.3 и 11.4): по одному тегу 1235 (1082, 1236, 1237, 1238) на каждую оплату.
-/// Тег 1237 в составе 1235 обязателен: оплата цифровыми рублями без идентификатора
-/// отклоняется до ККТ; запись оплаты картой/СБП без RRN передаётся без 1237, как и в
-/// драйвере АТОЛ (решение принимает ККТ, см. `docs/STANDARDS.md`).
-fn non_cash_payments_stlv(request: &CommandRequest) -> Result<TlvField> {
+/// Тег 1237 в составе 1235 обязателен, а 1234 — сведения обо **всех** оплатах, поэтому
+/// контейнер формируется, только если у каждой записи есть идентификатор и сумма записей
+/// равна тегу 1081 ([`openkkm_core::digital_ruble::device_details`]); иначе `None` — тег
+/// 1234 необязателен и не передаётся, сумма остаётся в теге 1081 (см. `docs/STANDARDS.md`).
+fn non_cash_payments_stlv(request: &CommandRequest) -> Result<Option<TlvField>> {
+    let Some(list) = openkkm_core::digital_ruble::device_details(request) else {
+        return Ok(None);
+    };
     let mut records = Vec::new();
-    for (i, p) in request.non_cash_payments.iter().flatten().enumerate() {
+    for (i, p) in list.into_iter().enumerate() {
         let n = i + 1;
         let sum = kopecks(p.sum, &format!("NonCashPayments[{n}].Sum"))?;
-        if sum == 0 {
-            continue;
-        }
-        let id = non_empty(p.id.as_deref());
-        if id.is_none() && p.method == openkkm_core::digital_ruble::NON_CASH_METHOD_DIGITAL_RUBLE {
-            return Err(OpenKkmError::InvalidRequest(format!(
-                "NonCashPayments[{n}]: нет идентификатора оплаты цифровыми рублями Id (тег 1237), \
-                 обязательного в сведениях об оплате безналичными (тег 1235)"
-            )));
-        }
+        let Some(id) = non_empty(p.id.as_deref()) else {
+            return Ok(None);
+        };
         let mut children = vec![
             TlvField::vln(tags::NON_CASH_PAYMENT_SUM, sum),
             TlvField::u8(tags::NON_CASH_PAYMENT_METHOD, p.method),
+            text_tlv(tags::NON_CASH_PAYMENT_ID, id),
         ];
-        if let Some(id) = id {
-            children.push(text_tlv(tags::NON_CASH_PAYMENT_ID, id));
-        }
         if let Some(info) = non_empty(p.additional_info.as_deref()) {
             children.push(text_tlv(tags::NON_CASH_PAYMENT_ADDITIONAL, info));
         }
         records.push(TlvField::stlv(tags::NON_CASH_PAYMENT_STLV, &children)?);
     }
-    TlvField::stlv(tags::NON_CASH_PAYMENTS_STLV, &records)
+    TlvField::stlv(tags::NON_CASH_PAYMENTS_STLV, &records).map(Some)
 }
 
 /// Build a TLV transfer command (`0xFF 0x0C` / `0xFF 0x4D`) and check the frame limit.
@@ -447,9 +442,11 @@ impl ShtrihDriver {
             fields.push(TlvField::u32(2040, fd));
         }
         // PAY-02: сведения обо всех оплатах безналичными (тег 1234) передаются, когда среди
-        // них есть оплата цифровыми рублями; иначе — прежнее поведение (только тег 1081).
+        // них есть оплата цифровыми рублями и состав полон; иначе — только тег 1081.
         if openkkm_core::digital_ruble::has_digital_ruble_detail(request) {
-            fields.push(non_cash_payments_stlv(request)?);
+            if let Some(field) = non_cash_payments_stlv(request)? {
+                fields.push(field);
+            }
         }
         if is_correction {
             let corr_type = match request.correction_type.unwrap_or(0) {
@@ -1662,41 +1659,45 @@ mod tests {
         assert_eq!(close[11..16], [0xA8, 0x61, 0, 0, 0]);
     }
 
-    #[tokio::test]
-    async fn digital_ruble_without_tag_1237_is_rejected_before_device() {
+    /// Чек пробит, тег 1234 не передан, сумма безналичных — в теге 1081 (FF45).
+    async fn assert_sent_without_tag_1234(req: &CommandRequest) {
         let (mut drv, log) = driver();
-        let res = drv.execute(&digital_ruble_receipt(None)).await;
-        assert!(
-            matches!(&res, Err(OpenKkmError::InvalidRequest(m)) if m.contains("1237")),
-            "{res:?}"
-        );
-        assert!(drv.validate_check(&digital_ruble_receipt(None)).is_err());
-        assert!(
-            with_code(&sent(&log), &[0x8D]).next().is_none(),
-            "чек не открывался"
-        );
+        assert!(drv.validate_check(req).is_ok());
+        let resp = drv
+            .execute(req)
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(resp.status, ExecuteStatus::Ok);
+        let log = sent(&log);
+        assert!(tlvs(&log, CMD_SEND_TLV).iter().all(|f| f.tag != 1234));
+        let close = with_code(&log, &CMD_CLOSE_RECEIPT)
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(close[11..16], [0xA8, 0x61, 0, 0, 0], "тег 1081 = 250");
     }
 
+    // Ревью п.5: запись 1235 без обязательного тега 1237 не отправляется никогда — ни для
+    // цифрового рубля, ни для карты (терминал одобрил без RRN): весь тег 1234 не передаётся.
     #[tokio::test]
-    async fn card_detail_without_rrn_is_sent_without_tag_1237() {
-        let (mut drv, log) = driver();
+    async fn record_without_tag_1237_omits_whole_tag_1234() {
+        assert_sent_without_tag_1234(&digital_ruble_receipt(None)).await;
         let mut req = digital_ruble_receipt(Some("DR"));
         if let Some(card) = req.non_cash_payments.as_mut().and_then(|v| v.first_mut()) {
             card.id = None;
         }
-        drv.execute(&req)
-            .await
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        let fields = tlvs(&sent(&log), CMD_SEND_TLV);
-        let all = fields
-            .iter()
-            .find(|f| f.tag == 1234)
-            .map(|f| decode_tlv_list(&f.value).unwrap_or_default())
-            .unwrap_or_default();
-        let card = decode_tlv_list(&all[0].value).unwrap_or_default();
-        assert!(card.iter().all(|f| f.tag != 1237));
-        let dr = decode_tlv_list(&all[1].value).unwrap_or_default();
-        assert!(dr.iter().any(|f| f.tag == 1237));
+        assert_sent_without_tag_1234(&req).await;
+    }
+
+    // Ревью п.4: тег 1234 — сведения обо всех оплатах; неполный состав (нет записи карты,
+    // 1082 = 200 при 1081 = 250) не передаётся.
+    #[tokio::test]
+    async fn incomplete_tag_1234_is_not_sent() {
+        let mut req = digital_ruble_receipt(Some("DR"));
+        if let Some(v) = req.non_cash_payments.as_mut() {
+            v.remove(0);
+        }
+        assert_sent_without_tag_1234(&req).await;
     }
 
     // Без оплаты цифровыми рублями тег 1234 не передаётся (поведение до PAY-02).

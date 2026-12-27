@@ -2252,34 +2252,29 @@ impl Atol5Driver {
         if let Some(fd_ref) = req.fiscal_doc_number_ref.filter(|&n| n > 0) {
             task["fiscalDocumentNumber"] = json!(fd_ref);
         }
-        // FNS Order ЕД-7-20/236@: Tag 1234/1235/1082/1236/1237/1238 (detailed non-cash payments)
-        if let Some(ref nc_list) = req.non_cash_payments {
-            if !nc_list.is_empty() {
-                let nc_arr: Vec<Value> = nc_list
-                    .iter()
-                    .filter(|p| p.sum > 0.0)
-                    .map(|p| {
-                        let mut entry = json!({
-                            "sum": money::round_rub(p.sum).unwrap_or_default(),
-                            "method": p.method,
-                        });
-                        if let Some(id) = p.id.as_deref().filter(|s| !s.trim().is_empty()) {
-                            entry["id"] = json!(id.trim());
-                        }
-                        if let Some(info) = p
-                            .additional_info
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                        {
-                            entry["additionalInfo"] = json!(info.trim());
-                        }
-                        entry
-                    })
-                    .collect();
-                if !nc_arr.is_empty() {
-                    task["nonCashPayments"] = Value::Array(nc_arr);
-                }
-            }
+        // FNS Order ЕД-7-20/236@: Tag 1234/1235/1082/1236/1237/1238 (detailed non-cash payments).
+        // Тег 1234 передаётся, только если он полон (сумма записей равна тегу 1081) и у каждой
+        // записи есть обязательный идентификатор оплаты (тег 1237); иначе — только тег 1081.
+        if let Some(nc_list) = openkkm_core::digital_ruble::device_details(req) {
+            let nc_arr: Vec<Value> = nc_list
+                .iter()
+                .map(|p| {
+                    let mut entry = json!({
+                        "sum": money::round_rub(p.sum).unwrap_or_default(),
+                        "method": p.method,
+                        "id": p.id.as_deref().unwrap_or_default().trim(),
+                    });
+                    if let Some(info) = p
+                        .additional_info
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        entry["additionalInfo"] = json!(info.trim());
+                    }
+                    entry
+                })
+                .collect();
+            task["nonCashPayments"] = Value::Array(nc_arr);
         }
         // Client info (supports both retail email/phone AND B2B client INN + name without email!)
         let has_addr = req
@@ -4670,9 +4665,12 @@ mod tests {
             assert_eq!(pos["amount"], expected, "{quantity} x {price}");
         }
         let req = CommandRequest {
+            cash: Some(9.71),
+            electronic_payment: Some(0.29),
             non_cash_payments: Some(vec![openkkm_core::api::NonCashPaymentDetail {
                 sum: 0.285,
                 method: 1,
+                id: Some("RRN-1".into()),
                 ..Default::default()
             }]),
             ..sale_request()
@@ -4876,6 +4874,33 @@ mod tests {
         assert!(task["nonCashPayments"][0].get("additionalInfo").is_none());
         // Значение 34 в теге 1212 не формируется: признак предмета расчёта — по товару.
         assert_eq!(task["items"][0]["paymentObject"], "commodity");
+
+        // Ревью п.4/п.5: тег 1234 — сведения обо всех оплатах, тег 1237 обязателен. Неполный
+        // состав (карта 50 без записи) и запись без идентификатора не передаются вовсе.
+        let mut mixed = req.clone();
+        mixed.cash = Some(50.0);
+        mixed.electronic_payment = Some(250.0);
+        let task = drv.build_register_check_task(&mixed)?;
+        assert!(task.get("nonCashPayments").is_none(), "неполный тег 1234");
+        if let Some(list) = mixed.non_cash_payments.as_mut() {
+            list.insert(
+                0,
+                openkkm_core::api::NonCashPaymentDetail {
+                    sum: 50.0,
+                    method: 1,
+                    id: None,
+                    additional_info: Some("AUTH=1".into()),
+                },
+            );
+        }
+        let task = drv.build_register_check_task(&mixed)?;
+        assert!(task.get("nonCashPayments").is_none(), "1235 без 1237");
+        if let Some(card) = mixed.non_cash_payments.as_mut().and_then(|l| l.first_mut()) {
+            card.id = Some("RRN-5".into());
+        }
+        let task = drv.build_register_check_task(&mixed)?;
+        assert_eq!(task["nonCashPayments"][0]["id"], "RRN-5");
+        assert_eq!(task["nonCashPayments"][1]["id"], "DR-2026-1");
         Ok(())
     }
 

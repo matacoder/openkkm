@@ -201,8 +201,133 @@ pub fn append_detail(req: &mut CommandRequest) {
     }
 }
 
+/// Причина, по которой список не может быть передан как тег 1234: запись без
+/// идентификатора оплаты (тег 1237 обязателен в составе 1235), недопустимая сумма или
+/// сумма записей (тег 1082), не равная сумме безналичной оплаты чека (тег 1081). Записи с
+/// нулевой суммой не учитываются. `None` — список пуст или полон и корректен.
+pub fn composition_problem(list: &[NonCashPaymentDetail], non_cash_total: i64) -> Option<String> {
+    let mut total = 0i64;
+    let mut any = false;
+    for (i, d) in list.iter().enumerate() {
+        let n = i + 1;
+        let Some(sum) = money::to_kopecks(d.sum).filter(|s| *s <= NON_CASH_SUM_MAX_KOPECKS) else {
+            return Some(format!(
+                "NonCashPayments[{n}].Sum: недопустимая сумма (тег 1082)"
+            ));
+        };
+        if sum == 0 {
+            continue;
+        }
+        any = true;
+        if non_empty(d.id.as_deref()).is_none() {
+            return Some(format!(
+                "NonCashPayments[{n}] (способ оплаты {}): нет идентификатора оплаты Id — тег 1237 \
+                 обязателен в сведениях об оплате безналичными (тег 1235)",
+                d.method
+            ));
+        }
+        let Some(next) = total.checked_add(sum) else {
+            return Some("Переполнение суммы безналичных оплат (тег 1082)".into());
+        };
+        total = next;
+    }
+    if any && total != non_cash_total {
+        return Some(format!(
+            "Сумма сведений о безналичных оплатах ({:.2}, тег 1082) не равна сумме безналичной \
+             оплаты чека ({:.2}, тег 1081): тег 1234 — сведения обо всех безналичных оплатах. \
+             Передайте в NonCashPayments записи о каждой безналичной оплате",
+            money::kopecks_to_rub(total),
+            money::kopecks_to_rub(non_cash_total)
+        ));
+    }
+    None
+}
+
+/// Окончательный состав сведений обо всех оплатах безналичными (тег 1234), который
+/// получит драйвер ККТ. Одна и та же функция вызывается при проверке чека до оплаты
+/// (с заглушкой записи терминала) и после одобрения (с фактической записью), поэтому
+/// проверка до оплаты видит ровно тот состав, что будет передан.
+///
+/// * `terminal` — запись об оплате через платёжный терминал (тег 1236 = 1 или 2). Она
+///   добавляется, если среди переданных клиентом записей нет записи того же способа
+///   оплаты (пустота списка не важна: клиент мог передать только запись цифрового рубля);
+/// * запись цифрового рубля из `DigitalRubleId` (см. [`detail`]) добавляется в конец;
+/// * `non_cash_total` — тег 1081 в копейках.
+///
+/// Тег 1234 необязателен, поэтому неполный или некорректный состав (см.
+/// [`composition_problem`]) не передаётся вовсе — суммы остаются в теге 1081, а
+/// `NonCashPayments` становится `None`. Исключение — `strict` (проверка до оплаты) для
+/// чека, в котором есть запись цифрового рубля: такой чек отклоняется до списания денег,
+/// чтобы идентификатор оплаты цифровыми рублями не пропал молча.
+pub fn finalize_details(
+    req: &mut CommandRequest,
+    terminal: Option<NonCashPaymentDetail>,
+    non_cash_total: i64,
+    strict: bool,
+) -> Result<()> {
+    let mut list = req.non_cash_payments.take().unwrap_or_default();
+    if let Some(t) = terminal.filter(|t| t.sum > 0.0) {
+        if !list.iter().any(|d| d.method == t.method && d.sum > 0.0) {
+            list.push(t);
+        }
+    }
+    if let Some(d) = detail(req) {
+        list.push(d);
+    }
+    match composition_problem(&list, non_cash_total) {
+        None => {
+            list.retain(|d| d.sum > 0.0);
+            req.non_cash_payments = (!list.is_empty()).then_some(list);
+            Ok(())
+        }
+        Some(problem) => {
+            let has_digital = list
+                .iter()
+                .any(|d| d.method == NON_CASH_METHOD_DIGITAL_RUBLE && d.sum > 0.0);
+            if strict && has_digital {
+                return Err(invalid(format!(
+                    "Сведения об оплатах безналичными (тег 1234) с оплатой цифровыми рублями \
+                     сформировать нельзя: {problem}"
+                )));
+            }
+            tracing::warn!(
+                problem = %problem,
+                "Сведения об оплатах безналичными (тег 1234) не передаются: сумма — только в теге 1081"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Сведения обо всех оплатах безналичными (тег 1234) для передачи в ККТ: записи с
+/// ненулевой суммой, только если у каждой есть идентификатор (тег 1237) и их сумма равна
+/// тегу 1081 (`ElectronicPayment` + `CashLessType1..3`). Иначе `None` — драйвер не
+/// передаёт тег 1234 (запись 1235 без 1237 не отправляется никогда).
+pub fn device_details(req: &CommandRequest) -> Option<Vec<&NonCashPaymentDetail>> {
+    let list = req.non_cash_payments.as_deref()?;
+    let total = [
+        req.electronic_payment,
+        req.cash_less_type1,
+        req.cash_less_type2,
+        req.cash_less_type3,
+    ]
+    .iter()
+    .flatten()
+    .try_fold(0i64, |acc, v| acc.checked_add(money::to_kopecks(*v)?))?;
+    if let Some(problem) = composition_problem(list, total) {
+        tracing::warn!(
+            problem = %problem,
+            "Сведения об оплатах безналичными (тег 1234) не переданы в ККТ"
+        );
+        return None;
+    }
+    let out: Vec<_> = list.iter().filter(|d| d.sum > 0.0).collect();
+    (!out.is_empty()).then_some(out)
+}
+
 /// Чек с оплатой цифровыми рублями (`DigitalRuble` > 0), в сведениях о безналичных оплатах
-/// которого есть запись со способом оплаты 3 — драйвер должен передать тег 1234.
+/// которого есть запись со способом оплаты 3 — драйвер должен передать тег 1234 (если
+/// состав полон, см. [`device_details`]).
 pub fn has_digital_ruble_detail(req: &CommandRequest) -> bool {
     req.digital_ruble.is_some_and(|v| v > 0.0)
         && req
@@ -304,9 +429,119 @@ mod tests {
         assert!(validate(&mut r, 1000).is_err());
         r.non_cash_payments = Some(vec![nc(10.0, 3, Some("DR-1"))]);
         assert!(validate(&mut r, 1000).is_ok());
-        // Запись по карте без RRN — прежнее поведение, не ошибка.
+        // Запись по карте без RRN проходит проверку полей, но тег 1234 с ней не формируется:
+        // чек с цифровым рублём отклоняется до оплаты (см. finalize_details).
         r.non_cash_payments = Some(vec![nc(10.0, 1, None), nc(10.0, 3, Some("DR-1"))]);
         assert!(validate(&mut r, 2000).is_ok());
+        assert!(finalize_details(&mut r, None, 2000, true).is_err());
+    }
+
+    fn card(sum: f64, rrn: Option<&str>) -> NonCashPaymentDetail {
+        nc(sum, NON_CASH_METHOD_CARD, rrn)
+    }
+
+    fn composition(r: &CommandRequest) -> Vec<(u8, f64)> {
+        r.non_cash_payments
+            .iter()
+            .flatten()
+            .map(|d| (d.method, d.sum))
+            .collect()
+    }
+
+    // Ревью п.4: карта через терминал 100 + цифровой рубль 200, клиент передал только
+    // запись цифрового рубля — запись терминала всё равно добавляется, тег 1234 = 1081 = 300.
+    #[test]
+    fn terminal_record_is_added_when_client_passed_only_digital_ruble() -> Result<()> {
+        let mut r = req(Some(200.0), None);
+        r.non_cash_payments = Some(vec![nc(200.0, 3, Some("DR-1"))]);
+        validate(&mut r, 30000)?;
+        finalize_details(&mut r, Some(card(100.0, Some("RRN-1"))), 30000, true)?;
+        assert_eq!(composition(&r), vec![(3, 200.0), (1, 100.0)]);
+        // Запись того же способа оплаты от клиента не дублируется.
+        let mut r = req(Some(200.0), None);
+        r.non_cash_payments = Some(vec![card(100.0, Some("RRN-K")), nc(200.0, 3, Some("DR"))]);
+        finalize_details(&mut r, Some(card(100.0, Some("RRN-T"))), 30000, true)?;
+        assert_eq!(composition(&r), vec![(1, 100.0), (3, 200.0)]);
+        assert_eq!(
+            r.non_cash_payments
+                .as_ref()
+                .and_then(|l| l[0].id.as_deref()),
+            Some("RRN-K")
+        );
+        // DigitalRubleId: запись терминала, затем цифровой рубль.
+        let mut r = req(Some(200.0), Some("DR-2"));
+        validate(&mut r, 30000)?;
+        finalize_details(&mut r, Some(card(100.0, Some("RRN-1"))), 30000, true)?;
+        assert_eq!(composition(&r), vec![(1, 100.0), (3, 200.0)]);
+        Ok(())
+    }
+
+    // Ревью п.4: неполный тег 1234 с цифровым рублём отклоняется до оплаты (строгий режим),
+    // после оплаты — не передаётся (сумма остаётся в теге 1081).
+    #[test]
+    fn incomplete_composition_is_rejected_before_payment_and_omitted_after() {
+        let mk = || {
+            let mut r = req(Some(200.0), Some("DR-1"));
+            r.cash_less_type1 = Some(50.0);
+            r
+        };
+        // 1081 = 100 (карта) + 50 (CashLessType1) + 200 = 350, сведений — на 300.
+        let err = finalize_details(&mut mk(), Some(card(100.0, Some("R"))), 35000, true)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("тег 1081") && err.contains("1234"), "{err}");
+        let mut r = mk();
+        assert!(finalize_details(&mut r, Some(card(100.0, Some("R"))), 35000, false).is_ok());
+        assert!(r.non_cash_payments.is_none());
+        // Без цифрового рубля (прежние запросы) — тег 1234 не передаётся, ошибки нет.
+        let mut r = req(None, None);
+        r.non_cash_payments = Some(vec![card(10.0, None)]);
+        assert!(finalize_details(&mut r, None, 1000, true).is_ok());
+        assert!(r.non_cash_payments.is_none());
+    }
+
+    // Ревью п.5: терминал одобрил оплату без RRN — запись 1235 без 1237 не формируется,
+    // весь тег 1234 не передаётся (он необязателен), в том числе запись цифрового рубля.
+    #[test]
+    fn terminal_without_rrn_omits_whole_tag_1234() -> Result<()> {
+        let mut r = req(Some(200.0), Some("DR-1"));
+        validate(&mut r, 30000)?;
+        finalize_details(&mut r, Some(card(100.0, None)), 30000, false)?;
+        assert!(r.non_cash_payments.is_none());
+        assert!(device_details(&r).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn composition_problem_covers_ids_and_totals() {
+        assert!(composition_problem(&[], 100).is_none());
+        assert!(composition_problem(&[card(1.0, Some("R"))], 100).is_none());
+        assert!(composition_problem(&[card(0.0, None), card(1.0, Some("R"))], 100).is_none());
+        let p = composition_problem(&[card(1.0, Some(" "))], 100).unwrap_or_default();
+        assert!(p.contains("1237"), "{p}");
+        assert!(composition_problem(&[card(1.0, Some("R"))], 101).is_some());
+        assert!(composition_problem(&[card(-1.0, Some("R"))], 0).is_some());
+    }
+
+    // Драйверы передают тег 1234, только если он полон и у каждой записи есть 1237.
+    #[test]
+    fn device_details_require_complete_list_with_ids() {
+        let mut r = req(Some(200.0), None);
+        r.electronic_payment = Some(300.0);
+        r.non_cash_payments = Some(vec![nc(200.0, 3, Some("DR")), card(100.0, Some("R"))]);
+        assert_eq!(device_details(&r).map(|l| l.len()), Some(2));
+        r.non_cash_payments = Some(vec![nc(200.0, 3, Some("DR"))]);
+        assert!(device_details(&r).is_none(), "неполный состав");
+        r.non_cash_payments = Some(vec![nc(200.0, 3, Some("DR")), card(100.0, None)]);
+        assert!(device_details(&r).is_none(), "1235 без 1237");
+        r.electronic_payment = Some(250.0);
+        r.cash_less_type1 = Some(50.0);
+        r.non_cash_payments = Some(vec![nc(200.0, 3, Some("DR")), card(100.0, Some("R"))]);
+        assert!(
+            device_details(&r).is_some(),
+            "1081 включает CashLessType1..3"
+        );
     }
 
     #[test]
