@@ -85,6 +85,7 @@ impl DiscoveredDevice {
             inpas,
             sberbank: None,
             scale: None,
+            atol_online: None,
         }
     }
 }

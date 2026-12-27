@@ -3165,6 +3165,7 @@ mod tests {
             inpas: None,
             sberbank: None,
             scale: None,
+            atol_online: None,
         };
         Atol5Driver::new(cfg, Box::new(MockTransport::new("mock-atol")))
     }
@@ -5018,6 +5019,7 @@ mod tests {
             inpas: None,
             sberbank: None,
             scale: None,
+            atol_online: None,
         };
         let mut drv = Atol5Driver::new(cfg, Box::new(mock));
 

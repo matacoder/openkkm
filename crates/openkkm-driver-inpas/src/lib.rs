@@ -1218,6 +1218,7 @@ mod tests {
             }),
             sberbank: None,
             scale: None,
+            atol_online: None,
         }
     }
 

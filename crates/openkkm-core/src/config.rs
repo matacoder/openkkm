@@ -35,6 +35,7 @@ impl Default for AppConfig {
                     inpas: None,
                     sberbank: None,
                     scale: None,
+                    atol_online: None,
                 },
                 DeviceConfig {
                     num_device: 2,
@@ -50,6 +51,7 @@ impl Default for AppConfig {
                     inpas: None,
                     sberbank: None,
                     scale: None,
+                    atol_online: None,
                 },
             ],
         }
@@ -301,6 +303,9 @@ pub enum DeviceKind {
     BarcodeScanner,
     KktEmulator,
     GateEmulator,
+    /// Облачная касса АТОЛ Онлайн (протокол v5, ФФД 1.2): чеки регистрируются по HTTPS
+    /// на ККТ, арендованных в сервисе. Настройки — [`AtolOnlineSettings`].
+    AtolOnline,
 }
 
 impl DeviceKind {
@@ -309,6 +314,7 @@ impl DeviceKind {
             DeviceKind::Atol5 | DeviceKind::ShtrihM | DeviceKind::KktEmulator => {
                 "Фискальный регистратор"
             }
+            DeviceKind::AtolOnline => "Облачная касса",
             DeviceKind::InpasSmartSale | DeviceKind::SberbankPilot | DeviceKind::GateEmulator => {
                 "Эквайринговый терминал"
             }
@@ -327,14 +333,23 @@ impl DeviceKind {
             DeviceKind::BarcodeScanner => "BarCode",
             DeviceKind::KktEmulator => "KktEmulator",
             DeviceKind::GateEmulator => "GateEmulator",
+            DeviceKind::AtolOnline => "AtolOnline",
         }
     }
 
     pub fn is_fiscal(&self) -> bool {
         matches!(
             self,
-            DeviceKind::Atol5 | DeviceKind::ShtrihM | DeviceKind::KktEmulator
+            DeviceKind::Atol5
+                | DeviceKind::ShtrihM
+                | DeviceKind::KktEmulator
+                | DeviceKind::AtolOnline
         )
+    }
+
+    /// Облачная касса: смены, отчёты и денежный ящик ведёт сервис, а не рабочее место.
+    pub fn is_cloud(&self) -> bool {
+        matches!(self, DeviceKind::AtolOnline)
     }
 
     pub fn is_acquiring(&self) -> bool {
@@ -360,6 +375,8 @@ pub struct DeviceConfig {
     /// True if this entry was created or is managed by Plug-and-Play auto-discovery.
     #[serde(default)]
     pub auto_managed: bool,
+    /// Подключение к устройству. Для облачной кассы не используется (по умолчанию `virtual`).
+    #[serde(default = "default_transport")]
     pub transport: TransportConfig,
     #[serde(default)]
     pub atol: Option<AtolDeviceSettings>,
@@ -371,10 +388,17 @@ pub struct DeviceConfig {
     pub sberbank: Option<SberbankDeviceSettings>,
     #[serde(default)]
     pub scale: Option<ScaleDeviceSettings>,
+    /// Облачная касса АТОЛ Онлайн (`kind = "AtolOnline"`).
+    #[serde(default)]
+    pub atol_online: Option<AtolOnlineSettings>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_transport() -> TransportConfig {
+    TransportConfig::Virtual
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -553,6 +577,101 @@ impl Default for ScaleDeviceSettings {
             protocol: "massa_k".to_string(),
             password: 30,
         }
+    }
+}
+
+/// Рабочий адрес API АТОЛ Онлайн v5 (описание протокола v5, раздел 5).
+pub const ATOL_ONLINE_PROD_URL: &str = "https://online.atol.ru/possystem/v5";
+/// Адрес тестовой среды АТОЛ Онлайн v5 (включается `test_mode = true`).
+pub const ATOL_ONLINE_TEST_URL: &str = "https://testonline.atol.ru/possystem/v5";
+
+/// Облачная касса АТОЛ Онлайн v5 (ФФД 1.2).
+///
+/// Учётные данные (логин, пароль, код группы) выдаются в личном кабинете АТОЛ Онлайн
+/// («файл настроек интеграции»). Пароль хранится в `openkkm.toml` так же, как прочие
+/// секреты сервера (файл с правами только для владельца), в диагностический архив не
+/// попадает, в веб-интерфейсе показывается маской.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AtolOnlineSettings {
+    /// Логин из файла настроек интеграции.
+    pub login: String,
+    /// Пароль из файла настроек интеграции.
+    pub password: String,
+    /// Код группы ККТ (`group_code`).
+    pub group_code: String,
+    /// ИНН организации (`company.inn`, 10 или 12 цифр) — сервис сверяет его с ИНН в ФН.
+    pub inn: String,
+    /// Место расчётов (`company.payment_address`, тег 1187), обычно адрес сайта магазина.
+    pub payment_address: String,
+    /// Электронная почта отправителя чека (`company.email`, тег 1117).
+    pub company_email: String,
+    /// Система налогообложения по умолчанию, если в запросе нет `TaxVariant`:
+    /// `osn`, `usn_income`, `usn_income_outcome`, `esn`, `patent` (или код 0–5).
+    pub sno: String,
+    /// Явный адрес API (без завершающего `/`). Пусто — рабочая или тестовая среда
+    /// по `test_mode`.
+    pub api_url: String,
+    /// Тестовая среда АТОЛ Онлайн вместо рабочей. По умолчанию выключено.
+    pub test_mode: bool,
+    /// Предельное время одного HTTP-запроса к сервису, мс.
+    pub request_timeout_ms: u64,
+    /// Интервал опроса результата обработки чека (`report/<uuid>`), мс.
+    pub poll_interval_ms: u64,
+    /// Сколько секунд после ответа кассе «исход неизвестен» драйвер продолжает выяснять
+    /// судьбу чека в фоне (опрос результата и повтор запроса с тем же `external_id`).
+    pub resolve_timeout_secs: u64,
+}
+
+impl Default for AtolOnlineSettings {
+    fn default() -> Self {
+        Self {
+            login: String::new(),
+            password: String::new(),
+            group_code: String::new(),
+            inn: String::new(),
+            payment_address: String::new(),
+            company_email: String::new(),
+            sno: String::new(),
+            api_url: String::new(),
+            test_mode: false,
+            request_timeout_ms: 30_000,
+            poll_interval_ms: 1_000,
+            resolve_timeout_secs: 900,
+        }
+    }
+}
+
+impl AtolOnlineSettings {
+    /// Адрес API без завершающего `/`.
+    pub fn base_url(&self) -> String {
+        let explicit = self.api_url.trim().trim_end_matches('/');
+        if !explicit.is_empty() {
+            explicit.to_string()
+        } else if self.test_mode {
+            ATOL_ONLINE_TEST_URL.to_string()
+        } else {
+            ATOL_ONLINE_PROD_URL.to_string()
+        }
+    }
+}
+
+/// Пароль и логин в отладочный вывод не попадают.
+impl std::fmt::Debug for AtolOnlineSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mask = |s: &str| if s.is_empty() { "" } else { "***" };
+        f.debug_struct("AtolOnlineSettings")
+            .field("login", &mask(&self.login))
+            .field("password", &mask(&self.password))
+            .field("group_code", &mask(&self.group_code))
+            .field("inn", &mask(&self.inn))
+            .field("sno", &self.sno)
+            .field("test_mode", &self.test_mode)
+            .field("api_url_set", &!self.api_url.trim().is_empty())
+            .field("request_timeout_ms", &self.request_timeout_ms)
+            .field("poll_interval_ms", &self.poll_interval_ms)
+            .field("resolve_timeout_secs", &self.resolve_timeout_secs)
+            .finish()
     }
 }
 
@@ -1930,5 +2049,67 @@ mod save_with_tests {
         assert!(e.to_string().contains("занята другим процессом"), "{e}");
         again?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod atol_online_config_tests {
+    use super::*;
+
+    #[test]
+    fn cloud_device_parses_without_transport() -> Result<(), Box<dyn std::error::Error>> {
+        let raw = r#"
+[[devices]]
+num_device = 3
+id_device = "cloud-1"
+name = "АТОЛ Онлайн"
+kind = "AtolOnline"
+
+[devices.atol_online]
+login = "shop-login"
+password = "shop-pass"
+group_code = "group-1"
+inn = "5010051677"
+payment_address = "shop.example.ru"
+company_email = "shop@example.ru"
+"#;
+        let cfg: AppConfig = toml::from_str(raw)?;
+        let dev = cfg.devices.first().ok_or("нет устройства")?;
+        assert_eq!(dev.kind, DeviceKind::AtolOnline);
+        assert!(matches!(dev.transport, TransportConfig::Virtual));
+        assert!(dev.kind.is_fiscal() && dev.kind.is_cloud() && !dev.kind.is_acquiring());
+        let s = dev.atol_online.as_ref().ok_or("нет настроек")?;
+        assert_eq!(s.group_code, "group-1");
+        // Тестовая среда по умолчанию выключена.
+        assert!(!s.test_mode);
+        assert_eq!(s.base_url(), ATOL_ONLINE_PROD_URL);
+        assert_eq!(s.request_timeout_ms, 30_000);
+        Ok(())
+    }
+
+    #[test]
+    fn base_url_prefers_explicit_then_test_mode() {
+        let mut s = AtolOnlineSettings {
+            test_mode: true,
+            ..Default::default()
+        };
+        assert_eq!(s.base_url(), ATOL_ONLINE_TEST_URL);
+        s.api_url = "http://127.0.0.1:9999/possystem/v5/".into();
+        assert_eq!(s.base_url(), "http://127.0.0.1:9999/possystem/v5");
+    }
+
+    #[test]
+    fn debug_output_hides_credentials() {
+        let s = AtolOnlineSettings {
+            login: "LOGIN-SECRET".into(),
+            password: "PASS-SECRET".into(),
+            group_code: "GROUP-SECRET".into(),
+            inn: "5010051677".into(),
+            ..Default::default()
+        };
+        let text = format!("{s:?}");
+        for secret in ["LOGIN-SECRET", "PASS-SECRET", "GROUP-SECRET", "5010051677"] {
+            assert!(!text.contains(secret), "{secret} в {text}");
+        }
     }
 }

@@ -1203,6 +1203,7 @@ mod tests {
             inpas: None,
             sberbank: None,
             scale: None,
+            atol_online: None,
         }
     }
 

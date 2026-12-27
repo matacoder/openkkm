@@ -183,6 +183,13 @@ const SAFE_VERBATIM_KEYS: &[&str] = &[
     "auto_print_slip_on_kkt",
     "model_no",
     "protocol",
+    // [devices.atol_online] — режимы и тайм-ауты. Логин, пароль, код группы, ИНН, место
+    // расчётов и почта отправителя вне белого списка и скрываются.
+    "test_mode",
+    "request_timeout_ms",
+    "poll_interval_ms",
+    "resolve_timeout_secs",
+    "sno",
 ];
 
 /// Текстовые поля, которые переносятся после обезличивания (пути, имена, адреса URL).
@@ -200,6 +207,7 @@ const SAFE_SANITIZED_KEYS: &[&str] = &[
     "local_module_url",
     "lm_chz_url",
     "url",
+    "api_url",
 ];
 
 /// Конфигурация для архива: значения вне белого списка заменены на [`REDACTED`].

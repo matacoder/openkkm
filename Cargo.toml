@@ -8,6 +8,7 @@ members = [
     "crates/openkkm-driver-inpas",
     "crates/openkkm-driver-sberbank",
     "crates/openkkm-driver-emulator",
+    "crates/openkkm-driver-atol-online",
     "crates/openkkm-discovery",
     "crates/openkkm-server",
     "crates/openkkm-addin",

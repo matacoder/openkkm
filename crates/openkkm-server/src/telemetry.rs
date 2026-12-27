@@ -100,7 +100,7 @@ pub fn sanitize_event_type(event_type: &str) -> String {
 pub fn sanitize_device_kind(kind: &str) -> String {
     match kind {
         "Atol5" | "ShtrihM" | "InpasSmartSale" | "SberbankPilot" | "Scale" | "BarcodeScanner"
-        | "KktEmulator" | "GateEmulator" | "Acquiring" => kind.to_owned(),
+        | "KktEmulator" | "GateEmulator" | "AtolOnline" | "Acquiring" => kind.to_owned(),
         _ => "Other".to_owned(),
     }
 }
