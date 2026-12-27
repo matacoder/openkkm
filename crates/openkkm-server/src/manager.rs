@@ -1174,6 +1174,8 @@ pub struct DeviceManager {
     /// Работающее автообновление: сохранённые настройки `[updater]` применяются к нему
     /// сразу после записи конфигурации (единый источник истины — конфигурация).
     updater: std::sync::OnceLock<Arc<crate::updater::AutoUpdater>>,
+    /// Отправка «пульса» на сервер парка (FLT-01), если сервер запущен.
+    fleet: std::sync::OnceLock<Arc<crate::fleet::FleetAgent>>,
     /// Подмена операций автозапуска (тесты); не задана — автозапуск системы.
     autostart_ops: std::sync::OnceLock<Arc<dyn crate::autostart::AutostartOps>>,
     /// Сериализует изменения автозапуска целиком: снимок → изменение ОС → сохранение
@@ -1233,6 +1235,7 @@ impl DeviceManager {
             started_at: Utc::now(),
             takeover_token: std::sync::OnceLock::new(),
             updater: std::sync::OnceLock::new(),
+            fleet: std::sync::OnceLock::new(),
             autostart_ops: std::sync::OnceLock::new(),
             autostart_lock: tokio::sync::Mutex::new(()),
         });
@@ -1908,6 +1911,27 @@ impl DeviceManager {
         let _ = self.updater.set(updater);
     }
 
+    /// Связать менеджер с отправкой «пульса» парка (один раз при запуске сервера).
+    pub fn attach_fleet(&self, fleet: Arc<crate::fleet::FleetAgent>) {
+        let _ = self.fleet.set(fleet);
+    }
+
+    /// Состояние мониторинга парка для веб-интерфейса (без токена).
+    pub async fn fleet_status(&self) -> crate::fleet::FleetStatus {
+        match self.fleet.get() {
+            Some(agent) => agent.status(),
+            None => {
+                let cfg = self.config.read().await.fleet.clone();
+                crate::fleet::FleetStatus {
+                    enabled: cfg.enabled,
+                    point_id: cfg.point_id,
+                    server: crate::fleet::display_server(&cfg.server_url),
+                    ..Default::default()
+                }
+            }
+        }
+    }
+
     fn autostart_ops(&self) -> &dyn crate::autostart::AutostartOps {
         match self.autostart_ops.get() {
             Some(ops) => ops.as_ref(),
@@ -2357,6 +2381,21 @@ impl DeviceManager {
 
     pub async fn config_snapshot(&self) -> AppConfig {
         self.config.read().await.clone()
+    }
+
+    /// Устройства для «пульса» парка: тип из конфигурации и последний снимок состояния.
+    /// Не ждёт устройств и не берёт блокировок команд.
+    pub fn fleet_devices(&self) -> Vec<crate::fleet::FleetDeviceInput> {
+        let mut out: Vec<crate::fleet::FleetDeviceInput> = self
+            .actors
+            .iter()
+            .map(|e| crate::fleet::FleetDeviceInput {
+                kind: e.config.kind,
+                snapshot: e.status_rx.borrow().clone(),
+            })
+            .collect();
+        out.sort_by_key(|d| d.snapshot.num_device);
+        out
     }
 
     pub fn snapshots(&self) -> Vec<DeviceStatusSnapshot> {

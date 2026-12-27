@@ -151,6 +151,11 @@ const SAFE_VERBATIM_KEYS: &[&str] = &[
     "probe_unknown_lan",
     // [telemetry]
     "send_heartbeat",
+    // [fleet] (token и point_id — вне списка, скрываются)
+    "interval_secs",
+    "send_serial_number",
+    "respect_update_window",
+    "allow_insecure_http",
     // [updater]
     "auto_apply",
     "auto_apply_only_when_shift_closed",
@@ -197,6 +202,7 @@ const SAFE_SANITIZED_KEYS: &[&str] = &[
     "hardware_id",
     "allowed_origins",
     "endpoint",
+    "server_url",
     "local_module_url",
     "lm_chz_url",
     "url",

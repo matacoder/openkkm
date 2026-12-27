@@ -12,6 +12,7 @@ members = [
     "crates/openkkm-server",
     "crates/openkkm-addin",
     "crates/openkkm-telemetry-collector",
+    "crates/openkkm-fleet",
 ]
 
 [workspace.package]

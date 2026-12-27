@@ -61,6 +61,7 @@ crates/
 ├── openkkm-discovery            # Plug & Play: поиск по USB/COM и ARP, активные пробники протоколов
 ├── openkkm-server               # сервер Axum HTTP/HTTPS, менеджер акторов, отслеживание подключений, веб-интерфейс, службы
 ├── openkkm-addin                # отдельный мост Native Messaging (Chrome/Firefox) stdio → HTTP
+├── openkkm-fleet                # мониторинг парка касс (FLT-01): протокол «пульса» и сервер парка, размещаемый сетью
 └── openkkm-telemetry-collector  # сервер приёма обезличенной телеметрии, дашборд, сайт openkkm.ru
 ```
 

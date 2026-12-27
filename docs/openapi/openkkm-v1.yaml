@@ -647,6 +647,15 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/InternalOk'
+  /api/fleet:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: fleetGet
+      summary: Состояние мониторинга парка касс (FLT-01), без токена точки
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
   /api/autostart:
     get:
       x-internal: true

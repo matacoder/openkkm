@@ -1,0 +1,981 @@
+//! Мониторинг парка касс (FLT-01): «пульс» точки на сервер парка сети.
+//!
+//! * Выключен по умолчанию (`[fleet] enabled = false`): задача не запускается, сетевых
+//!   обращений нет.
+//! * Полностью отделён от обезличенной телеметрии ([`crate::telemetry`]): свой адрес,
+//!   свой токен, свой набор полей.
+//! * Никогда не влияет на кассовые операции: отдельная задача Tokio, снимки состояния
+//!   устройств читаются без блокировок (`watch`), у запроса жёсткие тайм-ауты, ответ
+//!   читается с ограничением размера. Очереди накопления нет: при каждом «пульсе»
+//!   отправляется свежее состояние (очередь на одно сообщение), поэтому недоступный
+//!   сервер парка не занимает память. При ошибках — экспоненциальная пауза до интервала.
+
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use openkkm_core::config::{DeviceKind, FleetConfig};
+use openkkm_core::driver::{DeviceHealth, DeviceStatusSnapshot};
+use openkkm_fleet::auth::{serial_pseudonym, MIN_TOKEN_LEN};
+use openkkm_fleet::protocol::{
+    clip, is_valid_point_id, DeviceLink, FleetDevice, FleetHeartbeat, HeartbeatResponse,
+    HEARTBEAT_PATH, MAX_DEVICES, MAX_HEARTBEAT_BYTES, SCHEMA_VERSION,
+};
+use openkkm_fleet::window::UpdateWindow;
+use serde::Serialize;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::watch;
+
+use crate::telemetry::{sanitize_device_kind, sanitize_error_message, sanitize_free_text};
+
+/// Наименьший и наибольший интервал «пульса», с.
+pub const MIN_INTERVAL_SECS: u64 = 60;
+pub const MAX_INTERVAL_SECS: u64 = 3600;
+/// Наибольший размер ответа сервера парка, байт.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Устройство точки для «пульса»: тип из конфигурации и живой снимок состояния.
+#[derive(Debug, Clone)]
+pub struct FleetDeviceInput {
+    pub kind: DeviceKind,
+    pub snapshot: DeviceStatusSnapshot,
+}
+
+/// Источник состояния устройств (реализуется менеджером устройств; в тестах — заглушка).
+/// Вызов должен быть быстрым и не ждать устройств.
+pub trait FleetSource: Send + Sync {
+    fn fleet_devices(&self) -> Vec<FleetDeviceInput>;
+}
+
+impl FleetSource for crate::manager::DeviceManager {
+    fn fleet_devices(&self) -> Vec<FleetDeviceInput> {
+        crate::manager::DeviceManager::fleet_devices(self)
+    }
+}
+
+/// Куда передать окно обновлений из ответа сервера парка.
+pub type WindowSink = Arc<dyn Fn(Option<UpdateWindow>) + Send + Sync>;
+
+/// Проверенные настройки отправки.
+#[derive(Debug, Clone)]
+pub struct FleetTarget {
+    pub url: String,
+    pub point_id: String,
+    pub token: String,
+    pub interval: Duration,
+    pub send_serial_number: bool,
+    pub respect_update_window: bool,
+}
+
+/// Проверка `[fleet]`. `Ok(None)` — мониторинг выключен; `Err` — включён, но настроен
+/// неверно (текст для журнала и веб-интерфейса, без токена).
+pub fn validate(cfg: &FleetConfig) -> Result<Option<FleetTarget>, String> {
+    if !cfg.enabled {
+        return Ok(None);
+    }
+    let url = cfg.server_url.trim().trim_end_matches('/');
+    let lower = url.to_ascii_lowercase();
+    let scheme_ok =
+        lower.starts_with("https://") || (cfg.allow_insecure_http && lower.starts_with("http://"));
+    if !scheme_ok {
+        return Err(if lower.starts_with("http://") {
+            "Мониторинг парка: адрес сервера должен начинаться с https:// (http:// — только при allow_insecure_http = true)".into()
+        } else {
+            "Мониторинг парка: не задан или некорректен адрес сервера парка (server_url)".into()
+        });
+    }
+    let after_scheme = url.split_once("://").map_or("", |(_, r)| r);
+    let authority = after_scheme.split('/').next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') || url.contains(['?', '#', ' ']) {
+        return Err("Мониторинг парка: адрес сервера парка — только схема, хост, порт и путь, без логина и параметров".into());
+    }
+    if !is_valid_point_id(cfg.point_id.trim()) {
+        return Err("Мониторинг парка: некорректный идентификатор точки (point_id): латиница, цифры, «-», «_», «.», до 64 символов".into());
+    }
+    if cfg.token.trim().chars().count() < MIN_TOKEN_LEN {
+        return Err(format!(
+            "Мониторинг парка: токен точки (token) не задан или короче {MIN_TOKEN_LEN} символов"
+        ));
+    }
+    Ok(Some(FleetTarget {
+        url: format!("{url}{HEARTBEAT_PATH}"),
+        point_id: cfg.point_id.trim().to_string(),
+        token: cfg.token.trim().to_string(),
+        interval: Duration::from_secs(
+            cfg.interval_secs
+                .clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS),
+        ),
+        send_serial_number: cfg.send_serial_number,
+        respect_update_window: cfg.respect_update_window,
+    }))
+}
+
+/// Только латиница, цифры и `._-` и пробел — для версий прошивки и ФФД.
+fn safe_token(s: &str, max: usize) -> String {
+    clip(
+        s.trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' '))
+            .collect::<String>()
+            .trim(),
+        max,
+    )
+}
+
+fn kind_name(kind: DeviceKind) -> String {
+    let raw = serde_json::to_value(kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    sanitize_device_kind(&raw)
+}
+
+/// Дата из ответа ККТ (`2028-12-31T23:59:59` и т. п.); «нулевые» даты — `None`.
+fn parse_date(s: &str) -> Option<NaiveDate> {
+    let d = NaiveDate::parse_from_str(s.get(..10)?, "%Y-%m-%d").ok()?;
+    (d > NaiveDate::from_ymd_opt(2000, 1, 1)?).then_some(d)
+}
+
+/// Время документа: с часовым поясом или местное время кассы.
+fn parse_device_datetime(s: &str) -> Option<DateTime<Utc>> {
+    let s = s.trim();
+    if let Ok(t) = DateTime::parse_from_rfc3339(s) {
+        return Some(t.with_timezone(&Utc)).filter(|t| t.timestamp() > 946_684_800);
+    }
+    let naive = [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+    ]
+    .iter()
+    .find_map(|f| NaiveDateTime::parse_from_str(s, f).ok())?;
+    let t = Local
+        .from_local_datetime(&naive)
+        .earliest()?
+        .with_timezone(&Utc);
+    (t.timestamp() > 946_684_800).then_some(t)
+}
+
+fn link(h: DeviceHealth) -> DeviceLink {
+    match h {
+        DeviceHealth::Online => DeviceLink::Online,
+        DeviceHealth::Degraded => DeviceLink::Degraded,
+        DeviceHealth::Offline => DeviceLink::Offline,
+        DeviceHealth::Disabled => DeviceLink::Disabled,
+    }
+}
+
+fn non_empty(s: String) -> Option<String> {
+    (!s.is_empty()).then_some(s)
+}
+
+/// Показатели одного устройства. Только поля белого списка; свободный текст —
+/// после обезличивания. ИНН, номер ФН, регистрационный номер, адрес, организация и
+/// содержимое чеков в сообщение не попадают.
+pub fn build_device(
+    target: &FleetTarget,
+    input: &FleetDeviceInput,
+    now: DateTime<Utc>,
+) -> FleetDevice {
+    let snap = &input.snapshot;
+    let u = &snap.unit_info;
+    let fiscal = input.kind.is_fiscal();
+    let serial = u.kkt_number.trim();
+    let (serial_open, serial_hash) = if serial.is_empty() {
+        (None, None)
+    } else if target.send_serial_number {
+        (non_empty(safe_token(serial, 32).replace(' ', "")), None)
+    } else {
+        (None, Some(serial_pseudonym(&target.token, serial)))
+    };
+    let unsent = if fiscal { u.ofd_num_error_doc } else { 0 };
+    let oldest_age = (unsent > 0)
+        .then(|| parse_device_datetime(&u.ofd_date_error_doc))
+        .flatten()
+        .map(|t| u64::try_from((now - t).num_seconds()).unwrap_or_default());
+    FleetDevice {
+        num_device: snap.num_device,
+        kind: kind_name(input.kind),
+        model: sanitize_free_text(&snap.name, 64),
+        link: link(snap.health),
+        fiscal,
+        serial: serial_open,
+        serial_hash,
+        firmware: safe_token(&u.firmware_version, 64),
+        ffd_version: if fiscal {
+            safe_token(&u.ffd_version, 16)
+        } else {
+            String::new()
+        },
+        fn_expires_on: if fiscal {
+            parse_date(&u.fn_date_end)
+        } else {
+            None
+        },
+        fn_memory_almost_full: fiscal && u.fn_mem_overflowl,
+        ofd_unsent_count: unsent,
+        ofd_oldest_unsent_age_secs: oldest_age,
+        ofd_error: if fiscal {
+            non_empty(sanitize_error_message(&u.ofd_error))
+        } else {
+            None
+        },
+        last_error: snap
+            .last_error
+            .as_deref()
+            .map(sanitize_error_message)
+            .and_then(non_empty),
+        paper_out: u.paper_over,
+    }
+}
+
+/// «Пульс» точки из текущего состояния устройств.
+pub fn build_heartbeat(
+    target: &FleetTarget,
+    devices: &[FleetDeviceInput],
+    now: DateTime<Utc>,
+) -> FleetHeartbeat {
+    FleetHeartbeat {
+        schema: SCHEMA_VERSION,
+        point_id: target.point_id.clone(),
+        openkkm_version: env!("CARGO_PKG_VERSION").to_string(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        sent_at: now,
+        devices: devices
+            .iter()
+            .take(MAX_DEVICES)
+            .map(|d| build_device(target, d, now))
+            .collect(),
+    }
+}
+
+/// Тело запроса не больше [`MAX_HEARTBEAT_BYTES`]: при превышении отбрасываются
+/// последние устройства.
+fn encode(mut hb: FleetHeartbeat) -> Result<Vec<u8>, String> {
+    loop {
+        let body = serde_json::to_vec(&hb).map_err(|e| e.to_string())?;
+        if body.len() <= MAX_HEARTBEAT_BYTES || hb.devices.pop().is_none() {
+            return Ok(body);
+        }
+    }
+}
+
+/// Адрес сервера для показа: только схема и хост с портом.
+pub fn display_server(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return String::new();
+    };
+    let host = rest.split('/').next().unwrap_or_default();
+    format!("{scheme}://{host}")
+}
+
+/// Состояние отправки для веб-интерфейса (без токена).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FleetStatus {
+    pub enabled: bool,
+    /// Отправка запущена (настройки верны).
+    pub active: bool,
+    pub server: String,
+    pub point_id: String,
+    pub interval_secs: u64,
+    pub send_serial_number: bool,
+    pub respect_update_window: bool,
+    pub config_error: Option<String>,
+    pub last_attempt_at: Option<DateTime<Utc>>,
+    pub last_success_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub consecutive_failures: u32,
+    /// Окно обновлений, полученное от сервера парка.
+    pub update_window: Option<String>,
+}
+
+/// Работающая (или выключенная) отправка «пульса».
+pub struct FleetAgent {
+    status: Mutex<FleetStatus>,
+}
+
+impl FleetAgent {
+    pub fn status(&self) -> FleetStatus {
+        match self.status.lock() {
+            Ok(s) => s.clone(),
+            Err(e) => e.into_inner().clone(),
+        }
+    }
+
+    fn update(&self, f: impl FnOnce(&mut FleetStatus)) {
+        match self.status.lock() {
+            Ok(mut s) => f(&mut s),
+            Err(e) => f(&mut e.into_inner()),
+        }
+    }
+}
+
+/// Паузы и тайм-ауты отправки (в тестах — короткие).
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    pub initial_delay: Duration,
+    pub request_timeout: Duration,
+    pub connect_timeout: Duration,
+    pub backoff_initial: Duration,
+}
+
+impl Timing {
+    /// Рабочие значения: первая отправка через 20–50 с после запуска (разброс по точкам,
+    /// чтобы 500 касс после общего отключения света не пришли одновременно).
+    pub fn production(point_id: &str) -> Self {
+        let spread = point_id
+            .bytes()
+            .fold(0u64, |a, b| a.wrapping_mul(31).wrapping_add(u64::from(b)))
+            % 30;
+        Self {
+            initial_delay: Duration::from_secs(20 + spread),
+            request_timeout: Duration::from_secs(10),
+            connect_timeout: Duration::from_secs(5),
+            backoff_initial: Duration::from_secs(15),
+        }
+    }
+}
+
+/// Пауза после `failures` неудач подряд: `initial · 2^(n-1)`, не больше интервала.
+pub fn backoff(initial: Duration, failures: u32, interval: Duration) -> Duration {
+    if failures == 0 {
+        return interval;
+    }
+    let factor = 1u32 << failures.saturating_sub(1).min(16);
+    initial.saturating_mul(factor).min(interval)
+}
+
+/// Запустить отправку. При выключенном мониторинге или ошибке настроек задача не
+/// создаётся (сетевых обращений нет), возвращается только состояние для интерфейса.
+pub fn spawn(
+    cfg: &FleetConfig,
+    source: Arc<dyn FleetSource>,
+    window_sink: Option<WindowSink>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Arc<FleetAgent> {
+    spawn_with(cfg, validate(cfg), None, source, window_sink, shutdown_rx)
+}
+
+fn spawn_with(
+    cfg: &FleetConfig,
+    target: Result<Option<FleetTarget>, String>,
+    timing: Option<Timing>,
+    source: Arc<dyn FleetSource>,
+    window_sink: Option<WindowSink>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Arc<FleetAgent> {
+    let mut status = FleetStatus {
+        enabled: cfg.enabled,
+        point_id: cfg.point_id.trim().to_string(),
+        server: display_server(cfg.server_url.trim()),
+        interval_secs: cfg
+            .interval_secs
+            .clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS),
+        send_serial_number: cfg.send_serial_number,
+        respect_update_window: cfg.respect_update_window,
+        ..FleetStatus::default()
+    };
+    let target = match target {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            return Arc::new(FleetAgent {
+                status: Mutex::new(status),
+            })
+        }
+        Err(e) => {
+            tracing::warn!("{e}");
+            status.config_error = Some(e);
+            return Arc::new(FleetAgent {
+                status: Mutex::new(status),
+            });
+        }
+    };
+    status.active = true;
+    let agent = Arc::new(FleetAgent {
+        status: Mutex::new(status),
+    });
+    let timing = timing.unwrap_or_else(|| Timing::production(&target.point_id));
+    tracing::info!(
+        server = %display_server(&target.url),
+        point_id = %target.point_id,
+        "Мониторинг парка включён: «пульс» точки отправляется на сервер парка сети"
+    );
+    tokio::spawn(run(
+        Arc::clone(&agent),
+        target,
+        timing,
+        source,
+        window_sink,
+        shutdown_rx,
+    ));
+    agent
+}
+
+async fn run(
+    agent: Arc<FleetAgent>,
+    target: FleetTarget,
+    timing: Timing,
+    source: Arc<dyn FleetSource>,
+    window_sink: Option<WindowSink>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let client = match reqwest::Client::builder()
+        .timeout(timing.request_timeout)
+        .connect_timeout(timing.connect_timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("OpenKKM-Fleet/", env!("CARGO_PKG_VERSION")))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            agent.update(|s| {
+                s.active = false;
+                s.last_error = Some(format!("Не удалось создать HTTP-клиент: {e}"));
+            });
+            return;
+        }
+    };
+    let mut delay = timing.initial_delay;
+    let mut failures = 0u32;
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
+        let now = Utc::now();
+        let devices = source.fleet_devices();
+        let hb = build_heartbeat(&target, &devices, now);
+        agent.update(|s| s.last_attempt_at = Some(now));
+        let result = tokio::select! {
+            r = send_once(&client, &target, hb) => r,
+            _ = shutdown_rx.changed() => break,
+        };
+        match result {
+            Ok(resp) => {
+                failures = 0;
+                let window = resp.update_window.filter(|w| w.validate().is_ok());
+                if target.respect_update_window {
+                    if let Some(sink) = &window_sink {
+                        sink(window.clone());
+                    }
+                }
+                agent.update(|s| {
+                    s.last_success_at = Some(Utc::now());
+                    s.last_error = None;
+                    s.consecutive_failures = 0;
+                    s.update_window = window.as_ref().map(UpdateWindow::describe);
+                });
+                delay = target.interval;
+            }
+            Err(e) => {
+                failures = failures.saturating_add(1);
+                delay = backoff(timing.backoff_initial, failures, target.interval);
+                // Окно обновлений не сбрасывается: при недоступном сервере действует
+                // последнее полученное.
+                tracing::debug!(error = %e, failures, "«Пульс» на сервер парка не доставлен");
+                agent.update(|s| {
+                    s.last_error = Some(e);
+                    s.consecutive_failures = failures;
+                });
+            }
+        }
+    }
+}
+
+/// Одна отправка. Ошибка — текст без адреса и без токена.
+async fn send_once(
+    client: &reqwest::Client,
+    target: &FleetTarget,
+    hb: FleetHeartbeat,
+) -> Result<HeartbeatResponse, String> {
+    let body = encode(hb)?;
+    let mut resp = client
+        .post(&target.url)
+        .bearer_auth(&target.token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| describe_error(&e))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(match status.as_u16() {
+            401 | 403 => {
+                "Сервер парка отклонил токен точки (проверьте point_id и token)".to_string()
+            }
+            413 => "Сервер парка отклонил слишком большое сообщение".to_string(),
+            429 => "Сервер парка просит отправлять реже".to_string(),
+            code => format!("Сервер парка ответил кодом {code}"),
+        });
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| describe_error(&e))? {
+        if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err("Слишком большой ответ сервера парка".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<HeartbeatResponse>(&bytes)
+        .map_err(|_| "Неразборчивый ответ сервера парка".to_string())
+}
+
+fn describe_error(e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        "Сервер парка не ответил вовремя".into()
+    } else if e.is_connect() {
+        "Нет соединения с сервером парка".into()
+    } else {
+        format!(
+            "Ошибка обмена с сервером парка: {}",
+            sanitize_error_message(&e.to_string())
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openkkm_core::api::UnitListItem;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const TOKEN: &str = "point-token-0123456789abcdef";
+
+    fn cfg(url: &str) -> FleetConfig {
+        FleetConfig {
+            enabled: true,
+            server_url: url.into(),
+            point_id: "msk-001".into(),
+            token: TOKEN.into(),
+            allow_insecure_http: true,
+            ..FleetConfig::default()
+        }
+    }
+
+    fn target() -> Result<FleetTarget, String> {
+        validate(&cfg("https://fleet.example.ru"))?.ok_or_else(|| "выключено".to_string())
+    }
+
+    /// ККТ с «опасными» данными во всех полях, которые не должны уйти на сервер парка.
+    fn pii_kkt() -> FleetDeviceInput {
+        let unit = UnitListItem {
+            num_device: 1,
+            kkt_number: "00106107123456".into(),
+            inn: "7707083893".into(),
+            inn_kkm: "7707083893".into(),
+            reg_number: "0000000001012345".into(),
+            fn_number: "7380440700123456".into(),
+            name_organization: "ООО «Ромашка»".into(),
+            address_settle: "г. Москва, ул. Тверская, д. 1".into(),
+            firmware_version: "5.8.13".into(),
+            ffd_version: "1.2".into(),
+            fn_date_end: "2027-01-15T00:00:00".into(),
+            ofd_num_error_doc: 4,
+            ofd_date_error_doc: "2026-12-25T10:00:00+03:00".into(),
+            ofd_error: "Нет связи с ОФД 192.168.1.10, кассир Иванов Иван".into(),
+            ..UnitListItem::default()
+        };
+        FleetDeviceInput {
+            kind: DeviceKind::Atol5,
+            snapshot: DeviceStatusSnapshot {
+                num_device: 1,
+                id_device: "11111111-1111-1111-1111-111111111111".into(),
+                name: "АТОЛ 30Ф Петров Пётр".into(),
+                health: DeviceHealth::Online,
+                last_error: Some(
+                    "чек 1234567 товар \"Молоко Простоквашино\" ivan@example.ru".into(),
+                ),
+                last_ok_at: None,
+                total_commands: 10,
+                failed_commands: 1,
+                unit_info: unit,
+            },
+        }
+    }
+
+    fn now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-27T12:00:00Z")
+            .map(|t| t.with_timezone(&Utc))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn disabled_config_produces_no_target() {
+        assert!(matches!(validate(&FleetConfig::default()), Ok(None)));
+        // Даже с адресом и токеном, если enabled = false.
+        let mut c = cfg("https://fleet.example.ru");
+        c.enabled = false;
+        assert!(matches!(validate(&c), Ok(None)));
+    }
+
+    #[test]
+    fn invalid_enabled_config_is_rejected_without_leaking_token() {
+        let mut c = cfg("http://fleet.example.ru");
+        c.allow_insecure_http = false;
+        for bad in [
+            c,
+            cfg(""),
+            cfg("ftp://fleet"),
+            cfg("https://user:pass@fleet.example.ru"),
+            cfg("https://fleet.example.ru/?token=1"),
+            FleetConfig {
+                point_id: "магазин 1".into(),
+                ..cfg("https://f.example")
+            },
+            FleetConfig {
+                token: "short".into(),
+                ..cfg("https://f.example")
+            },
+        ] {
+            let err = validate(&bad).err().unwrap_or_default();
+            assert!(!err.is_empty(), "{bad:?}");
+            assert!(!err.contains(TOKEN));
+        }
+        let ok = validate(&cfg("https://fleet.example.ru/base/"))
+            .ok()
+            .flatten();
+        assert_eq!(
+            ok.map(|t| t.url),
+            Some("https://fleet.example.ru/base/api/v1/heartbeat".to_string())
+        );
+    }
+
+    #[test]
+    fn interval_is_clamped() -> Result<(), String> {
+        let t = validate(&FleetConfig {
+            interval_secs: 1,
+            ..cfg("https://f.example")
+        })?;
+        assert_eq!(
+            t.map(|t| t.interval),
+            Some(Duration::from_secs(MIN_INTERVAL_SECS))
+        );
+        let t = validate(&FleetConfig {
+            interval_secs: 999_999,
+            ..cfg("https://f.example")
+        })?;
+        assert_eq!(
+            t.map(|t| t.interval),
+            Some(Duration::from_secs(MAX_INTERVAL_SECS))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn heartbeat_has_status_but_no_pii() -> TestResult {
+        let t = target()?;
+        let hb = build_heartbeat(&t, &[pii_kkt()], now());
+        let json = serde_json::to_string(&hb)?;
+        for leak in [
+            "00106107123456",
+            "7707083893",
+            "0000000001012345",
+            "7380440700123456",
+            "Ромашка",
+            "Тверская",
+            "Петров",
+            "Иванов",
+            "192.168.1.10",
+            "1234567",
+            "Простоквашино",
+            "ivan@",
+            TOKEN,
+            "11111111-1111",
+        ] {
+            assert!(!json.contains(leak), "утечка «{leak}»: {json}");
+        }
+        let d = hb.devices.first().ok_or("нет устройства")?;
+        assert_eq!(hb.point_id, "msk-001");
+        assert_eq!(hb.openkkm_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(d.kind, "Atol5");
+        assert!(d.fiscal);
+        assert_eq!(d.firmware, "5.8.13");
+        assert_eq!(d.ffd_version, "1.2");
+        assert_eq!(d.fn_expires_on, NaiveDate::from_ymd_opt(2027, 1, 15));
+        assert_eq!(d.ofd_unsent_count, 4);
+        // 25.12 10:00 МСК = 07:00 UTC; до 27.12 12:00 UTC — 53 ч.
+        assert_eq!(d.ofd_oldest_unsent_age_secs, Some(53 * 3600));
+        assert_eq!(d.serial, None);
+        assert_eq!(d.serial_hash.as_deref().map(str::len), Some(16));
+        assert!(d.ofd_error.as_deref().is_some_and(|e| e.contains("[IP]")));
+        assert!(d.last_error.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn serial_is_sent_only_when_enabled() -> TestResult {
+        let mut t = target()?;
+        t.send_serial_number = true;
+        let d = build_device(&t, &pii_kkt(), now());
+        assert_eq!(d.serial.as_deref(), Some("00106107123456"));
+        assert_eq!(d.serial_hash, None);
+        Ok(())
+    }
+
+    #[test]
+    fn non_fiscal_device_has_no_fiscal_fields() -> TestResult {
+        let mut term = pii_kkt();
+        term.kind = DeviceKind::InpasSmartSale;
+        let d = build_device(&target()?, &term, now());
+        assert!(!d.fiscal);
+        assert_eq!(d.ofd_unsent_count, 0);
+        assert_eq!(d.fn_expires_on, None);
+        assert!(d.ffd_version.is_empty() && d.ofd_error.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn sentinel_dates_are_ignored() {
+        assert_eq!(parse_date("0001-01-01T00:00:00"), None);
+        assert_eq!(parse_date(""), None);
+        assert_eq!(parse_device_datetime("0001-01-01T00:00:00"), None);
+        assert!(parse_device_datetime("2026-12-25 10:00:00").is_some());
+    }
+
+    #[test]
+    fn oversized_heartbeat_drops_devices_to_fit() -> TestResult {
+        let t = target()?;
+        let mut hb = build_heartbeat(&t, &[pii_kkt()], now());
+        let mut d = hb.devices.first().cloned().ok_or("нет")?;
+        d.model = "x".repeat(10_000);
+        hb.devices = vec![d; 8];
+        let body = encode(hb)?;
+        assert!(body.len() <= MAX_HEARTBEAT_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn backoff_grows_and_is_capped() {
+        let i = Duration::from_secs(15);
+        let cap = Duration::from_secs(300);
+        assert_eq!(backoff(i, 1, cap), Duration::from_secs(15));
+        assert_eq!(backoff(i, 2, cap), Duration::from_secs(30));
+        assert_eq!(backoff(i, 4, cap), Duration::from_secs(120));
+        assert_eq!(backoff(i, 10, cap), cap);
+        assert_eq!(backoff(i, u32::MAX, cap), cap);
+    }
+
+    #[test]
+    fn display_server_hides_path() {
+        assert_eq!(
+            display_server("https://fleet.example.ru:8443/secret/path"),
+            "https://fleet.example.ru:8443"
+        );
+    }
+
+    struct CountingSource(AtomicUsize);
+    impl FleetSource for CountingSource {
+        fn fleet_devices(&self) -> Vec<FleetDeviceInput> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            vec![pii_kkt()]
+        }
+    }
+
+    fn fast() -> Timing {
+        Timing {
+            initial_delay: Duration::from_millis(10),
+            request_timeout: Duration::from_millis(300),
+            connect_timeout: Duration::from_millis(200),
+            backoff_initial: Duration::from_millis(20),
+        }
+    }
+
+    /// Выключенный мониторинг: задача не создаётся, к серверу (даже доступному) никто не
+    /// подключается.
+    #[tokio::test]
+    async fn disabled_means_no_network() -> TestResult {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let mut c = cfg(&format!("http://{addr}"));
+        c.enabled = false;
+        let source = Arc::new(CountingSource(AtomicUsize::new(0)));
+        let (_tx, rx) = watch::channel(false);
+        let agent = spawn_with(&c, validate(&c), Some(fast()), source.clone(), None, rx);
+        let accepted = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+        assert!(
+            accepted.is_err(),
+            "выключенный мониторинг подключился к серверу"
+        );
+        assert_eq!(source.0.load(Ordering::SeqCst), 0);
+        let st = agent.status();
+        assert!(!st.enabled && !st.active && st.last_attempt_at.is_none());
+        Ok(())
+    }
+
+    /// Сервер парка недоступен (порт закрыт) и «висит» (принимает соединение, но молчит):
+    /// отправка укладывается в тайм-аут, повторяется с паузой и не мешает остальной работе.
+    #[tokio::test]
+    async fn unreachable_or_hanging_server_does_not_block() -> TestResult {
+        // Закрытый порт.
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+            l.local_addr()?
+        };
+        // «Висящий» сервер: принимает соединения и ничего не отвечает.
+        let hanging = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let hanging_addr = hanging.local_addr()?;
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = hanging.accept().await {
+                held.push(s);
+            }
+        });
+        for addr in [closed, hanging_addr] {
+            let c = cfg(&format!("http://{addr}"));
+            let source = Arc::new(CountingSource(AtomicUsize::new(0)));
+            let (tx, rx) = watch::channel(false);
+            let started = std::time::Instant::now();
+            let agent = spawn_with(&c, validate(&c), Some(fast()), source.clone(), None, rx);
+            // Задача отправки работает отдельно: spawn возвращается сразу.
+            assert!(started.elapsed() < Duration::from_millis(100));
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let st = agent.status();
+            assert!(st.active);
+            assert!(st.consecutive_failures >= 2, "{addr}: {st:?}");
+            assert!(st.last_success_at.is_none());
+            assert!(st.last_error.as_deref().is_some_and(|e| !e.contains(TOKEN)));
+            assert!(source.0.load(Ordering::SeqCst) >= 2);
+            // Остановка сервера прекращает отправку.
+            let _ = tx.send(true);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let after = source.0.load(Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert_eq!(
+                source.0.load(Ordering::SeqCst),
+                after,
+                "отправка после остановки"
+            );
+        }
+        Ok(())
+    }
+
+    /// Минимальный HTTP-сервер: проверяет токен, возвращает окно обновлений.
+    async fn fake_fleet_server(
+        response: &'static str,
+    ) -> Result<(std::net::SocketAddr, Arc<Mutex<Vec<String>>>), std::io::Error> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_w = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut total = 0;
+                // Читаем до конца тела (по Content-Length).
+                while let Ok(n) = s.read(&mut buf[total..]).await {
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    let text = String::from_utf8_lossy(&buf[..total]).to_string();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let len = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if body.len() >= len {
+                            if let Ok(mut v) = seen_w.lock() {
+                                v.push(text.clone());
+                            }
+                            break;
+                        }
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
+                    response.len()
+                );
+                let _ = s.write_all(reply.as_bytes()).await;
+            }
+        });
+        Ok((addr, seen))
+    }
+
+    #[tokio::test]
+    async fn successful_heartbeat_applies_update_window() -> TestResult {
+        let (addr, seen) = fake_fleet_server(
+            r#"{"accepted":true,"server_time":"2026-12-27T12:00:00Z","update_window":{"days":[1],"start":"02:00","end":"05:00"}}"#,
+        )
+        .await?;
+        let c = cfg(&format!("http://{addr}"));
+        let applied: Arc<Mutex<Vec<Option<UpdateWindow>>>> = Arc::default();
+        let applied_w = Arc::clone(&applied);
+        let sink: WindowSink = Arc::new(move |w| {
+            if let Ok(mut v) = applied_w.lock() {
+                v.push(w);
+            }
+        });
+        let (_tx, rx) = watch::channel(false);
+        let agent = spawn_with(
+            &c,
+            validate(&c),
+            Some(fast()),
+            Arc::new(CountingSource(AtomicUsize::new(0))),
+            Some(sink),
+            rx,
+        );
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let st = agent.status();
+        assert!(st.last_success_at.is_some(), "{st:?}");
+        assert_eq!(st.update_window.as_deref(), Some("пн 02:00–05:00 (UTC+3)"));
+        let got = applied.lock().map(|v| v.clone()).unwrap_or_default();
+        assert!(got
+            .first()
+            .is_some_and(|w| w.as_ref().is_some_and(|w| w.start == "02:00")));
+        let requests = seen.lock().map(|v| v.clone()).unwrap_or_default();
+        let req = requests.first().ok_or("нет запроса")?;
+        assert!(req.starts_with("POST /api/v1/heartbeat "));
+        assert!(
+            req.contains(&format!("authorization: Bearer {TOKEN}"))
+                || req.contains(&format!("Authorization: Bearer {TOKEN}"))
+        );
+        // Токен — только в заголовке, не в теле.
+        let body = req
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .unwrap_or_default();
+        assert!(!body.contains(TOKEN));
+        assert!(!body.contains("7707083893"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn window_is_ignored_when_not_respected() -> TestResult {
+        let (addr, _) = fake_fleet_server(
+            r#"{"accepted":true,"server_time":"2026-12-27T12:00:00Z","update_window":{"start":"02:00","end":"05:00"}}"#,
+        )
+        .await?;
+        let c = FleetConfig {
+            respect_update_window: false,
+            ..cfg(&format!("http://{addr}"))
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_w = Arc::clone(&calls);
+        let sink: WindowSink = Arc::new(move |_| {
+            calls_w.fetch_add(1, Ordering::SeqCst);
+        });
+        let (_tx, rx) = watch::channel(false);
+        let agent = spawn_with(
+            &c,
+            validate(&c),
+            Some(fast()),
+            Arc::new(CountingSource(AtomicUsize::new(0))),
+            Some(sink),
+            rx,
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(agent.status().last_success_at.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+}

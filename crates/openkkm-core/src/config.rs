@@ -9,6 +9,8 @@ pub struct AppConfig {
     pub telemetry: TelemetryConfig,
     pub updater: UpdateConfig,
     pub permit_regim: PermitRegimConfig,
+    /// Мониторинг парка касс сети (FLT-01). Выключен по умолчанию.
+    pub fleet: FleetConfig,
     pub devices: Vec<DeviceConfig>,
 }
 
@@ -20,6 +22,7 @@ impl Default for AppConfig {
             telemetry: TelemetryConfig::default(),
             updater: UpdateConfig::default(),
             permit_regim: PermitRegimConfig::default(),
+            fleet: FleetConfig::default(),
             devices: vec![
                 DeviceConfig {
                     num_device: 1,
@@ -87,6 +90,54 @@ impl Default for TelemetryConfig {
             endpoint: "https://openkkm.ru/api/v1/events".to_string(),
             instance_id: None,
             send_heartbeat: true,
+        }
+    }
+}
+
+/// Мониторинг парка касс (FLT-01): периодический «пульс» точки на сервер парка,
+/// который развернула и указала сама сеть. Выключен по умолчанию; при `enabled = false`
+/// никаких сетевых обращений не выполняется.
+///
+/// Полностью отделён от обезличенной телеметрии `[telemetry]`: другой адрес, другой
+/// получатель, собственный токен точки. Передаются только технические показатели
+/// устройств (тип, прошивка, ФФД, срок ФН, очередь ОФД, последняя ошибка после
+/// обезличивания, версия OpenKKM). Содержимое чеков, суммы, ИНН, ФИО, номер ФН не
+/// передаются; заводской номер ККТ — только псевдонимом, если не включён
+/// `send_serial_number`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FleetConfig {
+    pub enabled: bool,
+    /// Адрес сервера парка сети, например `https://fleet.example.ru`.
+    pub server_url: String,
+    /// Идентификатор точки, выданный сетью (латиница, цифры, `-`, `_`, `.`).
+    pub point_id: String,
+    /// Токен точки (секрет; в конфигурации сервера парка хранится только его SHA-256).
+    pub token: String,
+    /// Интервал «пульса», секунд (60–3600).
+    pub interval_secs: u64,
+    /// Передавать заводской номер ККТ открыто. По умолчанию — только псевдоним.
+    pub send_serial_number: bool,
+    /// Соблюдать окно автоустановки обновлений, опубликованное сервером парка.
+    pub respect_update_window: bool,
+    /// Разрешить `http://` (без шифрования) — только для испытаний в закрытой сети.
+    pub allow_insecure_http: bool,
+}
+
+/// Интервал «пульса» парка по умолчанию, с.
+pub const DEFAULT_FLEET_INTERVAL_SECS: u64 = 300;
+
+impl Default for FleetConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            server_url: String::new(),
+            point_id: String::new(),
+            token: String::new(),
+            interval_secs: DEFAULT_FLEET_INTERVAL_SECS,
+            send_serial_number: false,
+            respect_update_window: true,
+            allow_insecure_http: false,
         }
     }
 }
@@ -1517,9 +1568,36 @@ fn example_config_documents_new_settings() -> Result<(), toml::de::Error> {
         "auto_id_dedup_window_secs",
         "lifecycle_lock_timeout_ms",
         "min_dedup_retention",
+        "[fleet]",
+        "send_serial_number",
+        "respect_update_window",
     ] {
         assert!(text.contains(key), "{key} не описан в openkkm.example.toml");
     }
+    assert!(
+        !cfg.fleet.enabled,
+        "пример конфигурации не включает мониторинг парка"
+    );
+    Ok(())
+}
+
+#[test]
+fn fleet_is_disabled_by_default() -> Result<(), toml::de::Error> {
+    let d = AppConfig::default();
+    assert!(!d.fleet.enabled);
+    assert!(d.fleet.server_url.is_empty() && d.fleet.token.is_empty());
+    assert!(!d.fleet.send_serial_number && d.fleet.respect_update_window);
+    assert!(!d.fleet.allow_insecure_http);
+    assert_eq!(d.fleet.interval_secs, DEFAULT_FLEET_INTERVAL_SECS);
+    // Старая конфигурация без секции [fleet] — мониторинг выключен.
+    let old = toml::from_str::<AppConfig>("[server]\nport = 5893")?;
+    assert!(!old.fleet.enabled);
+    let on = toml::from_str::<AppConfig>(
+        "[fleet]\nenabled = true\nserver_url = \"https://fleet.example.ru\"\npoint_id = \"msk-001\"\ntoken = \"t\"\ninterval_secs = 120\nsend_serial_number = true",
+    )?;
+    assert!(on.fleet.enabled && on.fleet.send_serial_number && on.fleet.respect_update_window);
+    assert_eq!(on.fleet.interval_secs, 120);
+    assert_eq!(on.fleet.point_id, "msk-001");
     Ok(())
 }
 
