@@ -133,6 +133,23 @@ pub(crate) async fn run_server_inner(
     manager.attach_updater(updater.clone());
     let safety: std::sync::Arc<dyn crate::updater::UpdateSafety> = manager.clone();
     updater.spawn_background_checker(shutdown_rx.clone(), safety, tray_shutdown_tx.clone());
+    // Мониторинг парка (FLT-01): выключен по умолчанию; отдельная задача, кассовые
+    // операции от неё не зависят.
+    if config.fleet.respect_update_window
+        && matches!(crate::fleet::validate(&config.fleet), Ok(Some(_)))
+    {
+        updater.await_fleet_update_window();
+    }
+    let fleet_updater = updater.clone();
+    let window_sink: crate::fleet::WindowSink =
+        std::sync::Arc::new(move |w| fleet_updater.set_update_window(w));
+    let fleet_source: std::sync::Arc<dyn crate::fleet::FleetSource> = manager.clone();
+    manager.attach_fleet(crate::fleet::spawn(
+        &config.fleet,
+        fleet_source,
+        Some(window_sink),
+        shutdown_rx.clone(),
+    ));
     let state = AppState {
         manager: manager.clone(),
         updater: updater.clone(),

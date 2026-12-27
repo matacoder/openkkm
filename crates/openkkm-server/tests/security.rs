@@ -556,3 +556,57 @@ async fn startup_credentials_are_reported_and_kept_on_masked_save() {
     );
     mgr.shutdown_all().await;
 }
+
+/// FLT-01: состояние мониторинга парка в веб-интерфейсе никогда не содержит токен точки и
+/// путь адреса сервера парка.
+#[tokio::test]
+async fn fleet_status_never_returns_token() -> Result<(), Box<dyn std::error::Error>> {
+    const TOKEN: &str = "SECRET-FLEET-TOKEN-0123456789";
+    let fleet_cfg = |c: &mut AppConfig| {
+        c.fleet.enabled = true;
+        c.fleet.server_url = "https://fleet.example.ru/secret-path".into();
+        c.fleet.point_id = "msk-001".into();
+        c.fleet.token = TOKEN.into();
+    };
+    let (app, mgr) = app_with(fleet_cfg);
+    // До запуска отправки (менеджер без агента) и после (агент с ошибкой настроек:
+    // http:// запрещён — сетевых обращений нет).
+    for attach in [false, true] {
+        if attach {
+            let mut cfg = AppConfig::default();
+            fleet_cfg(&mut cfg);
+            cfg.fleet.server_url = "http://fleet.example.ru/secret-path".into();
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            let source: Arc<dyn openkkm_server::fleet::FleetSource> = mgr.clone();
+            mgr.attach_fleet(openkkm_server::fleet::spawn(&cfg.fleet, source, None, rx));
+        }
+        let req = Request::builder()
+            .uri("/api/fleet")
+            .header("Host", "127.0.0.1:5893")
+            .body(Body::empty())?;
+        let res = send(&app, req).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20).await?;
+        let text = String::from_utf8(body.to_vec())?;
+        assert!(!text.contains(TOKEN), "{text}");
+        assert!(!text.contains("secret-path"), "{text}");
+        let v: serde_json::Value = serde_json::from_str(&text)?;
+        assert_eq!(v["enabled"], true);
+        assert_eq!(v["point_id"], "msk-001");
+        assert_eq!(
+            v["server"],
+            if attach {
+                "http://fleet.example.ru"
+            } else {
+                "https://fleet.example.ru"
+            }
+        );
+        if attach {
+            assert_eq!(v["active"], false);
+            assert!(v["config_error"]
+                .as_str()
+                .is_some_and(|e| e.contains("https://")));
+        }
+    }
+    Ok(())
+}

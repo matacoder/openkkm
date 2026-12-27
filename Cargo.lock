@@ -1243,6 +1243,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "openkkm-fleet"
+version = "0.7.1"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "openkkm-server"
 version = "0.7.1"
 dependencies = [
@@ -1263,6 +1281,7 @@ dependencies = [
  "openkkm-driver-inpas",
  "openkkm-driver-sberbank",
  "openkkm-driver-shtrih",
+ "openkkm-fleet",
  "openkkm-transport",
  "rcgen",
  "reqwest",

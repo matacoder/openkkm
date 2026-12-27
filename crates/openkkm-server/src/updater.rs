@@ -739,6 +739,12 @@ pub struct UpdateStatus {
     pub auto_apply: bool,
     pub auto_apply_only_when_shift_closed: bool,
     pub deferred_until_shift_closed: bool,
+    /// Автоустановка отложена до окна обновлений сервера парка.
+    #[serde(default)]
+    pub deferred_until_update_window: bool,
+    /// Окно автоустановки от сервера парка («пн, ср 02:00–05:00 (UTC+3)»).
+    #[serde(default)]
+    pub update_window: Option<String>,
     /// Почему обновление нельзя установить автоматически (только уведомление).
     #[serde(default)]
     pub install_blocked_reason: Option<String>,
@@ -775,6 +781,8 @@ impl Default for UpdateStatus {
             auto_apply: false,
             auto_apply_only_when_shift_closed: true,
             deferred_until_shift_closed: false,
+            deferred_until_update_window: false,
+            update_window: None,
             install_blocked_reason: None,
         }
     }
@@ -1067,6 +1075,8 @@ const SHIFT_OPEN_MESSAGE: &str =
 const ALREADY_INSTALLING_MESSAGE: &str = "Установка обновления уже выполняется";
 const AUTO_APPLY_DISABLED_MESSAGE: &str =
     "Автоустановка обновлений отключена в настройках — замена бинарника отменена";
+const OUTSIDE_UPDATE_WINDOW_MESSAGE: &str =
+    "Сейчас вне окна обновлений, опубликованного сервером парка, — автоустановка отложена";
 const AUTO_APPLY_SETTINGS_CHANGED_MESSAGE: &str =
     "Настройки автоустановки изменились во время установки — замена бинарника отменена";
 
@@ -1082,6 +1092,16 @@ fn check_update_safety(force: bool, safety: &dyn UpdateSafety) -> Result<()> {
     Ok(())
 }
 
+/// Ограничение автоустановки от сервера парка (FLT-01).
+#[derive(Debug, Clone)]
+enum WindowPolicy {
+    /// Без ограничений (мониторинг парка выключен или сервер окна не задал).
+    Unrestricted,
+    /// Мониторинг включён, ответа сервера парка ещё не было.
+    AwaitingFleet,
+    Window(openkkm_fleet::window::UpdateWindow),
+}
+
 pub struct AutoUpdater {
     config: RwLock<UpdateConfig>,
     status: RwLock<UpdateStatus>,
@@ -1093,6 +1113,9 @@ pub struct AutoUpdater {
     install_running: Arc<std::sync::atomic::AtomicBool>,
     /// Адрес API релизов (в тестах — локальный сервер).
     releases_api: String,
+    /// Окно автоустановки, опубликованное сервером парка (FLT-01); `None` — без ограничений.
+    /// Действует только на автоустановку: ручная установка из веб-интерфейса не ограничена.
+    update_window: Mutex<WindowPolicy>,
     /// Сколько раз применялись настройки (проверка, что применение — одно на сохранение).
     #[cfg(test)]
     pub(crate) config_applies: std::sync::atomic::AtomicUsize,
@@ -1158,12 +1181,69 @@ impl AutoUpdater {
         Ok(lock)
     }
 
+    fn set_window_policy(&self, policy: WindowPolicy) {
+        match self.update_window.lock() {
+            Ok(mut w) => *w = policy,
+            Err(e) => *e.into_inner() = policy,
+        }
+    }
+
+    fn window_policy(&self) -> WindowPolicy {
+        match self.update_window.lock() {
+            Ok(w) => w.clone(),
+            Err(e) => e.into_inner().clone(),
+        }
+    }
+
+    /// Задать окно автоустановки от сервера парка (`None` — сервер ограничений не задал).
+    pub fn set_update_window(&self, window: Option<openkkm_fleet::window::UpdateWindow>) {
+        self.set_window_policy(window.map_or(WindowPolicy::Unrestricted, WindowPolicy::Window));
+    }
+
+    /// Мониторинг парка включён, но ответа сервера парка ещё не было: автоустановка
+    /// откладывается до первого ответа (иначе сразу после запуска она прошла бы вне окна).
+    pub fn await_fleet_update_window(&self) {
+        self.set_window_policy(WindowPolicy::AwaitingFleet);
+    }
+
+    /// Текущее окно автоустановки от сервера парка.
+    pub fn update_window(&self) -> Option<openkkm_fleet::window::UpdateWindow> {
+        match self.window_policy() {
+            WindowPolicy::Window(w) => Some(w),
+            _ => None,
+        }
+    }
+
+    /// Разрешает ли окно сервера парка автоустановку в момент `now`.
+    pub fn update_window_allows(&self, now: DateTime<Utc>) -> bool {
+        match self.window_policy() {
+            WindowPolicy::Unrestricted => true,
+            WindowPolicy::AwaitingFleet => false,
+            WindowPolicy::Window(w) => w.allows(now),
+        }
+    }
+
+    fn update_window_label(&self) -> Option<String> {
+        match self.window_policy() {
+            WindowPolicy::Unrestricted => None,
+            WindowPolicy::AwaitingFleet => Some("ожидается от сервера парка".into()),
+            WindowPolicy::Window(w) => Some(w.describe()),
+        }
+    }
+
     /// Разрешена ли автоустановка по актуальным настройкам; `force` — без проверки смены.
+    /// Окно сервера парка перепроверяется и перед заменой бинарника: если за время
+    /// скачивания окно закрылось, замена отменяется.
     async fn auto_install_force(&self) -> Result<bool> {
         let cfg = self.config.read().await;
         if !cfg.enabled || !cfg.auto_apply {
             return Err(OpenKkmError::InvalidRequest(
                 AUTO_APPLY_DISABLED_MESSAGE.into(),
+            ));
+        }
+        if !self.update_window_allows(Utc::now()) {
+            return Err(OpenKkmError::InvalidRequest(
+                OUTSIDE_UPDATE_WINDOW_MESSAGE.into(),
             ));
         }
         Ok(!cfg.auto_apply_only_when_shift_closed)
@@ -1249,6 +1329,7 @@ impl AutoUpdater {
             held: Mutex::new(None),
             install_running: Arc::default(),
             releases_api,
+            update_window: Mutex::new(WindowPolicy::Unrestricted),
             #[cfg(test)]
             config_applies: Default::default(),
         })
@@ -1257,6 +1338,7 @@ impl AutoUpdater {
     pub async fn status(&self) -> UpdateStatus {
         let cfg = self.config.read().await.clone();
         let mut st = self.status.read().await.clone();
+        st.update_window = self.update_window_label();
         st.auto_apply = cfg.auto_apply;
         st.auto_apply_only_when_shift_closed = cfg.auto_apply_only_when_shift_closed;
         st
@@ -1553,7 +1635,15 @@ impl AutoUpdater {
                             );
                         } else {
                             let shift_open = safety.shift_open();
-                            if cfg.auto_apply_only_when_shift_closed && shift_open {
+                            let in_window = updater.update_window_allows(Utc::now());
+                            updater.status.write().await.deferred_until_update_window = !in_window;
+                            if !in_window {
+                                tracing::info!(
+                                    latest = ?st.latest_version,
+                                    window = ?updater.update_window_label(),
+                                    "Автоустановка отложена до окна обновлений сервера парка"
+                                );
+                            } else if cfg.auto_apply_only_when_shift_closed && shift_open {
                                 updater.status.write().await.deferred_until_shift_closed = true;
                                 tracing::info!(
                                     latest = ?st.latest_version,
@@ -1585,7 +1675,11 @@ impl AutoUpdater {
                         }
                     }
                 }
-                let interval_secs = if updater.status.read().await.deferred_until_shift_closed {
+                let deferred = {
+                    let st = updater.status.read().await;
+                    st.deferred_until_shift_closed || st.deferred_until_update_window
+                };
+                let interval_secs = if deferred {
                     // Check every 10 minutes while waiting for shift close
                     600
                 } else {
@@ -1736,6 +1830,62 @@ mod tests {
             auto_apply_only_when_shift_closed: false,
             ..UpdateConfig::default()
         }
+    }
+
+    /// Окно, закрытое сейчас: весь день, но только послезавтра по МСК.
+    fn closed_window() -> openkkm_fleet::window::UpdateWindow {
+        use chrono::Datelike;
+        let day = (Utc::now() + chrono::Duration::hours(3) + chrono::Duration::days(2))
+            .weekday()
+            .number_from_monday();
+        openkkm_fleet::window::UpdateWindow {
+            days: vec![u8::try_from(day).unwrap_or(1)],
+            start: "00:00".into(),
+            end: "00:00".into(),
+            utc_offset_minutes: openkkm_fleet::window::MSK_OFFSET_MINUTES,
+        }
+    }
+
+    /// FLT-01: окно сервера парка ограничивает только автоустановку; вне окна замена
+    /// бинарника отменяется (проверка повторяется перед заменой), без окна — как раньше.
+    #[tokio::test]
+    async fn fleet_update_window_gates_auto_install_only() -> TestResult {
+        let updater = AutoUpdater::new(auto_cfg());
+        assert!(updater.update_window_allows(Utc::now()));
+        assert!(updater.auto_install_force().await.is_ok());
+        updater.set_update_window(Some(closed_window()));
+        assert!(!updater.update_window_allows(Utc::now()));
+        let refused = updater.auto_install_force().await;
+        assert!(
+            matches!(&refused, Err(OpenKkmError::InvalidRequest(m)) if m == OUTSIDE_UPDATE_WINDOW_MESSAGE),
+            "{refused:?}"
+        );
+        let st = updater.status().await;
+        assert!(st
+            .update_window
+            .as_deref()
+            .is_some_and(|w| w.contains("00:00–00:00")));
+        // Ручная установка окном не ограничивается.
+        let safety = FakeSafety::default();
+        assert!(updater.acquire_install_lock(true, &safety).await.is_ok());
+        // Открытое окно (каждый день, весь день) и снятие окна разрешают автоустановку.
+        updater.set_update_window(Some(openkkm_fleet::window::UpdateWindow {
+            days: vec![],
+            ..closed_window()
+        }));
+        assert!(updater.auto_install_force().await.is_ok());
+        updater.set_update_window(None);
+        assert!(updater.auto_install_force().await.is_ok());
+        assert_eq!(updater.status().await.update_window, None);
+        // До первого ответа сервера парка автоустановка отложена.
+        updater.await_fleet_update_window();
+        assert!(!updater.update_window_allows(Utc::now()));
+        assert!(updater.auto_install_force().await.is_err());
+        assert_eq!(
+            updater.status().await.update_window.as_deref(),
+            Some("ожидается от сервера парка")
+        );
+        Ok(())
     }
 
     /// Ревью: выключение автоустановки не отменяло уже начатый цикл — после скачивания

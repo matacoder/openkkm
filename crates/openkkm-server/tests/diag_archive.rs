@@ -32,6 +32,9 @@ const STRING_SECRETS: &[&str] = &[
     "SECRET-URLPASS-q9",
     "SECRET-QUERY-q10",
     "SECRET-LMURL-q11",
+    "SECRET-FLEET-TOKEN-q12",
+    "SECRET-FLEET-POINT-q13",
+    "SECRET-FLEET-PATH-q14",
 ];
 /// Числовые пароли (ШТРИХ-М, весы).
 const NUMERIC_SECRETS: &[u32] = &[918_273, 827_364, 736_455];
@@ -90,6 +93,13 @@ fn secret_config(data_dir: &std::path::Path) -> AppConfig {
         STRING_SECRETS[8], STRING_SECRETS[9]
     ));
     cfg.permit_regim.lm_chz_url = format!("https://user:{}@127.0.0.1:5995/", STRING_SECRETS[10]);
+    cfg.fleet.enabled = true;
+    cfg.fleet.token = STRING_SECRETS[11].into();
+    cfg.fleet.point_id = STRING_SECRETS[12].into();
+    cfg.fleet.server_url = format!(
+        "https://fleet:{}@fleet.example.ru:8443/{}?t={}",
+        STRING_SECRETS[11], STRING_SECRETS[13], STRING_SECRETS[11]
+    );
     let mut atol = device(1, DeviceKind::Atol5);
     atol.atol = Some(AtolDeviceSettings {
         access_password: STRING_SECRETS[5].into(),
@@ -236,6 +246,16 @@ fn unknown_config_fields_are_hidden_by_default() -> TestResult {
     assert_eq!(redacted["server"]["port"], cfg.server.port);
     assert_eq!(redacted["devices"][2]["shtrih"]["admin_password"], REDACTED);
     assert_eq!(redacted["devices"][0]["kind"], "Atol5");
+    // [fleet]: токен и идентификатор точки скрыты, от адреса — только схема, хост и порт.
+    assert_eq!(redacted["fleet"]["token"], REDACTED);
+    assert_eq!(redacted["fleet"]["point_id"], REDACTED);
+    assert_eq!(redacted["fleet"]["enabled"], true);
+    assert_eq!(redacted["fleet"]["interval_secs"], cfg.fleet.interval_secs);
+    assert_eq!(redacted["fleet"]["send_serial_number"], false);
+    assert_eq!(
+        redacted["fleet"]["server_url"],
+        format!("https://fleet.example.ru:8443/{REDACTED}")
+    );
     Ok(())
 }
 

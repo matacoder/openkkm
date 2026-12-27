@@ -4,6 +4,7 @@ pub mod browsers;
 pub mod diag_archive;
 pub mod diagnostics;
 pub mod drivers;
+pub mod fleet;
 pub mod http;
 pub mod library_paths;
 pub mod manager;

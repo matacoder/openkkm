@@ -13,6 +13,7 @@ openkkm-driver-inpas = { path = "../openkkm-driver-inpas" }
 openkkm-driver-sberbank = { path = "../openkkm-driver-sberbank" }
 openkkm-driver-emulator = { path = "../openkkm-driver-emulator" }
 openkkm-discovery = { path = "../openkkm-discovery" }
+openkkm-fleet = { path = "../openkkm-fleet" }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

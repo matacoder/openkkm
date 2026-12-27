@@ -618,6 +618,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/security", get(get_security).post(set_security))
         .route("/api/tls/install-cert", post(install_tls_cert))
         .route("/api/telemetry", get(get_telemetry).post(set_telemetry))
+        .route("/api/fleet", get(get_fleet))
         .route("/api/autostart", get(get_autostart).post(set_autostart))
         .route("/api/shortcuts", get(get_shortcuts).post(create_shortcuts))
         .route("/api/update/status", get(update_status))
@@ -1218,6 +1219,11 @@ async fn get_telemetry(State(state): State<AppState>) -> impl IntoResponse {
         "endpoint": tel.endpoint(),
         "instance_id": tel.instance_id(),
     }))
+}
+
+/// Состояние мониторинга парка (FLT-01). Токен точки не возвращается никогда.
+async fn get_fleet(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.manager.fleet_status().await)
 }
 
 async fn set_telemetry(

@@ -3399,6 +3399,21 @@
         ]
       }
     },
+    "/api/fleet": {
+      "get": {
+        "operationId": "fleetGet",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/InternalJson"
+          }
+        },
+        "summary": "Состояние мониторинга парка касс (FLT-01), без токена точки",
+        "tags": [
+          "webui"
+        ],
+        "x-internal": true
+      }
+    },
     "/api/history": {
       "get": {
         "operationId": "history",
