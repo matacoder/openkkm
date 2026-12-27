@@ -276,6 +276,19 @@ impl DeviceDriver for KktEmulatorDriver {
                 let cred = request.credit.unwrap_or(0.0);
                 let prov = request.cash_provision.unwrap_or(0.0);
                 let paid_total = cash + elec + adv + cred + prov;
+                // PAY-02: цифровой рубль — часть безналичной оплаты (тег 1081), как в ФН.
+                let digital = request.digital_ruble.unwrap_or(0.0);
+                if digital > elec + 0.009 {
+                    return Ok(CommandResponse::error(
+                        &request.command,
+                        id_cmd,
+                        num,
+                        ExecuteStatus::Error,
+                        format!(
+                            "Оплата цифровыми рублями ({digital:.2}) превышает сумму безналичной оплаты ({elec:.2}, тег 1081)"
+                        ),
+                    ));
+                }
 
                 if items_total > 0.0 && paid_total + 0.009 < items_total {
                     return Ok(CommandResponse::error(
@@ -319,6 +332,8 @@ impl DeviceDriver for KktEmulatorDriver {
                     cash_provision: prov,
                     cashier_name: request.cashier_name.clone().unwrap_or_default(),
                     items: stored_items,
+                    digital_ruble: request.digital_ruble.unwrap_or(0.0),
+                    non_cash_payments: request.non_cash_payments.clone().unwrap_or_default(),
                 };
                 self.checks.insert(fd, stored);
 
@@ -333,6 +348,7 @@ impl DeviceDriver for KktEmulatorDriver {
                 resp.advance_payment = Some(adv);
                 resp.credit = Some(cred);
                 resp.cash_provision = Some(prov);
+                resp.digital_ruble = request.digital_ruble.filter(|v| *v > 0.0);
                 if !marking_results.is_empty() {
                     resp.marking_code_validation = Some(marking_results);
                 }
@@ -450,4 +466,92 @@ impl DeviceDriver for KktEmulatorDriver {
     }
 
     async fn reset_connection(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openkkm_core::api::{CheckString, NonCashPaymentDetail, RegisterItem};
+    use openkkm_core::config::{DeviceKind, TransportConfig};
+
+    fn driver() -> KktEmulatorDriver {
+        KktEmulatorDriver::new(DeviceConfig {
+            num_device: 1,
+            id_device: "emu-kkt".into(),
+            name: "Эмулятор ККТ".into(),
+            kind: DeviceKind::KktEmulator,
+            enabled: true,
+            hardware_id: None,
+            auto_managed: false,
+            transport: TransportConfig::Virtual,
+            atol: None,
+            shtrih: None,
+            inpas: None,
+            sberbank: None,
+            scale: None,
+        })
+    }
+
+    fn check(electronic: f64, digital: f64) -> CommandRequest {
+        CommandRequest {
+            command: "RegisterCheck".into(),
+            num_device: 1,
+            type_check: Some(0),
+            check_strings: Some(vec![CheckString {
+                register: Some(RegisterItem {
+                    name: "Хлеб".into(),
+                    quantity: 1.0,
+                    price: 300.0,
+                    amount: 300.0,
+                    tax: Some(-1),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+            cash: Some(300.0 - electronic),
+            electronic_payment: Some(electronic),
+            digital_ruble: Some(digital),
+            non_cash_payments: Some(vec![NonCashPaymentDetail {
+                sum: digital,
+                method: openkkm_core::digital_ruble::NON_CASH_METHOD_DIGITAL_RUBLE,
+                id: Some("DR-77".into()),
+                additional_info: None,
+            }]),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn digital_ruble_is_recorded_in_check_archive() -> Result<()> {
+        let mut drv = driver();
+        let resp = drv.execute(&check(200.0, 200.0)).await?;
+        assert_eq!(resp.status, ExecuteStatus::Ok, "{:?}", resp.error);
+        assert_eq!(resp.electronic_payment, Some(200.0));
+        assert_eq!(resp.digital_ruble, Some(200.0));
+        let fd = resp.check_number.unwrap_or_default();
+
+        let stored = drv
+            .execute(&CommandRequest {
+                command: "GetDataCheck".into(),
+                fiscal_number: Some(fd),
+                ..Default::default()
+            })
+            .await?;
+        let chk = stored.check.ok_or_else(|| OpenKkmError::Internal("нет чека".into()))?;
+        assert_eq!(chk.digital_ruble, 200.0);
+        assert_eq!(chk.cash, 100.0);
+        assert_eq!(chk.non_cash_payments.len(), 1);
+        assert_eq!(chk.non_cash_payments[0].method, 3);
+        assert_eq!(chk.non_cash_payments[0].id.as_deref(), Some("DR-77"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn digital_ruble_above_tag_1081_is_rejected() -> Result<()> {
+        let mut drv = driver();
+        let resp = drv.execute(&check(100.0, 150.0)).await?;
+        assert_eq!(resp.status, ExecuteStatus::Error);
+        assert!(resp.error.contains("тег 1081"), "{}", resp.error);
+        Ok(())
+    }
 }

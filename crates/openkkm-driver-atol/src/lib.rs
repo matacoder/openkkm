@@ -4828,6 +4828,56 @@ mod tests {
         Ok(())
     }
 
+    // PAY-02: оплата цифровыми рублями — сумма в безналичной оплате (тег 1081) и запись
+    // nonCashPayments с признаком способа оплаты 3 (тег 1236) и идентификатором (тег 1237).
+    #[test]
+    fn builds_digital_ruble_payment_with_method_3() -> Result<()> {
+        let drv = test_driver();
+        let req = CommandRequest {
+            command: "RegisterCheck".to_string(),
+            num_device: 1,
+            is_fiscal_check: Some(true),
+            type_check: Some(0),
+            check_strings: Some(vec![CheckString {
+                register: Some(RegisterItem {
+                    name: "Хлеб".to_string(),
+                    quantity: 1.0,
+                    price: 300.0,
+                    amount: 300.0,
+                    tax: Some(22),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+            cash: Some(100.0),
+            electronic_payment: Some(200.0),
+            digital_ruble: Some(200.0),
+            digital_ruble_id: Some("DR-2026-1".to_string()),
+            non_cash_payments: Some(vec![openkkm_core::api::NonCashPaymentDetail {
+                sum: 200.0,
+                method: openkkm_core::digital_ruble::NON_CASH_METHOD_DIGITAL_RUBLE,
+                id: Some("DR-2026-1".to_string()),
+                additional_info: None,
+            }]),
+            ..Default::default()
+        };
+        let task = drv.build_register_check_task(&req)?;
+        let payments = task["payments"].as_array().cloned().unwrap_or_default();
+        assert!(payments
+            .iter()
+            .any(|p| p["type"] == "electronically" && p["sum"] == 200.0));
+        assert!(payments
+            .iter()
+            .any(|p| p["type"] == "cash" && p["sum"] == 100.0));
+        assert_eq!(task["nonCashPayments"][0]["method"], 3);
+        assert_eq!(task["nonCashPayments"][0]["sum"], 200.0);
+        assert_eq!(task["nonCashPayments"][0]["id"], "DR-2026-1");
+        assert!(task["nonCashPayments"][0].get("additionalInfo").is_none());
+        // Значение 34 в теге 1212 не формируется: признак предмета расчёта — по товару.
+        assert_eq!(task["items"][0]["paymentObject"], "commodity");
+        Ok(())
+    }
+
     #[test]
     fn builds_fns_236_tags_correction_check_and_qr_scale() -> Result<()> {
         let drv = test_driver();

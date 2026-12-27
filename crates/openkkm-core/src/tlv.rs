@@ -32,6 +32,18 @@ pub mod tags {
     pub const FISCAL_SIGN: u16 = 1077;
     pub const ITEM_PRICE: u16 = 1079;
     pub const ELECTRONIC_SUM: u16 = 1081;
+    /// Приказ ФНС ЕД-7-20/236@: сумма оплаты безналичными (VLN, в составе 1235).
+    pub const NON_CASH_PAYMENT_SUM: u16 = 1082;
+    /// Приказ ФНС ЕД-7-20/236@: сведения обо всех оплатах по чеку безналичными (STLV).
+    pub const NON_CASH_PAYMENTS_STLV: u16 = 1234;
+    /// Приказ ФНС ЕД-7-20/236@: сведения об оплате безналичными (STLV, в составе 1234).
+    pub const NON_CASH_PAYMENT_STLV: u16 = 1235;
+    /// Приказ ФНС ЕД-7-20/236@: признак способа оплаты безналичными (byte).
+    pub const NON_CASH_PAYMENT_METHOD: u16 = 1236;
+    /// Приказ ФНС ЕД-7-20/236@: идентификаторы безналичной оплаты (строка до 256).
+    pub const NON_CASH_PAYMENT_ID: u16 = 1237;
+    /// Приказ ФНС ЕД-7-20/236@: дополнительные сведения о безналичной оплате (строка до 256).
+    pub const NON_CASH_PAYMENT_ADDITIONAL: u16 = 1238;
     pub const USER_ATTRIBUTE_STLV: u16 = 1084;
     pub const USER_ATTRIBUTE_NAME: u16 = 1085;
     pub const USER_ATTRIBUTE_VALUE: u16 = 1086;

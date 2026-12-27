@@ -1,6 +1,7 @@
 pub mod acquiring;
 pub mod api;
 pub mod config;
+pub mod digital_ruble;
 pub mod driver;
 pub mod error;
 pub mod idempotency;

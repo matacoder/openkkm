@@ -864,6 +864,7 @@ fn coerce_field_value(key: &str, v: &mut serde_json::Value) {
         "CashLessType1",
         "CashLessType2",
         "CashLessType3",
+        "DigitalRuble",
         "SumTaxNone",
         "SumTax22",
         "SumTax20",

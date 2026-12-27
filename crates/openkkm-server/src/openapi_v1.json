@@ -1041,6 +1041,10 @@
           "DeviceRows": {
             "type": "integer"
           },
+          "DigitalRuble": {
+            "description": "Часть ElectronicPayment (тег 1081), оплаченная цифровыми рублями (с v0.8.0)",
+            "type": "number"
+          },
           "ElectronicPayment": {
             "type": "number"
           },
@@ -1839,15 +1843,21 @@
       "NonCashPaymentDetail": {
         "properties": {
           "AdditionalInfo": {
-            "description": "Дополнительные сведения (тег 1238)",
-            "type": "string"
+            "description": "Дополнительные сведения о безналичной оплате (тег 1238, до 256 символов)",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "Id": {
-            "description": "Идентификатор операции (тег 1237)",
-            "type": "string"
+            "description": "Идентификаторы безналичной оплаты (тег 1237, до 256 символов)",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "Method": {
-            "description": "Способ оплаты (тег 1236)",
+            "description": "Признак способа оплаты безналичными (тег 1236): 1 — банковская карта, 2 — СБП, 3 — цифровой рубль (для 3 обязателен Id)",
             "type": "integer"
           },
           "Sum": {
@@ -2234,6 +2244,16 @@
               "Department": {
                 "type": "integer"
               },
+              "DigitalRuble": {
+                "description": "Оплата цифровыми рублями (с v0.8.0). Безналичная оплата: входит в сумму по чеку безналичными (тег 1081) вместе с ElectronicPayment и CashLessType1..3, на терминале эквайринга не проводится. Признак предмета расчёта (тег 1212) не меняется: значение 34 не утверждено ФНС и отклоняется",
+                "minimum": 0,
+                "type": "number"
+              },
+              "DigitalRubleId": {
+                "description": "Идентификатор оплаты цифровыми рублями (тег 1237, с v0.8.0). С ним OpenKKM формирует сведения об оплате безналичными (тег 1235 в составе 1234): сумма DigitalRuble (тег 1082), признак способа оплаты 3 (тег 1236), этот идентификатор (тег 1237). Без него сумма передаётся только в теге 1081",
+                "maxLength": 256,
+                "type": "string"
+              },
               "ElectronicPayment": {
                 "description": "Безналичная оплата",
                 "type": "number"
@@ -2564,6 +2584,10 @@
           "DateTime": {
             "type": "string"
           },
+          "DigitalRuble": {
+            "description": "Часть ElectronicPayment, оплаченная цифровыми рублями (с v0.8.0; нет — 0)",
+            "type": "number"
+          },
           "ElectronicPayment": {
             "type": "number"
           },
@@ -2604,6 +2628,13 @@
                 "GoodCodeData"
               ],
               "type": "object"
+            },
+            "type": "array"
+          },
+          "NonCashPayments": {
+            "description": "Сведения о безналичных оплатах чека (тег 1234; с v0.8.0)",
+            "items": {
+              "$ref": "#/components/schemas/NonCashPaymentDetail"
             },
             "type": "array"
           },
@@ -2914,7 +2945,7 @@
     },
     "summary": "Локальный кассовый сервер OpenKKM — контракт v1",
     "title": "OpenKKM HTTP API",
-    "version": "1.0.1"
+    "version": "1.0.2"
   },
   "openapi": "3.1.0",
   "paths": {

@@ -771,6 +771,7 @@ fn validate_receipt(req: &mut CommandRequest) -> Result<f64> {
         req.cash_less_type1,
         req.cash_less_type2,
         req.cash_less_type3,
+        req.digital_ruble,
     ])?;
     let non_cash = add_amount(
         electronic,
@@ -789,6 +790,9 @@ fn validate_receipt(req: &mut CommandRequest) -> Result<f64> {
     if let Some(value) = &mut req.electronic_payment {
         *value = kopecks(*value)? as f64 / 100.0;
     }
+    // PAY-02: цифровой рубль входит в тег 1081; сведения 1234/1235 и тег 1212 проверяются
+    // до эквайринга и до обращения к ККТ.
+    openkkm_core::digital_ruble::validate(req, electronic)?;
     Ok(electronic as f64 / 100.0)
 }
 
@@ -3876,6 +3880,7 @@ impl DeviceManager {
                     req.on_sbp == Some(true),
                 )]);
             }
+            openkkm_core::digital_ruble::append_detail(&mut probe);
             probe.electronic_payment = Some(electronic_total);
             probe.cash_less_type1 = None;
             probe.cash_less_type2 = None;
@@ -4093,6 +4098,9 @@ impl DeviceManager {
         }
 
         if fiscal {
+            // PAY-02: сведения об оплате цифровыми рублями (1235: 1082, 1236 = 3, 1237) — после
+            // эквайринга, чтобы не отменять автозаполнение сведений об оплате картой.
+            openkkm_core::digital_ruble::append_detail(&mut req);
             // Для ККТ объединяем все безналичные оплаты ровно один раз.
             req.electronic_payment = Some(electronic_total);
             req.cash_less_type1 = None;
@@ -4118,6 +4126,7 @@ impl DeviceManager {
         let want_slip_after = req.print_slip_after_check;
         let want_cashier_slip = req.print_slip_for_cashier.unwrap_or(false);
         let req_copies = req.number_copies;
+        let digital_ruble = req.digital_ruble.filter(|v| *v > 0.0);
         req.num_device = target_num;
         let mut resp = self.send_to_actor(target_num, req).await;
         if !matches!(
@@ -4224,6 +4233,7 @@ impl DeviceManager {
 
         if fiscal && resp.status == ExecuteStatus::Ok {
             resp.electronic_payment = Some(electronic_total);
+            resp.digital_ruble = digital_ruble;
         }
         resp
     }

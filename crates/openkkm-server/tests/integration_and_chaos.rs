@@ -1062,6 +1062,111 @@ async fn invalid_receipts_never_reach_bank_or_kkt() -> openkkm_core::Result<()> 
     Ok(())
 }
 
+// PAY-02: чек с оплатой картой (через терминал), цифровыми рублями и наличными.
+#[tokio::test]
+async fn digital_ruble_check_via_execute() -> openkkm_core::Result<()> {
+    let (app, mgr) = test_router(true)?;
+    let check = json!({"Command":"RegisterCheck","NumDevice":1,"IdCommand":"pay02-mixed",
+        "TypeCheck":0,"Cash":50,"ElectronicPayment":50,"PayByProcessing":true,
+        "PrintSlipAfterCheck":false,"DigitalRuble":"200,00","DigitalRubleId":" DR-2026-77 ",
+        "CheckStrings":[{"Register":{"Name":"Хлеб","Quantity":1,"Price":300,"Tax":22}}]});
+    let resp = post_execute(&app, check).await;
+    assert_eq!(resp.status, ExecuteStatus::Ok, "{}", resp.error);
+    // Тег 1081: карта 50 + цифровой рубль 200; на терминале — только 50.
+    assert_eq!(resp.electronic_payment, Some(250.0));
+    assert_eq!(resp.digital_ruble, Some(200.0));
+    assert_eq!(
+        resp.rezult_processing.as_ref().map(|p| p.amount),
+        Some(50.0)
+    );
+
+    let stored = post_execute(
+        &app,
+        json!({"Command":"GetDataCheck","NumDevice":1,"FiscalNumber":resp.check_number}),
+    )
+    .await;
+    let chk = stored
+        .check
+        .ok_or_else(|| openkkm_core::OpenKkmError::Internal("нет чека".into()))?;
+    assert_eq!(chk.electronic_payment, 250.0);
+    assert_eq!(chk.digital_ruble, 200.0);
+    let methods: Vec<(u8, f64)> = chk
+        .non_cash_payments
+        .iter()
+        .map(|d| (d.method, d.sum))
+        .collect();
+    assert_eq!(
+        methods,
+        vec![(1, 50.0), (3, 200.0)],
+        "карта, затем цифровой рубль"
+    );
+    assert_eq!(chk.non_cash_payments[1].id.as_deref(), Some("DR-2026-77"));
+
+    // Только цифровые рубли без идентификатора — тег 1081 без сведений 1234.
+    let only = post_execute(
+        &app,
+        json!({"Command":"RegisterCheck","NumDevice":1,"DigitalRuble":100,
+            "CheckStrings":[{"Register":{"Name":"Хлеб","Quantity":1,"Price":100,"Tax":22}}]}),
+    )
+    .await;
+    assert_eq!(only.status, ExecuteStatus::Ok, "{}", only.error);
+    assert_eq!(only.electronic_payment, Some(100.0));
+    assert!(only.rezult_processing.is_none());
+
+    // Ошибки — до терминала и ККТ.
+    let before = mgr.snapshots();
+    let base = |extra: Value| {
+        let mut req = json!({"Command":"RegisterCheck","NumDevice":1,"Cash":0,
+            "ElectronicPayment":50,"PayByProcessing":true,
+            "CheckStrings":[{"Register":{"Name":"Хлеб","Quantity":1,"Price":100,"Tax":22}}]});
+        if let (Some(obj), Some(add)) = (req.as_object_mut(), extra.as_object()) {
+            obj.extend(add.clone());
+        }
+        req
+    };
+    for (what, extra) in [
+        ("отрицательная сумма", json!({"DigitalRuble":-1})),
+        (
+            "идентификатор без суммы",
+            json!({"DigitalRuble":0,"DigitalRubleId":"DR"}),
+        ),
+        ("превышение суммы чека", json!({"DigitalRuble":60})),
+        ("недостаточная оплата", json!({"DigitalRuble":40})),
+        (
+            "двойное указание",
+            json!({"DigitalRuble":50,"DigitalRubleId":"DR",
+            "NonCashPayments":[{"Sum":50,"Method":3,"Id":"DR"}]}),
+        ),
+        (
+            "способ 3 без тега 1237",
+            json!({"DigitalRuble":50,
+            "NonCashPayments":[{"Sum":50,"Method":3}]}),
+        ),
+        (
+            "тег 1212 = 34",
+            json!({"DigitalRuble":50,"CheckStrings":[{"Register":{
+            "Name":"Хлеб","Quantity":1,"Price":100,"Tax":22,"SignCalculationObject":34}}]}),
+        ),
+    ] {
+        let resp = post_execute(&app, base(extra)).await;
+        assert_eq!(resp.status, ExecuteStatus::Error, "{what}");
+        assert!(resp.rezult_processing.is_none(), "{what}");
+    }
+    let after = mgr.snapshots();
+    for d in &after {
+        let was = before
+            .iter()
+            .find(|b| b.num_device == d.num_device)
+            .map_or(0, |b| b.total_commands);
+        assert_eq!(
+            d.total_commands, was,
+            "устройство {} не вызывалось",
+            d.num_device
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn all_explicit_device_ids_must_match() -> openkkm_core::Result<()> {
     for allowed in [true, false] {

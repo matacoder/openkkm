@@ -175,6 +175,41 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// «Сведения обо всех оплатах по чеку безналичными» (тег 1234, приказ ФНС ЕД-7-20/236@,
+/// таблицы 11.3 и 11.4): по одному тегу 1235 (1082, 1236, 1237, 1238) на каждую оплату.
+/// Тег 1237 в составе 1235 обязателен: оплата цифровыми рублями без идентификатора
+/// отклоняется до ККТ; запись оплаты картой/СБП без RRN передаётся без 1237, как и в
+/// драйвере АТОЛ (решение принимает ККТ, см. `docs/STANDARDS.md`).
+fn non_cash_payments_stlv(request: &CommandRequest) -> Result<TlvField> {
+    let mut records = Vec::new();
+    for (i, p) in request.non_cash_payments.iter().flatten().enumerate() {
+        let n = i + 1;
+        let sum = kopecks(p.sum, &format!("NonCashPayments[{n}].Sum"))?;
+        if sum == 0 {
+            continue;
+        }
+        let id = non_empty(p.id.as_deref());
+        if id.is_none() && p.method == openkkm_core::digital_ruble::NON_CASH_METHOD_DIGITAL_RUBLE {
+            return Err(OpenKkmError::InvalidRequest(format!(
+                "NonCashPayments[{n}]: нет идентификатора оплаты цифровыми рублями Id (тег 1237), \
+                 обязательного в сведениях об оплате безналичными (тег 1235)"
+            )));
+        }
+        let mut children = vec![
+            TlvField::vln(tags::NON_CASH_PAYMENT_SUM, sum),
+            TlvField::u8(tags::NON_CASH_PAYMENT_METHOD, p.method),
+        ];
+        if let Some(id) = id {
+            children.push(text_tlv(tags::NON_CASH_PAYMENT_ID, id));
+        }
+        if let Some(info) = non_empty(p.additional_info.as_deref()) {
+            children.push(text_tlv(tags::NON_CASH_PAYMENT_ADDITIONAL, info));
+        }
+        records.push(TlvField::stlv(tags::NON_CASH_PAYMENT_STLV, &children)?);
+    }
+    TlvField::stlv(tags::NON_CASH_PAYMENTS_STLV, &records)
+}
+
 /// Build a TLV transfer command (`0xFF 0x0C` / `0xFF 0x4D`) and check the frame limit.
 fn tlv_command(code: [u8; 2], password: [u8; 4], field: &TlvField) -> Result<Vec<u8>> {
     let encoded = encode_tlv_list(std::slice::from_ref(field))?;
@@ -410,6 +445,11 @@ impl ShtrihDriver {
                 ))
             })?;
             fields.push(TlvField::u32(2040, fd));
+        }
+        // PAY-02: сведения обо всех оплатах безналичными (тег 1234) передаются, когда среди
+        // них есть оплата цифровыми рублями; иначе — прежнее поведение (только тег 1081).
+        if openkkm_core::digital_ruble::has_digital_ruble_detail(request) {
+            fields.push(non_cash_payments_stlv(request)?);
         }
         if is_correction {
             let corr_type = match request.correction_type.unwrap_or(0) {
@@ -1553,6 +1593,126 @@ mod tests {
         assert_eq!(base[1].decode_cp866(), "АКТ-9");
         // FF0C передаётся с паролем администратора
         assert!(with_code(&log, &CMD_SEND_TLV).all(|p| p[2..6] == 30u32.to_le_bytes()));
+    }
+
+    fn digital_ruble_receipt(id: Option<&str>) -> CommandRequest {
+        let mut req = receipt(0, vec![item("Хлеб", 1.0, 300.0, 300.0, 22)]);
+        req.cash = Some(50.0);
+        // Сервер передаёт драйверу ElectronicPayment как итог тега 1081 (карта + цифровой рубль).
+        req.electronic_payment = Some(250.0);
+        req.digital_ruble = Some(200.0);
+        req.non_cash_payments = Some(vec![
+            openkkm_core::api::NonCashPaymentDetail {
+                sum: 50.0,
+                method: 1,
+                id: Some("RRN-1".into()),
+                additional_info: Some("AUTH=777".into()),
+            },
+            openkkm_core::api::NonCashPaymentDetail {
+                sum: 200.0,
+                method: openkkm_core::digital_ruble::NON_CASH_METHOD_DIGITAL_RUBLE,
+                id: id.map(str::to_string),
+                additional_info: None,
+            },
+        ]);
+        req
+    }
+
+    // PAY-02: оплата цифровыми рублями — тег 1234 через FF0C, сумма в 1081 (FF45).
+    #[tokio::test]
+    async fn digital_ruble_sends_tag_1234_with_method_3() {
+        let (mut drv, log) = driver();
+        let resp = drv
+            .execute(&digital_ruble_receipt(Some("DR-2026-1")))
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(resp.status, ExecuteStatus::Ok);
+        let log = sent(&log);
+        let fields = tlvs(&log, CMD_SEND_TLV);
+        let all = fields
+            .iter()
+            .find(|f| f.tag == 1234)
+            .map(|f| decode_tlv_list(&f.value).unwrap_or_default())
+            .unwrap_or_default();
+        assert_eq!(all.len(), 2, "по 1235 на каждую оплату");
+        assert!(all.iter().all(|f| f.tag == 1235));
+        let rec = |i: usize| decode_tlv_list(&all[i].value).unwrap_or_default();
+        let get = |r: &[TlvField], tag: u16| r.iter().find(|f| f.tag == tag).cloned();
+        let card = rec(0);
+        assert_eq!(get(&card, 1236).map(|f| f.value), Some(vec![1]));
+        assert_eq!(
+            get(&card, 1238).map(|f| f.decode_cp866()),
+            Some("AUTH=777".into())
+        );
+        let dr = rec(1);
+        assert_eq!(get(&dr, 1082).and_then(|f| f.decode_u64_le()), Some(20_000));
+        assert_eq!(get(&dr, 1236).map(|f| f.value), Some(vec![3]));
+        assert_eq!(
+            get(&dr, 1237).map(|f| f.decode_cp866()),
+            Some("DR-2026-1".into())
+        );
+        assert!(get(&dr, 1238).is_none());
+        // Закрытие чека: наличные 50, безналичные (тег 1081) 250 = карта 50 + цифровой рубль 200.
+        let close = with_code(&log, &CMD_CLOSE_RECEIPT)
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(close[6..11], [0x88, 0x13, 0, 0, 0]);
+        assert_eq!(close[11..16], [0xA8, 0x61, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn digital_ruble_without_tag_1237_is_rejected_before_device() {
+        let (mut drv, log) = driver();
+        let res = drv.execute(&digital_ruble_receipt(None)).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::InvalidRequest(m)) if m.contains("1237")),
+            "{res:?}"
+        );
+        assert!(drv.validate_check(&digital_ruble_receipt(None)).is_err());
+        assert!(
+            with_code(&sent(&log), &[0x8D]).next().is_none(),
+            "чек не открывался"
+        );
+    }
+
+    #[tokio::test]
+    async fn card_detail_without_rrn_is_sent_without_tag_1237() {
+        let (mut drv, log) = driver();
+        let mut req = digital_ruble_receipt(Some("DR"));
+        if let Some(card) = req.non_cash_payments.as_mut().and_then(|v| v.first_mut()) {
+            card.id = None;
+        }
+        drv.execute(&req)
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let fields = tlvs(&sent(&log), CMD_SEND_TLV);
+        let all = fields
+            .iter()
+            .find(|f| f.tag == 1234)
+            .map(|f| decode_tlv_list(&f.value).unwrap_or_default())
+            .unwrap_or_default();
+        let card = decode_tlv_list(&all[0].value).unwrap_or_default();
+        assert!(card.iter().all(|f| f.tag != 1237));
+        let dr = decode_tlv_list(&all[1].value).unwrap_or_default();
+        assert!(dr.iter().any(|f| f.tag == 1237));
+    }
+
+    // Без оплаты цифровыми рублями тег 1234 не передаётся (поведение до PAY-02).
+    #[tokio::test]
+    async fn card_only_details_keep_previous_behaviour() {
+        let (mut drv, log) = driver();
+        let mut req = digital_ruble_receipt(Some("DR"));
+        req.digital_ruble = None;
+        if let Some(v) = req.non_cash_payments.as_mut() {
+            v.truncate(1);
+        }
+        drv.execute(&req)
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(tlvs(&sent(&log), CMD_SEND_TLV)
+            .iter()
+            .all(|f| f.tag != 1234));
     }
 
     #[tokio::test]

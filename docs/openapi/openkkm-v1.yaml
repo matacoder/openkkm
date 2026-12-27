@@ -7,7 +7,7 @@
 openapi: 3.1.0
 info:
   title: OpenKKM HTTP API
-  version: 1.0.1
+  version: 1.0.2
   summary: Локальный кассовый сервер OpenKKM — контракт v1
   description: |-
     Контракт v1 локального HTTP API OpenKKM.
@@ -1352,6 +1352,22 @@ components:
               type: number
             CashLessType3:
               type: number
+            DigitalRuble:
+              type: number
+              minimum: 0
+              description: >-
+                Оплата цифровыми рублями (с v0.8.0). Безналичная оплата: входит в сумму по чеку
+                безналичными (тег 1081) вместе с ElectronicPayment и CashLessType1..3, на
+                терминале эквайринга не проводится. Признак предмета расчёта (тег 1212) не
+                меняется: значение 34 не утверждено ФНС и отклоняется
+            DigitalRubleId:
+              type: string
+              maxLength: 256
+              description: >-
+                Идентификатор оплаты цифровыми рублями (тег 1237, с v0.8.0). С ним OpenKKM
+                формирует сведения об оплате безналичными (тег 1235 в составе 1234): сумма
+                DigitalRuble (тег 1082), признак способа оплаты 3 (тег 1236), этот идентификатор
+                (тег 1237). Без него сумма передаётся только в теге 1081
             NonCashPayments:
               type: array
               description: Сведения о безналичных оплатах (тег 1234)
@@ -1739,13 +1755,15 @@ components:
           description: Сумма (тег 1082)
         Method:
           type: integer
-          description: Способ оплаты (тег 1236)
+          description: >-
+            Признак способа оплаты безналичными (тег 1236): 1 — банковская карта, 2 — СБП,
+            3 — цифровой рубль (для 3 обязателен Id)
         Id:
-          type: string
-          description: Идентификатор операции (тег 1237)
+          type: [string, 'null']
+          description: Идентификаторы безналичной оплаты (тег 1237, до 256 символов)
         AdditionalInfo:
-          type: string
-          description: Дополнительные сведения (тег 1238)
+          type: [string, 'null']
+          description: Дополнительные сведения о безналичной оплате (тег 1238, до 256 символов)
     AgentData:
       type: object
       properties:
@@ -1942,6 +1960,9 @@ components:
           type: number
         CashProvision:
           type: number
+        DigitalRuble:
+          type: number
+          description: Часть ElectronicPayment (тег 1081), оплаченная цифровыми рублями (с v0.8.0)
         MarkingCodeValidation:
           type: array
           items:
@@ -2202,6 +2223,14 @@ components:
                 type: integer
               GoodCodeData:
                 type: [string, 'null']
+        DigitalRuble:
+          type: number
+          description: Часть ElectronicPayment, оплаченная цифровыми рублями (с v0.8.0; нет — 0)
+        NonCashPayments:
+          type: array
+          description: Сведения о безналичных оплатах чека (тег 1234; с v0.8.0)
+          items:
+            $ref: '#/components/schemas/NonCashPaymentDetail'
     UnitListItem:
       type: object
       required: [NumDevice, IdDevice, OnOff, Active, TypeDevice, IdTypeDevice, FirmwareVersion, IP, Port, NameDevice, UnitName, KktNumber, INN, RegNumber, FnNumber, InnOfd, NameOrganization, AddressSettle, TaxVariant, AddDate, BSOMode, ServiceMode, OFD_Error, OFD_NumErrorDoc, OFD_DateErrorDoc, FN_DateEnd, FN_MemOverflowl, FN_IsFiscal, PaperOver, FFDVersion, FFDVersionFN, FFDVersionKKT, IsRegisterCheck]

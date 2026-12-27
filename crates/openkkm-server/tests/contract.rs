@@ -636,6 +636,21 @@ fn scenarios() -> Vec<Scenario> {
             poll_until_done: false,
         },
         sc("52 GetDataKKT терминал", json!({"Command": "GetDataKKT", "NumDevice": 2})),
+        sc("53 RegisterCheck карта и цифровой рубль", json!({
+            "Command": "RegisterCheck", "NumDevice": 1, "IdCommand": "contract-digital-ruble",
+            "TypeCheck": 0, "Cash": 50.0, "ElectronicPayment": 50.0, "PayByProcessing": true,
+            "NumDeviceByProcessing": 2, "DigitalRuble": 200.0, "DigitalRubleId": "DR-CONTRACT-1",
+            "CheckStrings": [item("Хлеб", 300.0)]
+        })),
+        sc("54 GetDataCheck чека с цифровым рублём", json!({"Command": "GetDataCheck", "NumDevice": 1, "FiscalNumber": 0})),
+        sc("55 RegisterCheck тег 1212 = 34", json!({
+            "Command": "RegisterCheck", "NumDevice": 1, "IdCommand": "contract-1212-34",
+            "TypeCheck": 0, "DigitalRuble": 100.0,
+            "CheckStrings": [{"Register": {
+                "Name": "Хлеб", "Quantity": 1, "Price": 100.0, "Amount": 100.0, "Tax": 10,
+                "SignMethodCalculation": 4, "SignCalculationObject": 34
+            }}]
+        })),
     ]
 }
 

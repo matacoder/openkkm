@@ -174,7 +174,7 @@ pub struct LegacyKey {
     /// Отпечаток запроса по алгоритму версии 1 ([`command_fingerprint_v1`]).
     pub fingerprint_v1: Option<String>,
 
-    /// Итог безналичной оплаты чека (ElectronicPayment + CashLessType1..3), сравнивается
+    /// Итог безналичной оплаты чека (ElectronicPayment + CashLessType1..3 + DigitalRuble), сравнивается
     /// с `ElectronicPayment` сохранённого ответа.
     pub electronic_total: Option<i64>,
     /// Оплата картой в составе чека (ElectronicPayment), сравнивается с суммой
@@ -219,6 +219,7 @@ impl LegacyKey {
                 req.cash_less_type1,
                 req.cash_less_type2,
                 req.cash_less_type3,
+                req.digital_ruble,
             ])),
             card_amount: only_check(
                 to_k(req.electronic_payment).filter(|_| req.pay_by_processing.unwrap_or(false)),
@@ -237,6 +238,7 @@ impl LegacyKey {
                 req.cash_less_type1,
                 req.cash_less_type2,
                 req.cash_less_type3,
+                req.digital_ruble,
             ])),
             type_check: req.type_check.filter(|_| check),
         }

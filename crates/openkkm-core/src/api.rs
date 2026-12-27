@@ -156,6 +156,13 @@ pub struct CommandRequest {
     pub cash_less_type1: Option<f64>,
     pub cash_less_type2: Option<f64>,
     pub cash_less_type3: Option<f64>,
+    /// PAY-02: часть безналичной оплаты (тег 1081), оплаченная цифровыми рублями, в рублях.
+    /// На терминале эквайринга не проводится. Драйверы ККТ получают `ElectronicPayment` уже
+    /// с учётом этой суммы (итог тега 1081).
+    pub digital_ruble: Option<f64>,
+    /// PAY-02: идентификатор оплаты цифровыми рублями (тег 1237). С ним OpenKKM формирует
+    /// сведения об оплате безналичными (теги 1234/1235: 1082, 1236 = 3, 1237).
+    pub digital_ruble_id: Option<String>,
 
     // Correction check fields (FFD 1.2 tags 1173, 1174, 1177, 1178, 1179)
     pub correction_type: Option<i32>,
@@ -234,7 +241,8 @@ pub struct CommandRequest {
 pub struct NonCashPaymentDetail {
     /// Tag 1082: Non-cash payment sum (rubles).
     pub sum: f64,
-    /// Tag 1236: Payment method identifier (1 = bank card, 2 = SBP, 3 = digital ruble, etc.).
+    /// Tag 1236: признак способа оплаты безналичными (1 — банковская карта, 2 — СБП,
+    /// 3 — цифровой рубль; см. [`crate::digital_ruble`]).
     pub method: u8,
     /// Tag 1237: Payment transaction identifier (RRN / SBP transaction ID).
     pub id: Option<String>,
@@ -458,6 +466,9 @@ pub struct CommandResponse {
     pub credit: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cash_provision: Option<f64>,
+    /// PAY-02: часть `ElectronicPayment` (тег 1081), оплаченная цифровыми рублями.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digital_ruble: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub marking_code_validation: Option<Vec<MarkingCodeValidationItem>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -761,6 +772,16 @@ pub struct StoredCheck {
     pub cash_provision: f64,
     pub cashier_name: String,
     pub items: Vec<StoredCheckItem>,
+    /// PAY-02: часть `ElectronicPayment`, оплаченная цифровыми рублями.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub digital_ruble: f64,
+    /// Сведения о безналичных оплатах чека (теги 1234/1235).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub non_cash_payments: Vec<NonCashPaymentDetail>,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

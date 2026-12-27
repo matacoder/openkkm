@@ -146,3 +146,37 @@ cargo test -p openkkm-server --test contract
   Во всех вариантах опрашивайте `GetRezult` с тем же `IdCommand`.
 - Отказ по чужому `Origin` — HTTP 401. Заголовок `WWW-Authenticate: Basic` передаётся, только
   если задан пароль: без пароля браузер не показывает окно ввода пароля.
+
+## Оплата цифровыми рублями (с v0.8.0)
+
+Чек `RegisterCheck`, оплаченный полностью или частично цифровыми рублями, передаётся двумя
+необязательными полями запроса:
+
+- `DigitalRuble` — сумма оплаты цифровыми рублями в рублях. Это безналичная оплата: она входит
+  в тег `1081` вместе с `ElectronicPayment` и `CashLessType1..3`, на терминале эквайринга
+  (`PayByProcessing`) не проводится — терминал получает только `ElectronicPayment`.
+- `DigitalRubleId` — идентификатор оплаты (тег `1237`, до 256 символов). С ним OpenKKM добавляет
+  в сведения о безналичных оплатах (тег `1234`) запись `1235`: сумма `DigitalRuble` (`1082`),
+  признак способа оплаты `3` (`1236`) и идентификатор (`1237`). Без идентификатора сумма
+  передаётся только в теге `1081`.
+
+```json
+{
+  "Command": "RegisterCheck", "NumDevice": 1, "IdCommand": "dr-1", "TypeCheck": 0,
+  "Cash": 50, "ElectronicPayment": 50, "PayByProcessing": true,
+  "DigitalRuble": 200, "DigitalRubleId": "идентификатор операции",
+  "CheckStrings": [{"Register": {"Name": "Хлеб", "Quantity": 1, "Price": 300, "Tax": 22}}]
+}
+```
+
+В ответе `ElectronicPayment` — итог тега `1081` (здесь 250), `DigitalRuble` — его часть,
+оплаченная цифровыми рублями (200). `GetDataCheck` эмулятора возвращает `Check.DigitalRuble`
+и `Check.NonCashPayments`.
+
+До терминала и ККТ отклоняются (`ErrorKind = InvalidRequest`): отрицательная сумма,
+`DigitalRubleId` без суммы, оплата цифровыми рублями одновременно в `DigitalRubleId` и в записи
+`NonCashPayments` со способом `3`, запись со способом `3` без `Id`, сумма записей
+`NonCashPayments` больше тега `1081`, а также признак предмета расчёта `SignCalculationObject = 34`:
+это значение ФНС не утверждено, признак предмета расчёта указывается по товару. Запросы без
+`DigitalRuble` и `DigitalRubleId` проверяются как до v0.8.0. Толкование реквизитов и источники —
+[`docs/STANDARDS.md`](STANDARDS.md), раздел 5.
