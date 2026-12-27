@@ -562,6 +562,7 @@ async fn chaos_atol5_recovers_from_disconnect_and_garbage() {
         inpas: None,
         sberbank: None,
         scale: None,
+        atol_online: None,
     };
 
     let mut driver = Atol5Driver::new(cfg, Box::new(mock));
@@ -621,6 +622,7 @@ async fn chaos_inpas_recovers_from_nak_and_completes_payment() {
         inpas: None,
         sberbank: None,
         scale: None,
+        atol_online: None,
     };
 
     let mut driver = InpasDriver::new(cfg, Box::new(mock));

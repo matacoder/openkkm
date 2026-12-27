@@ -105,6 +105,7 @@ fn hung_atol(num: u32, port: u16, timeout_ms: u64) -> DeviceConfig {
         inpas: None,
         sberbank: None,
         scale: None,
+        atol_online: None,
     }
 }
 

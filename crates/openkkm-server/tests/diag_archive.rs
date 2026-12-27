@@ -4,8 +4,8 @@
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use openkkm_core::config::{
-    AppConfig, AtolDeviceSettings, DeviceConfig, DeviceKind, InpasDeviceSettings,
-    ScaleDeviceSettings, ShtrihDeviceSettings, TransportConfig,
+    AppConfig, AtolDeviceSettings, AtolOnlineSettings, DeviceConfig, DeviceKind,
+    InpasDeviceSettings, ScaleDeviceSettings, ShtrihDeviceSettings, TransportConfig,
 };
 use openkkm_server::diag_archive::{
     build_archive, build_archive_with_limit, collect_offline, redact_config, REDACTED,
@@ -35,6 +35,13 @@ const STRING_SECRETS: &[&str] = &[
     "SECRET-FLEET-TOKEN-q12",
     "SECRET-FLEET-POINT-q13",
     "SECRET-FLEET-PATH-q14",
+    "SECRET-AO-LOGIN-q12",
+    "SECRET-AO-PASS-q13",
+    "SECRET-AO-GROUP-q14",
+    "SECRET-AO-ADDR-q15",
+    "secret-ao-mail-q16@example.ru",
+    "SECRET-AO-URLPASS-q17",
+    "SECRET-AO-TOKEN-q18",
 ];
 /// Числовые пароли (ШТРИХ-М, весы).
 const NUMERIC_SECRETS: &[u32] = &[918_273, 827_364, 736_455];
@@ -76,6 +83,7 @@ fn device(num: u32, kind: DeviceKind) -> DeviceConfig {
         inpas: None,
         sberbank: None,
         scale: None,
+        atol_online: None,
     }
 }
 
@@ -122,7 +130,23 @@ fn secret_config(data_dir: &std::path::Path) -> AppConfig {
         password: NUMERIC_SECRETS[2],
         ..Default::default()
     });
-    cfg.devices = vec![atol, inpas, shtrih, scale];
+    let mut cloud = device(5, DeviceKind::AtolOnline);
+    cloud.transport = TransportConfig::Virtual;
+    cloud.atol_online = Some(AtolOnlineSettings {
+        login: STRING_SECRETS[11].into(),
+        password: STRING_SECRETS[12].into(),
+        group_code: STRING_SECRETS[13].into(),
+        inn: "7712345678".into(),
+        payment_address: STRING_SECRETS[14].into(),
+        company_email: STRING_SECRETS[15].into(),
+        api_url: format!(
+            "https://user:{}@testonline.example/possystem/v5?token={}",
+            STRING_SECRETS[16], STRING_SECRETS[17]
+        ),
+        test_mode: true,
+        ..Default::default()
+    });
+    cfg.devices = vec![atol, inpas, shtrih, scale, cloud];
     cfg
 }
 
@@ -256,6 +280,26 @@ fn unknown_config_fields_are_hidden_by_default() -> TestResult {
         redacted["fleet"]["server_url"],
         format!("https://fleet.example.ru:8443/{REDACTED}")
     );
+    // Облачная касса: учётные данные, ИНН, место расчётов и почта скрыты; режимы видны.
+    let cloud = &redacted["devices"][4]["atol_online"];
+    for key in [
+        "login",
+        "password",
+        "group_code",
+        "inn",
+        "payment_address",
+        "company_email",
+    ] {
+        assert_eq!(cloud[key], REDACTED, "{key}");
+    }
+    assert!(!text.contains("7712345678"), "ИНН организации в архиве");
+    assert_eq!(cloud["test_mode"], true);
+    assert_eq!(cloud["request_timeout_ms"], 30_000);
+    assert_eq!(
+        cloud["api_url"],
+        format!("https://testonline.example/{REDACTED}")
+    );
+    assert_eq!(redacted["devices"][4]["kind"], "AtolOnline");
     Ok(())
 }
 

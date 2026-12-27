@@ -1189,6 +1189,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "openkkm-driver-atol-online"
+version = "0.7.1"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "openkkm-core",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "openkkm-driver-emulator"
 version = "0.7.1"
 dependencies = [
@@ -1277,6 +1294,7 @@ dependencies = [
  "openkkm-core",
  "openkkm-discovery",
  "openkkm-driver-atol",
+ "openkkm-driver-atol-online",
  "openkkm-driver-emulator",
  "openkkm-driver-inpas",
  "openkkm-driver-sberbank",

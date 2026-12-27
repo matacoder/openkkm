@@ -1,0 +1,24 @@
+[package]
+name = "openkkm-driver-atol-online"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Драйвер облачной кассы АТОЛ Онлайн (протокол v5, ФФД 1.2)"
+
+[dependencies]
+openkkm-core = { path = "../openkkm-core" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+base64.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+
+[lints]
+workspace = true

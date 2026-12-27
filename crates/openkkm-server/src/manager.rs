@@ -17,6 +17,7 @@ use openkkm_core::marking::{extract_unified_marking_code, parse_marking_code, Pe
 use openkkm_core::{OpenKkmError, Result};
 use openkkm_discovery::DiscoveredDevice;
 use openkkm_driver_atol::Atol5Driver;
+use openkkm_driver_atol_online::AtolOnlineDriver;
 use openkkm_driver_emulator::{GateEmulatorDriver, KktEmulatorDriver};
 use openkkm_driver_inpas::InpasDriver;
 use openkkm_driver_sberbank::SberbankDriver;
@@ -441,6 +442,31 @@ fn merge_late_result(
         resp.id_command = id_cmd.to_owned();
         if resp.amount.is_none() {
             resp.amount = current.amount;
+        }
+        // Поздний результат облачной кассы для чека с оплатой картой (`PayByProcessing`):
+        // сведения об оплате из записи сохраняются, а отказ в регистрации чека после
+        // одобренной оплаты остаётся «требуется сверка» — деньги списаны, чека нет.
+        if let Some(proc_res) = current
+            .rezult_processing
+            .as_deref()
+            .filter(|_| current.command == "RegisterCheck" && resp.command == "RegisterCheck")
+            .filter(|_| resp.rezult_processing.is_none())
+        {
+            mirror_processing(&mut resp, proc_res);
+            if resp.status != ExecuteStatus::Ok && proc_res.status == ExecuteStatus::Ok {
+                resp.requires_reconciliation = true;
+                resp.error_kind =
+                    Some(openkkm_core::api::ERROR_KIND_RECONCILIATION_REQUIRED.into());
+                resp.warning = format!(
+                    "ВНИМАНИЕ: оплата по карте прошла (RRN: {}, UniversalID: {}), чек не \
+                     зарегистрирован. Выполните возврат или отмену оплаты либо пробейте чек \
+                     заново. {}",
+                    proc_res.rrn_code, proc_res.universal_id, resp.warning
+                )
+                .trim()
+                .to_owned();
+            }
+            resp.rezult_processing = Some(Box::new(proc_res.clone()));
         }
         return resp;
     }
@@ -1258,6 +1284,7 @@ impl DeviceManager {
             DeviceKind::KktEmulator => Ok(Box::new(KktEmulatorDriver::new(cfg))),
             DeviceKind::GateEmulator => Ok(Box::new(GateEmulatorDriver::new(cfg))),
             DeviceKind::Atol5 => Ok(Box::new(Atol5Driver::auto(cfg)?)),
+            DeviceKind::AtolOnline => Ok(Box::new(AtolOnlineDriver::new(cfg)?)),
             DeviceKind::ShtrihM => {
                 let transport = build_transport(&cfg.transport)?;
                 Ok(Box::new(ShtrihDriver::new(cfg, transport)))
@@ -3307,8 +3334,10 @@ impl DeviceManager {
             return true;
         };
         config.devices.iter().any(|d| {
+            // У облачной кассы нет смены на рабочем месте: её ведёт сервис.
             d.enabled
                 && d.kind.is_fiscal()
+                && !d.kind.is_cloud()
                 && self.permitted(d)
                 && self.actors.get(&d.num_device).is_none_or(|h| {
                     h.tx.is_closed()
@@ -5133,6 +5162,7 @@ impl WizardDeviceCandidate {
             DeviceKind::BarcodeScanner => ("Сканер штрихкодов (COM)", false),
             DeviceKind::KktEmulator => ("Эмулятор ККТ (для теста без кассы)", true),
             DeviceKind::GateEmulator => ("Эмулятор Эквайринга (для теста)", true),
+            DeviceKind::AtolOnline => ("Облачная касса АТОЛ Онлайн (v5, ФФД 1.2)", false),
         };
         let (is_network, transport_summary) = match &cfg.transport {
             TransportConfig::UsbAuto => (false, "USB Auto (ДТО 10)".to_string()),
@@ -5349,6 +5379,39 @@ mod late_result_tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
+    // Поздний результат облачной кассы для чека с оплатой картой: сведения об оплате
+    // сохраняются, отказ в регистрации после одобренной оплаты требует сверки.
+    #[test]
+    fn late_cloud_check_keeps_card_payment_details() {
+        let mut current = CommandResponse::ok("RegisterCheck", "chk", 1);
+        current.mark_indeterminate("исход чека неизвестен".to_string());
+        current.rezult_processing = Some(Box::new(ProcessingResult {
+            status: ExecuteStatus::Ok,
+            rrn_code: "123456789012".into(),
+            universal_id: "U-1".into(),
+            ..Default::default()
+        }));
+
+        let mut ok = CommandResponse::ok("RegisterCheck", "chk", 1);
+        ok.check_number = Some(10);
+        let merged = merge_late_result("chk", &current, ok, true);
+        assert_eq!(merged.status, ExecuteStatus::Ok);
+        assert!(!merged.requires_reconciliation && !merged.indeterminate);
+        assert_eq!(merged.rrn_code.as_deref(), Some("123456789012"));
+        assert!(merged.rezult_processing.is_some());
+
+        let failed =
+            CommandResponse::error("RegisterCheck", "chk", 1, ExecuteStatus::Error, "отклонён");
+        let merged = merge_late_result("chk", &current, failed, true);
+        assert_eq!(merged.status, ExecuteStatus::Error);
+        assert!(merged.requires_reconciliation, "{merged:?}");
+        assert!(
+            merged.warning.contains("оплата по карте прошла"),
+            "{}",
+            merged.warning
+        );
+    }
+
     type Script = Arc<Mutex<VecDeque<Result<CommandResponse>>>>;
     /// Проверка готовности к чеку драйвером (`DeviceDriver::prepare_check`), задаётся тестом.
     type Validator = Arc<Mutex<Option<fn(&CommandRequest) -> Result<()>>>>;
@@ -5437,6 +5500,7 @@ mod late_result_tests {
             inpas: None,
             sberbank: None,
             scale: None,
+            atol_online: None,
         }
     }
 

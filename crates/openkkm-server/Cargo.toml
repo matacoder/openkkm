@@ -12,6 +12,7 @@ openkkm-driver-shtrih = { path = "../openkkm-driver-shtrih" }
 openkkm-driver-inpas = { path = "../openkkm-driver-inpas" }
 openkkm-driver-sberbank = { path = "../openkkm-driver-sberbank" }
 openkkm-driver-emulator = { path = "../openkkm-driver-emulator" }
+openkkm-driver-atol-online = { path = "../openkkm-driver-atol-online" }
 openkkm-discovery = { path = "../openkkm-discovery" }
 openkkm-fleet = { path = "../openkkm-fleet" }
 tokio.workspace = true

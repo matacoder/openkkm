@@ -147,3 +147,23 @@ currency_code = "643"
 command_timeout_ms = 45000
 print_slip_on_terminal = false
 model_no = "EFT:SW:OpenKKM;0.1;;SA:;2;"
+
+# Облачная касса АТОЛ Онлайн (API v5), подробности — docs/ATOL_ONLINE.md.
+# Логин, пароль и код группы — из файла настроек интеграции в личном кабинете.
+# [[devices]]
+# num_device = 3
+# id_device = "33333333-3333-3333-3333-333333333333"
+# name = "АТОЛ Онлайн: интернет-магазин"
+# kind = "AtolOnline"
+# enabled = true
+# auto_managed = false
+#
+# [devices.atol_online]
+# login = "login-from-settings"
+# password = "password-from-settings"
+# group_code = "group_code_from_settings"
+# inn = "5010051677"
+# payment_address = "shop.example.ru"
+# company_email = "shop@example.ru"
+# sno = "osn"
+# test_mode = false

@@ -744,7 +744,10 @@ async fn wizard_status(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn wizard_scan(State(state): State<AppState>) -> Response {
-    let candidates = state.manager.scan_wizard_candidates().await;
+    let mut candidates = state.manager.scan_wizard_candidates().await;
+    for c in &mut candidates {
+        mask_device_secrets(std::slice::from_mut(&mut c.config));
+    }
     Json(json!({ "ok": true, "candidates": candidates })).into_response()
 }
 
@@ -755,8 +758,12 @@ struct WizardApplyDevicesBody {
 
 async fn wizard_apply_devices(
     State(state): State<AppState>,
-    Json(body): Json<WizardApplyDevicesBody>,
+    Json(mut body): Json<WizardApplyDevicesBody>,
 ) -> Response {
+    let current = state.manager.config_snapshot().await;
+    for c in &mut body.devices {
+        restore_device_secrets(&mut c.config, &current.devices);
+    }
     match state.manager.apply_wizard_devices(body.devices).await {
         Ok(count) => Json(json!({ "ok": true, "count": count })).into_response(),
         Err(e) => (
@@ -1056,13 +1063,47 @@ async fn health_handler() -> impl IntoResponse {
     Json(json!({"status":"ok","server":"OpenKKM","version":env!("CARGO_PKG_VERSION")}))
 }
 
+/// Маска сохранённого пароля облачной кассы в ответах веб-интерфейсу.
+pub const DEVICE_SECRET_MASK: &str = "••••••••";
+
+/// Пароль облачной кассы не возвращается веб-интерфейсу: вместо него — маска.
+pub fn mask_device_secrets(devices: &mut [DeviceConfig]) {
+    for d in devices {
+        if let Some(s) = d.atol_online.as_mut().filter(|s| !s.password.is_empty()) {
+            s.password = DEVICE_SECRET_MASK.to_string();
+        }
+    }
+}
+
+/// Маска вместо пароля облачной кассы при сохранении означает «пароль не менялся».
+pub fn restore_device_secrets(cfg: &mut DeviceConfig, current: &[DeviceConfig]) {
+    let Some(s) = cfg.atol_online.as_mut() else {
+        return;
+    };
+    if s.password != DEVICE_SECRET_MASK {
+        return;
+    }
+    s.password = current
+        .iter()
+        .find(|d| d.num_device == cfg.num_device)
+        .and_then(|d| d.atol_online.as_ref())
+        .map(|c| c.password.clone())
+        .unwrap_or_default();
+}
+
 async fn list_devices(State(state): State<AppState>) -> Response {
-    let cfg = state.manager.config_snapshot().await;
+    let mut cfg = state.manager.config_snapshot().await;
+    mask_device_secrets(&mut cfg.devices);
     let snaps = state.manager.snapshots();
     Json(json!({ "configs": cfg.devices, "snapshots": snaps })).into_response()
 }
 
-async fn upsert_device(State(state): State<AppState>, Json(cfg): Json<DeviceConfig>) -> Response {
+async fn upsert_device(
+    State(state): State<AppState>,
+    Json(mut cfg): Json<DeviceConfig>,
+) -> Response {
+    let current = state.manager.config_snapshot().await;
+    restore_device_secrets(&mut cfg, &current.devices);
     match state.manager.upsert_device(cfg).await {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
         Err(e) => (
