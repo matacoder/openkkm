@@ -1255,12 +1255,28 @@ pub async fn maybe_relocate_to_install_dir(
         let Ok(addr) = crate::service::server_addr(bind, port) else {
             return Ok(false);
         };
-        let Ok((listener, replaced)) = crate::service::graceful_bind(
-            addr,
-            &crate::service::TakeoverToken::read_for_config(config_path),
-        )
-        .await
-        else {
+        let token = crate::service::TakeoverToken::read_for_config(config_path);
+        let bound = match crate::service::graceful_bind(addr, &token).await {
+            Ok(b) => Some(b),
+            // Первая установка, порт занят чужой программой: с подтверждения пользователя
+            // она останавливается и отключается, затем порт занимается ещё раз.
+            Err(e) => {
+                tracing::warn!(%addr, error = %e, "Порт занят при первой установке");
+                let cfg = config_path.to_path_buf();
+                let record = install_dir.join(crate::port_conflict::RECORD_FILE);
+                let freed = tokio::task::spawn_blocking(move || {
+                    crate::port_conflict::offer_to_free_port(port, Some(&cfg), Some(&record))
+                })
+                .await
+                .unwrap_or(false);
+                if freed {
+                    crate::service::graceful_bind(addr, &token).await.ok()
+                } else {
+                    None
+                }
+            }
+        };
+        let Some((listener, replaced)) = bound else {
             tracing::warn!(%addr,"Порт занят, перенос данных отменён");
             return Ok(false);
         };

@@ -160,6 +160,20 @@ EOF
 # первый вызов прерывает установщик сигналом TERM (как Ctrl+C или обрыв SSH).
 cat >"$FT/bin/systemctl" <<'EOF'
 #!/bin/sh
+# Чужие юниты (*.service, кроме openkkm): вызов записывается целиком; is-enabled и
+# is-active — по FAKE_OTHER_ENABLED и FAKE_OTHER_ACTIVE, код — FAKE_OTHER_RC.
+case " $* " in
+*" openkkm "* | *" openkkm.service "*) ;;
+*" "*.service" "*)
+    printf 'systemctl %s\n' "$*" >>"$FAKE_LOG"
+    case "$1" in
+    is-enabled) printf '%s\n' "${FAKE_OTHER_ENABLED:-enabled}" ;;
+    is-active) printf '%s\n' "${FAKE_OTHER_ACTIVE:-active}" ;;
+    disable | stop) exit "${FAKE_OTHER_RC:-0}" ;;
+    esac
+    exit 0
+    ;;
+esac
 if [ "$1" = "${FAKE_FAIL_ONCE:-}" ] && [ ! -e "$FAKE_FAIL_MARK" ]; then
     : >"$FAKE_FAIL_MARK"
     printf 'systemctl %s FAILED\n' "$1" >>"$FAKE_LOG"
@@ -378,7 +392,7 @@ run_install_fn() {
         export OPENKKM_STATE_WAIT=3
         export OPENKKM_STATE_SLEEP=0
         "$@"
-    ) >/dev/null 2>"${RUN_INSTALL_ERR:-/dev/null}"
+    ) >"${RUN_INSTALL_OUT:-/dev/null}" 2>"${RUN_INSTALL_ERR:-/dev/null}"
 }
 
 expect() {
@@ -1574,6 +1588,215 @@ else
     err "install.sh: пакет без systemd: удаление: остались файлы"
 fi
 remove_kept_data "пакет без systemd: удаление"
+
+# --- Порт OpenKKM занят другой программой: обнаружение, вопрос, остановка, возврат ---
+# Заглушки: ss (вывод из FAKE_SS_OUT; FAKE_SS_FAIL=1 — ss недоступен), дерево /proc в
+# $FT/proc (OPENKKM_PROC_ROOT), readlink (дескриптор — файл с текстом ссылки), systemctl
+# для чужих юнитов (FAKE_OTHER_*). Порт в тестовой конфигурации — 6000 (0x1770).
+mkdir -p "$FT/proc/net" "$FT/proc/4242/fd" "$FT/proc/4243/fd" "$FT/proc/1/fd" "$FT/proc/5000/fd"
+printf '%s\n' \
+    '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode' \
+    '   0: 00000000:1770 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 777 1 0 100 0 0 10 0' \
+    '   1: 0100007F:1771 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 778 1 0 100 0 0 10 0' \
+    >"$FT/proc/net/tcp"
+printf '%s\n' '  sl  local_address remote_address st' >"$FT/proc/net/tcp6"
+printf 'kassa-web\n' >"$FT/proc/4242/comm"
+printf '0::/system.slice/kassa-web.service\n' >"$FT/proc/4242/cgroup"
+printf 'socket:[777]\n' >"$FT/proc/4242/fd/7"
+printf '/dev/null\n' >"$FT/proc/4242/fd/0"
+printf 'kassa-web\n' >"$FT/proc/4243/comm"
+printf '0::/system.slice/kassa-web.service\n' >"$FT/proc/4243/cgroup"
+printf 'socket:[778]\n' >"$FT/proc/4243/fd/3"
+printf 'systemd\n' >"$FT/proc/1/comm"
+printf '0::/init.scope\n' >"$FT/proc/1/cgroup"
+printf 'openkkm-server\n' >"$FT/proc/5000/comm"
+printf '0::/system.slice/openkkm.service\n' >"$FT/proc/5000/cgroup"
+cat >"$FT/bin/ss" <<'EOF2'
+#!/bin/sh
+[ "${FAKE_SS_FAIL:-0}" != 1 ] || exit 1
+cat "$FAKE_SS_OUT"
+EOF2
+cat >"$FT/bin/readlink" <<'EOF2'
+#!/bin/sh
+[ -f "$1" ] || exit 1
+cat "$1"
+EOF2
+chmod +x "$FT/bin/ss" "$FT/bin/readlink"
+cat >"$FT/ss-foreign" <<'EOF2'
+State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process
+LISTEN 0      128          0.0.0.0:6000       0.0.0.0:*     users:(("kassa-web",pid=4242,fd=7),("kassa-web",pid=4243,fd=7))
+LISTEN 0      128          0.0.0.0:60001      0.0.0.0:*     users:(("other",pid=99,fd=3))
+LISTEN 0      128             [::]:6000          [::]:*     users:(("kassa-web",pid=4242,fd=8))
+EOF2
+cat >"$FT/ss-own" <<'EOF2'
+State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process
+LISTEN 0      128          0.0.0.0:6000       0.0.0.0:*     users:(("openkkm-server",pid=5000,fd=9))
+EOF2
+cat >"$FT/ss-init" <<'EOF2'
+LISTEN 0      4096         0.0.0.0:6000       0.0.0.0:*     users:(("systemd",pid=1,fd=40))
+EOF2
+cat >"$FT/ss-noproc" <<'EOF2'
+LISTEN 0      128          0.0.0.0:6000       0.0.0.0:*
+EOF2
+cp "$FT/config-orig" "$FT/openkkm.toml"
+
+OPENKKM_PROC_ROOT="$FT/proc"
+RUN_INSTALL_OUT="$FT/out"
+export OPENKKM_PROC_ROOT RUN_INSTALL_OUT
+
+# conflict_run <функция> — вызов функции install.sh с заглушками; ввод — CONFLICT_INPUT,
+# вывод ss — CONFLICT_SS (файл в $FT); вывод установщика — в $FT/out и $FT/out.err.
+conflict_run() {
+    rm -f "$FT/out" "$FT/out.err"
+    FAKE_SS_OUT="$FT/${CONFLICT_SS:-ss-foreign}"
+    export FAKE_SS_OUT
+    printf '%s' "${CONFLICT_INPUT:-}" | RUN_INSTALL_ERR="$FT/out.err" run_install_fn "$@"
+}
+out_has() {
+    if cat "$FT/out" "$FT/out.err" 2>/dev/null | grep -qF -- "$1"; then
+        ok "install.sh: в выводе «$1»"
+    else
+        err "install.sh: нет «$1» в выводе: $(cat "$FT/out" "$FT/out.err" 2>/dev/null | tr '\n' ';')"
+    fi
+}
+reset_conflict() {
+    reset_fakes
+    rm -rf "$FT/varlib"
+    unset CONFLICT_INPUT CONFLICT_SS FAKE_SS_FAIL FAKE_OTHER_RC
+    OPENKKM_INTERACTIVE=0 OPENKKM_STOP_CONFLICTING=0
+    export OPENKKM_INTERACTIVE OPENKKM_STOP_CONFLICTING
+}
+
+reset_conflict
+conflict_run port_listener_pids 6000 || true
+got=$(cat "$FT/out")
+if [ "$got" = "4242 kassa-web
+4243 kassa-web" ]; then
+    ok "install.sh: владельцы порта из ss -ltnp (без повторов, порт 60001 не путается с 6000)"
+else
+    err "install.sh: port_listener_pids по ss: «$got»"
+fi
+FAKE_SS_FAIL=1
+export FAKE_SS_FAIL
+conflict_run port_listener_pids 6000 || true
+unset FAKE_SS_FAIL
+got=$(cat "$FT/out")
+if [ "$got" = "4242 kassa-web" ]; then
+    ok "install.sh: без ss владелец порта найден по /proc/net/tcp и /proc/<pid>/fd"
+else
+    err "install.sh: port_listener_pids по /proc: «$got»"
+fi
+conflict_run unit_of_pid 4242 || true
+got=$(cat "$FT/out")
+if [ "$got" = kassa-web.service ]; then
+    ok "install.sh: служба процесса по /proc/<pid>/cgroup"
+else
+    err "install.sh: unit_of_pid: «$got»"
+fi
+
+reset_conflict
+expect "порт занят чужой службой, без терминала — служба не тронута, установка продолжается" 0 \
+    conflict_run check_port_conflicts
+log_lacks "disable --now" "чужая служба без подтверждения не отключается"
+out_has "порт 6000 уже занят: процесс «kassa-web» (PID 4242), служба systemd kassa-web.service"
+out_has "systemctl disable --now kassa-web.service"
+out_has "--stop-conflicting"
+
+reset_conflict
+OPENKKM_INTERACTIVE=1
+CONFLICT_INPUT='n
+'
+expect "терминал, ответ «нет» — служба не тронута" 0 conflict_run check_port_conflicts
+log_lacks "disable --now" "ответ «нет»: служба не отключена"
+out_has "остановить и отключить kassa-web.service? [y/N]"
+
+reset_conflict
+OPENKKM_INTERACTIVE=1
+CONFLICT_INPUT='y
+'
+expect "терминал, ответ «да» — служба остановлена и отключена" 0 conflict_run check_port_conflicts
+log_has "systemctl is-enabled kassa-web.service"
+log_has "systemctl disable --now kassa-web.service"
+if [ "$(grep -c 'disable --now' "$FT/log")" = 1 ]; then
+    ok "install.sh: служба двух процессов отключается один раз"
+else
+    err "install.sh: disable --now вызван $(grep -c 'disable --now' "$FT/log") раз"
+fi
+file_is "$FT/varlib/disabled-conflicts.list" "kassa-web.service enabled active" \
+    "отключённая служба записана для возврата"
+
+reset_conflict
+OPENKKM_STOP_CONFLICTING=1
+expect "--stop-conflicting без терминала — служба отключена без вопроса" 0 conflict_run check_port_conflicts
+log_has "systemctl disable --now kassa-web.service"
+expect "повторное отключение не затирает записанное состояние" 0 conflict_run check_port_conflicts
+file_is "$FT/varlib/disabled-conflicts.list" "kassa-web.service enabled active" \
+    "в списке одна запись о службе"
+
+reset_conflict
+OPENKKM_STOP_CONFLICTING=1
+FAKE_OTHER_RC=1
+export FAKE_OTHER_RC
+expect "служба не останавливается — сообщение, установка продолжается" 0 conflict_run check_port_conflicts
+out_has "не удалось остановить службу kassa-web.service"
+if [ -e "$FT/varlib/disabled-conflicts.list" ]; then
+    err "install.sh: неостановленная служба записана как отключённая"
+else
+    ok "install.sh: неостановленная служба не записана как отключённая"
+fi
+
+reset_conflict
+OPENKKM_INTERACTIVE=1
+CONFLICT_INPUT='y
+'
+check_package_conflict() {
+    # shellcheck disable=SC2034 # переменная install.sh (загружен в run_install_fn)
+    PACKAGE_MODE=1
+    check_port_conflicts
+}
+expect "режим пакета без ключа — служба не тронута даже при ответе «да»" 0 conflict_run check_package_conflict
+log_lacks "disable --now" "режим пакета: служба не отключена"
+
+for c in ss-own ss-init ss-noproc; do
+    reset_conflict
+    OPENKKM_STOP_CONFLICTING=1
+    CONFLICT_SS=$c
+    expect "$c: с --stop-conflicting ничего не останавливается" 0 conflict_run check_port_conflicts
+    log_lacks "disable" "$c: systemctl disable не вызывался"
+done
+out_has "ss -ltnp | grep :6000"
+reset_conflict
+CONFLICT_SS=ss-init
+expect "порт открыт systemd (PID 1) — подсказка про сокеты" 0 conflict_run check_port_conflicts
+out_has "systemctl list-sockets"
+
+reset_conflict
+mkdir -p "$FT/varlib"
+printf 'kassa-web.service enabled active\nidle.service disabled inactive\nbad;name.service enabled active\n' \
+    >"$FT/varlib/disabled-conflicts.list"
+expect "--restore-conflicting — службы возвращены" 0 conflict_run restore_conflicting
+log_has "systemctl enable kassa-web.service"
+log_has "systemctl start kassa-web.service"
+log_lacks "idle.service" "выключенная до отключения служба не включается"
+log_lacks "bad;name" "недопустимое имя службы не передаётся systemctl"
+if [ -e "$FT/varlib/disabled-conflicts.list" ]; then
+    err "install.sh: список отключённых служб остался после возврата"
+else
+    ok "install.sh: список отключённых служб удалён после возврата"
+fi
+out_has "снова займут порт 6000"
+
+reset_conflict
+mkdir -p "$FT/varlib"
+printf 'kassa-web.service enabled active\n' >"$FT/varlib/disabled-conflicts.list"
+FAKE_OWNER=openkkm
+export FAKE_OWNER
+expect "--restore-conflicting: список не root — отказ" fail conflict_run restore_conflicting
+log_lacks "systemctl enable" "чужой список не используется"
+reset_conflict
+rm -rf "$FT/proc" "$FT/varlib"
+unset OPENKKM_PROC_ROOT RUN_INSTALL_OUT OPENKKM_INTERACTIVE OPENKKM_STOP_CONFLICTING
+
 reset_fakes
 rm -rf "$FT"
 

@@ -2,7 +2,13 @@
 # Установка OpenKKM как службы systemd (Ubuntu, Debian, Astra Linux).
 #
 # Использование:
-#   sudo sh install.sh [путь-к-бинарнику]
+#   sudo sh install.sh [--stop-conflicting] [путь-к-бинарнику]
+#   sudo sh install.sh --restore-conflicting
+#
+# Если HTTP-порт OpenKKM уже слушает другая служба, установщик называет её и спрашивает,
+# остановить ли её и отключить автозапуск (--stop-conflicting — без вопроса; без терминала
+# и в режиме пакета служба не трогается, печатаются команды). --restore-conflicting
+# возвращает отключённые так службы. Подробности — у функции check_port_conflicts.
 #
 # По умолчанию берётся ./openkkm-server-linux-x86_64 или ./openkkm-server.
 # Повторный запуск — это обновление: новые бинарник, юнит и правила udev кладутся
@@ -846,6 +852,256 @@ package_remove() {
     info "служба удалена. Конфигурация $CONFIG_DIR и данные $DATA_DIR (журнал команд, журналы, сертификаты) сохранены, пользователь $SERVICE_USER не удалён — см. «Удаление» в docs/LINUX.md"
 }
 
+# --- Программа, занявшая HTTP-порт OpenKKM -----------------------------------
+# Перед запуском службы установщик проверяет, не слушает ли порт OpenKKM (port в [server],
+# по умолчанию 5893) другая программа. Владелец берётся из данных системы: ss -ltnp, без
+# ss — /proc/net/tcp{,6} и /proc/<pid>/fd; служба systemd — по /proc/<pid>/cgroup. Дальше:
+#   терминал (ручная установка)          — вопрос «Остановить и отключить <служба>? [y/N]»;
+#   --stop-conflicting (или переменная    — остановка и отключение без вопроса;
+#     OPENKKM_STOP_CONFLICTING=1)
+#   без терминала, режим пакета           — служба не трогается: предупреждение с точными
+#                                           командами, установка продолжается.
+# Остановленные службы записываются в $DATA_DIR/disabled-conflicts.list («юнит
+# состояние-автозапуска состояние-работы»), их возвращает install.sh --restore-conflicting.
+# Сам OpenKKM (юнит openkkm.service), PID 1 (активация по сокету) и процессы без системной
+# службы не останавливаются никогда — о них только сообщается.
+
+# Корень /proc (для проверок упаковки — подменяемое дерево).
+PROC_ROOT=${OPENKKM_PROC_ROOT:-/proc}
+# 1 — останавливать занявшую порт службу без вопроса (--stop-conflicting).
+STOP_CONFLICTING=${OPENKKM_STOP_CONFLICTING:-0}
+
+conflicts_file() {
+    printf '%s\n' "$DATA_DIR/disabled-conflicts.list"
+}
+
+# HTTP-порт из конфигурации (по умолчанию 5893).
+config_port() {
+    p=$(server_value "$CONFIG_FILE" port)
+    case "$p" in
+    "" | *[!0-9]*) p=5893 ;;
+    esac
+    printf '%s\n' "$p"
+}
+
+# Есть ли у установщика собеседник: OPENKKM_INTERACTIVE=1/0 или терминал на вводе и выводе.
+is_interactive() {
+    case "${OPENKKM_INTERACTIVE:-}" in
+    1) return 0 ;;
+    0) return 1 ;;
+    esac
+    [ -t 0 ] && [ -t 1 ]
+}
+
+# Процессы, слушающие TCP-порт $1: строки «PID имя», без повторов; «- -» — порт слушает
+# процесс, владельца которого определить не удалось.
+port_listener_pids() {
+    if command -v ss >/dev/null 2>&1 && ss_out=$(ss -ltnp 2>/dev/null); then
+        printf '%s\n' "$ss_out" | awk -v port="$1" '
+            $1 == "State" { next }
+            {
+                if ($4 !~ (":" port "$")) next
+                line = $0; any = 0
+                while (match(line, /\("[^"]*",pid=[0-9]+/)) {
+                    item = substr(line, RSTART + 2, RLENGTH - 2)
+                    line = substr(line, RSTART + RLENGTH)
+                    q = index(item, "\"")
+                    name = substr(item, 1, q - 1)
+                    pid = substr(item, q + 6)
+                    any = 1
+                    if (!(pid in seen)) { seen[pid] = 1; print pid, name }
+                }
+                if (!any && !unknown) { unknown = 1; print "- -" }
+            }'
+        return 0
+    fi
+    proc_port_listener_pids "$1"
+}
+
+# То же без ss: иноды слушающих сокетов из /proc/net/tcp{,6} и поиск их в /proc/<pid>/fd.
+proc_port_listener_pids() {
+    hex=$(printf '%04X' "$1")
+    inodes=$(cat "$PROC_ROOT/net/tcp" "$PROC_ROOT/net/tcp6" 2>/dev/null | awk -v hex="$hex" '
+        $4 == "0A" { n = split($2, a, ":"); if (toupper(a[n]) == hex && $10 != "0") print $10 }' |
+        sort -u)
+    [ -n "$inodes" ] || return 0
+    found=0
+    for d in "$PROC_ROOT"/[0-9]*; do
+        [ -d "$d/fd" ] || continue
+        pid=${d##*/}
+        hit=0
+        for fd in "$d"/fd/*; do
+            link=$(readlink "$fd" 2>/dev/null) || continue
+            case "$link" in
+            socket:\[*\]) ;;
+            *) continue ;;
+            esac
+            ino=${link#socket:\[}
+            ino=${ino%\]}
+            for i in $inodes; do
+                [ "$i" != "$ino" ] || hit=1
+            done
+            [ "$hit" = 0 ] || break
+        done
+        if [ "$hit" = 1 ]; then
+            name=$(cat "$d/comm" 2>/dev/null || true)
+            printf '%s %s\n' "$pid" "${name:-?}"
+            found=1
+        fi
+    done
+    [ "$found" = 1 ] || printf '%s\n' "- -"
+}
+
+# Системный юнит systemd процесса $1 по /proc/<pid>/cgroup (cgroup v2 «0::/…» или v1
+# «name=systemd»); процессы пользовательского менеджера и сеансов — пусто.
+unit_of_pid() {
+    awk -F: '
+        $2 == "" { v2 = $3 }
+        $2 == "name=systemd" { v1 = $3 }
+        END {
+            p = (v2 != "") ? v2 : v1
+            if (p ~ /\/user@/ || p ~ /^\/user\.slice/) exit
+            n = split(p, c, "/")
+            for (i = n; i >= 1; i--) if (c[i] ~ /.\.service$/) { print c[i]; exit }
+        }' "$PROC_ROOT/$1/cgroup" 2>/dev/null || true
+}
+
+# Имя юнита безопасно для командной строки systemctl.
+valid_unit_name() {
+    case "$1" in
+    "" | -* | *[!A-Za-z0-9@._:-]*) return 1 ;;
+    *.service) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+# Записать отключённую службу: «юнит автозапуск работа». Повтор не добавляется: в
+# списке остаётся состояние до первого отключения.
+record_conflict() {
+    f=$(conflicts_file)
+    mkdir -p "$(dirname "$f")" 2>/dev/null || true
+    if [ -f "$f" ] && awk -v u="$1" '$1 == u { found = 1 } END { exit !found }' "$f"; then
+        return 0
+    fi
+    if printf '%s %s %s\n' "$1" "$2" "$3" >>"$f"; then
+        chown root:root "$f" 2>/dev/null || true
+        chmod 0644 "$f" 2>/dev/null || true
+    else
+        report "не удалось записать $f — вернуть службу $1 можно вручную: systemctl enable --now $1"
+    fi
+}
+
+# Остановить и отключить службу $1, записав прежнее состояние. Сбой — только сообщение:
+# проверка запуска OpenKKM ниже покажет, что порт по-прежнему занят.
+stop_conflicting_unit() {
+    was_enabled=$(systemctl is-enabled "$1" 2>/dev/null || true)
+    was_active=$(systemctl is-active "$1" 2>/dev/null || true)
+    info "останавливаю и отключаю службу $1 (вернуть: sudo sh install.sh --restore-conflicting)"
+    if systemctl disable --now "$1"; then
+        record_conflict "$1" "${was_enabled:-unknown}" "${was_active:-unknown}"
+    else
+        report "не удалось остановить службу $1 — выполните вручную: systemctl disable --now $1"
+    fi
+}
+
+# Проверка порта перед запуском службы (см. начало раздела).
+check_port_conflicts() {
+    port=$(config_port)
+    listeners=$(port_listener_pids "$port")
+    [ -n "$listeners" ] || return 0
+    handled=" "
+    old_ifs=$IFS
+    IFS='
+'
+    for line in $listeners; do
+        IFS=$old_ifs
+        pid=${line%% *}
+        name=${line#* }
+        if [ "$pid" = - ]; then
+            info "ВНИМАНИЕ: порт $port уже слушает программа, которую не удалось определить — проверьте: ss -ltnp | grep :$port"
+            continue
+        fi
+        unit=$(unit_of_pid "$pid")
+        if [ "$unit" = openkkm.service ]; then
+            continue
+        fi
+        case "$name" in
+        openkkm-server*) continue ;;
+        esac
+        info "ВНИМАНИЕ: порт $port уже занят: процесс «$name» (PID $pid)${unit:+, служба systemd $unit} — OpenKKM не сможет его занять"
+        if [ "$pid" = 1 ]; then
+            info "порт открыт самим systemd (активация по сокету): найдите юнит командой systemctl list-sockets и отключите его (systemctl disable --now <юнит>.socket) или укажите другой port в $CONFIG_FILE"
+            continue
+        fi
+        if [ -z "$unit" ] || ! valid_unit_name "$unit"; then
+            info "процесс не относится к системной службе — завершите его и уберите из автозапуска вручную или укажите другой port в $CONFIG_FILE"
+            continue
+        fi
+        case "$handled" in
+        *" $unit "*) continue ;;
+        esac
+        handled="$handled$unit "
+        if [ "$STOP_CONFLICTING" = 1 ]; then
+            stop_conflicting_unit "$unit"
+        elif [ "$PACKAGE_MODE" != 1 ] && is_interactive; then
+            printf 'OpenKKM: остановить и отключить %s? [y/N] ' "$unit"
+            answer=""
+            read -r answer || answer=""
+            case "$answer" in
+            y | Y | yes | YES | д | Д | да | Да | ДА) stop_conflicting_unit "$unit" ;;
+            *) info "служба $unit не тронута. Освободить порт: systemctl disable --now $unit; или укажите другой port в $CONFIG_FILE" ;;
+            esac
+        else
+            info "служба $unit не тронута (установка без вопросов). Освободить порт: systemctl disable --now $unit и systemctl restart openkkm, либо повторите установку с ключом --stop-conflicting (для пакета: sudo OPENKKM_STOP_CONFLICTING=1 apt install ./openkkm_<версия>_amd64.deb); или укажите другой port в $CONFIG_FILE"
+        fi
+    done
+    IFS=$old_ifs
+    return 0
+}
+
+# --restore-conflicting: вернуть службы из списка отключённых (автозапуск и работу — как
+# было до отключения). Список принадлежит root; чужой файл не используется.
+restore_conflicting() {
+    f=$(conflicts_file)
+    if [ ! -s "$f" ]; then
+        info "служб, отключённых установщиком, нет ($f)"
+        return 0
+    fi
+    owner=$(stat -c %U "$f" 2>/dev/null || true)
+    [ "$owner" = root ] || fail "$f принадлежит «$owner», а не root — список не используется; верните службы вручную: systemctl enable --now <служба>"
+    left=""
+    rc=0
+    while read -r unit en act; do
+        [ -n "$unit" ] || continue
+        if ! valid_unit_name "$unit"; then
+            report "в $f недопустимое имя службы «$unit» — пропущено"
+            continue
+        fi
+        ok=1
+        if [ "$en" = enabled ]; then
+            systemctl enable "$unit" || ok=0
+        fi
+        if [ "$act" = active ]; then
+            systemctl start "$unit" || ok=0
+        fi
+        if [ "$ok" = 1 ]; then
+            info "служба $unit возвращена (автозапуск: $en, работа: $act)"
+        else
+            report "службу $unit вернуть не удалось — выполните вручную: systemctl enable --now $unit"
+            left="$left$unit $en $act
+"
+            rc=1
+        fi
+    done <"$f"
+    if [ -n "$left" ]; then
+        printf '%s' "$left" >"$f"
+    else
+        rm -f "$f"
+    fi
+    info "ВНИМАНИЕ: возвращённые службы снова займут порт $(config_port). Чтобы OpenKKM работал одновременно с ними, укажите ему другой port в $CONFIG_FILE и выполните systemctl restart openkkm"
+    return "$rc"
+}
+
 # Для проверок упаковки: только определения функций, без установки.
 if [ "${OPENKKM_INSTALL_SOURCE_ONLY:-}" = 1 ]; then
     # shellcheck disable=SC2317
@@ -857,19 +1113,37 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 # --- Режим: ручная установка или скрипт сопровождения пакета -------------------
-case "${1:-}" in
---package-remove)
+MODE=install
+BIN_ARG=""
+for arg in "$@"; do
+    case "$arg" in
+    --package-remove) MODE=remove ;;
+    --package-configure) MODE=package ;;
+    --restore-conflicting) MODE=restore ;;
+    --stop-conflicting) STOP_CONFLICTING=1 ;;
+    --*) fail "неизвестный ключ $arg. Использование: sudo sh $0 [--stop-conflicting] [путь-к-бинарнику] или sudo sh $0 --restore-conflicting" ;;
+    *)
+        [ -z "$BIN_ARG" ] || fail "лишний аргумент «$arg». Использование: sudo sh $0 [--stop-conflicting] [путь-к-бинарнику]"
+        BIN_ARG=$arg
+        ;;
+    esac
+done
+case "$MODE" in
+remove)
     PACKAGE_MODE=1
     package_remove
     exit 0
     ;;
---package-configure)
+restore)
+    command -v systemctl >/dev/null 2>&1 || fail "не найден systemctl — нужна система с systemd"
+    restore_conflicting || exit 1
+    exit 0
+    ;;
+package)
     PACKAGE_MODE=1
-    shift
     detect_systemd
     detect_previous_install
     ;;
---*) fail "неизвестный ключ $1. Использование: sudo sh $0 [путь-к-бинарнику]" ;;
 *)
     command -v systemctl >/dev/null 2>&1 || fail "не найден systemctl — нужна система с systemd"
     ;;
@@ -881,8 +1155,8 @@ query_service_state
 if [ "$PACKAGE_MODE" = 1 ]; then
     # Пакет кладёт бинарник рядом с этим скриптом (/usr/lib/openkkm/openkkm-server).
     BIN_SRC=$SCRIPT_DIR/openkkm-server
-elif [ "$#" -ge 1 ]; then
-    BIN_SRC=$1
+elif [ -n "$BIN_ARG" ]; then
+    BIN_SRC=$BIN_ARG
 elif [ -f ./openkkm-server-linux-x86_64 ]; then
     BIN_SRC=./openkkm-server-linux-x86_64
 elif [ -f ./openkkm-server ]; then
@@ -941,6 +1215,12 @@ stage_unit_and_rules "$SCRIPT_DIR"
 prepare_config
 # Существующий файл мог быть создан root с правами 0600 — служба его бы не прочитала.
 fix_config_access "$CONFIG_FILE"
+
+# --- Порт OpenKKM занят другой программой? -------------------------------------
+# Без работающего systemd служба не запускается — проверять нечего.
+if [ "$SYSTEMD_OFFLINE" != 1 ]; then
+    check_port_conflicts
+fi
 
 # --- Остановка службы, замена бинарника, юнита и правил udev, запуск с откатом ---
 # auto_start = true выставляется после остановки службы вместе с включением юнита.
