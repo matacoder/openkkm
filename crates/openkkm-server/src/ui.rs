@@ -2108,7 +2108,10 @@ function renderDiagnosticsReport(report) {
 
 function runReportedFix(index) {
   const fix = lastDiagnosticsReport?.checks?.[index]?.fix;
-  if (fix) runDiagnosticFix(fix.action, fix.target || null);
+  if (!fix) return;
+  // Остановка чужой программы — только после явного подтверждения.
+  if (fix.confirm && !window.confirm(fix.confirm)) return;
+  runDiagnosticFix(fix.action, fix.target || null);
 }
 async function loadDiagnosticsPanel() {
   if (diagnosticsBusy) return;

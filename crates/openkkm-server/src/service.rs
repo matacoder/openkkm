@@ -40,6 +40,12 @@ pub async fn run_server_with_desktop(
 /// Регистрация в системе (автозапуск, ярлыки), выполняемая после успешного старта.
 pub(crate) trait DesktopIntegration: Send + Sync {
     fn register(&self, config: &AppConfig, config_path: Option<&std::path::Path>);
+
+    /// Можно ли спросить пользователя (окно на рабочем столе), остановить ли чужую
+    /// программу, занявшую порт. Службе Windows и тестам — нельзя.
+    fn may_ask_about_port_conflict(&self) -> bool {
+        false
+    }
 }
 
 /// Автозапуск текущего пользователя и ярлыки рабочего стола.
@@ -61,6 +67,17 @@ impl DesktopIntegration for SystemDesktopIntegration {
         }
         if let Err(e) = autostart::ensure_desktop_shortcuts() {
             tracing::warn!(error = %e, "Не удалось создать или обновить ярлыки OpenKKM");
+        }
+    }
+
+    fn may_ask_about_port_conflict(&self) -> bool {
+        #[cfg(windows)]
+        {
+            !win_service::is_running_as_service()
+        }
+        #[cfg(not(windows))]
+        {
+            false
         }
     }
 }
@@ -85,13 +102,20 @@ pub(crate) async fn run_server_inner(
     // so the new instance never races with the outgoing process over ATOL USB or INPAS COM handles!
     // Работающий экземпляр останавливается только по его токену захвата из каталога данных.
     let takeover_token = TakeoverToken::read(&config.server.data_dir);
-    let (listener, replaced_prev) = match bind_at_startup(
-        http_addr,
-        &takeover_token,
-        takeover_forbidden(),
-    )
-    .await?
-    {
+    let first_bind = bind_at_startup(http_addr, &takeover_token, takeover_forbidden()).await;
+    let bound = match first_bind {
+        // Порт занят чужой программой: с подтверждения пользователя она останавливается,
+        // и порт занимается ещё раз. Другой экземпляр OpenKKM так не останавливается.
+        Err(e)
+            if integration.may_ask_about_port_conflict()
+                && ask_to_free_port(http_addr.port(), config_path.as_deref(), &config).await =>
+        {
+            tracing::info!(error = %e, "Программа, занимавшая порт, остановлена — повторяю запуск");
+            bind_at_startup(http_addr, &takeover_token, takeover_forbidden()).await?
+        }
+        other => other?,
+    };
+    let (listener, replaced_prev) = match bound {
         StartupBind::Bound(listener, replaced) => (listener, replaced),
         StartupBind::AlreadyRunning => {
             // Установленная копия, запущенная скачанной: OpenKKM уже работает на порту —
@@ -678,6 +702,29 @@ pub(crate) async fn graceful_bind(
     wait_for_port(addr, wait).await
 }
 
+/// Спросить пользователя, остановить ли чужую программу на порту (окно Windows).
+/// `true` — остановлена.
+async fn ask_to_free_port(
+    port: u16,
+    config_path: Option<&std::path::Path>,
+    config: &AppConfig,
+) -> bool {
+    let config_path = config_path.map(std::path::Path::to_path_buf);
+    let record = crate::port_conflict::record_path(&config.server.data_dir);
+    tokio::task::spawn_blocking(move || {
+        crate::port_conflict::offer_to_free_port(port, config_path.as_deref(), record.as_deref())
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Кто занимает порт по данным ОС (для журнала и текста ошибки).
+fn port_owner_summary(port: u16) -> String {
+    crate::port_conflict::summarize(&crate::port_conflict::find_port_owners(port))
+        .map(|s| format!(" Порт занимает: {s}."))
+        .unwrap_or_default()
+}
+
 /// Ждать освобождения порта не дольше `wait`.
 async fn wait_for_port(
     addr: SocketAddr,
@@ -762,11 +809,16 @@ async fn bind_or_replace_previous_instance(
         if e.kind() == std::io::ErrorKind::AddrInUse && e.to_string().starts_with(FOREIGN_PORT_OWNER)
         {
             OpenKkmError::Internal(format!(
-                "Порт {addr} занят другой программой (это не OpenKKM): {e}. Закройте её или \
-                 укажите в настройках OpenKKM другой порт (server.port), затем запустите OpenKKM снова."
+                "Порт {addr} занят другой программой (это не OpenKKM): {e}.{} Закройте её или \
+                 укажите в настройках OpenKKM другой порт (server.port), затем запустите OpenKKM снова.",
+                port_owner_summary(addr.port())
             ))
         } else if e.kind() == std::io::ErrorKind::AddrInUse {
-            OpenKkmError::Internal(port_busy_message(addr, &e.to_string()))
+            OpenKkmError::Internal(format!(
+                "{}{}",
+                port_busy_message(addr, &e.to_string()),
+                port_owner_summary(addr.port())
+            ))
         } else {
             OpenKkmError::Internal(format!("Не удалось открыть HTTP-порт {addr}: {e}"))
         }
@@ -917,6 +969,11 @@ pub mod win_service {
         std::sync::atomic::AtomicBool::new(false);
 
     define_windows_service!(ffi_service_main, service_main);
+
+    /// Процесс запущен диспетчером служб Windows (окна пользователю показывать нельзя).
+    pub fn is_running_as_service() -> bool {
+        SERVICE_CFG_PATH.get().is_some()
+    }
 
     pub fn dispatch(config_path: PathBuf, explicit: bool) -> openkkm_core::Result<()> {
         let _ = SERVICE_CFG_PATH.set(config_path);

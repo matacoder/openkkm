@@ -8,6 +8,7 @@ pub mod http;
 pub mod library_paths;
 pub mod manager;
 pub mod peripherals;
+pub mod port_conflict;
 pub mod service;
 pub mod swagger;
 pub mod telemetry;

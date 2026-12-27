@@ -6,6 +6,7 @@
 //! requires administrator privileges to stop/disable).
 
 use crate::manager::DeviceManager;
+use crate::port_conflict::{PortListeners, PortOwner, Resolution};
 use openkkm_core::config::{DeviceKind, TransportConfig};
 use openkkm_core::driver::DeviceHealth;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,9 @@ pub struct DiagnosticFixAction {
     pub target: Option<String>,
     /// Whether this fix may trigger a Windows UAC administrator prompt.
     pub needs_admin: bool,
+    /// Вопрос, который веб-панель задаёт перед выполнением (остановка чужой программы).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,7 +300,12 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
     let snaps = manager.snapshots();
     let busy_online = manager.busy_online_endpoints();
 
-    let (procs, services, dc_port, dc_listening, locked_ports) =
+    let mut http_ports = vec![cfg.server.port];
+    if let Some(p) = cfg.server.https_port.filter(|p| *p != cfg.server.port) {
+        http_ports.push(p);
+    }
+    let record_path = crate::port_conflict::record_path(&cfg.server.data_dir);
+    let (procs, services, dc_port, dc_listening, locked_ports, port_owners, configured_serial) =
         tokio::task::spawn_blocking(move || {
             let procs = list_running_processes();
             let services = list_running_windows_services();
@@ -348,10 +357,34 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
                 }
             }
 
-            (procs, services, dc_port, dc_listening, locked)
+            let port_owners: Vec<(u16, PortListeners)> = http_ports
+                .iter()
+                .map(|p| (*p, crate::port_conflict::find_port_owners(*p)))
+                .collect();
+            let configured_serial = configured_serial_devices(&cfg.devices);
+
+            (
+                procs,
+                services,
+                dc_port,
+                dc_listening,
+                locked,
+                port_owners,
+                configured_serial,
+            )
         })
         .await
-        .unwrap_or_else(|_| (Vec::new(), Vec::new(), 9015, false, Vec::new()));
+        .unwrap_or_else(|_| {
+            (
+                Vec::new(),
+                Vec::new(),
+                9015,
+                false,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        });
 
     let mut checks = Vec::new();
 
@@ -452,6 +485,7 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
                 label: label.to_string(),
                 target: Some(svc.name.clone()),
                 needs_admin: true,
+                confirm: None,
             }),
         });
     }
@@ -525,6 +559,7 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
                 label: label.to_string(),
                 target: Some(p.pid.to_string()),
                 needs_admin,
+                confirm: None,
             }),
         });
     }
@@ -554,6 +589,7 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
                 label: format!("Переключить на 127.0.0.1:{dc_port}"),
                 target: Some(format!("http://127.0.0.1:{dc_port}")),
                 needs_admin: false,
+                confirm: None,
             }),
         });
     } else if let Some(ref dll_p) = dc_dll_path {
@@ -576,6 +612,7 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
                     label: format!("Переключить №{} на DualConnector.dll",d.num_device),
                     target: Some(d.num_device.to_string()),
                     needs_admin: false,
+                    confirm: None,
                 }),
             });
         }
@@ -604,8 +641,46 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
                 label: "Проверить и переподключить".to_string(),
                 target: Some(port.clone()),
                 needs_admin: false,
+                confirm: None,
             }),
         });
+    }
+
+    // 4a. HTTP-порт OpenKKM слушает ещё и другая программа (например, она обновилась и
+    // снова заняла порт на другом адресе) — учётная система может попадать к ней.
+    for (port, listeners) in &port_owners {
+        for owner in &listeners.owners {
+            let resolution = crate::port_conflict::decide(owner);
+            if resolution == Resolution::OpenKkm {
+                continue;
+            }
+            checks.push(port_owner_check(
+                *port,
+                owner,
+                &resolution,
+                &locked_ports,
+                &configured_serial,
+            ));
+        }
+        if listeners.unidentified
+            && listeners
+                .owners
+                .iter()
+                .all(|o| crate::port_conflict::decide(o) == Resolution::OpenKkm)
+        {
+            checks.push(DiagnosticCheck {
+                id: format!("port-owner-{port}-unknown"),
+                title: format!("Порт HTTP {port} слушает ещё одна программа"),
+                severity: "warn".to_string(),
+                details: format!(
+                    "Кроме OpenKKM порт {port} слушает процесс, который OpenKKM определить не может (нет прав)."
+                ),
+                recommendation: format!(
+                    "Посмотрите владельца от администратора: sudo ss -ltnp | grep :{port} (Linux) или netstat -ano | findstr :{port} (Windows)."
+                ),
+                fix: None,
+            });
+        }
     }
 
     // 5. Slot numbering check (sole KKT != 1 or sole acquiring != 2)
@@ -637,6 +712,7 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
                 label: "Привести слоты к №1 / №2".to_string(),
                 target: None,
                 needs_admin: false,
+                confirm: None,
             }),
         });
     }
@@ -668,6 +744,7 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
                 label: "Переподключить все устройства".to_string(),
                 target: None,
                 needs_admin: false,
+                confirm: None,
             }),
         });
     }
@@ -687,9 +764,47 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
         });
     }
 
+    // Отключённое OpenKKM по просьбе пользователя можно вернуть.
+    if let Some(path) = &record_path {
+        match crate::port_conflict::DisabledRecord::load(path) {
+            Ok(rec) if !rec.entries.is_empty() => checks.push(disabled_programs_check(&rec)),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "Список отключённых программ не прочитан"),
+        }
+    }
+
+    // Службы, отключённые установщиком Linux, возвращает только он (нужны права root).
+    if !cfg!(windows) && !cfg.server.data_dir.is_empty() {
+        let list = std::path::Path::new(&cfg.server.data_dir)
+            .join(crate::port_conflict::LINUX_CONFLICTS_FILE);
+        if let Ok(text) = std::fs::read_to_string(&list) {
+            let units = crate::port_conflict::parse_linux_conflicts_list(&text);
+            if !units.is_empty() {
+                checks.push(DiagnosticCheck {
+                    id: "disabled-programs".to_string(),
+                    title: "Службы, отключённые установщиком OpenKKM".to_string(),
+                    severity: "ok".to_string(),
+                    details: format!(
+                        "При установке остановлены и отключены службы, занимавшие порт OpenKKM: {}.",
+                        units.join(", ")
+                    ),
+                    recommendation: "Вернуть их: sudo sh install.sh --restore-conflicting (для \
+                                     установки пакетом — sudo sh /usr/lib/openkkm/install.sh \
+                                     --restore-conflicting). Они снова займут порт — сначала \
+                                     укажите OpenKKM другой порт (server.port)."
+                        .to_string(),
+                    fix: None,
+                });
+            }
+        }
+    }
+
     let err_count = checks.iter().filter(|c| c.severity == "error").count();
     let warn_count = checks.iter().filter(|c| c.severity == "warn").count();
-    let fixable_count = checks.iter().filter(|c| c.fix.is_some()).count();
+    let fixable_count = checks
+        .iter()
+        .filter(|c| c.severity != "ok" && c.fix.is_some())
+        .count();
 
     let (overall, summary) = if err_count > 0 {
         (
@@ -714,6 +829,139 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
         fixable_count,
         checked_at: chrono::Utc::now().to_rfc3339(),
         checks,
+    }
+}
+
+/// Последовательные порты настроенных устройств (на Linux — с раскрытием ссылок
+/// `/dev/serial/by-id/…`), для сравнения с портами, открытыми владельцем HTTP-порта.
+fn configured_serial_devices(devices: &[openkkm_core::config::DeviceConfig]) -> Vec<String> {
+    let mut out = Vec::new();
+    for dev in devices.iter().filter(|d| d.enabled) {
+        if let TransportConfig::Serial { port, .. } = &dev.transport {
+            let c = openkkm_transport::serial::canonical_port_name(port);
+            let real = std::fs::canonicalize(&c)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| c.clone());
+            for v in [c, real] {
+                if !out.contains(&v) {
+                    out.push(v);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Проверка «Порт HTTP занят другой программой».
+fn port_owner_check(
+    port: u16,
+    owner: &PortOwner,
+    resolution: &Resolution,
+    locked_com: &[(String, String)],
+    configured_serial: &[String],
+) -> DiagnosticCheck {
+    let who = crate::port_conflict::describe(owner);
+    let mut details = format!(
+        "Порт {port} слушает программа {who}. Она мешает работе OpenKKM: учётная система может \
+         обращаться к ней вместо OpenKKM, а после перезапуска OpenKKM не сможет занять порт."
+    );
+    let held: Vec<&str> = owner
+        .serial_devices
+        .iter()
+        .filter(|d| configured_serial.iter().any(|c| c == *d))
+        .map(String::as_str)
+        .collect();
+    if !held.is_empty() {
+        details.push_str(&format!(
+            " Эта же программа держит порт настроенного устройства: {}.",
+            held.join(", ")
+        ));
+    } else if !locked_com.is_empty() {
+        let ports: Vec<&str> = locked_com.iter().map(|(p, _)| p.as_str()).collect();
+        details.push_str(&format!(
+            " Заняты и порты устройств ({}) — вероятно, их держит эта же программа.",
+            ports.join(", ")
+        ));
+    }
+    let confirm = format!(
+        "{}\n\nOpenKKM остановит её и отключит автозапуск. Вернуть: «Диагностика» → «Вернуть отключённую программу».",
+        crate::port_conflict::confirm_text(port, owner)
+            .split("\n\n")
+            .next()
+            .unwrap_or_default()
+    );
+    let action = |label: &str| DiagnosticFixAction {
+        action: "stop_port_owner".to_string(),
+        label: label.to_string(),
+        target: Some(owner.pid.to_string()),
+        needs_admin: true,
+        confirm: Some(confirm.clone()),
+    };
+    let (recommendation, fix) = match resolution {
+        Resolution::StopService(svc) => (
+            format!(
+                "Остановите службу «{}» и отключите её автозапуск (потребуется подтверждение \
+                 администратора) или укажите OpenKKM другой порт (server.port).",
+                svc.display_name
+            ),
+            Some(action("Остановить службу и отключить автозапуск")),
+        ),
+        Resolution::TerminateProcess => (
+            "Завершите программу и уберите её из автозапуска или укажите OpenKKM другой порт \
+             (server.port)."
+                .to_string(),
+            Some(action("Завершить программу и отключить автозапуск")),
+        ),
+        Resolution::InfoOnly(why) => (
+            format!(
+                "OpenKKM не останавливает её сам: {why}. Либо укажите OpenKKM другой порт (server.port)."
+            ),
+            None,
+        ),
+        Resolution::OpenKkm => (
+            "Укажите OpenKKM другой порт (server.port).".to_string(),
+            None,
+        ),
+    };
+    DiagnosticCheck {
+        id: format!("port-owner-{port}-{}", owner.pid),
+        title: format!("Порт HTTP {port} занят другой программой"),
+        severity: "error".to_string(),
+        details,
+        recommendation,
+        fix,
+    }
+}
+
+/// Проверка «OpenKKM отключил программы» с кнопкой возврата.
+fn disabled_programs_check(rec: &crate::port_conflict::DisabledRecord) -> DiagnosticCheck {
+    let list: Vec<String> = rec
+        .entries
+        .iter()
+        .map(crate::port_conflict::DisabledEntry::describe)
+        .collect();
+    DiagnosticCheck {
+        id: "disabled-programs".to_string(),
+        title: "Программы, отключённые OpenKKM".to_string(),
+        severity: "ok".to_string(),
+        details: format!(
+            "По вашему подтверждению OpenKKM остановил и отключил: {}.",
+            list.join("; ")
+        ),
+        recommendation: "Если программа снова нужна, верните её. Она опять займёт порт, поэтому \
+                         сначала укажите OpenKKM другой порт (server.port)."
+            .to_string(),
+        fix: Some(DiagnosticFixAction {
+            action: "restore_disabled_programs".to_string(),
+            label: "Вернуть отключённую программу".to_string(),
+            target: None,
+            needs_admin: cfg!(windows),
+            confirm: Some(
+                "Вернуть автозапуск и запустить отключённые программы? Они снова займут порт \
+                 OpenKKM, если он не изменён."
+                    .to_string(),
+            ),
+        }),
     }
 }
 
@@ -839,6 +1087,68 @@ pub async fn apply_diagnostic_fix(
                     steps.push(format!(
                         "Не удалось переключить INPAS на DualConnector.dll: {e}"
                     ));
+                }
+            }
+        }
+        "stop_port_owner" => {
+            let pid = req
+                .target
+                .as_deref()
+                .and_then(|s| s.trim().parse::<u32>().ok());
+            let cfg = manager.config_snapshot().await;
+            let record = crate::port_conflict::record_path(&cfg.server.data_dir);
+            let mut ports = vec![cfg.server.port];
+            ports.extend(cfg.server.https_port);
+            let res = tokio::task::spawn_blocking(move || {
+                // Решение принимается заново по текущим данным ОС: PID должен по-прежнему
+                // слушать порт OpenKKM, и его можно остановить.
+                let Some(pid) = pid else {
+                    return Err("Некорректный PID процесса".to_string());
+                };
+                let owner = ports
+                    .iter()
+                    .flat_map(|p| crate::port_conflict::find_port_owners(*p).owners)
+                    .find(|o| o.pid == pid)
+                    .ok_or_else(|| format!("Процесс PID {pid} уже не занимает порт OpenKKM"))?;
+                let resolution = crate::port_conflict::decide(&owner);
+                if !resolution.is_actionable() {
+                    return Err(format!(
+                        "OpenKKM не останавливает {}",
+                        crate::port_conflict::describe(&owner)
+                    ));
+                }
+                crate::port_conflict::stop_owner(&owner, &resolution, record.as_deref())
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Ошибка выполнения: {e}")));
+            match res {
+                Ok(msg) => {
+                    steps.push(msg);
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    let (re_ok, re_tot) = manager.reconnect_all_devices().await;
+                    steps.push(format!("Онлайн после переподключения: {re_ok} из {re_tot}"));
+                }
+                Err(e) => {
+                    ok = false;
+                    steps.push(e);
+                }
+            }
+        }
+        "restore_disabled_programs" => {
+            let cfg = manager.config_snapshot().await;
+            let res = match crate::port_conflict::record_path(&cfg.server.data_dir) {
+                Some(path) => {
+                    tokio::task::spawn_blocking(move || crate::port_conflict::restore_all(&path))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Ошибка выполнения: {e}")))
+                }
+                None => Err("Каталог данных не задан".to_string()),
+            };
+            match res {
+                Ok(msg) => steps.push(msg),
+                Err(e) => {
+                    ok = false;
+                    steps.push(e);
                 }
             }
         }
@@ -1207,7 +1517,7 @@ $result = 'OK'
 /// bringing the Windows UAC dialog cleanly to the foreground without flashing a console window.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn launch_elevated_powershell(params: &str) -> bool {
+pub(crate) fn launch_elevated_powershell(params: &str) -> bool {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -1250,7 +1560,7 @@ const MAX_ELEVATED_COMMAND_LINE: usize = 32_000;
 
 /// Кодирование скрипта для `powershell.exe -EncodedCommand` (base64 от UTF-16LE).
 #[cfg_attr(not(windows), allow(dead_code))]
-fn encode_powershell_command(script: &str) -> String {
+pub(crate) fn encode_powershell_command(script: &str) -> String {
     use base64::Engine;
     let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -1258,7 +1568,7 @@ fn encode_powershell_command(script: &str) -> String {
 
 /// Параметры для повышенного PowerShell; `None`, если команда не помещается в лимит.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn elevated_powershell_params(script: &str) -> Option<String> {
+pub(crate) fn elevated_powershell_params(script: &str) -> Option<String> {
     let params = format!(
         "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}",
         encode_powershell_command(script)
@@ -1270,8 +1580,74 @@ fn elevated_powershell_params(script: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn foreign_owner() -> PortOwner {
+        PortOwner {
+            pid: 4321,
+            name: "cash-http.exe".into(),
+            exe_path: Some(r"C:\Program Files\Vendor\cash-http.exe".into()),
+            services: vec![crate::port_conflict::ServiceRef {
+                name: "VendorHttp".into(),
+                display_name: "Касса HTTP".into(),
+            }],
+            serial_devices: vec!["/dev/ttyACM0".into()],
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn elevated_script_is_passed_inline_not_via_temp_file() -> Result<(), Box<dyn std::error::Error>> {
+    fn port_owner_check_offers_stop_with_confirmation() {
+        let o = foreign_owner();
+        let r = Resolution::StopService(o.services[0].clone());
+        let c = port_owner_check(5893, &o, &r, &[("COM3".into(), "занят".into())], &[]);
+        assert_eq!(c.title, "Порт HTTP 5893 занят другой программой");
+        assert_eq!(c.severity, "error");
+        assert!(c.details.contains("«cash-http.exe»"));
+        assert!(c.details.contains("служба «Касса HTTP» (VendorHttp)"));
+        assert!(c.details.contains("COM3"), "{}", c.details);
+        let fix = c
+            .fix
+            .as_ref()
+            .map(|f| (f.action.as_str(), f.target.as_deref(), f.confirm.is_some()));
+        assert_eq!(fix, Some(("stop_port_owner", Some("4321"), true)));
+    }
+
+    #[test]
+    fn port_owner_check_names_held_device_port_and_gives_no_fix_for_info_only() {
+        let o = foreign_owner();
+        let r = Resolution::InfoOnly("так нельзя".into());
+        let c = port_owner_check(5893, &o, &r, &[], &["/dev/ttyACM0".into()]);
+        assert!(c
+            .details
+            .contains("держит порт настроенного устройства: /dev/ttyACM0"));
+        assert!(c.recommendation.contains("так нельзя"));
+        assert!(c.fix.is_none());
+    }
+
+    #[test]
+    fn disabled_programs_check_offers_restore() {
+        let rec = crate::port_conflict::DisabledRecord {
+            entries: vec![crate::port_conflict::DisabledEntry::WindowsService {
+                name: "VendorHttp".into(),
+                display_name: "Касса HTTP".into(),
+                previous_start: "auto".into(),
+            }],
+        };
+        let c = disabled_programs_check(&rec);
+        assert_eq!(c.severity, "ok");
+        assert!(c.details.contains("Касса HTTP"));
+        let fix = c
+            .fix
+            .as_ref()
+            .map(|f| (f.action.as_str(), f.label.as_str()));
+        assert_eq!(
+            fix,
+            Some(("restore_disabled_programs", "Вернуть отключённую программу"))
+        );
+    }
+
+    #[test]
+    fn elevated_script_is_passed_inline_not_via_temp_file() -> Result<(), Box<dyn std::error::Error>>
+    {
         use base64::Engine;
         let script = "$ErrorActionPreference = 'Stop'\nsc.exe stop 'Служба' | Out-Null\n";
         let params = elevated_powershell_params(script).ok_or("не поместилось")?;
