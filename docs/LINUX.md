@@ -110,6 +110,7 @@ sudo apt remove openkkm          # или: sudo dnf remove openkkm
 
 ```sh
 sudo rm -rf /var/lib/openkkm
+sudo rm -rf /var/lib/openkkm-installer   # список отключённых установщиком служб
 sudo userdel openkkm             # при необходимости
 ```
 
@@ -226,8 +227,18 @@ sudo OPENKKM_STOP_CONFLICTING=1 apt install ./openkkm_<версия>_amd64.deb
 systemd (активация по сокету, PID 1 — установщик подскажет `systemctl list-sockets`), и
 процессы, не относящиеся к системной службе (их нужно закрыть вручную).
 
-Отключённые установщиком службы записываются в `/var/lib/openkkm/disabled-conflicts.list`
-(служба, прежние автозапуск и состояние работы). Вернуть их:
+Отключённые установщиком службы записываются в
+`/var/lib/openkkm-installer/disabled-conflicts.list` (служба, прежние автозапуск и
+состояние работы). Каталог `/var/lib/openkkm-installer` принадлежит `root` (0755), писать в
+него может только `root`; каталог данных службы `/var/lib/openkkm` для списка не
+используется — его владелец пользователь `openkkm`, и подложенная им символическая ссылка
+(например, на журнал команд или конфигурацию) испортила бы чужой файл. Установщик не
+следует символическим ссылкам: если каталог или файл списка — ссылка, не обычный файл или
+принадлежит не `root`, список не используется, а установщик печатает команду для ручного
+возврата. Список записывается атомарно (временный файл в том же каталоге и `mv`). Список
+сборок до 0.8.0 (`/var/lib/openkkm/disabled-conflicts.list`) не читается — перечисленные в
+нём службы при необходимости верните вручную (`sudo systemctl enable --now <служба>`).
+Вернуть отключённое:
 
 ```sh
 sudo sh install.sh --restore-conflicting
@@ -252,6 +263,7 @@ OpenKKM работает от непривилегированного поль�
 | `/usr/local/bin/openkkm-server` | исполняемый файл |
 | `/etc/openkkm/openkkm.toml` | конфигурация; права 0600 — в ней пароли доступа и ключи API |
 | `/var/lib/openkkm` | журналы, WAL команд (`commands_wal.jsonl`), сертификаты TLS |
+| `/var/lib/openkkm-installer` | список служб, отключённых установщиком (только `root`) |
 | `/etc/systemd/system/openkkm.service` | юнит systemd |
 | `/etc/udev/rules.d/99-openkkm.rules` | права доступа к USB-устройствам |
 | `/usr/lib/openkkm` | только при установке пакетом: файлы пакета (бинарник, юнит, правила, `install.sh`), из которых ставится служба |
