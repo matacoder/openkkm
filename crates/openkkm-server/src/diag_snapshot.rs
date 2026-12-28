@@ -141,12 +141,12 @@ pub struct BridgeDiag {
     pub powershell: Bitness,
     /// Разрядность процесса моста по `[IntPtr]::Size`.
     pub process: Bitness,
-    /// Версия Windows PowerShell (`5.1.x`), только цифры и точки.
+    /// Числа версии Windows PowerShell (`[5, 1, 26100, 1]`), каждое не больше 65535.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ps_version: Option<String>,
-    /// Версия CLR .NET (`4.0.30319.x`), только цифры и точки.
+    pub ps_version: Option<Vec<u32>>,
+    /// Числа версии CLR .NET (`[4, 0, 30319, 42000]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clr_version: Option<String>,
+    pub clr_version: Option<Vec<u32>>,
     /// Этап моста из белого списка (`load`, `init`, `exchange`, `worker_timeout` …).
     pub stage: String,
     /// Код `InitResources`/`Exchange`.
@@ -162,9 +162,9 @@ pub struct DcDllDiag {
     pub found: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<DllLocation>,
-    /// Версия файла `a.b.c.d`.
+    /// Числа версии файла из `VS_FIXEDFILEINFO` (`[1, 4, 2, 10]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_version: Option<String>,
+    pub file_version: Option<Vec<u16>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pe: Option<PeBitness>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -283,9 +283,9 @@ pub struct DiagSnapshot {
     pub failing_checks: Vec<CheckDiag>,
     pub app_version: String,
     pub os: String,
-    /// Версия ОС: `основная.сборка` (например, `10.26100`).
+    /// Числа версии ОС: основная и сборка (например, `[10, 26100]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub os_version: Option<String>,
+    pub os_version: Option<Vec<u32>>,
     pub arch: String,
 }
 
@@ -372,34 +372,27 @@ pub struct DiagFacts {
 // Обезличивание.
 // ---------------------------------------------------------------------------------------
 
-/// Похоже на адрес IPv4: четыре части по 1–3 цифры, каждая не больше 255.
-pub fn looks_like_ipv4(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('.').collect();
-    parts.len() == 4
-        && parts.iter().all(|p| {
-            (1..=3).contains(&p.len())
-                && p.bytes().all(|b| b.is_ascii_digit())
-                && p.parse::<u16>().is_ok_and(|n| n <= 255)
+/// Предел части версии PowerShell, CLR и файла PE (`System.Version`, `VS_FIXEDFILEINFO`).
+pub const MAX_VERSION_PART: u32 = 65_535;
+
+/// Числа версии из структурированного источника: 1–4 части, каждая не больше `max`.
+pub fn bounded_version(parts: &[u32], max: u32) -> Option<Vec<u32>> {
+    ((1..=4).contains(&parts.len()) && parts.iter().all(|p| *p <= max)).then(|| parts.to_vec())
+}
+
+/// Числа версии из строки ОС вида `6.8.0` (только цифры и точки, 1–4 части).
+fn dotted_numbers(s: &str) -> Option<Vec<u32>> {
+    let parts: Vec<u32> = s
+        .split('.')
+        .map(|p| {
+            if (1..=9).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()) {
+                p.parse().ok()
+            } else {
+                None
+            }
         })
-}
-
-/// Версия вида `a.b[.c[.d]]` из цифр (до 4 частей, каждая до 6 цифр). Строка вида адреса
-/// IPv4 не принимается (коллектор её тоже отбрасывает).
-pub fn sanitize_version(raw: &str) -> Option<String> {
-    let v = raw.trim();
-    let parts: Vec<&str> = v.split('.').collect();
-    let ok = (1..=4).contains(&parts.len())
-        && parts
-            .iter()
-            .all(|p| (1..=6).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
-        && !looks_like_ipv4(v);
-    ok.then(|| v.to_string())
-}
-
-/// Версия файла. Четыре числа вида адреса IPv4 (`1.4.2.10`) не передаются совсем: строку
-/// нельзя отличить от адреса, а сокращённая версия всё равно была бы частью адреса.
-pub fn sanitize_file_version(raw: &str) -> Option<String> {
-    sanitize_version(raw)
+        .collect::<Option<_>>()?;
+    bounded_version(&parts, u32::MAX)
 }
 
 /// Этап драйвера — только известные значения.
@@ -559,34 +552,32 @@ fn vendor_process_name(name: &str, exe: &str) -> Option<String> {
     ok.then(|| file.to_string())
 }
 
-/// Версия ОС `основная.сборка` из ответов sysinfo (`11 (26100)`/`10.0.26100`, `26100`).
-pub fn sanitize_os_version(os_version: Option<&str>, kernel: Option<&str>) -> Option<String> {
+/// Версия ОС `[основная, сборка]` из ответов sysinfo (`11 (26100)`, `26100`); на Linux —
+/// основная версия дистрибутива и числа версии ядра (`6.8.0` из `6.8.0-45-generic`).
+pub fn sanitize_os_version(os_version: Option<&str>, kernel: Option<&str>) -> Option<Vec<u32>> {
     // Основная версия ОС: 1–2 цифры в начале (`11 (26100)`, `24.04`), за ними — конец
     // строки, пробел или точка (иначе это часть длинного числа).
     let major = os_version.and_then(|s| {
         let s = s.trim_start();
         let d: String = s.chars().take_while(char::is_ascii_digit).collect();
         let next = s[d.len()..].chars().next();
-        ((1..=2).contains(&d.len()) && matches!(next, None | Some(' ' | '.'))).then_some(d)
+        ((1..=2).contains(&d.len()) && matches!(next, None | Some(' ' | '.')))
+            .then(|| d.parse::<u32>().ok())
+            .flatten()
     });
-    // Номер сборки (Windows — `26100`) или версия ядра (Linux — `6.8.0` из `6.8.0-45-…`):
-    // строка целиком должна быть числом или версией.
+    // Номер сборки (Windows — `26100`) или версия ядра: строка целиком — число или версия.
     let build = kernel.and_then(|k| {
         let k = k.trim();
-        if k.bytes().all(|b| b.is_ascii_digit()) {
-            (1..=6).contains(&k.len()).then(|| k.to_string())
-        } else if cfg!(windows) {
+        if cfg!(windows) && !k.bytes().all(|b| b.is_ascii_digit()) {
             None
         } else {
-            sanitize_version(k.split(['-', '+']).next().unwrap_or(""))
+            dotted_numbers(k.split(['-', '+']).next().unwrap_or(""))
         }
     });
-    match (major, build) {
-        (Some(m), Some(b)) => Some(format!("{m}.{b}")),
-        (Some(m), None) => Some(m),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
+    let mut out: Vec<u32> = major.into_iter().collect();
+    out.extend(build.unwrap_or_default());
+    out.truncate(4);
+    (!out.is_empty()).then_some(out)
 }
 
 /// Текст ошибки говорит о занятом последовательном порте (`COM6: Отказано в доступе`,
@@ -614,8 +605,14 @@ pub fn build_snapshot(f: &DiagFacts) -> DiagSnapshot {
             Some(8) => Bitness::X64,
             _ => Bitness::Unknown,
         },
-        ps_version: t.ps_version.as_deref().and_then(sanitize_version),
-        clr_version: t.clr_version.as_deref().and_then(sanitize_version),
+        ps_version: t
+            .ps_version
+            .as_deref()
+            .and_then(|v| bounded_version(v, MAX_VERSION_PART)),
+        clr_version: t
+            .clr_version
+            .as_deref()
+            .and_then(|v| bounded_version(v, MAX_VERSION_PART)),
         stage: sanitize_stage(&t.stage).unwrap_or_else(|| "other".to_string()),
         code: t.code.clamp(-99_999, 99_999),
         bad_image_format: t.bad_image_format,
@@ -631,8 +628,8 @@ pub fn build_snapshot(f: &DiagFacts) -> DiagSnapshot {
         file_version: f
             .dll_pe
             .as_ref()
-            .and_then(|pe| pe.file_version.as_deref())
-            .and_then(sanitize_file_version),
+            .and_then(|pe| pe.file_version)
+            .map(|v| v.to_vec()),
         pe: f.dll_pe.as_ref().map(|pe| pe.bitness),
         dotnet: f.dll_pe.as_ref().map(|pe| pe.dotnet),
         bridge,
@@ -1216,16 +1213,14 @@ mod tests {
     #[test]
     fn sanitizers_keep_only_allowlisted_shapes() {
         assert_eq!(
-            sanitize_version("5.1.26100.2161"),
-            Some("5.1.26100.2161".into())
+            bounded_version(&[5, 1, 26100, 2161], MAX_VERSION_PART),
+            Some(vec![5, 1, 26100, 2161])
         );
-        assert_eq!(
-            sanitize_version("4.0.30319.42000"),
-            Some("4.0.30319.42000".into())
-        );
-        assert_eq!(sanitize_version("1.2.3.4.5"), None);
-        assert_eq!(sanitize_version("1.2-beta"), None);
-        assert_eq!(sanitize_version("1234567.1"), None);
+        assert_eq!(bounded_version(&[1, 2, 3, 4, 5], MAX_VERSION_PART), None);
+        assert_eq!(bounded_version(&[], MAX_VERSION_PART), None);
+        assert_eq!(bounded_version(&[1, 70_000], MAX_VERSION_PART), None);
+        assert_eq!(dotted_numbers("6.8.0"), Some(vec![6, 8, 0]));
+        assert_eq!(dotted_numbers("6.8 Иван"), None);
         assert_eq!(sanitize_port_name("COM6"), "COM6");
         assert_eq!(sanitize_port_name(r"\\.\COM12"), "COM12");
         assert_eq!(sanitize_port_name("/dev/ttyUSB0"), "tty");
@@ -1244,7 +1239,7 @@ mod tests {
         assert_eq!(sanitize_stage("evil"), None);
         assert_eq!(
             sanitize_os_version(Some("11 (26100)"), Some("26100")),
-            Some("11.26100".into())
+            Some(vec![11, 26100])
         );
         assert_eq!(sanitize_os_version(None, None), None);
     }
@@ -1300,7 +1295,7 @@ mod tests {
             dll_pe: Some(PeInfo {
                 bitness: PeBitness::X86,
                 dotnet: true,
-                file_version: Some("1.0.0.0 Иван".into()),
+                file_version: Some([1, 4, 2, 10]),
             }),
             bridge: Some(BridgeTrace {
                 stage: "exchange".into(),
@@ -1308,8 +1303,8 @@ mod tests {
                 bad_image_format: false,
                 powershell_x86: Some(true),
                 bitness_retry: false,
-                ps_version: Some("5.1.26100.1 C:\\Users\\Иван".into()),
-                clr_version: Some("4.0.30319.42000".into()),
+                ps_version: Some(vec![5, 1, 26100, 99_999]),
+                clr_version: Some(vec![4, 0, 30319, 42000]),
                 ptr_size: Some(4),
             }),
             services: vec![
@@ -1402,13 +1397,17 @@ mod tests {
         let dll = snap.dc_dll.as_ref();
         assert_eq!(dll.and_then(|d| d.location), Some(DllLocation::Other));
         assert_eq!(dll.and_then(|d| d.pe), Some(PeBitness::X86));
-        assert_eq!(dll.and_then(|d| d.file_version.clone()), None);
+        // Версия файла вида адреса IPv4 передаётся: это числа, а не текст.
+        assert_eq!(
+            dll.and_then(|d| d.file_version.clone()),
+            Some(vec![1, 4, 2, 10])
+        );
         let bridge = dll.and_then(|d| d.bridge.clone());
         assert_eq!(bridge.as_ref().map(|b| b.powershell), Some(Bitness::X86));
         assert_eq!(bridge.as_ref().and_then(|b| b.ps_version.clone()), None);
         assert_eq!(
             bridge.and_then(|b| b.clr_version),
-            Some("4.0.30319.42000".into())
+            Some(vec![4, 0, 30319, 42000])
         );
         assert_eq!(
             snap.dc_service.map(|s| (s.state, s.http_answers)),
@@ -1437,7 +1436,7 @@ mod tests {
                 "other"
             ]
         );
-        assert_eq!(snap.os_version.as_deref(), Some("11.26100"));
+        assert_eq!(snap.os_version, Some(vec![11, 26100]));
         Ok(())
     }
 
@@ -1608,7 +1607,7 @@ mod tests {
             f.dll_pe = Some(PeInfo {
                 bitness: PeBitness::X86,
                 dotnet: true,
-                file_version: Some(value.into()),
+                file_version: Some([2, 1, 0, 1234]),
             });
             f.bridge = Some(BridgeTrace {
                 stage: value.into(),
@@ -1616,8 +1615,8 @@ mod tests {
                 bad_image_format: false,
                 powershell_x86: Some(true),
                 bitness_retry: false,
-                ps_version: Some(value.into()),
-                clr_version: Some(value.into()),
+                ps_version: Some(vec![u32::MAX, 1]),
+                clr_version: Some(vec![1, 2, 3, 4, 5]),
                 ptr_size: Some(4),
             });
             f.com = Some(RawComPort {
@@ -1649,13 +1648,6 @@ mod tests {
                 assert!(!json.contains(leak), "{value}: утечка {leak}: {json}");
             }
         }
-        // Версия файла вида адреса IPv4 не передаётся.
-        assert_eq!(sanitize_file_version("1.4.2.10"), None);
-        assert_eq!(
-            sanitize_file_version("2.1.0.1234"),
-            Some("2.1.0.1234".into())
-        );
-        assert_eq!(sanitize_version("10.0.0.5"), None);
         Ok(())
     }
 }

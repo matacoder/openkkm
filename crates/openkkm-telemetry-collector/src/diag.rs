@@ -12,8 +12,10 @@ const MAX_LIST: usize = 16;
 
 #[derive(Clone, Copy)]
 enum Spec {
-    /// Версия из цифр и точек (не вид IPv4).
-    Version,
+    /// Версия PowerShell, CLR или файла: массив из 1–4 целых до 65535.
+    VersionArray,
+    /// Версия ОС: массив из 1–4 целых до `u32::MAX`.
+    OsVersionArray,
     /// Версия OpenKKM (`0.8.2`, `0.9.0-rc.1`).
     AppVersion,
     /// Имя порта `COMn`, `tty`, `other`.
@@ -89,8 +91,8 @@ const DEVICE_KINDS: &[&str] = &[
 const BRIDGE: &[(&str, Spec)] = &[
     ("powershell", Spec::OneOf(BITNESS)),
     ("process", Spec::OneOf(BITNESS)),
-    ("ps_version", Spec::Version),
-    ("clr_version", Spec::Version),
+    ("ps_version", Spec::VersionArray),
+    ("clr_version", Spec::VersionArray),
     ("stage", Spec::OneOf(STAGES)),
     ("code", Spec::Int),
     ("bad_image_format", Spec::Bool),
@@ -109,7 +111,7 @@ const DC_DLL: &[(&str, Spec)] = &[
             "Other",
         ]),
     ),
-    ("file_version", Spec::Version),
+    ("file_version", Spec::VersionArray),
     (
         "pe",
         Spec::OneOf(&[
@@ -196,7 +198,7 @@ const ROOT: &[(&str, Spec)] = &[
             "windows", "linux", "macos", "freebsd", "netbsd", "openbsd", "android", "ios",
         ]),
     ),
-    ("os_version", Spec::Version),
+    ("os_version", Spec::OsVersionArray),
     (
         "arch",
         Spec::OneOf(&[
@@ -212,27 +214,33 @@ const ROOT: &[(&str, Spec)] = &[
     ),
 ];
 
-/// Похоже на адрес IPv4: четыре части по 1–3 цифры, каждая не больше 255.
-fn looks_like_ipv4(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('.').collect();
-    parts.len() == 4
-        && parts.iter().all(|p| {
-            (1..=3).contains(&p.len())
-                && p.bytes().all(|b| b.is_ascii_digit())
-                && p.parse::<u16>().is_ok_and(|n| n <= 255)
-        })
+/// Предел части версии PowerShell, CLR и файла PE.
+const MAX_VERSION_PART: u64 = 65_535;
+/// Предел части версии ОС (номер сборки).
+const MAX_OS_VERSION_PART: u64 = u32::MAX as u64;
+
+/// Версия — массив из 1–4 неотрицательных целых, каждое не больше `max`. Строки,
+/// вложенные значения, отрицательные и дробные числа не принимаются.
+fn version_array(v: &Value, max: u64) -> Option<Value> {
+    let items = v.as_array()?;
+    if !(1..=4).contains(&items.len()) {
+        return None;
+    }
+    let nums: Vec<u64> = items
+        .iter()
+        .map(|i| i.as_u64().filter(|n| *n <= max))
+        .collect::<Option<_>>()?;
+    Some(Value::from(nums))
 }
 
-/// Версия: 1–4 части из 1–6 цифр через точку; вид адреса IPv4 не принимается.
-fn version(v: &Value) -> Option<Value> {
-    let s = v.as_str()?;
-    let parts: Vec<&str> = s.split('.').collect();
-    let ok = (1..=4).contains(&parts.len())
-        && parts
-            .iter()
-            .all(|p| (1..=6).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
-        && !looks_like_ipv4(s);
-    ok.then(|| Value::String(s.to_string()))
+/// Массив чисел версии через точку (для сводки).
+fn dotted(v: Option<&Value>) -> Option<String> {
+    let parts: Vec<String> = v?
+        .as_array()?
+        .iter()
+        .map(|n| n.as_u64().map(|n| n.to_string()))
+        .collect::<Option<_>>()?;
+    (!parts.is_empty()).then(|| parts.join("."))
 }
 
 /// Версия OpenKKM: `a.b.c` (до 4 цифр в части) и необязательный суффикс `-rc.1`.
@@ -292,7 +300,8 @@ fn one_of(v: &Value, allowed: &[&str]) -> Option<Value> {
 
 fn clean(v: &Value, spec: Spec) -> Option<Value> {
     match spec {
-        Spec::Version => version(v),
+        Spec::VersionArray => version_array(v, MAX_VERSION_PART),
+        Spec::OsVersionArray => version_array(v, MAX_OS_VERSION_PART),
         Spec::AppVersion => app_version(v),
         Spec::ComPort => com_port(v),
         Spec::Int => v
@@ -351,7 +360,7 @@ pub fn summary(diag: &Value) -> String {
     let mut parts: Vec<String> = Vec::new();
     match s(diag, &["transport"]) {
         Some("dc_dll") => {
-            let ver = s(diag, &["dc_dll", "file_version"]).unwrap_or("?");
+            let ver = dotted(diag.pointer("/dc_dll/file_version")).unwrap_or_else(|| "?".into());
             let mut p = format!("DC-DLL v{ver}");
             if let Some(pe) = s(diag, &["dc_dll", "pe"]) {
                 p.push_str(&format!(", {pe}"));
@@ -433,17 +442,17 @@ mod tests {
             "driver_stage": "exchange",
             "exchange_code": 13,
             "dc_dll": {
-                "found": true, "location": "ProgramFilesX86", "file_version": "2.1.0.1234",
+                "found": true, "location": "ProgramFilesX86", "file_version": [1, 4, 2, 10],
                 "pe": "x86", "dotnet": true,
-                "bridge": {"powershell": "x86", "process": "x86", "ps_version": "5.1.26100.1",
-                           "clr_version": "4.0.30319.42000", "stage": "exchange", "code": 13,
+                "bridge": {"powershell": "x86", "process": "x86", "ps_version": [5, 1, 26100, 1],
+                           "clr_version": [4, 0, 30319, 42000], "stage": "exchange", "code": 13,
                            "bad_image_format": false, "bitness_retry": false}
             },
             "dc_service": {"state": "running", "process_running": true, "http_port": 9015, "http_answers": false},
             "com_port": {"port": "COM6", "lock": "locked", "locker": "unknown"},
             "conflicts": ["dualconnector_service"],
             "failing_checks": [{"id": "busy-com", "severity": "error"}],
-            "app_version": "0.8.1", "os": "windows", "os_version": "10.26100", "arch": "x86_64"
+            "app_version": "0.8.1", "os": "windows", "os_version": [10, 26100], "arch": "x86_64"
         })
     }
 
@@ -540,7 +549,7 @@ mod tests {
         let line = summary(&sample());
         assert_eq!(
             line,
-            "DC-DLL v2.1.0.1234, x86, PowerShell x86, этап exchange код 13, служба: запущена, \
+            "DC-DLL v1.4.2.10, x86, PowerShell x86, этап exchange код 13, служба: запущена, \
              HTTP не отвечает, COM6 занят: другой процесс, конфликты: dualconnector_service"
         );
         assert!(!line.contains('\n'));
@@ -622,14 +631,31 @@ mod tests {
         ] {
             assert_eq!(com_port(&json!(port)).is_some(), ok, "{port}");
         }
+        // Версии — только массивы из 1–4 неотрицательных целых в пределах.
         for (v, ok) in [
-            ("5.1.26100.1", true),
-            ("4.0.30319.42000", true),
-            ("2.1.0", true),
-            ("10.0.0.5", false),
+            (json!([5, 1, 26100, 1]), true),
+            (json!([4, 0, 30319, 42000]), true),
+            (json!([1, 4, 2, 10]), true),
+            (json!([2]), true),
+            (json!([65535, 0]), true),
+            (json!([65536, 0]), false),
+            (json!("5.1.26100.1"), false),
+            (json!([]), false),
+            (json!([1, 2, 3, 4, 5]), false),
+            (json!([1, -1]), false),
+            (json!([1.5]), false),
+            (json!([1, "2"]), false),
+            (json!([[1], 2]), false),
+            (json!({"major": 1}), false),
+            (json!([1e30]), false),
+            (json!([u64::MAX]), false),
         ] {
-            assert_eq!(version(&json!(v)).is_some(), ok, "{v}");
+            assert_eq!(version_array(&v, MAX_VERSION_PART).is_some(), ok, "{v}");
         }
+        assert!(version_array(&json!([10, 4_000_000_000_u64]), MAX_OS_VERSION_PART).is_some());
+        assert!(version_array(&json!([10, 5_000_000_000_u64]), MAX_OS_VERSION_PART).is_none());
+        assert_eq!(dotted(Some(&json!([1, 4, 2, 10]))), Some("1.4.2.10".into()));
+        assert_eq!(dotted(Some(&json!("1.4"))), None);
         for (v, ok) in [
             ("0.8.2", true),
             ("0.9.0-rc.1", true),
