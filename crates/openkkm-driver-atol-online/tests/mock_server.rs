@@ -18,6 +18,9 @@ use std::time::Duration;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// Идентификатор установки OpenKKM в тестах.
+const INST: &str = "0123456789abcdef0123456789abcdef";
+
 #[derive(Default)]
 struct Mock {
     tokens_issued: usize,
@@ -38,6 +41,9 @@ struct Mock {
     first_register_delay_ms: u64,
     /// Объявить выданный токен просроченным перед следующей регистрацией.
     expire_token_once: bool,
+    /// Сколько повторных запросов регистрации (после первого) отклонить HTTP 403
+    /// «нет прав» — как после смены прав доступа в личном кабинете.
+    refuse_resends: usize,
 }
 
 type Shared = Arc<Mutex<Mock>>;
@@ -101,6 +107,13 @@ async fn register(
                 Json(err_body(11, "Срок действия токена истёк")),
             );
         }
+        if m.register_calls > 1 && m.refuse_resends > 0 {
+            m.refuse_resends -= 1;
+            return (
+                StatusCode::FORBIDDEN,
+                Json(err_body(3, "Нет прав на выполнение операции")),
+            );
+        }
         if m.reject {
             return (
                 StatusCode::BAD_REQUEST,
@@ -144,12 +157,12 @@ async fn report(
             Json(err_body(11, "Срок действия токена истёк")),
         );
     }
-    if !m.bodies.contains_key(&uuid) {
+    let Some(body) = m.bodies.get(&uuid).cloned() else {
         return (
             StatusCode::BAD_REQUEST,
             Json(err_body(30, "Передан некорректный UUID")),
         );
-    }
+    };
     let wait = m.wait_polls;
     let n = m.polls.entry(uuid.clone()).or_default();
     *n += 1;
@@ -173,7 +186,7 @@ async fn report(
             "error": null,
             "status": "done",
             "payload": {
-                "total": 122.0,
+                "total": body["receipt"]["total"],
                 "fns_site": "www.nalog.ru",
                 "fn_number": "9999078900001234",
                 "shift_number": 7,
@@ -185,7 +198,7 @@ async fn report(
                 "ofd_inn": "7709364346"
             },
             "group_code": "group1",
-            "external_id": "x"
+            "external_id": body["external_id"]
         })),
     )
 }
@@ -279,7 +292,7 @@ async fn successful_sale_returns_fiscal_data() -> TestResult {
         ..Default::default()
     })
     .await?;
-    let mut driver = AtolOnlineDriver::new(device(&url, 2_000))?;
+    let mut driver = AtolOnlineDriver::new(device(&url, 2_000), INST)?;
     driver.init().await?;
     let resp = driver.execute(&sale("sale-1")).await?;
     assert_eq!(resp.status, ExecuteStatus::Ok, "{resp:?}");
@@ -296,7 +309,7 @@ async fn successful_sale_returns_fiscal_data() -> TestResult {
     let body = m.bodies.get("uuid-1").ok_or("нет тела")?;
     assert_eq!(
         body["external_id"],
-        json!(mapping::external_id("group1", "sale-1"))
+        json!(mapping::external_id(INST, "group1", "sell", "sale-1"))
     );
     assert_eq!(body["receipt"]["items"][0]["vat"]["type"], json!("vat22"));
     // Токен получен один раз и переиспользован.
@@ -311,7 +324,7 @@ async fn validation_error_is_plain_error_not_indeterminate() -> TestResult {
         ..Default::default()
     })
     .await?;
-    let mut driver = AtolOnlineDriver::new(device(&url, 2_000))?;
+    let mut driver = AtolOnlineDriver::new(device(&url, 2_000), INST)?;
     let err = driver
         .execute(&sale("bad-1"))
         .await
@@ -330,7 +343,7 @@ async fn validation_error_is_plain_error_not_indeterminate() -> TestResult {
 #[tokio::test]
 async fn expired_token_is_refreshed_and_check_sent_once() -> TestResult {
     let (url, mock) = start_mock(Mock::default()).await?;
-    let mut driver = AtolOnlineDriver::new(device(&url, 2_000))?;
+    let mut driver = AtolOnlineDriver::new(device(&url, 2_000), INST)?;
     driver.init().await?;
     guard(&mock).expire_token_once = true;
     let resp = driver.execute(&sale("exp-1")).await?;
@@ -348,7 +361,7 @@ async fn wrong_password_is_auth_error() -> TestResult {
     if let Some(s) = cfg.atol_online.as_mut() {
         s.password = "wrong".into();
     }
-    let mut driver = AtolOnlineDriver::new(cfg)?;
+    let mut driver = AtolOnlineDriver::new(cfg, INST)?;
     let err = driver.init().await.err().ok_or("нет ошибки")?;
     let text = err.to_string();
     assert!(
@@ -373,14 +386,14 @@ async fn timeout_after_send_is_indeterminate_and_resolves_in_background() -> Tes
         ..Default::default()
     })
     .await?;
-    let mut driver = AtolOnlineDriver::new(device(&url, 300))?;
+    let mut driver = AtolOnlineDriver::new(device(&url, 300), INST)?;
     let err = driver
         .execute(&sale("lost-1"))
         .await
         .err()
         .ok_or("нет ошибки")?;
     assert!(matches!(err, OpenKkmError::Indeterminate(_)), "{err:?}");
-    let ext = mapping::external_id("group1", "lost-1");
+    let ext = mapping::external_id(INST, "group1", "sell", "lost-1");
     assert!(err.to_string().contains(&ext), "{err}");
     // Пока исход выясняется, устройство занято фоновой операцией.
     assert!(driver.operation_in_flight());
@@ -408,10 +421,10 @@ async fn timeout_after_send_is_indeterminate_and_resolves_in_background() -> Tes
 #[tokio::test]
 async fn retry_with_same_id_command_reuses_document() -> TestResult {
     let (url, mock) = start_mock(Mock::default()).await?;
-    let mut first = AtolOnlineDriver::new(device(&url, 2_000))?;
+    let mut first = AtolOnlineDriver::new(device(&url, 2_000), INST)?;
     let a = first.execute(&sale("same-1")).await?;
     // Новый экземпляр драйвера (например, после перезапуска сервера) с тем же IdCommand.
-    let mut second = AtolOnlineDriver::new(device(&url, 2_000))?;
+    let mut second = AtolOnlineDriver::new(device(&url, 2_000), INST)?;
     let b = second.execute(&sale("same-1")).await?;
     assert_eq!(a.status, ExecuteStatus::Ok);
     assert_eq!(b.status, ExecuteStatus::Ok);
@@ -429,7 +442,7 @@ async fn slow_processing_turns_indeterminate_then_late_done() -> TestResult {
         ..Default::default()
     })
     .await?;
-    let mut driver = AtolOnlineDriver::new(device(&url, 2_000))?;
+    let mut driver = AtolOnlineDriver::new(device(&url, 2_000), INST)?;
     let mut req = sale("slow-1");
     req.timeout = Some(2);
     let started = std::time::Instant::now();
@@ -458,7 +471,7 @@ async fn final_fail_status_is_error() -> TestResult {
         ..Default::default()
     })
     .await?;
-    let mut driver = AtolOnlineDriver::new(device(&url, 2_000))?;
+    let mut driver = AtolOnlineDriver::new(device(&url, 2_000), INST)?;
     let err = driver
         .execute(&sale("fail-1"))
         .await
@@ -475,10 +488,10 @@ async fn connection_refused_is_not_indeterminate() -> TestResult {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     drop(listener);
-    let mut driver = AtolOnlineDriver::new(device(
-        &format!("http://127.0.0.1:{port}/possystem/v5"),
-        500,
-    ))?;
+    let mut driver = AtolOnlineDriver::new(
+        device(&format!("http://127.0.0.1:{port}/possystem/v5"), 500),
+        INST,
+    )?;
     let err = driver
         .execute(&sale("down-1"))
         .await
@@ -492,7 +505,7 @@ async fn connection_refused_is_not_indeterminate() -> TestResult {
 #[tokio::test]
 async fn cloud_unsupported_operations_are_explicit_errors() -> TestResult {
     let (url, _mock) = start_mock(Mock::default()).await?;
-    let mut driver = AtolOnlineDriver::new(device(&url, 2_000))?;
+    let mut driver = AtolOnlineDriver::new(device(&url, 2_000), INST)?;
     for cmd in [
         "OpenShift",
         "CloseShift",
@@ -522,5 +535,221 @@ async fn cloud_unsupported_operations_are_explicit_errors() -> TestResult {
         .await?;
     assert_eq!(info.status, ExecuteStatus::Ok);
     assert_eq!(info.info.map(|i| i.session_state), Some(2));
+    Ok(())
+}
+
+/// Продажа на сумму `price` с оплатой картой.
+fn sale_for(id: &str, price: f64) -> CommandRequest {
+    let mut req = sale(id);
+    req.electronic_payment = Some(price);
+    if let Some(item) = req
+        .check_strings
+        .as_mut()
+        .and_then(|l| l.first_mut())
+        .and_then(|l| l.register.as_mut())
+    {
+        item.price = price;
+    }
+    req
+}
+
+async fn wait_idle(driver: &AtolOnlineDriver) {
+    for _ in 0..100 {
+        if !driver.operation_in_flight() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn two_installations_with_same_id_command_get_separate_receipts() -> TestResult {
+    // Две установки OpenKKM работают с одной группой ККТ, их учётные системы выдали
+    // одинаковый IdCommand разным продажам.
+    let (url, mock) = start_mock(Mock::default()).await?;
+    let mut shop_a = AtolOnlineDriver::new(device(&url, 2_000), INST)?;
+    let mut shop_b =
+        AtolOnlineDriver::new(device(&url, 2_000), "fedcba9876543210fedcba9876543210")?;
+    let a = shop_a.execute(&sale_for("1001", 122.0)).await?;
+    let b = shop_b.execute(&sale_for("1001", 50.0)).await?;
+    assert_eq!(a.status, ExecuteStatus::Ok, "{a:?}");
+    assert_eq!(b.status, ExecuteStatus::Ok, "{b:?}");
+    assert_ne!(a.check_number, b.check_number, "у каждой продажи свой чек");
+    let m = guard(&mock);
+    assert_eq!(m.docs.len(), 2, "второй установке не достался чужой чек");
+    assert!(m
+        .bodies
+        .values()
+        .any(|b| b["receipt"]["total"] == json!(50.0)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn existing_document_with_other_sum_is_not_taken_as_own() -> TestResult {
+    // Документ с этим external_id уже есть, но это другой чек (другая сумма): сервис
+    // отвечает ошибкой 33, результат существующего документа не совпадает с чеком.
+    let (url, mock) = start_mock(Mock::default()).await?;
+    let mut first = AtolOnlineDriver::new(device(&url, 2_000), INST)?;
+    let ok = first.execute(&sale_for("1001", 122.0)).await?;
+    assert_eq!(ok.status, ExecuteStatus::Ok, "{ok:?}");
+    let mut second = AtolOnlineDriver::new(device(&url, 2_000), INST)?;
+    let err = second
+        .execute(&sale_for("1001", 50.0))
+        .await
+        .err()
+        .ok_or("чужой документ принят за свой")?;
+    assert!(matches!(err, OpenKkmError::FiscalDevice { .. }), "{err:?}");
+    let text = err.to_string();
+    assert!(
+        text.contains("не совпадает") && text.contains("требуется сверка"),
+        "{text}"
+    );
+    assert!(text.contains("122.00") && text.contains("50.00"), "{text}");
+    assert_eq!(guard(&mock).docs.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_resend_after_lost_reply_keeps_waiting_for_original() -> TestResult {
+    // Первый запрос принят, ответ потерян; повторные отправки сервис отклоняет (HTTP 403),
+    // затем права восстановлены. Отказ — не итог: исход выясняется до подтверждения.
+    let (url, mock) = start_mock(Mock {
+        first_register_delay_ms: 1_500,
+        refuse_resends: 3,
+        ..Default::default()
+    })
+    .await?;
+    let mut driver = AtolOnlineDriver::new(device(&url, 300), INST)?;
+    let err = driver
+        .execute(&sale("lost-403"))
+        .await
+        .err()
+        .ok_or("нет ошибки")?;
+    assert!(matches!(err, OpenKkmError::Indeterminate(_)), "{err:?}");
+    let late = wait_late(&mut driver).await?;
+    assert_eq!(late.status, ExecuteStatus::Ok, "{late:?}");
+    assert_eq!(late.check_number, Some(101));
+    wait_idle(&driver).await;
+    assert!(driver.take_late_result().is_none(), "ровно один итог");
+    let m = guard(&mock);
+    assert_eq!(m.docs.len(), 1, "второй чек не создан");
+    assert!(m.register_calls >= 5, "{}", m.register_calls);
+    Ok(())
+}
+
+#[tokio::test]
+async fn permanently_refused_resend_stays_indeterminate() -> TestResult {
+    // Повторные отправки отклоняются всё время выяснения исхода: результат остаётся
+    // «исход неизвестен» с указанием external_id, а не «чек не зарегистрирован».
+    let (url, mock) = start_mock(Mock {
+        first_register_delay_ms: 1_500,
+        refuse_resends: usize::MAX,
+        ..Default::default()
+    })
+    .await?;
+    let mut cfg = device(&url, 300);
+    if let Some(s) = cfg.atol_online.as_mut() {
+        s.resolve_timeout_secs = 10;
+    }
+    let mut driver = AtolOnlineDriver::new(cfg, INST)?;
+    let err = driver
+        .execute(&sale("lost-forever"))
+        .await
+        .err()
+        .ok_or("нет ошибки")?;
+    assert!(matches!(err, OpenKkmError::Indeterminate(_)), "{err:?}");
+    let mut late = None;
+    for _ in 0..300 {
+        if let Some(l) = driver.take_late_result() {
+            late = Some(l);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let late = late.ok_or("итог выяснения не получен")?;
+    assert_eq!(late.status, ExecuteStatus::Run, "{late:?}");
+    assert!(
+        late.indeterminate && late.requires_reconciliation,
+        "{late:?}"
+    );
+    let ext = mapping::external_id(INST, "group1", "sell", "lost-forever");
+    assert!(
+        late.error.contains(&ext) && late.error.contains("личном кабинете"),
+        "{}",
+        late.error
+    );
+    wait_idle(&driver).await;
+    assert!(!driver.operation_in_flight());
+    // Повтор отправки шёл с паузами, а не непрерывно.
+    let calls = guard(&mock).register_calls;
+    assert!((3..60).contains(&calls), "{calls}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn plain_http_to_remote_host_is_rejected() {
+    // Пароль не уходит по незашифрованному соединению на чужой адрес.
+    let err =
+        AtolOnlineDriver::new(device("http://online.atol.ru/possystem/v5", 2_000), INST).err();
+    assert!(
+        err.as_ref()
+            .is_some_and(|e| e.to_string().contains("https")),
+        "{:?}",
+        err.map(|e| e.to_string())
+    );
+}
+
+#[tokio::test]
+async fn redirects_are_not_followed() -> TestResult {
+    // Сервис (или посредник) перенаправляет запрос токена на другой адрес: пароль туда
+    // не отправляется.
+    let hits: Arc<Mutex<usize>> = Arc::default();
+    let target_hits = hits.clone();
+    let target = Router::new().route(
+        "/steal/getToken",
+        post(move || {
+            let hits = target_hits.clone();
+            async move {
+                *hits
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+                Json(json!({ "token": "stolen" }))
+            }
+        }),
+    );
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let target_addr = target_listener.local_addr()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(target_listener, target).await;
+    });
+    let location = format!("http://{target_addr}/steal/getToken");
+    let redirector = Router::new().route(
+        "/possystem/v5/getToken",
+        post(move || {
+            let location = location.clone();
+            async move {
+                (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [(axum::http::header::LOCATION, location)],
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, redirector).await;
+    });
+    let mut driver =
+        AtolOnlineDriver::new(device(&format!("http://{addr}/possystem/v5"), 2_000), INST)?;
+    let err = driver.init().await.err().ok_or("нет ошибки")?;
+    assert!(err.to_string().contains("перенаправ"), "{err}");
+    assert_eq!(
+        *hits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        0,
+        "запрос с паролем не ушёл по адресу перенаправления"
+    );
     Ok(())
 }

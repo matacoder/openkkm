@@ -26,9 +26,14 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 #[derive(Default)]
 struct Mock {
     docs: HashMap<String, String>,
+    /// uuid → итог документа (рубли) и его external_id.
+    totals: HashMap<String, (Value, String)>,
     register_calls: usize,
     wait_polls: usize,
     polls: HashMap<String, usize>,
+    /// Документ с таким external_id уже есть, но это другой чек на эту сумму: первая же
+    /// регистрация получает ошибку 33.
+    foreign_total: Option<f64>,
 }
 
 type Shared = Arc<Mutex<Mock>>;
@@ -55,6 +60,11 @@ async fn register(
         );
     }
     let ext = body["external_id"].as_str().unwrap_or_default().to_string();
+    if let Some(foreign) = m.foreign_total.take() {
+        let uuid = format!("uuid-{}", m.docs.len() + 1);
+        m.docs.insert(ext.clone(), uuid.clone());
+        m.totals.insert(uuid, (json!(foreign), ext.clone()));
+    }
     if let Some(uuid) = m.docs.get(&ext) {
         return (
             StatusCode::BAD_REQUEST,
@@ -63,7 +73,9 @@ async fn register(
         );
     }
     let uuid = format!("uuid-{}", m.docs.len() + 1);
-    m.docs.insert(ext, uuid.clone());
+    m.docs.insert(ext.clone(), uuid.clone());
+    m.totals
+        .insert(uuid.clone(), (body["receipt"]["total"].clone(), ext));
     (
         StatusCode::OK,
         Json(json!({"uuid": uuid, "status": "wait", "error": null, "timestamp": "t"})),
@@ -81,10 +93,11 @@ async fn report(
     if *n <= wait {
         return Json(json!({"uuid": uuid, "status": "wait", "error": null}));
     }
+    let (total, ext) = m.totals.get(&uuid).cloned().unwrap_or_default();
     Json(json!({
-        "uuid": uuid, "status": "done", "error": null,
+        "uuid": uuid, "status": "done", "error": null, "external_id": ext,
         "payload": {
-            "total": 122.0, "fn_number": "9999078900001234", "shift_number": 7,
+            "total": total, "fn_number": "9999078900001234", "shift_number": 7,
             "receipt_datetime": "27.12.2026 10:00:05", "fiscal_receipt_number": 3,
             "fiscal_document_number": 555, "ecr_registration_number": "0000000001002003",
             "fiscal_document_attribute": 3449555941u64
@@ -93,10 +106,15 @@ async fn report(
 }
 
 async fn start_mock(wait_polls: usize) -> Result<(String, Shared), Box<dyn std::error::Error>> {
-    let shared: Shared = Arc::new(Mutex::new(Mock {
+    start_mock_with(Mock {
         wait_polls,
         ..Default::default()
-    }));
+    })
+    .await
+}
+
+async fn start_mock_with(mock: Mock) -> Result<(String, Shared), Box<dyn std::error::Error>> {
+    let shared: Shared = Arc::new(Mutex::new(mock));
     let app = Router::new()
         .route("/possystem/v5/getToken", post(get_token))
         .route("/possystem/v5/{group}/{op}", post(register))
@@ -148,7 +166,14 @@ fn setup(
     let mut cfg = AppConfig::default();
     cfg.server.data_dir = dir.to_string_lossy().into_owned();
     cfg.telemetry.enabled = false;
+    cfg.server.allow_emulator = true;
+    // Эмулятор эквайринга (слот 2) — для чека с оплатой картой (`PayByProcessing`).
+    let gate: Vec<DeviceConfig> = std::mem::take(&mut cfg.devices)
+        .into_iter()
+        .filter(|d| d.kind == DeviceKind::GateEmulator)
+        .collect();
     cfg.devices = vec![cloud_device(api_url)];
+    cfg.devices.extend(gate);
     let mgr = DeviceManager::new(cfg, None)?;
     let app = build_router(AppState {
         manager: mgr.clone(),
@@ -271,11 +296,168 @@ async fn web_api_masks_cloud_password_and_keeps_it_on_save() -> TestResult {
     let mut shown = current.clone();
     mask_device_secrets(&mut shown);
     let mut saved = shown[0].clone();
-    restore_device_secrets(&mut saved, &current);
+    restore_device_secrets(&mut saved, &current)?;
     assert_eq!(
         saved.atol_online.map(|s| s.password).as_deref(),
         Some("CLOUD-PASS-SECRET")
     );
+    mgr.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+/// Сохранение устройства через API веб-интерфейса.
+async fn save_device(
+    app: &axum::Router,
+    cfg: &DeviceConfig,
+) -> Result<(StatusCode, Value), Box<dyn std::error::Error>> {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/devices")
+        .header("Content-Type", "application/json")
+        .body(Body::from(serde_json::to_vec(cfg)?))?;
+    let resp = app.clone().oneshot(req).await?;
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await?;
+    Ok((status, serde_json::from_slice(&bytes)?))
+}
+
+#[tokio::test]
+async fn masked_password_is_not_carried_to_another_address_or_login() -> TestResult {
+    let (url, _mock) = start_mock(0).await?;
+    let (mgr, app, dir) = setup(&url)?;
+    let current = vec![cloud_device(&url)];
+    let mut shown = current.clone();
+    mask_device_secrets(&mut shown);
+
+    // Тот же адрес (с другим регистром и «/» в конце) и логин — пароль сохраняется.
+    let mut same = shown[0].clone();
+    if let Some(s) = same.atol_online.as_mut() {
+        s.api_url = format!("{}/", url.replace("http://", "HTTP://"));
+    }
+    restore_device_secrets(&mut same, &current)?;
+    assert_eq!(
+        same.atol_online.map(|s| s.password).as_deref(),
+        Some("CLOUD-PASS-SECRET")
+    );
+
+    // Другой адрес с маской вместо пароля: пароль не подставляется, нужно ввести заново.
+    let (other_url, other_mock) = start_mock(0).await?;
+    let mut moved = shown[0].clone();
+    if let Some(s) = moved.atol_online.as_mut() {
+        s.api_url = other_url.clone();
+    }
+    let (status, body) = save_device(&app, &moved).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let error = body["error"].as_str().unwrap_or_default();
+    assert!(error.contains("введите пароль"), "{error}");
+    assert!(!body.to_string().contains("CLOUD-PASS-SECRET"));
+    // Сохранённая конфигурация не изменилась, на новый адрес ничего не отправлялось.
+    let cfg = mgr.config_snapshot().await;
+    let stored = cfg
+        .devices
+        .iter()
+        .find(|d| d.num_device == 1)
+        .and_then(|d| d.atol_online.as_ref())
+        .ok_or("нет устройства")?;
+    assert_eq!(stored.api_url, url);
+    assert_eq!(stored.password, "CLOUD-PASS-SECRET");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(guard(&other_mock).register_calls, 0);
+
+    // Другой логин с маской — тоже ошибка.
+    let mut relogin = shown[0].clone();
+    if let Some(s) = relogin.atol_online.as_mut() {
+        s.login = "other-login".into();
+    }
+    let err = restore_device_secrets(&mut relogin, &current)
+        .err()
+        .ok_or("пароль подставлен для другого логина")?;
+    assert!(err.contains("Логин"), "{err}");
+
+    // Новый пароль вместе с новым адресом принимается как есть.
+    let mut fresh = moved.clone();
+    if let Some(s) = fresh.atol_online.as_mut() {
+        s.password = "NEW-PASS".into();
+    }
+    restore_device_secrets(&mut fresh, &current)?;
+    assert_eq!(
+        fresh.atol_online.map(|s| s.password).as_deref(),
+        Some("NEW-PASS")
+    );
+    mgr.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn plain_http_api_url_to_remote_host_is_rejected_on_save() -> TestResult {
+    let (url, _mock) = start_mock(0).await?;
+    let (mgr, app, dir) = setup(&url)?;
+    let mut cfg = cloud_device("http://online.atol.ru/possystem/v5");
+    cfg.num_device = 5;
+    cfg.id_device = "cloud-5".into();
+    let (status, body) = save_device(&app, &cfg).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let error = body["error"].as_str().unwrap_or_default();
+    assert!(error.contains("https"), "{error}");
+    mgr.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn installation_id_is_kept_in_data_dir_and_used_in_external_id() -> TestResult {
+    let (url, mock) = start_mock(0).await?;
+    let (mgr, app, dir) = setup(&url)?;
+    let r = execute(&app, sale("ao-inst", 10)).await?;
+    assert_eq!(r.status, ExecuteStatus::Ok, "{r:?}");
+    let id_file = dir.join(openkkm_driver_atol_online::installation::FILE_NAME);
+    let id = std::fs::read_to_string(&id_file)?.trim().to_string();
+    assert_eq!(id.len(), 32, "{id}");
+    let ext = openkkm_driver_atol_online::mapping::external_id(&id, "group1", "sell", "ao-inst");
+    assert!(guard(&mock).docs.contains_key(&ext));
+    mgr.shutdown_all().await;
+    // Повторный запуск драйвера (перезапуск устройства) берёт тот же идентификатор.
+    assert_eq!(
+        openkkm_driver_atol_online::installation::load_or_create(&dir)?,
+        id
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn foreign_document_after_card_payment_requires_reconciliation() -> TestResult {
+    // Оплата картой прошла, а документ с external_id чека уже есть в сервисе и это другой
+    // чек (другая сумма): успех не выдаётся, чек отмечается «требуется сверка».
+    let (url, mock) = start_mock_with(Mock {
+        foreign_total: Some(999.0),
+        ..Default::default()
+    })
+    .await?;
+    let (mgr, app, dir) = setup(&url)?;
+    let mut body = sale("ao-card", 10);
+    body["PayByProcessing"] = json!(true);
+    body["NumDeviceByProcessing"] = json!(2);
+    body["PrintSlipAfterCheck"] = json!(false);
+    let r = execute(&app, body).await?;
+    assert_ne!(r.status, ExecuteStatus::Ok, "{r:?}");
+    assert!(r.requires_reconciliation, "{r:?}");
+    assert!(r.rezult_processing.is_some(), "{r:?}");
+    assert!(
+        r.error.contains("не совпадает") && r.error.contains("999.00"),
+        "{}",
+        r.error
+    );
+    assert!(r.check_number.is_none(), "{r:?}");
+    assert_eq!(guard(&mock).docs.len(), 1);
+
+    // Без оплаты картой — ошибка с требованием сверки, а не успех.
+    guard(&mock).foreign_total = Some(1.0);
+    let cash = execute(&app, sale("ao-cash", 10)).await?;
+    assert_eq!(cash.status, ExecuteStatus::Error, "{cash:?}");
+    assert!(cash.error.contains("требуется сверка"), "{}", cash.error);
     mgr.shutdown_all().await;
     let _ = std::fs::remove_dir_all(dir);
     Ok(())

@@ -1,10 +1,11 @@
 //! Драйвер облачной кассы **АТОЛ Онлайн** (протокол v5, ФФД 1.2).
 //!
 //! Чек отправляется запросом «Регистрация документа» с `external_id`, однозначно
-//! вычисленным из `IdCommand` ([`mapping::external_id`]). Повтор той же команды (в том числе
-//! фоновый повтор после обрыва связи) не создаёт второй чек: сервис отвечает ошибкой 33
-//! «документ с таким external_id уже существует» и возвращает `uuid` уже созданного
-//! документа, результат которого запрашивается по `report/<uuid>`.
+//! вычисленным из идентификатора установки, кода группы, типа операции и `IdCommand`
+//! ([`mapping::external_id`]). Повтор той же команды (в том числе фоновый повтор после
+//! обрыва связи) не создаёт второй чек: сервис отвечает ошибкой 33 «документ с таким
+//! external_id уже существует» и возвращает `uuid` уже созданного документа, результат
+//! которого запрашивается по `report/<uuid>` и сверяется с чеком (сумма, `external_id`).
 //!
 //! Если ответ на отправку чека не получен или результат обработки не пришёл до истечения
 //! тайм-аута команды, касса получает `Status = 1` + `Indeterminate` (как и для локальных
@@ -16,6 +17,7 @@
 //! отклоняются с пояснением, а не имитируются.
 
 pub mod client;
+pub mod installation;
 pub mod mapping;
 
 use async_trait::async_trait;
@@ -43,13 +45,17 @@ const DEADLINE_MARGIN: Duration = Duration::from_secs(1);
 const MIN_BUDGET: Duration = Duration::from_millis(500);
 /// Предел очереди поздних результатов.
 const LATE_LIMIT: usize = 256;
+/// Наибольшая пауза между повторами отправки при выяснении исхода в фоне.
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 const PROTOCOL: &str = "АТОЛ Онлайн";
 
 /// Итог отправки документа.
 enum Submit {
     /// Документ принят (или уже существовал): `uuid` для запроса результата.
-    Accepted(String),
+    /// `adopted` — документ найден по `external_id` (ошибка 33), а не создан этим запросом:
+    /// результат сверяется с чеком особенно строго ([`mapping::verify_document`]).
+    Accepted { uuid: String, adopted: bool },
     /// Сервис отклонил документ — чек не создан.
     Rejected(OpenKkmError),
     /// Запрос не отправлен (нет связи, нет токена) — чек этой попыткой не создан.
@@ -60,7 +66,11 @@ enum Submit {
 
 /// Итог опроса результата обработки.
 enum Poll {
-    Done(Value),
+    /// Документ обработан: реквизиты (`payload`) и `external_id` из ответа сервиса.
+    Done {
+        payload: Value,
+        external_id: Option<String>,
+    },
     Failed(String),
     Pending(String),
 }
@@ -145,7 +155,10 @@ impl Inner {
                                 "АТОЛ Онлайн: документ с этим external_id уже создан, запрашивается его результат"
                             );
                             return match uuid {
-                                Some(u) => Submit::Accepted(u),
+                                Some(u) => Submit::Accepted {
+                                    uuid: u,
+                                    adopted: true,
+                                },
                                 None => Submit::Unknown(format!(
                                     "документ с external_id {} уже существует, но uuid не получен",
                                     reg.external_id
@@ -197,7 +210,10 @@ impl Inner {
                         }
                         None => {
                             return match uuid {
-                                Some(u) => Submit::Accepted(u),
+                                Some(u) => Submit::Accepted {
+                                    uuid: u,
+                                    adopted: false,
+                                },
                                 None => Submit::Unknown(format!(
                                     "HTTP {http}: в ответе нет идентификатора документа"
                                 )),
@@ -241,7 +257,10 @@ impl Inner {
                                 continue;
                             }
                             (Some("done"), _) => {
-                                return Poll::Done(reply.payload.unwrap_or(Value::Null));
+                                return Poll::Done {
+                                    payload: reply.payload.unwrap_or(Value::Null),
+                                    external_id: reply.external_id,
+                                };
                             }
                             (Some("fail"), e) => {
                                 return Poll::Failed(
@@ -302,6 +321,44 @@ impl Inner {
         resp
     }
 
+    /// Итог обработанного документа: успех, только если документ совпадает с этим чеком.
+    fn done(
+        &self,
+        job: &Job,
+        payload: &Value,
+        reply_external_id: Option<&str>,
+        uuid: &str,
+        adopted: bool,
+    ) -> Result<CommandResponse> {
+        match mapping::verify_document(&job.registration, reply_external_id, payload, adopted) {
+            Ok(()) => Ok(self.success(job, payload, uuid)),
+            Err(why) => {
+                tracing::error!(
+                    external_id = %job.registration.external_id,
+                    uuid,
+                    reason = %why,
+                    "АТОЛ Онлайн: документ с этим external_id не совпадает с чеком"
+                );
+                Err(Self::mismatch(job, uuid, &why))
+            }
+        }
+    }
+
+    /// Документ с `external_id` этого чека есть, но это другой чек: чек этой операции
+    /// не подтверждён. Для чека с оплатой картой сервер отмечает «требуется сверка».
+    fn mismatch(job: &Job, uuid: &str, why: &str) -> OpenKkmError {
+        OpenKkmError::FiscalDevice {
+            code: -1,
+            message: format!(
+                "АТОЛ Онлайн: документ с external_id {} (uuid {uuid}) не совпадает с этим чеком \
+                 ({why}). Чек этой операции не подтверждён, требуется сверка: найдите документ \
+                 в личном кабинете АТОЛ Онлайн по external_id; если чека этой операции там нет, \
+                 пробейте его заново с новым IdCommand",
+                job.registration.external_id
+            ),
+        }
+    }
+
     fn failed(job: &Job, text: &str) -> OpenKkmError {
         OpenKkmError::FiscalDevice {
             code: -1,
@@ -313,48 +370,93 @@ impl Inner {
         }
     }
 
+    /// Исход не выяснен за отведённое время: результат остаётся «исход неизвестен».
+    fn unresolved(&self, job: &Job, uuid: Option<&str>, last: &str) -> OpenKkmError {
+        OpenKkmError::Indeterminate(format!(
+            "АТОЛ Онлайн: исход чека не выяснен за {} с ({last}). Чек мог быть \
+             зарегистрирован — не пробивайте его повторно до сверки: найдите документ \
+             в личном кабинете АТОЛ Онлайн по external_id {}{}",
+            self.resolve_timeout.as_secs(),
+            job.registration.external_id,
+            uuid.map(|u| format!(" (uuid {u})")).unwrap_or_default()
+        ))
+    }
+
+    /// Пауза перед следующей попыткой: интервал опроса, удваивается до [`MAX_BACKOFF`].
+    async fn backoff(delay: &mut Duration, deadline: Instant) {
+        let left = Self::remaining(deadline);
+        if !left.is_zero() {
+            tokio::time::sleep((*delay).min(left)).await;
+        }
+        *delay = delay.saturating_mul(2).min(MAX_BACKOFF);
+    }
+
     /// Фоновое выяснение исхода документа после ответа кассе «исход неизвестен».
-    async fn resolve(self: Arc<Self>, job: Job, mut uuid: Option<String>) {
+    ///
+    /// Итог записывается только по подтверждённому результату документа с этим
+    /// `external_id` (`done` / `fail` в результате обработки). Отказ сервиса на повторную
+    /// отправку (например, HTTP 403 после смены прав доступа или ошибка авторизации) итогом
+    /// не считается: первый запрос мог быть зарегистрирован, а повтор с новым `IdCommand`
+    /// дал бы второй чек. Такие отказы повторяются с паузой до `resolve_timeout`; если исход
+    /// так и не выяснен, результат остаётся «исход неизвестен» с указанием `external_id`.
+    async fn resolve(self: Arc<Self>, job: Job, mut uuid: Option<String>, mut adopted: bool) {
         let deadline = Instant::now() + self.resolve_timeout;
         let ext = job.registration.external_id.clone();
-        let outcome: Option<std::result::Result<CommandResponse, OpenKkmError>> = loop {
+        let mut delay = self.poll_interval;
+        let mut last = "ответ на отправку чека не получен".to_string();
+        let outcome: Result<CommandResponse> = loop {
             let u = match uuid.clone() {
                 Some(u) => u,
-                None => match self.submit(&job, deadline).await {
-                    Submit::Accepted(u) => {
-                        lock(&self.pending).insert(job.id_command.clone(), Some(u.clone()));
-                        uuid = Some(u.clone());
-                        u
+                None => {
+                    if Self::remaining(deadline).is_zero() {
+                        break Err(self.unresolved(&job, None, &last));
                     }
-                    Submit::Rejected(e) => break Some(Err(e)),
-                    Submit::NotSent(e) => {
-                        tracing::warn!(external_id = %ext, error = %e, "АТОЛ Онлайн: повтор отправки не удался");
-                        if Self::remaining(deadline).is_zero() {
-                            break None;
+                    match self.submit(&job, deadline).await {
+                        Submit::Accepted {
+                            uuid: u,
+                            adopted: a,
+                        } => {
+                            lock(&self.pending).insert(job.id_command.clone(), Some(u.clone()));
+                            uuid = Some(u.clone());
+                            adopted = a;
+                            u
                         }
-                        tokio::time::sleep(self.poll_interval.min(Self::remaining(deadline))).await;
-                        continue;
-                    }
-                    Submit::Unknown(m) => {
-                        tracing::warn!(external_id = %ext, reason = %m, "АТОЛ Онлайн: исход повторной отправки неизвестен");
-                        if Self::remaining(deadline).is_zero() {
-                            break None;
+                        Submit::Rejected(e) | Submit::NotSent(e) => {
+                            tracing::warn!(
+                                external_id = %ext,
+                                error = %e,
+                                "АТОЛ Онлайн: повторная отправка не удалась, исход первого запроса по-прежнему неизвестен"
+                            );
+                            last = format!("повторная отправка: {e}");
+                            Self::backoff(&mut delay, deadline).await;
+                            continue;
                         }
-                        tokio::time::sleep(self.poll_interval.min(Self::remaining(deadline))).await;
-                        continue;
+                        Submit::Unknown(m) => {
+                            tracing::warn!(external_id = %ext, reason = %m, "АТОЛ Онлайн: исход повторной отправки неизвестен");
+                            last = format!("повторная отправка: {m}");
+                            Self::backoff(&mut delay, deadline).await;
+                            continue;
+                        }
                     }
-                },
+                }
             };
             match self.poll(&u, deadline).await {
-                Poll::Done(payload) => break Some(Ok(self.success(&job, &payload, &u))),
-                Poll::Failed(text) => break Some(Err(Self::failed(&job, &text))),
-                Poll::Pending(_) => break None,
+                Poll::Done {
+                    payload,
+                    external_id,
+                } => break self.done(&job, &payload, external_id.as_deref(), &u, adopted),
+                Poll::Failed(text) => break Err(Self::failed(&job, &text)),
+                Poll::Pending(reason) => break Err(self.unresolved(&job, Some(&u), &reason)),
             }
         };
         match outcome {
-            Some(Ok(resp)) => self.push_late(resp),
-            Some(Err(e)) => {
-                tracing::warn!(external_id = %ext, error = %e, "АТОЛ Онлайн: чек не зарегистрирован");
+            Ok(resp) => self.push_late(resp),
+            Err(e) => {
+                if matches!(e, OpenKkmError::Indeterminate(_)) {
+                    tracing::error!(external_id = %ext, uuid = ?uuid, error = %e, "АТОЛ Онлайн: исход чека не выяснен");
+                } else {
+                    tracing::warn!(external_id = %ext, error = %e, "АТОЛ Онлайн: чек не зарегистрирован");
+                }
                 self.push_late(CommandResponse::from_error(
                     &job.request.command,
                     &job.id_command,
@@ -362,11 +464,6 @@ impl Inner {
                     &e,
                 ));
             }
-            None => tracing::error!(
-                external_id = %ext,
-                uuid = ?uuid,
-                "АТОЛ Онлайн: исход чека не выяснен за отведённое время — проверьте чек в личном кабинете по external_id"
-            ),
         }
         lock(&self.pending).remove(&job.id_command);
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -377,14 +474,25 @@ impl Inner {
 pub struct AtolOnlineDriver {
     config: DeviceConfig,
     settings: AtolOnlineSettings,
+    /// Идентификатор установки OpenKKM ([`installation`]), входит в `external_id`.
+    installation_id: String,
     inner: Arc<Inner>,
 }
 
 impl AtolOnlineDriver {
-    pub fn new(config: DeviceConfig) -> Result<Self> {
+    /// `installation_id` — постоянный идентификатор установки
+    /// ([`installation::load_or_create`]): без него две установки с одной группой ККТ
+    /// получили бы одинаковые `external_id`.
+    pub fn new(config: DeviceConfig, installation_id: &str) -> Result<Self> {
         let settings = config.atol_online.clone().unwrap_or_default();
+        let installation_id = installation_id.trim().to_string();
+        if installation_id.is_empty() {
+            return Err(OpenKkmError::Internal(
+                "не задан идентификатор установки для облачной кассы АТОЛ Онлайн".into(),
+            ));
+        }
         let api = AtolOnlineApi::new(
-            settings.base_url(),
+            settings.checked_base_url()?,
             settings.group_code.trim().to_string(),
             settings.login.trim().to_string(),
             settings.password.clone(),
@@ -402,6 +510,7 @@ impl AtolOnlineDriver {
         Ok(Self {
             config,
             settings,
+            installation_id,
             inner,
         })
     }
@@ -453,10 +562,10 @@ impl AtolOnlineDriver {
         ))
     }
 
-    fn spawn_resolver(&self, job: Job, uuid: Option<String>) {
+    fn spawn_resolver(&self, job: Job, uuid: Option<String>, adopted: bool) {
         lock(&self.inner.pending).insert(job.id_command.clone(), uuid.clone());
         self.inner.in_flight.fetch_add(1, Ordering::SeqCst);
-        tokio::spawn(Arc::clone(&self.inner).resolve(job, uuid));
+        tokio::spawn(Arc::clone(&self.inner).resolve(job, uuid, adopted));
     }
 
     fn timestamp() -> String {
@@ -466,8 +575,13 @@ impl AtolOnlineDriver {
     async fn register_check(&mut self, req: &CommandRequest) -> Result<CommandResponse> {
         self.check_settings()?;
         let id_command = req.id_command.clone().unwrap_or_default();
-        let registration =
-            mapping::build_registration(req, &self.settings, &id_command, &Self::timestamp())?;
+        let registration = mapping::build_registration(
+            req,
+            &self.settings,
+            &self.installation_id,
+            &id_command,
+            &Self::timestamp(),
+        )?;
         if lock(&self.inner.pending).contains_key(&id_command) {
             return Err(Self::indeterminate(
                 &registration,
@@ -489,12 +603,12 @@ impl AtolOnlineDriver {
             external_id = %reg.external_id,
             "АТОЛ Онлайн: отправка чека"
         );
-        let uuid = match self.inner.submit(&job, deadline).await {
-            Submit::Accepted(u) => u,
+        let (uuid, adopted) = match self.inner.submit(&job, deadline).await {
+            Submit::Accepted { uuid, adopted } => (uuid, adopted),
             Submit::Rejected(e) | Submit::NotSent(e) => return Err(e),
             Submit::Unknown(reason) => {
                 tracing::warn!(external_id = %reg.external_id, %reason, "АТОЛ Онлайн: исход отправки неизвестен");
-                self.spawn_resolver(job, None);
+                self.spawn_resolver(job, None, false);
                 return Err(Self::indeterminate(
                     &reg,
                     None,
@@ -503,10 +617,15 @@ impl AtolOnlineDriver {
             }
         };
         match self.inner.poll(&uuid, deadline).await {
-            Poll::Done(payload) => Ok(self.inner.success(&job, &payload, &uuid)),
+            Poll::Done {
+                payload,
+                external_id,
+            } => self
+                .inner
+                .done(&job, &payload, external_id.as_deref(), &uuid, adopted),
             Poll::Failed(text) => Err(Inner::failed(&job, &text)),
             Poll::Pending(reason) => {
-                self.spawn_resolver(job, Some(uuid.clone()));
+                self.spawn_resolver(job, Some(uuid.clone()), adopted);
                 Err(Self::indeterminate(
                     &reg,
                     Some(&uuid),
@@ -600,7 +719,14 @@ impl DeviceDriver for AtolOnlineDriver {
     fn validate_check(&self, request: &CommandRequest) -> Result<()> {
         self.check_settings()?;
         let id = request.id_command.as_deref().unwrap_or("проверка");
-        mapping::build_registration(request, &self.settings, id, &Self::timestamp()).map(drop)
+        mapping::build_registration(
+            request,
+            &self.settings,
+            &self.installation_id,
+            id,
+            &Self::timestamp(),
+        )
+        .map(drop)
     }
 
     fn list_item(&self, active: bool) -> UnitListItem {

@@ -705,6 +705,49 @@ impl AtolOnlineSettings {
             ATOL_ONLINE_PROD_URL.to_string()
         }
     }
+
+    /// Адрес API после проверки: только `https`. Обычный `http` допускается лишь для
+    /// адреса на этом компьютере (`localhost`, `127.0.0.0/8`, `::1`) — для имитации сервиса
+    /// в тестах. Пароль из настроек уходит по этому адресу, поэтому он не может быть
+    /// незашифрованным или со встроенными учётными данными.
+    pub fn checked_base_url(&self) -> crate::Result<String> {
+        let base = self.base_url();
+        let invalid = |why: &str| {
+            crate::OpenKkmError::InvalidRequest(format!("Адрес API АТОЛ Онлайн (api_url) {why}"))
+        };
+        let url = reqwest::Url::parse(&base).map_err(|_| invalid("не является адресом URL"))?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(invalid("не должен содержать логин и пароль"));
+        }
+        let host = url
+            .host_str()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| invalid("не содержит имени сервера"))?;
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        match url.scheme() {
+            "https" => Ok(base),
+            "http" if loopback => Ok(base),
+            _ => Err(invalid(
+                "должен начинаться с https:// (http допускается только для адреса на этом \
+                 компьютере)",
+            )),
+        }
+    }
+
+    /// Адрес API для сравнения при сохранении настроек (без различия регистра схемы и
+    /// имени сервера и завершающего `/`).
+    pub fn normalized_base_url(&self) -> String {
+        let base = self.base_url();
+        match reqwest::Url::parse(&base) {
+            Ok(u) => u.as_str().trim_end_matches('/').to_string(),
+            Err(_) => base,
+        }
+    }
 }
 
 /// Пароль и логин в отладочный вывод не попадают.
@@ -2174,6 +2217,41 @@ company_email = "shop@example.ru"
         assert_eq!(s.base_url(), ATOL_ONLINE_TEST_URL);
         s.api_url = "http://127.0.0.1:9999/possystem/v5/".into();
         assert_eq!(s.base_url(), "http://127.0.0.1:9999/possystem/v5");
+    }
+
+    #[test]
+    fn api_url_requires_https_except_loopback() {
+        let with = |url: &str| AtolOnlineSettings {
+            api_url: url.into(),
+            ..Default::default()
+        };
+        assert!(AtolOnlineSettings::default().checked_base_url().is_ok());
+        for ok in [
+            "https://online.atol.ru/possystem/v5",
+            "http://127.0.0.1:9999/possystem/v5",
+            "http://localhost:8080/v5",
+            "http://[::1]:8080/v5",
+        ] {
+            assert!(with(ok).checked_base_url().is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://online.atol.ru/possystem/v5",
+            "http://10.0.0.5/v5",
+            "ftp://127.0.0.1/v5",
+            "https://user:pass@online.atol.ru/v5",
+            "not a url",
+        ] {
+            let err = with(bad).checked_base_url().err();
+            assert!(
+                err.as_ref()
+                    .is_some_and(|e| e.to_string().contains("api_url")),
+                "{bad}: {err:?}"
+            );
+        }
+        assert_eq!(
+            with("HTTPS://Online.ATOL.ru/possystem/v5/").normalized_base_url(),
+            with("https://online.atol.ru/possystem/v5").normalized_base_url()
+        );
     }
 
     #[test]

@@ -36,16 +36,28 @@ fn invalid(msg: impl Into<String>) -> OpenKkmError {
     OpenKkmError::InvalidRequest(msg.into())
 }
 
-/// `external_id` из `IdCommand`: один и тот же для повтора той же команды, поэтому повтор
+/// `external_id` документа: один и тот же для повтора той же команды, поэтому повтор
 /// запроса не создаёт второй чек — сервис отвечает ошибкой 33 «чек с таким external_id
 /// уже существует» и возвращает уже созданный документ.
 ///
-/// Код группы входит в хеш: один `IdCommand` в разных группах — разные документы.
-pub fn external_id(group_code: &str, id_command: &str) -> String {
+/// В хеш входят:
+/// * идентификатор установки OpenKKM ([`crate::installation`]) — две установки с одной
+///   группой ККТ и одинаковыми `IdCommand` получают разные документы, а не чужой чек;
+/// * код группы — один `IdCommand` в разных группах — разные документы;
+/// * тип операции — приход и возврат с одним `IdCommand` не принимаются за один документ;
+/// * `IdCommand`.
+pub fn external_id(
+    installation: &str,
+    group_code: &str,
+    operation: &str,
+    id_command: &str,
+) -> String {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-    ctx.update(b"openkkm-atol-online-v1\0");
-    ctx.update(group_code.as_bytes());
-    ctx.update(b"\0");
+    ctx.update(b"openkkm-atol-online-v2\0");
+    for part in [installation, group_code, operation] {
+        ctx.update(part.as_bytes());
+        ctx.update(b"\0");
+    }
     ctx.update(id_command.as_bytes());
     let digest = ctx.finish();
     let hex: String = digest
@@ -767,6 +779,7 @@ fn correction_info(req: &CommandRequest) -> Result<Value> {
 pub fn build_registration(
     req: &CommandRequest,
     settings: &AtolOnlineSettings,
+    installation_id: &str,
     id_command: &str,
     timestamp: &str,
 ) -> Result<Registration> {
@@ -792,7 +805,7 @@ pub fn build_registration(
     if id_command.trim().is_empty() {
         return Err(invalid("Не указан IdCommand"));
     }
-    let external_id = external_id(group, id_command);
+    let external_id = external_id(installation_id, group, operation, id_command);
     let mut warnings = Vec::new();
 
     let receipt_agent = (
@@ -919,6 +932,45 @@ fn as_text(v: Option<&Value>) -> Option<String> {
     }
 }
 
+/// Сверяет результат обработки документа с отправленным чеком: `external_id` из ответа
+/// (если сервис его вернул) и итог чека (`payload.total`).
+///
+/// Тип операции входит в `external_id` ([`external_id`]), поэтому совпадение `external_id`
+/// означает и совпадение операции. Состава позиций в результате обработки (раздел 5.3
+/// протокола) нет.
+///
+/// `adopted` — документ не создан этим запросом, а найден по `external_id` (ошибка 33):
+/// тогда итог обязателен, без него документ не признаётся своим.
+///
+/// Ошибка — описание расхождения на русском.
+pub fn verify_document(
+    reg: &Registration,
+    reply_external_id: Option<&str>,
+    payload: &Value,
+    adopted: bool,
+) -> std::result::Result<(), String> {
+    if let Some(ext) = reply_external_id
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .filter(|e| *e != reg.external_id)
+    {
+        return Err(format!(
+            "сервис вернул документ с другим external_id ({ext})"
+        ));
+    }
+    match payload.get("total").and_then(Value::as_f64) {
+        Some(total) => match money::to_kopecks(total) {
+            Some(k) if k == reg.total_kopecks => Ok(()),
+            _ => Err(format!(
+                "сумма документа в сервисе {total:.2}, сумма этого чека {:.2}",
+                rub(reg.total_kopecks)
+            )),
+        },
+        None if adopted => Err("в результате обработки документа нет суммы чека".into()),
+        None => Ok(()),
+    }
+}
+
 /// Реквизиты зарегистрированного чека для ответа `/Execute`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FiscalInfo {
@@ -981,6 +1033,7 @@ mod tests {
     use openkkm_core::api::CheckString;
 
     type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+    const INST: &str = "0123456789abcdef0123456789abcdef";
 
     fn settings() -> AtolOnlineSettings {
         AtolOnlineSettings {
@@ -1022,10 +1075,16 @@ mod tests {
 
     #[test]
     fn external_id_is_deterministic_and_bounded() {
-        let a = external_id("group1", "cmd-1");
-        assert_eq!(a, external_id("group1", "cmd-1"));
-        assert_ne!(a, external_id("group1", "cmd-2"));
-        assert_ne!(a, external_id("group2", "cmd-1"));
+        let a = external_id(INST, "group1", "sell", "cmd-1");
+        assert_eq!(a, external_id(INST, "group1", "sell", "cmd-1"));
+        assert_ne!(a, external_id(INST, "group1", "sell", "cmd-2"));
+        assert_ne!(a, external_id(INST, "group2", "sell", "cmd-1"));
+        assert_ne!(a, external_id(INST, "group1", "sell_refund", "cmd-1"));
+        // Другая установка OpenKKM с той же группой и тем же IdCommand — другой документ.
+        assert_ne!(
+            a,
+            external_id("other-installation", "group1", "sell", "cmd-1")
+        );
         assert!(a.len() <= EXTERNAL_ID_MAX && a.starts_with("okkm-"));
     }
 
@@ -1074,11 +1133,14 @@ mod tests {
             100.0,
             72.0,
         );
-        let r = build_registration(&req, &settings(), "id-1", "27.12.2026 10:00:00")?;
+        let r = build_registration(&req, &settings(), INST, "id-1", "27.12.2026 10:00:00")?;
         assert_eq!(r.operation, "sell");
         assert_eq!(r.total_kopecks, 17_200);
         let b = &r.body;
-        assert_eq!(b["external_id"], json!(external_id("group1", "id-1")));
+        assert_eq!(
+            b["external_id"],
+            json!(external_id(INST, "group1", "sell", "id-1"))
+        );
         assert_eq!(b["timestamp"], json!("27.12.2026 10:00:00"));
         let rc = &b["receipt"];
         assert_eq!(rc["client"]["email"], json!("buyer@example.ru"));
@@ -1104,15 +1166,15 @@ mod tests {
     #[test]
     fn cash_change_is_not_registered_and_card_overpay_rejected() -> TestResult {
         let req = sale(vec![line("Хлеб", 1.0, 45.5, 10)], 100.0, 0.0);
-        let r = build_registration(&req, &settings(), "id-2", "t")?;
+        let r = build_registration(&req, &settings(), INST, "id-2", "t")?;
         assert_eq!(
             r.body["receipt"]["payments"],
             json!([{"type":0,"sum":45.5}])
         );
         let card = sale(vec![line("Хлеб", 1.0, 45.5, 10)], 0.0, 50.0);
-        assert!(build_registration(&card, &settings(), "id-3", "t").is_err());
+        assert!(build_registration(&card, &settings(), INST, "id-3", "t").is_err());
         let short = sale(vec![line("Хлеб", 1.0, 45.5, 10)], 10.0, 0.0);
-        assert!(build_registration(&short, &settings(), "id-4", "t").is_err());
+        assert!(build_registration(&short, &settings(), INST, "id-4", "t").is_err());
         Ok(())
     }
 
@@ -1124,7 +1186,7 @@ mod tests {
         req.cash_provision = Some(10.0);
         req.cash_less_type1 = Some(40.0);
         req.client_address = Some("8 (912) 345-67-89".into());
-        let r = build_registration(&req, &settings(), "id-5", "t")?;
+        let r = build_registration(&req, &settings(), INST, "id-5", "t")?;
         let rc = &r.body["receipt"];
         assert_eq!(rc["client"]["phone"], json!("+79123456789"));
         assert_eq!(
@@ -1143,7 +1205,7 @@ mod tests {
     fn missing_client_contact_is_rejected_for_sale() {
         let mut req = sale(vec![line("Кофе", 1.0, 10.0, 22)], 10.0, 0.0);
         req.client_address = None;
-        let err = build_registration(&req, &settings(), "id-6", "t")
+        let err = build_registration(&req, &settings(), INST, "id-6", "t")
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
@@ -1155,7 +1217,7 @@ mod tests {
         let mut refund = sale(vec![line("Кофе", 1.0, 10.0, 22)], 10.0, 0.0);
         refund.type_check = Some(1);
         assert_eq!(
-            build_registration(&refund, &settings(), "id-7", "t")?.operation,
+            build_registration(&refund, &settings(), INST, "id-7", "t")?.operation,
             "sell_refund"
         );
 
@@ -1170,7 +1232,7 @@ mod tests {
             correction_base_number: Some("ПР-15".into()),
             ..Default::default()
         };
-        let r = build_registration(&corr, &settings(), "id-8", "t")?;
+        let r = build_registration(&corr, &settings(), INST, "id-8", "t")?;
         assert_eq!(r.operation, "sell_correction");
         let c = &r.body["correction"];
         assert!(r.body.get("receipt").is_none());
@@ -1196,7 +1258,7 @@ mod tests {
             });
         }
         let req = sale(vec![l], 200.0, 0.0);
-        let r = build_registration(&req, &settings(), "id-9", "t")?;
+        let r = build_registration(&req, &settings(), INST, "id-9", "t")?;
         let item = &r.body["receipt"]["items"][0];
         let gs1m = item["mark_code"]["gs1m"].as_str().ok_or("нет gs1m")?;
         let decoded = base64::engine::general_purpose::STANDARD.decode(gs1m)?;
@@ -1212,7 +1274,7 @@ mod tests {
         let mut req = sale(vec![line("Кофе", 1.0, 10.0, 22)], 10.0, 0.0);
         req.is_fiscal_check = Some(false);
         assert!(matches!(
-            build_registration(&req, &settings(), "id", "t"),
+            build_registration(&req, &settings(), INST, "id", "t"),
             Err(OpenKkmError::UnsupportedCommand(_))
         ));
         let mut bad_obj = sale(vec![line("Кофе", 1.0, 10.0, 22)], 10.0, 0.0);
@@ -1224,11 +1286,11 @@ mod tests {
         {
             r.sign_calculation_object = Some(28);
         }
-        assert!(build_registration(&bad_obj, &settings(), "id", "t").is_err());
+        assert!(build_registration(&bad_obj, &settings(), INST, "id", "t").is_err());
         let mut no_group = settings();
         no_group.group_code.clear();
         let ok = sale(vec![line("Кофе", 1.0, 10.0, 22)], 10.0, 0.0);
-        assert!(build_registration(&ok, &no_group, "id", "t").is_err());
+        assert!(build_registration(&ok, &no_group, INST, "id", "t").is_err());
     }
 
     #[test]
@@ -1237,7 +1299,7 @@ mod tests {
         if let Some(r) = l.register.as_mut() {
             r.amount = 900.0;
         }
-        let r = build_registration(&sale(vec![l], 900.0, 0.0), &settings(), "id-10", "t")?;
+        let r = build_registration(&sale(vec![l], 900.0, 0.0), &settings(), INST, "id-10", "t")?;
         let item = &r.body["receipt"]["items"][0];
         assert_eq!(item["price"], json!(450.0));
         assert_eq!(item["sum"], json!(900.0));
@@ -1269,5 +1331,26 @@ mod tests {
         );
         assert_eq!(resp.url.as_deref(), Some("https://ofd.example/check"));
         assert_eq!(info.reg_number.as_deref(), Some("0000111118041361"));
+    }
+
+    #[test]
+    fn found_document_is_checked_against_receipt() -> TestResult {
+        let req = sale(vec![line("Кофе", 1.0, 122.0, 22)], 0.0, 122.0);
+        let r = build_registration(&req, &settings(), INST, "id-v", "t")?;
+        let ext = r.external_id.clone();
+        let total = |t: f64| json!({ "total": t });
+        assert!(verify_document(&r, Some(&ext), &total(122.0), true).is_ok());
+        assert!(verify_document(&r, None, &total(122.0), true).is_ok());
+        // Другая сумма — другой чек.
+        let why = verify_document(&r, Some(&ext), &total(50.0), true)
+            .err()
+            .ok_or("расхождение не найдено")?;
+        assert!(why.contains("50.00") && why.contains("122.00"), "{why}");
+        // Другой external_id в ответе.
+        assert!(verify_document(&r, Some("okkm-other"), &total(122.0), false).is_err());
+        // Без суммы найденный по external_id документ своим не признаётся.
+        assert!(verify_document(&r, Some(&ext), &json!({}), true).is_err());
+        assert!(verify_document(&r, Some(&ext), &json!({}), false).is_ok());
+        Ok(())
     }
 }
