@@ -40,6 +40,11 @@ pub struct PortOwner {
     pub systemd_unit: Option<String>,
     /// Открытые процессом последовательные порты (Linux, по `/proc/<pid>/fd`).
     pub serial_devices: Vec<String>,
+    /// Время запуска процесса (мс Unix), если ОС его сообщила: вместе с PID и путём
+    /// опознаёт именно этот процесс (PID мог достаться другой программе).
+    pub started_unix_ms: Option<i64>,
+    /// Командная строка процесса, как её сообщила ОС; `None` — прочитать не удалось.
+    pub command_line: Option<String>,
 }
 
 /// Кто слушает порт.
@@ -392,13 +397,10 @@ pub fn describe(owner: &PortOwner) -> String {
     format!("«{name}» ({})", extra.join(", "))
 }
 
-/// Текст вопроса при запуске: остановить ли владельца порта.
-pub fn confirm_text(port: u16, owner: &PortOwner) -> String {
+/// Короткое описание конфликта для веб-панели: кто занял порт.
+pub fn conflict_text(port: u16, owner: &PortOwner) -> String {
     format!(
-        "Порт {port} занят программой {}. Она мешает работе OpenKKM.\n\n\
-         Остановить её и отключить автозапуск?\n\n\
-         Отключённую программу можно вернуть: веб-панель OpenKKM → «Диагностика» → \
-         «Вернуть отключённую программу».",
+        "Порт {port} занят программой {}. Она мешает работе OpenKKM.",
         describe(owner)
     )
 }
@@ -526,6 +528,8 @@ mod linux {
                 services: Vec::new(),
                 systemd_unit,
                 serial_devices: serial,
+                started_unix_ms: None,
+                command_line: None,
             });
         }
         PortListeners {
@@ -562,8 +566,13 @@ pub enum DisabledEntry {
     },
     /// Ярлык из папки «Автозагрузка» перенесён в каталог OpenKKM.
     StartupFile { original: String, moved_to: String },
-    /// Процесс завершён (при возврате запускается снова).
-    Process { name: String, exe_path: String },
+    /// Процесс завершён (при возврате запускается снова с теми же аргументами).
+    Process {
+        name: String,
+        exe_path: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
 }
 
 impl DisabledEntry {
@@ -577,7 +586,13 @@ impl DisabledEntry {
                 format!("run:{hive}\\{}\\{name}", key.to_ascii_lowercase())
             }
             Self::StartupFile { original, .. } => format!("lnk:{}", original.to_lowercase()),
-            Self::Process { exe_path, .. } => format!("proc:{}", exe_path.to_lowercase()),
+            Self::Process { exe_path, args, .. } => {
+                format!(
+                    "proc:{}\u{0}{}",
+                    exe_path.to_lowercase(),
+                    args.join("\u{0}")
+                )
+            }
         }
     }
 
@@ -591,7 +606,14 @@ impl DisabledEntry {
                 hive, name, value, ..
             } => format!("автозапуск {hive} «{name}» ({value})"),
             Self::StartupFile { original, .. } => format!("ярлык автозагрузки {original}"),
-            Self::Process { name, exe_path } => format!("программа «{name}» ({exe_path})"),
+            Self::Process {
+                name,
+                exe_path,
+                args,
+            } if !args.is_empty() => {
+                format!("программа «{name}» ({exe_path} {})", args.join(" "))
+            }
+            Self::Process { name, exe_path, .. } => format!("программа «{name}» ({exe_path})"),
         }
     }
 }
@@ -649,9 +671,13 @@ impl DisabledRecord {
     }
 }
 
-/// Список служб, отключённых установщиком Linux (`install.sh --stop-conflicting`), в
-/// каталоге данных: строки «юнит автозапуск работа».
+/// Список служб, отключённых установщиком Linux (`install.sh --stop-conflicting`): строки
+/// «юнит автозапуск работа».
 pub const LINUX_CONFLICTS_FILE: &str = "disabled-conflicts.list";
+
+/// Каталог установщика Linux (владелец root, пользователь службы писать в него не может):
+/// там лежит [`LINUX_CONFLICTS_FILE`].
+pub const LINUX_INSTALLER_STATE_DIR: &str = "/var/lib/openkkm-installer";
 
 /// Службы из списка установщика Linux.
 pub fn parse_linux_conflicts_list(text: &str) -> Vec<String> {
@@ -727,64 +753,360 @@ pub(crate) fn expand_env_vars(s: &str, lookup: &dyn Fn(&str) -> Option<String>) 
     out
 }
 
-/// Программа командной строки: в кавычках, иначе до `.exe` включительно, иначе до пробела.
-pub(crate) fn command_line_program(cmd: &str) -> Option<String> {
-    let cmd = cmd.trim();
-    if let Some(rest) = cmd.strip_prefix('"') {
-        let end = rest.find('"')?;
-        return Some(rest[..end].to_string()).filter(|s| !s.is_empty());
-    }
-    let lower = cmd.to_ascii_lowercase();
-    if let Some(pos) = lower.find(".exe") {
-        let end = pos + 4;
-        if lower[end..].is_empty() || lower[end..].starts_with(char::is_whitespace) {
-            return Some(cmd[..end].to_string());
-        }
-    }
-    cmd.split_whitespace().next().map(str::to_string)
-}
-
 /// Одинаковые пути Windows (без учёта регистра, `/` = `\`).
 pub(crate) fn same_windows_path(a: &str, b: &str) -> bool {
     let norm = |s: &str| s.trim().replace('/', "\\").to_lowercase();
     !a.trim().is_empty() && norm(a) == norm(b)
 }
 
-/// Значение Run запускает именно `exe`.
-pub(crate) fn run_value_launches(
-    value: &str,
-    exe: &str,
-    lookup: &dyn Fn(&str) -> Option<String>,
-) -> bool {
-    command_line_program(&expand_env_vars(value, lookup))
-        .is_some_and(|p| same_windows_path(&p, exe))
+/// Конец имени программы без кавычек: как у `CreateProcess` — до первого `.exe`, за
+/// которым пробел или конец строки, иначе до первого пробела.
+fn unquoted_program_end(cmd: &str) -> usize {
+    let lower = cmd.to_ascii_lowercase();
+    lower
+        .match_indices(".exe")
+        .map(|(pos, _)| pos + 4)
+        .find(|&end| {
+            lower
+                .get(end..)
+                .is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+        })
+        .unwrap_or_else(|| cmd.find(char::is_whitespace).unwrap_or(cmd.len()))
 }
 
-/// Ярлык (`.lnk`) указывает на `exe`: полный путь встречается в файле в UTF-16LE или в
-/// кодировке ANSI (cp1251) — так его хранит Windows в LinkInfo и StringData.
-pub(crate) fn shortcut_mentions(bytes: &[u8], exe: &str) -> bool {
-    let needle = exe.trim().replace('/', "\\").to_lowercase();
-    if needle.is_empty() {
-        return false;
+/// Разбор командной строки Windows на программу и аргументы. Программа — как у
+/// `CreateProcess` (в кавычках или по [`unquoted_program_end`]), аргументы — по правилам
+/// `CommandLineToArgvW` ([`split_windows_args`]). `None` — пустая строка или незакрытая
+/// кавычка у программы.
+pub(crate) fn split_windows_command_line(cmd: &str) -> Option<(String, Vec<String>)> {
+    let cmd = cmd.trim_start();
+    let (program, rest) = if let Some(r) = cmd.strip_prefix('"') {
+        let end = r.find('"')?;
+        (r.get(..end)?, r.get(end + 1..)?)
+    } else {
+        let end = unquoted_program_end(cmd);
+        (cmd.get(..end)?, cmd.get(end..)?)
+    };
+    if program.trim().is_empty() {
+        return None;
     }
-    for shift in 0..2 {
-        let units: Vec<u16> = bytes
-            .get(shift..)
-            .unwrap_or_default()
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect();
-        if String::from_utf16_lossy(&units)
-            .to_lowercase()
-            .contains(&needle)
-        {
-            return true;
+    Some((program.to_string(), split_windows_args(rest)))
+}
+
+/// Аргументы командной строки по правилам `CommandLineToArgvW`: пробел и табуляция
+/// разделяют аргументы вне кавычек; `2n` обратных косых перед `"` дают `n` косых и
+/// кавычку-переключатель, `2n+1` — `n` косых и буквальную `"`; `""` внутри кавычек —
+/// буквальная `"`; обратные косые без кавычки после них остаются как есть.
+pub(crate) fn split_windows_args(s: &str) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let at = |i: usize| chars.get(i).copied();
+    let mut args = Vec::new();
+    let mut i = 0;
+    loop {
+        while matches!(at(i), Some(' ' | '\t')) {
+            i += 1;
+        }
+        if at(i).is_none() {
+            break;
+        }
+        let mut cur = String::new();
+        let mut quoted = false;
+        while let Some(c) = at(i) {
+            match c {
+                ' ' | '\t' if !quoted => break,
+                '\\' => {
+                    let mut n = 0;
+                    while at(i) == Some('\\') {
+                        n += 1;
+                        i += 1;
+                    }
+                    if at(i) == Some('"') {
+                        cur.extend(std::iter::repeat_n('\\', n / 2));
+                        if n % 2 == 1 {
+                            cur.push('"');
+                            i += 1;
+                        }
+                    } else {
+                        cur.extend(std::iter::repeat_n('\\', n));
+                    }
+                }
+                '"' => {
+                    if quoted && at(i + 1) == Some('"') {
+                        cur.push('"');
+                        i += 2;
+                    } else {
+                        quoted = !quoted;
+                        i += 1;
+                    }
+                }
+                _ => {
+                    cur.push(c);
+                    i += 1;
+                }
+            }
+        }
+        args.push(cur);
+    }
+    args
+}
+
+/// Программы-«хозяева», которые сами по себе ничего не значат: что запущено, решают их
+/// аргументы (сценарий, модуль, класс). Для них автозапуск совпадает только вместе с
+/// аргументами.
+const INTERPRETER_HOSTS: &[&str] = &[
+    "python",
+    "pythonw",
+    "py",
+    "pyw",
+    "node",
+    "deno",
+    "bun",
+    "java",
+    "javaw",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "wscript",
+    "cscript",
+    "mshta",
+    "rundll32",
+    "regsvr32",
+    "php",
+    "php-cgi",
+    "ruby",
+    "rubyw",
+    "perl",
+    "wperl",
+    "dotnet",
+    "conhost",
+    "bash",
+    "sh",
+    "wsl",
+    "electron",
+    "autohotkey",
+    "autoit3",
+    "msiexec",
+    "explorer",
+    "start",
+];
+
+/// Программа — интерпретатор или иной «хозяин» (см. [`INTERPRETER_HOSTS`]); учитываются
+/// версии в имени (`python3.12.exe`, `node18.exe`).
+pub(crate) fn is_interpreter_host(exe: &str) -> bool {
+    let file = exe
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(exe)
+        .trim()
+        .to_ascii_lowercase();
+    let stem = file.strip_suffix(".exe").unwrap_or(&file);
+    let base = stem.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-');
+    INTERPRETER_HOSTS.contains(&stem) || INTERPRETER_HOSTS.contains(&base)
+}
+
+/// Как запущен работающий процесс: путь к файлу (по данным ОС) и аргументы из его
+/// командной строки.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProcessLaunch {
+    pub exe: String,
+    pub args: Vec<String>,
+}
+
+impl ProcessLaunch {
+    /// Из владельца порта; `None` — нет пути или командной строки (автозапуск тогда не
+    /// трогается: сопоставить его с процессом нечем).
+    pub(crate) fn of(owner: &PortOwner) -> Option<Self> {
+        let exe = owner.exe_path.clone().filter(|p| !p.trim().is_empty())?;
+        let (_, args) = split_windows_command_line(owner.command_line.as_deref()?)?;
+        Some(Self { exe, args })
+    }
+}
+
+/// Запуск `program` с `args` — это и есть процесс `process`: тот же файл (без учёта
+/// регистра и вида косой черты), а у интерпретаторов — ещё и те же аргументы.
+pub(crate) fn launch_matches(program: &str, args: &[String], process: &ProcessLaunch) -> bool {
+    same_windows_path(program, &process.exe)
+        && (!is_interpreter_host(&process.exe) || args == process.args.as_slice())
+}
+
+/// Значение Run запускает именно процесс `process` (переменные `%NAME%` подставлены).
+pub(crate) fn run_value_matches(
+    value: &str,
+    process: &ProcessLaunch,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    split_windows_command_line(&expand_env_vars(value, lookup))
+        .is_some_and(|(program, args)| launch_matches(&program, &args, process))
+}
+
+/// Содержимое ярлыка Windows (`.lnk`, формат MS-SHLLINK), нужное для сопоставления.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ShellLink {
+    /// Полный путь к объекту ярлыка (из LinkInfo или блока переменных окружения).
+    pub target: Option<String>,
+    /// Аргументы командной строки (StringData COMMAND_LINE_ARGUMENTS).
+    pub arguments: String,
+}
+
+/// CLSID заголовка ярлыка `00021401-0000-0000-C000-000000000046` в порядке байтов файла.
+const SHELL_LINK_CLSID: [u8; 16] = [
+    0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+
+fn le_u16(b: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(
+        b.get(off..off.checked_add(2)?)?.try_into().ok()?,
+    ))
+}
+
+fn le_u32(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        b.get(off..off.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+/// Строка ANSI (cp1251) с завершающим нулём, начиная с `off`.
+fn ansi_z(b: &[u8], off: usize) -> Option<String> {
+    let rest = b.get(off..)?;
+    let end = rest.iter().position(|&c| c == 0)?;
+    let (s, _, _) = encoding_rs::WINDOWS_1251.decode(rest.get(..end)?);
+    Some(s.into_owned())
+}
+
+/// Строка UTF-16LE с завершающим нулём, начиная с `off`.
+fn utf16_z(b: &[u8], off: usize) -> Option<String> {
+    let units: Vec<u16> = b
+        .get(off..)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .take_while(|&u| u != 0)
+        .collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// Разобрать ярлык по спецификации MS-SHLLINK: заголовок, LinkTargetIDList (пропускается),
+/// LinkInfo (локальный путь), StringData (аргументы), ExtraData (путь с переменными
+/// окружения). `None` — это не ярлык или файл повреждён. Ярлык без локального пути (только
+/// IDList или сетевой путь) даёт `target: None` и автозапуском этого процесса не считается.
+pub(crate) fn parse_shell_link(b: &[u8]) -> Option<ShellLink> {
+    const HAS_ID_LIST: u32 = 0x1;
+    const HAS_LINK_INFO: u32 = 0x2;
+    const HAS_NAME: u32 = 0x4;
+    const HAS_RELATIVE_PATH: u32 = 0x8;
+    const HAS_WORKING_DIR: u32 = 0x10;
+    const HAS_ARGUMENTS: u32 = 0x20;
+    const HAS_ICON_LOCATION: u32 = 0x40;
+    const IS_UNICODE: u32 = 0x80;
+    const FORCE_NO_LINK_INFO: u32 = 0x100;
+    const HAS_EXP_STRING: u32 = 0x200;
+    const ENV_BLOCK_SIGNATURE: u32 = 0xA000_0001;
+
+    if le_u32(b, 0)? != 0x4C || b.get(4..20)? != SHELL_LINK_CLSID {
+        return None;
+    }
+    let flags = le_u32(b, 0x14)?;
+    let mut pos = 0x4Cusize;
+    if flags & HAS_ID_LIST != 0 {
+        pos = pos
+            .checked_add(2)?
+            .checked_add(usize::from(le_u16(b, pos)?))?;
+    }
+    let mut target = None;
+    if flags & HAS_LINK_INFO != 0 {
+        let size = le_u32(b, pos)? as usize;
+        let info = b.get(pos..pos.checked_add(size)?)?;
+        if flags & FORCE_NO_LINK_INFO == 0 {
+            let header = le_u32(info, 4)? as usize;
+            let info_flags = le_u32(info, 8)?;
+            if info_flags & 0x1 != 0 {
+                let base = if header >= 0x24 {
+                    utf16_z(info, le_u32(info, 0x1C)? as usize)?
+                } else {
+                    ansi_z(info, le_u32(info, 0x10)? as usize)?
+                };
+                let suffix = if header >= 0x24 {
+                    utf16_z(info, le_u32(info, 0x20)? as usize)?
+                } else {
+                    ansi_z(info, le_u32(info, 0x18)? as usize)?
+                };
+                target = Some(format!("{base}{suffix}")).filter(|t| !t.is_empty());
+            }
+        }
+        pos = pos.checked_add(size)?;
+    }
+    let unicode = flags & IS_UNICODE != 0;
+    let mut arguments = String::new();
+    for flag in [
+        HAS_NAME,
+        HAS_RELATIVE_PATH,
+        HAS_WORKING_DIR,
+        HAS_ARGUMENTS,
+        HAS_ICON_LOCATION,
+    ] {
+        if flags & flag == 0 {
+            continue;
+        }
+        let count = usize::from(le_u16(b, pos)?);
+        pos = pos.checked_add(2)?;
+        let bytes = if unicode {
+            count.checked_mul(2)?
+        } else {
+            count
+        };
+        let raw = b.get(pos..pos.checked_add(bytes)?)?;
+        pos = pos.checked_add(bytes)?;
+        if flag == HAS_ARGUMENTS {
+            arguments = if unicode {
+                let units: Vec<u16> = raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                String::from_utf16_lossy(&units)
+            } else {
+                encoding_rs::WINDOWS_1251.decode(raw).0.into_owned()
+            };
         }
     }
-    let (ansi, _, _) = encoding_rs::WINDOWS_1251.decode(bytes);
-    ansi.to_lowercase().contains(&needle)
+    // ExtraData: путь с переменными окружения важнее LinkInfo (так его использует Windows).
+    if flags & HAS_EXP_STRING != 0 {
+        while let (Some(size), Some(sig)) = (le_u32(b, pos), le_u32(b, pos.saturating_add(4))) {
+            let size = size as usize;
+            if size < 8 {
+                break;
+            }
+            if sig == ENV_BLOCK_SIGNATURE {
+                let block = b.get(pos..pos.checked_add(size)?)?;
+                let wide = block.get(8 + 260..).and_then(|w| utf16_z(w, 0));
+                let ansi = ansi_z(block, 8);
+                if let Some(t) = wide.or(ansi).filter(|t| !t.is_empty()) {
+                    target = Some(t);
+                }
+                break;
+            }
+            pos = pos.checked_add(size)?;
+        }
+    }
+    Some(ShellLink { target, arguments })
+}
+
+/// Ярлык запускает именно процесс `process`: объект ярлыка (переменные подставлены) — тот
+/// же файл, а у интерпретаторов совпадают и аргументы.
+pub(crate) fn shortcut_matches(
+    link: &ShellLink,
+    process: &ProcessLaunch,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    link.target.as_deref().is_some_and(|t| {
+        launch_matches(
+            &expand_env_vars(t, lookup),
+            &split_windows_args(&link.arguments),
+            process,
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -822,8 +1144,9 @@ fn registry_ps_path(hive: &str, key: &str) -> Option<String> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DisablePlan {
     pub service: Option<String>,
-    /// PID и путь процесса: завершается, только если по этому PID работает тот же файл.
-    pub terminate: Option<(u32, String)>,
+    /// PID, путь и время запуска процесса: завершается, только если по этому PID работает
+    /// тот же файл, запущенный в то же время.
+    pub terminate: Option<(u32, String, Option<i64>)>,
     pub run_values: Vec<RunEntry>,
     /// (исходный ярлык, куда перенести).
     pub startup_moves: Vec<(String, String)>,
@@ -837,9 +1160,10 @@ pub(crate) fn build_disable_script(plan: &DisablePlan) -> String {
         let Some(path) = registry_ps_path(&rv.hive, &rv.key) else {
             continue;
         };
-        let (p, n) = (ps_quote(&path), ps_quote(&rv.name));
+        let (p, n, v) = (ps_quote(&path), ps_quote(&rv.name), ps_quote(&rv.value));
+        // Удаляется только то значение, что было показано в окне подтверждения.
         s.push_str(&format!(
-            "if ((Get-Item -LiteralPath {p}).GetValueNames() -contains {n}) {{ Remove-ItemProperty -LiteralPath {p} -Name {n} }}\n"
+            "$k = Get-Item -LiteralPath {p}\nif (($k.GetValueNames() -contains {n}) -and ($k.GetValue({n}, $null, 'DoNotExpandEnvironmentNames') -ceq {v})) {{ Remove-ItemProperty -LiteralPath {p} -Name {n} }}\n"
         ));
     }
     for (src, dst) in &plan.startup_moves {
@@ -868,12 +1192,18 @@ if ($LASTEXITCODE -ne 0) {{ throw ('Не удалось отключить сл�
 "#
         ));
     }
-    if let Some((pid, exe)) = &plan.terminate {
+    if let Some((pid, exe, started)) = &plan.terminate {
         let q = ps_quote(exe);
+        let started_check = started.map_or_else(String::new, |ms| {
+            format!(
+                "    if ([DateTimeOffset]::new($p.StartTime).ToUnixTimeMilliseconds() -ne {ms}) {{ throw 'PID {pid}: это уже другой процесс (другое время запуска)' }}\n"
+            )
+        });
         s.push_str(&format!(
             r#"$p = Get-Process -Id {pid} -ErrorAction SilentlyContinue
 if ($p) {{
     if ($p.Path -and ($p.Path -ne {q})) {{ throw 'PID {pid}: это уже другая программа' }}
+{started_check}
     if (Get-CimInstance Win32_Service -Filter 'ProcessId = {pid}') {{ throw 'PID {pid}: в процессе работает служба' }}
     $p.Kill()
     if (-not $p.WaitForExit(5000)) {{ throw 'PID {pid}: процесс не завершился' }}
@@ -971,47 +1301,388 @@ pub(crate) fn build_restore_script(
 }
 
 // ---------------------------------------------------------------------------------------
-// Действия (Windows).
+// Подтверждение на этом компьютере и действия.
 // ---------------------------------------------------------------------------------------
 
-/// Остановить владельца порта по решению [`Resolution`] и записать отключённое в `record`.
-/// Возвращает описание сделанного.
-pub fn stop_owner(
-    owner: &PortOwner,
-    resolution: &Resolution,
-    record: Option<&Path>,
-) -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        win::stop_owner(owner, resolution, record)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (owner, resolution, record);
-        Err(
-            "Автоматическая остановка программ доступна только в Windows; в Linux \
-             используйте sudo sh install.sh --stop-conflicting"
-                .to_string(),
-        )
+/// Ответ пользователя в окне подтверждения OpenKKM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirmation {
+    /// Нажато «Да».
+    Yes,
+    /// Нажато «Нет» или окно закрыто.
+    No,
+    /// Спросить некого: нет рабочего стола (служба Windows, Linux, проверки).
+    NoDesktop,
+    /// Уже открыто другое окно подтверждения.
+    Busy,
+}
+
+/// Почему действие не выполнено.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopRefusal {
+    /// Пользователь ответил «Нет».
+    Declined,
+    /// Действие отклонено или не удалось (текст для пользователя).
+    Refused(String),
+}
+
+impl StopRefusal {
+    /// Текст для пользователя.
+    pub fn message(&self) -> String {
+        match self {
+            Self::Declined => {
+                "Вы отказались в окне подтверждения OpenKKM — ничего не изменено".to_string()
+            }
+            Self::Refused(m) => m.clone(),
+        }
     }
 }
 
-/// Вернуть всё из списка `record`: тип запуска служб, автозапуск, ярлыки; завершённые
-/// программы запускаются снова. Возвращённые записи удаляются из списка.
-pub fn restore_all(record: &Path) -> Result<String, String> {
+/// Что именно будет сделано с владельцем порта (показывается в окне подтверждения и
+/// выполняется без изменений после ответа «Да»).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopPlan {
+    pub owner: PortOwner,
+    pub resolution: Resolution,
+    pub(crate) disable: DisablePlan,
+    /// Прежний тип запуска службы (для возврата).
+    pub previous_start: Option<String>,
+    /// Почему автозапуск программы не изменяется (не удалось прочитать её командную строку).
+    pub autostart_untouched: Option<String>,
+}
+
+/// Время запуска для пользователя (местное время).
+fn format_started(ms: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp_millis(ms).map(|t| {
+        t.with_timezone(&chrono::Local)
+            .format("%d.%m.%Y %H:%M:%S")
+            .to_string()
+    })
+}
+
+/// Текст окна подтверждения: какой процесс и какой точный список изменений.
+pub fn stop_plan_text(plan: &StopPlan) -> String {
+    let o = &plan.owner;
+    let mut s = format!(
+        "Порт OpenKKM занят программой {}. Она мешает работе OpenKKM.\n",
+        describe(o)
+    );
+    if let Some(t) = o.started_unix_ms.and_then(format_started) {
+        s.push_str(&format!("Запущена: {t}.\n"));
+    }
+    if let Some(cmd) = o.command_line.as_deref().filter(|c| !c.trim().is_empty()) {
+        s.push_str(&format!("Командная строка: {cmd}\n"));
+    }
+    s.push_str("\nOpenKKM сделает следующее:\n");
+    if let Some(svc) = &plan.disable.service {
+        let display = o
+            .services
+            .iter()
+            .find(|x| &x.name == svc)
+            .map(|x| x.display_name.as_str())
+            .filter(|d| !d.is_empty() && *d != svc)
+            .map(|d| format!("«{d}» ({svc})"))
+            .unwrap_or_else(|| format!("«{svc}»"));
+        let prev = plan
+            .previous_start
+            .as_deref()
+            .map(|p| format!(" (сейчас: {p})"))
+            .unwrap_or_default();
+        s.push_str(&format!(
+            "• остановит службу {display} и установит ей тип запуска «Отключена»{prev};\n"
+        ));
+    }
+    if let Some((pid, exe, _)) = &plan.disable.terminate {
+        s.push_str(&format!("• завершит процесс PID {pid} ({exe});\n"));
+    }
+    for rv in &plan.disable.run_values {
+        s.push_str(&format!(
+            "• удалит запись автозапуска {}\\{} «{}» = {};\n",
+            rv.hive, rv.key, rv.name, rv.value
+        ));
+    }
+    for (src, dst) in &plan.disable.startup_moves {
+        let dir = Path::new(dst)
+            .parent()
+            .map(|d| d.display().to_string())
+            .unwrap_or_default();
+        s.push_str(&format!(
+            "• перенесёт ярлык автозагрузки {src} в каталог {dir};\n"
+        ));
+    }
+    if matches!(plan.resolution, Resolution::TerminateProcess) {
+        match &plan.autostart_untouched {
+            Some(why) => s.push_str(&format!("• автозапуск не изменит: {why}.\n")),
+            None if plan.disable.run_values.is_empty() && plan.disable.startup_moves.is_empty() => {
+                s.push_str(
+                    "• записей автозапуска, запускающих именно этот процесс, не найдено — \
+                     автозапуск не изменится.\n",
+                );
+            }
+            None => {}
+        }
+    }
+    s.push_str(
+        "\nДругие программы и записи автозапуска не изменяются. Вернуть: веб-панель OpenKKM → \
+         «Диагностика» → «Вернуть отключённую программу».\n\nВыполнить? (По умолчанию — «Нет».)",
+    );
+    s
+}
+
+/// Что сделать вручную, если спросить пользователя на экране нельзя.
+fn no_desktop_stop_text(plan: &StopPlan) -> String {
+    let manual = match &plan.resolution {
+        Resolution::StopService(svc) => format!(
+            "откройте «Службы» (services.msc), остановите службу «{}» ({}) и выберите тип \
+             запуска «Отключена»",
+            svc.display_name, svc.name
+        ),
+        _ => format!(
+            "закройте программу {} (Диспетчер задач → «Снять задачу») и уберите её из \
+             автозагрузки (Диспетчер задач → «Автозагрузка»)",
+            describe(&plan.owner)
+        ),
+    };
+    format!(
+        "OpenKKM не останавливает чужие программы без подтверждения на экране этого \
+         компьютера, а сейчас он работает без рабочего стола (как служба Windows или в Linux) \
+         и спросить не может — ничего не изменено. Сделайте вручную: {manual}; затем \
+         перезапустите OpenKKM. Либо укажите OpenKKM другой порт (параметр port в разделе \
+         [server] openkkm.toml)."
+    )
+}
+
+/// Текст окна подтверждения возврата: что именно будет возвращено.
+pub fn restore_text(rec: &DisabledRecord) -> String {
+    let mut s = String::from("OpenKKM вернёт то, что отключил по вашему подтверждению:\n");
+    for e in &rec.entries {
+        let line = match e {
+            DisabledEntry::WindowsService { previous_start, .. } => format!(
+                "• {}: тип запуска «{previous_start}», служба будет запущена",
+                e.describe()
+            ),
+            DisabledEntry::RunValue { .. } => {
+                format!("• {}: запись будет создана снова", e.describe())
+            }
+            DisabledEntry::StartupFile { moved_to, .. } => {
+                format!("• {}: ярлык вернётся из {moved_to}", e.describe())
+            }
+            DisabledEntry::Process { .. } => format!("• {}: будет запущена", e.describe()),
+        };
+        s.push_str(&line);
+        s.push_str(";\n");
+    }
+    s.push_str(
+        "\nЭти программы снова займут порт OpenKKM, если он не изменён.\n\nВыполнить? (По \
+         умолчанию — «Нет».)",
+    );
+    s
+}
+
+fn no_desktop_restore_text(rec: &DisabledRecord) -> String {
+    let list: Vec<String> = rec.entries.iter().map(DisabledEntry::describe).collect();
+    format!(
+        "OpenKKM не меняет настройки системы без подтверждения на экране этого компьютера, а \
+         сейчас он работает без рабочего стола (как служба Windows) и спросить не может — \
+         ничего не изменено. Верните вручную: {}. Тип запуска службы меняется в «Службы» \
+         (services.msc), автозапуск — в Диспетчере задач → «Автозагрузка»; либо запустите \
+         OpenKKM от имени пользователя (не службой) и повторите.",
+        list.join("; ")
+    )
+}
+
+/// Тот же процесс: PID, путь к файлу, время запуска, командная строка и службы совпадают.
+pub(crate) fn same_process(a: &PortOwner, b: &PortOwner) -> bool {
+    a.pid == b.pid
+        && a.exe_path == b.exe_path
+        && a.started_unix_ms == b.started_unix_ms
+        && a.command_line == b.command_line
+        && a.services == b.services
+}
+
+/// Доступ к ОС для остановки и возврата (подменяется в проверках).
+pub(crate) trait StopHost {
+    /// Кто слушает порты `ports` сейчас.
+    fn owners(&self, ports: &[u16]) -> Vec<PortOwner>;
+    /// Решение по владельцу.
+    fn decide(&self, owner: &PortOwner) -> Resolution {
+        decide(owner)
+    }
+    /// Собрать точный список изменений.
+    fn plan(&self, owner: &PortOwner, resolution: &Resolution) -> Result<StopPlan, String>;
+    /// Выполнить подтверждённый список и записать отключённое в `record`.
+    fn execute(&self, plan: &StopPlan, record: Option<&Path>) -> Result<String, String>;
+    /// Вернуть записи `rec` из списка `record`.
+    fn restore(&self, record: &Path, rec: &DisabledRecord) -> Result<String, String>;
+}
+
+/// Остановить процесс `pid`, занявший один из портов `ports`, только после ответа «Да» в
+/// окне `confirm`. Окно показывает точный процесс и точный список изменений; после ответа
+/// владелец порта определяется заново и должен быть тем же процессом (PID, путь, время
+/// запуска, командная строка) — иначе ничего не делается.
+pub(crate) fn confirm_and_stop(
+    host: &dyn StopHost,
+    ports: &[u16],
+    pid: u32,
+    record: Option<&Path>,
+    confirm: &dyn Fn(&str) -> Confirmation,
+) -> Result<String, StopRefusal> {
+    let find = || host.owners(ports).into_iter().find(|o| o.pid == pid);
+    let owner = find().ok_or_else(|| {
+        StopRefusal::Refused(format!("Процесс PID {pid} уже не занимает порт OpenKKM"))
+    })?;
+    let resolution = host.decide(&owner);
+    if !resolution.is_actionable() {
+        return Err(StopRefusal::Refused(format!(
+            "OpenKKM не останавливает {}",
+            describe(&owner)
+        )));
+    }
+    let plan = host
+        .plan(&owner, &resolution)
+        .map_err(StopRefusal::Refused)?;
+    match confirm(&stop_plan_text(&plan)) {
+        Confirmation::Yes => {}
+        Confirmation::No => return Err(StopRefusal::Declined),
+        Confirmation::NoDesktop => return Err(StopRefusal::Refused(no_desktop_stop_text(&plan))),
+        Confirmation::Busy => {
+            return Err(StopRefusal::Refused(
+                "Уже открыто окно подтверждения OpenKKM — ответьте в нём и повторите".to_string(),
+            ))
+        }
+    }
+    match find() {
+        Some(now) if same_process(&now, &owner) && host.decide(&now) == resolution => {}
+        _ => {
+            return Err(StopRefusal::Refused(format!(
+                "Пока было открыто окно подтверждения, процесс PID {pid} завершился или порт \
+                 занял другой процесс — ничего не изменено. Повторите проверку."
+            )))
+        }
+    }
+    host.execute(&plan, record).map_err(StopRefusal::Refused)
+}
+
+/// Вернуть отключённое из `record` только после ответа «Да» в окне `confirm` со списком
+/// возвращаемого; список, изменившийся пока окно было открыто, не выполняется.
+pub(crate) fn confirm_and_restore(
+    host: &dyn StopHost,
+    record: &Path,
+    confirm: &dyn Fn(&str) -> Confirmation,
+) -> Result<String, StopRefusal> {
+    let rec = DisabledRecord::load(record).map_err(StopRefusal::Refused)?;
+    if rec.entries.is_empty() {
+        return Ok("Отключённых программ нет".to_string());
+    }
+    match confirm(&restore_text(&rec)) {
+        Confirmation::Yes => {}
+        Confirmation::No => return Err(StopRefusal::Declined),
+        Confirmation::NoDesktop => return Err(StopRefusal::Refused(no_desktop_restore_text(&rec))),
+        Confirmation::Busy => {
+            return Err(StopRefusal::Refused(
+                "Уже открыто окно подтверждения OpenKKM — ответьте в нём и повторите".to_string(),
+            ))
+        }
+    }
+    let again = DisabledRecord::load(record).map_err(StopRefusal::Refused)?;
+    if again != rec {
+        return Err(StopRefusal::Refused(
+            "Список отключённого изменился, пока было открыто окно подтверждения — ничего не \
+             изменено. Повторите."
+                .to_string(),
+        ));
+    }
+    host.restore(record, &rec).map_err(StopRefusal::Refused)
+}
+
+/// Настоящая ОС.
+pub struct SystemHost;
+
+impl StopHost for SystemHost {
+    fn owners(&self, ports: &[u16]) -> Vec<PortOwner> {
+        let mut out: Vec<PortOwner> = Vec::new();
+        for p in ports {
+            for o in find_port_owners(*p).owners {
+                if !out.iter().any(|x| x.pid == o.pid) {
+                    out.push(o);
+                }
+            }
+        }
+        out
+    }
+
+    fn plan(&self, owner: &PortOwner, resolution: &Resolution) -> Result<StopPlan, String> {
+        #[cfg(windows)]
+        {
+            win::plan_stop(owner, resolution)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (owner, resolution);
+            Err(
+                "Автоматическая остановка программ доступна только в Windows; в Linux \
+                 используйте sudo sh install.sh --stop-conflicting"
+                    .to_string(),
+            )
+        }
+    }
+
+    fn execute(&self, plan: &StopPlan, record: Option<&Path>) -> Result<String, String> {
+        #[cfg(windows)]
+        {
+            win::execute_plan(plan, record)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (plan, record);
+            Err("Автоматическая остановка программ доступна только в Windows".to_string())
+        }
+    }
+
+    fn restore(&self, record: &Path, rec: &DisabledRecord) -> Result<String, String> {
+        #[cfg(windows)]
+        {
+            win::restore_entries(record, rec)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (record, rec);
+            Err(
+                "Возврат отключённых программ доступен только в Windows; в Linux используйте \
+                 sudo sh install.sh --restore-conflicting"
+                    .to_string(),
+            )
+        }
+    }
+}
+
+/// Окно подтверждения на экране этого компьютера: «Да»/«Нет», по умолчанию «Нет», поверх
+/// всех окон. Без рабочего стола (служба Windows, сеанс 0, Linux) — [`Confirmation::NoDesktop`].
+pub fn native_confirm(text: &str) -> Confirmation {
     #[cfg(windows)]
     {
-        win::restore_all(record)
+        win::native_confirm(text)
     }
     #[cfg(not(windows))]
     {
-        let _ = record;
-        Err(
-            "Возврат отключённых программ доступен только в Windows; в Linux используйте \
-             sudo sh install.sh --restore-conflicting"
-                .to_string(),
-        )
+        let _ = text;
+        Confirmation::NoDesktop
     }
+}
+
+/// Остановить процесс `pid` на портах `ports` с подтверждением в окне на этом компьютере
+/// (для веб-панели и локального API).
+pub fn stop_port_owner_confirmed(
+    ports: &[u16],
+    pid: u32,
+    record: Option<&Path>,
+) -> Result<String, String> {
+    confirm_and_stop(&SystemHost, ports, pid, record, &native_confirm).map_err(|e| e.message())
+}
+
+/// Вернуть отключённое с подтверждением в окне на этом компьютере.
+pub fn restore_all_confirmed(record: &Path) -> Result<String, String> {
+    confirm_and_restore(&SystemHost, record, &native_confirm).map_err(|e| e.message())
 }
 
 /// При запуске (Windows, есть рабочий стол): порт занят чужой программой — спросить
@@ -1143,6 +1814,109 @@ mod win {
         (ok != 0).then(|| String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]))
     }
 
+    /// Время запуска процесса (мс Unix) по `GetProcessTimes`.
+    pub(super) fn process_started_unix_ms(pid: u32) -> Option<i64> {
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows_sys::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: обычный вызов WinAPI; дескриптор закрывается ниже.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h == 0 {
+            return None;
+        }
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: все выходные структуры принадлежат нам; `h` открыт выше.
+        let ok = unsafe { GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user) };
+        // SAFETY: `h` открыт выше и закрывается один раз.
+        unsafe {
+            CloseHandle(h);
+        }
+        if ok == 0 {
+            return None;
+        }
+        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        // FILETIME — сотни наносекунд от 1601-01-01; до 1970-01-01 — 11 644 473 600 с.
+        i64::try_from(ticks / 10_000)
+            .ok()
+            .map(|ms| ms - 11_644_473_600_000)
+            .filter(|ms| *ms > 0)
+    }
+
+    /// Командная строка процесса (`NtQueryInformationProcess`,
+    /// `ProcessCommandLineInformation`; Windows 8.1 и новее). `None` — нет прав или
+    /// процесс уже завершён.
+    pub(super) fn process_command_line(pid: u32) -> Option<String> {
+        use windows_sys::Wdk::System::Threading::{
+            NtQueryInformationProcess, ProcessCommandLineInformation,
+        };
+        use windows_sys::Win32::Foundation::{CloseHandle, UNICODE_STRING};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: обычный вызов WinAPI; дескриптор закрывается ниже.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h == 0 {
+            return None;
+        }
+        let mut needed: u32 = 0;
+        // SAFETY: запрос размера с пустым буфером; `h` открыт выше.
+        let _ = unsafe {
+            NtQueryInformationProcess(
+                h,
+                ProcessCommandLineInformation,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        let header = std::mem::size_of::<UNICODE_STRING>();
+        let size = (needed as usize).clamp(header, 1 << 20);
+        // Буфер из u64 — выравнивание для UNICODE_STRING с указателем.
+        let mut buf: Vec<u64> = vec![0; size.div_ceil(8)];
+        let bytes = buf.len() * 8;
+        // SAFETY: буфер `buf` размером `bytes` принадлежит нам; `h` открыт выше.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                h,
+                ProcessCommandLineInformation,
+                buf.as_mut_ptr().cast(),
+                u32::try_from(bytes).unwrap_or(u32::MAX),
+                &mut needed,
+            )
+        };
+        // SAFETY: `h` открыт выше и закрывается один раз.
+        unsafe {
+            CloseHandle(h);
+        }
+        if status < 0 {
+            return None;
+        }
+        // SAFETY: в начале буфера Windows записала UNICODE_STRING (буфер выровнен).
+        let us = unsafe { *buf.as_ptr().cast::<UNICODE_STRING>() };
+        let base = buf.as_ptr() as usize;
+        let start = (us.Buffer as usize).checked_sub(base)?;
+        let len = usize::from(us.Length);
+        if us.Buffer.is_null() || start.checked_add(len)? > bytes || start % 2 != 0 {
+            return None;
+        }
+        let raw: &[u8] =
+            // SAFETY: диапазон [base, base + bytes) — наш буфер, проверено выше.
+            unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes) };
+        let units: Vec<u16> = raw
+            .get(start..start + len)?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        Some(String::from_utf16_lossy(&units))
+    }
+
     /// Активные службы Win32 и их PID.
     pub(super) fn active_services() -> Vec<(ServiceRef, u32)> {
         use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
@@ -1248,6 +2022,8 @@ mod win {
                         .collect(),
                     systemd_unit: None,
                     serial_devices: Vec::new(),
+                    started_unix_ms: process_started_unix_ms(pid),
+                    command_line: process_command_line(pid),
                 }
             })
             .collect();
@@ -1347,7 +2123,8 @@ mod win {
         crate::autostart::default_windows_install_dir().map(|d| d.join("disabled-startup"))
     }
 
-    fn startup_shortcuts_for(exe: &str) -> Vec<PathBuf> {
+    /// Ярлыки автозагрузки, запускающие именно процесс `process` (разбор MS-SHLLINK).
+    fn startup_shortcuts_for(process: &ProcessLaunch) -> Vec<PathBuf> {
         let mut out = Vec::new();
         for dir in startup_dirs() {
             let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -1359,8 +2136,12 @@ mod win {
                 if !is_lnk {
                     continue;
                 }
-                if std::fs::read(&p).is_ok_and(|b| b.len() < 1 << 20 && shortcut_mentions(&b, exe))
-                {
+                let matches = std::fs::read(&p).is_ok_and(|b| {
+                    b.len() < 1 << 20
+                        && parse_shell_link(&b)
+                            .is_some_and(|l| shortcut_matches(&l, process, &env_lookup))
+                });
+                if matches {
                     out.push(p);
                 }
             }
@@ -1458,50 +2239,80 @@ mod win {
         )
     }
 
-    pub(super) fn stop_owner(
+    /// Точный список изменений для владельца порта. Автозапуск процесса — только записи
+    /// Run и ярлыки, запускающие именно его (тот же файл; у интерпретаторов — и те же
+    /// аргументы); без командной строки процесса автозапуск не трогается.
+    pub(super) fn plan_stop(
         owner: &PortOwner,
         resolution: &Resolution,
-        record: Option<&Path>,
-    ) -> Result<String, String> {
-        let mut plan = DisablePlan::default();
-        let mut entries = Vec::new();
-        let mut previous = None;
+    ) -> Result<StopPlan, String> {
+        let mut disable = DisablePlan::default();
+        let mut previous_start = None;
+        let mut autostart_untouched = None;
         match resolution {
             Resolution::StopService(svc) => {
-                previous = service_start_type(&svc.name);
-                plan.service = Some(svc.name.clone());
+                previous_start = service_start_type(&svc.name);
+                disable.service = Some(svc.name.clone());
             }
             Resolution::TerminateProcess => {
                 let exe = owner
                     .exe_path
                     .clone()
                     .ok_or_else(|| "не известен путь к программе".to_string())?;
-                plan.run_values = run_entries()
-                    .into_iter()
-                    .filter(|r| run_value_launches(&r.value, &exe, &env_lookup))
-                    .collect();
-                if let Some(dir) = moved_startup_dir() {
-                    for lnk in startup_shortcuts_for(&exe) {
-                        let file = lnk
-                            .file_name()
-                            .map(|f| f.to_os_string())
-                            .unwrap_or_default();
-                        let dst = dir.join(format!(
-                            "{}-{}",
-                            chrono::Utc::now().format("%Y%m%d%H%M%S"),
-                            PathBuf::from(file).display()
-                        ));
-                        plan.startup_moves
-                            .push((lnk.display().to_string(), dst.display().to_string()));
+                match ProcessLaunch::of(owner) {
+                    Some(launch) => {
+                        disable.run_values = run_entries()
+                            .into_iter()
+                            .filter(|r| run_value_matches(&r.value, &launch, &env_lookup))
+                            .collect();
+                        if let Some(dir) = moved_startup_dir() {
+                            for lnk in startup_shortcuts_for(&launch) {
+                                let file = lnk
+                                    .file_name()
+                                    .map(|f| f.to_os_string())
+                                    .unwrap_or_default();
+                                let dst = dir.join(format!(
+                                    "{}-{}",
+                                    chrono::Utc::now().format("%Y%m%d%H%M%S"),
+                                    PathBuf::from(file).display()
+                                ));
+                                disable
+                                    .startup_moves
+                                    .push((lnk.display().to_string(), dst.display().to_string()));
+                            }
+                        }
+                    }
+                    None => {
+                        autostart_untouched = Some(
+                            "не удалось прочитать командную строку процесса, поэтому нельзя \
+                             точно определить его записи автозапуска; уберите автозапуск \
+                             вручную (Диспетчер задач → «Автозагрузка»)"
+                                .to_string(),
+                        );
                     }
                 }
-                plan.terminate = Some((owner.pid, exe));
+                disable.terminate = Some((owner.pid, exe, owner.started_unix_ms));
             }
             Resolution::OpenKkm | Resolution::InfoOnly(_) => {
                 return Err("эту программу OpenKKM не останавливает".to_string());
             }
         }
-        let script = build_disable_script(&plan);
+        Ok(StopPlan {
+            owner: owner.clone(),
+            resolution: resolution.clone(),
+            disable,
+            previous_start,
+            autostart_untouched,
+        })
+    }
+
+    /// Выполнить подтверждённый список изменений и записать отключённое в `record`.
+    pub(super) fn execute_plan(stop: &StopPlan, record: Option<&Path>) -> Result<String, String> {
+        let owner = &stop.owner;
+        let plan = &stop.disable;
+        let previous = stop.previous_start.clone();
+        let mut entries = Vec::new();
+        let script = build_disable_script(plan);
         let result = run_script(&script, 40);
 
         // Записывается то, что действительно отключено (даже при частичном успехе).
@@ -1543,11 +2354,15 @@ mod win {
                 });
             }
         }
-        if let Some((_, exe)) = &plan.terminate {
-            if result.is_ok() {
+        if let Some((_, exe, _)) = &plan.terminate {
+            // Интерпретатор без известных аргументов не запускается при возврате: без
+            // сценария это была бы другая программа.
+            let args = ProcessLaunch::of(owner).map(|l| l.args);
+            if result.is_ok() && (args.is_some() || !is_interpreter_host(exe)) {
                 entries.push(DisabledEntry::Process {
                     name: owner.name.clone(),
                     exe_path: exe.clone(),
+                    args: args.unwrap_or_default(),
                 });
             }
         }
@@ -1571,8 +2386,8 @@ mod win {
         Ok(msg)
     }
 
-    pub(super) fn restore_all(record: &Path) -> Result<String, String> {
-        let rec = DisabledRecord::load(record)?;
+    /// Вернуть подтверждённые записи `rec` (прочитаны из `record`).
+    pub(super) fn restore_entries(record: &Path, rec: &DisabledRecord) -> Result<String, String> {
         if rec.entries.is_empty() {
             return Ok("Отключённых программ нет".to_string());
         }
@@ -1580,11 +2395,20 @@ mod win {
         run_script(&script, 60)?;
         let mut started = Vec::new();
         for e in &rec.entries {
-            if let DisabledEntry::Process { exe_path, name } = e {
+            if let DisabledEntry::Process {
+                exe_path,
+                name,
+                args,
+            } = e
+            {
                 let exe = Path::new(exe_path);
                 if exe.is_file() {
                     let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
-                    match std::process::Command::new(exe).current_dir(dir).spawn() {
+                    match std::process::Command::new(exe)
+                        .args(args)
+                        .current_dir(dir)
+                        .spawn()
+                    {
                         Ok(_) => started.push(name.clone()),
                         Err(e) => {
                             tracing::warn!(error = %e, exe = %exe_path, "Не удалось запустить программу")
@@ -1638,13 +2462,48 @@ mod win {
         }
     }
 
+    /// Есть ли у процесса рабочий стол пользователя: не служба Windows и не сеанс 0.
+    fn has_interactive_desktop() -> bool {
+        use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        if crate::service::win_service::is_running_as_service() {
+            return false;
+        }
+        let mut session: u32 = 0;
+        // SAFETY: обычный вызов WinAPI с выходным параметром на стеке.
+        let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
+        ok != 0 && session != 0
+    }
+
+    pub(super) fn native_confirm(text: &str) -> Confirmation {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
+        };
+        // Одновременно открыто не больше одного окна подтверждения.
+        static OPEN: AtomicBool = AtomicBool::new(false);
+        if !has_interactive_desktop() {
+            return Confirmation::NoDesktop;
+        }
+        if OPEN.swap(true, Ordering::SeqCst) {
+            return Confirmation::Busy;
+        }
+        let answer = message_box(text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+        OPEN.store(false, Ordering::SeqCst);
+        match answer {
+            0 => Confirmation::NoDesktop,
+            IDYES => Confirmation::Yes,
+            _ => Confirmation::No,
+        }
+    }
+
     pub(super) fn offer_to_free_port(
         port: u16,
         config_path: Option<&Path>,
         record: Option<&Path>,
     ) -> bool {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO,
+            MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
         };
         let listeners = find_port_owners(port);
         let foreign: Vec<(PortOwner, Resolution)> = listeners
@@ -1676,20 +2535,16 @@ mod win {
             );
             return false;
         }
-        for (owner, resolution) in &foreign {
+        for (owner, _) in &foreign {
             tracing::warn!(owner = %describe(owner), "Порт занят другой программой — спрашиваю пользователя");
-            if message_box(
-                &confirm_text(port, owner),
-                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-            ) != IDYES
-            {
-                tracing::info!("Пользователь отказался останавливать программу");
-                message_box(&hint, MB_OK | MB_ICONINFORMATION);
-                return false;
-            }
-            match stop_owner(owner, resolution, record) {
+            match confirm_and_stop(&SystemHost, &[port], owner.pid, record, &native_confirm) {
                 Ok(msg) => tracing::info!(result = %msg, "Программа, занимавшая порт, остановлена"),
-                Err(e) => {
+                Err(StopRefusal::Declined) => {
+                    tracing::info!("Пользователь отказался останавливать программу");
+                    message_box(&hint, MB_OK | MB_ICONINFORMATION);
+                    return false;
+                }
+                Err(StopRefusal::Refused(e)) => {
                     tracing::error!(error = %e, "Не удалось остановить программу");
                     message_box(
                         &format!("Не удалось остановить {}: {e}\n\n{hint}", describe(owner)),
@@ -2044,9 +2899,8 @@ mod tests {
         assert!(d.contains(r"C:\Program Files\Vendor\svc.exe"));
         assert!(d.contains("служба «Касса HTTP» (VendorHttp)"));
         assert!(d.contains("PID 8"));
-        let q = confirm_text(5893, &o);
+        let q = conflict_text(5893, &o);
         assert!(q.starts_with("Порт 5893 занят программой «svc.exe»"));
-        assert!(q.contains("Остановить её и отключить автозапуск?"));
         assert!(other_port_hint(5893, None).contains("port = 5894"));
     }
 
@@ -2092,57 +2946,12 @@ mod tests {
     }
 
     #[test]
-    fn run_values_and_shortcuts_are_matched_by_full_path() {
-        let env = |n: &str| (n == "ProgramFiles").then(|| r"C:\Program Files".to_string());
-        let exe = r"C:\Program Files\Vendor\cash-http.exe";
-        assert!(run_value_launches(
-            r#""C:\Program Files\Vendor\cash-http.exe" -tray"#,
-            exe,
-            &env
-        ));
-        assert!(run_value_launches(
-            r"c:\program files\vendor\CASH-HTTP.EXE /min",
-            exe,
-            &env
-        ));
-        assert!(run_value_launches(
-            r"%ProgramFiles%\Vendor\cash-http.exe",
-            exe,
-            &env
-        ));
-        assert!(!run_value_launches(
-            r"C:\Program Files\Vendor\cash-http-updater.exe",
-            exe,
-            &env
-        ));
-        assert!(!run_value_launches(
-            r#""C:\Other\cash-http.exe""#,
-            exe,
-            &env
-        ));
-        assert_eq!(expand_env_vars("100%", &env), "100%");
-        assert_eq!(expand_env_vars("%NOPE%\\a", &env), "%NOPE%\\a");
-
-        let mut lnk = vec![0x4c, 0, 0, 0, 1, 2, 3];
-        lnk.extend(exe.encode_utf16().flat_map(u16::to_le_bytes));
-        assert!(shortcut_mentions(&lnk, &exe.to_uppercase()));
-        let mut odd = vec![7u8];
-        odd.extend_from_slice(&lnk);
-        assert!(shortcut_mentions(&odd, exe));
-        let (cp, _, _) = encoding_rs::WINDOWS_1251.encode(r"C:\Касса\web.exe");
-        let mut ansi = b"L\0\0\0".to_vec();
-        ansi.extend_from_slice(&cp);
-        assert!(shortcut_mentions(&ansi, r"c:\касса\web.exe"));
-        assert!(!shortcut_mentions(&ansi, r"C:\Касса\other.exe"));
-    }
-
-    #[test]
     fn powershell_strings_cannot_break_out_of_quotes() {
         assert_eq!(ps_quote("a'b"), "'a''b'");
         assert_eq!(ps_quote("x\u{2019}; rm"), "'x\u{2019}\u{2019}; rm'");
         let plan = DisablePlan {
             service: Some("VendorHttp".into()),
-            terminate: Some((42, r"C:\P\it's.exe".into())),
+            terminate: Some((42, r"C:\P\it's.exe".into(), Some(1_700_000_000_123))),
             run_values: vec![RunEntry {
                 hive: "HKCU".into(),
                 key: RUN_KEYS[0].1.into(),
@@ -2157,6 +2966,9 @@ mod tests {
         assert!(s.contains("sc.exe config 'VendorHttp' start= disabled"));
         assert!(s.contains(r"($p.Path -ne 'C:\P\it''s.exe')"));
         assert!(s.contains("Get-Process -Id 42"));
+        // Процесс опознаётся и по времени запуска; удаляется только показанное значение Run.
+        assert!(s.contains("ToUnixTimeMilliseconds() -ne 1700000000123"));
+        assert!(s.contains("'DoNotExpandEnvironmentNames') -ceq ''"));
     }
 
     #[test]
@@ -2225,6 +3037,24 @@ mod tests {
             .ok_or("собственный сокет не найден")?;
         assert!(me.exe_path.as_deref().is_some_and(|p| !p.is_empty()));
         assert_eq!(decide(me), Resolution::OpenKkm);
+        #[cfg(windows)]
+        {
+            // Командная строка и время запуска своего процесса читаются у ОС.
+            let launch = ProcessLaunch::of(me).ok_or("командная строка не прочитана")?;
+            let own_args: Vec<String> = std::env::args().skip(1).collect();
+            assert_eq!(launch.args, own_args);
+            let started = me.started_unix_ms.ok_or("время запуска не прочитано")?;
+            let now = chrono::Utc::now().timestamp_millis();
+            assert!(started <= now && now - started < 24 * 3600 * 1000, "{started}");
+            // Повторное чтение даёт тот же процесс.
+            let again = find_port_owners(port);
+            let me2 = again
+                .owners
+                .iter()
+                .find(|o| o.pid == me.pid)
+                .ok_or("повторно не найден")?;
+            assert!(same_process(me, me2));
+        }
         drop(l);
         Ok(())
     }
@@ -2238,22 +3068,673 @@ mod tests {
     }
 
     #[test]
-    fn command_line_program_handles_quotes_and_arguments() {
+    fn command_lines_are_split_like_windows() {
+        let split = |s: &str| split_windows_command_line(s);
         assert_eq!(
-            command_line_program(r#""C:\A B\x.exe" -a"#).as_deref(),
-            Some(r"C:\A B\x.exe")
+            split(r#""C:\A B\x.exe" -a "b c""#),
+            Some((r"C:\A B\x.exe".to_string(), vec!["-a".into(), "b c".into()]))
         );
         assert_eq!(
-            command_line_program(r"C:\A B\x.exe -a").as_deref(),
-            Some(r"C:\A B\x.exe")
+            split(r"C:\A B\x.exe -a"),
+            Some((r"C:\A B\x.exe".to_string(), vec!["-a".into()]))
         );
-        assert_eq!(command_line_program("prog --x").as_deref(), Some("prog"));
-        assert_eq!(command_line_program(r#""unterminated"#), None);
+        // `.exe` внутри имени каталога — не конец программы.
+        assert_eq!(
+            split(r"C:\x.exe.d\y.exe z").map(|(p, _)| p).as_deref(),
+            Some(r"C:\x.exe.d\y.exe")
+        );
+        assert_eq!(split("prog --x"), Some(("prog".into(), vec!["--x".into()])));
+        assert_eq!(split(r#""unterminated"#), None);
+        assert_eq!(split("   "), None);
+        // Правила CommandLineToArgvW: косые перед кавычкой, "" внутри кавычек.
+        assert_eq!(
+            split_windows_args(r#"a\\\"b "c d" e\\"f g" h\i "x""y""#),
+            vec![
+                r#"a\"b"#.to_string(),
+                "c d".into(),
+                r"e\f g".into(),
+                r"h\i".into(),
+                r#"x"y"#.into(),
+            ]
+        );
+        assert!(split_windows_args(" \t ").is_empty());
         assert!(windows_path_within(
             r"C:\Windows\System32\a.exe",
             r"C:\Windows\"
         ));
         assert!(!windows_path_within(r"C:\Windows", r"C:\Windows"));
         assert!(same_windows_path("C:/A/b.EXE", r"c:\a\B.exe"));
+    }
+
+    #[test]
+    fn interpreter_hosts_are_recognised() {
+        for exe in [
+            r"C:\Python312\python.exe",
+            r"C:\Python312\pythonw.exe",
+            r"C:\x\python3.12.exe",
+            r"C:\Program Files\nodejs\node.exe",
+            r"C:\Java\bin\javaw.exe",
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            r"C:\Windows\System32\wscript.exe",
+            "pwsh.exe",
+        ] {
+            assert!(is_interpreter_host(exe), "{exe}");
+        }
+        for exe in [r"C:\Vendor\cash-http.exe", r"C:\P\pythonista-server.exe"] {
+            assert!(!is_interpreter_host(exe), "{exe}");
+        }
+    }
+
+    fn launch(exe: &str, args: &[&str]) -> ProcessLaunch {
+        ProcessLaunch {
+            exe: exe.to_string(),
+            args: args.iter().map(|a| (*a).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn run_values_match_the_full_command_line() {
+        let env = |n: &str| (n == "ProgramFiles").then(|| r"C:\Program Files".to_string());
+        let exe = r"C:\Program Files\Vendor\cash-http.exe";
+        let plain = launch(exe, &["-tray"]);
+        assert!(run_value_matches(
+            r#""C:\Program Files\Vendor\cash-http.exe" -tray"#,
+            &plain,
+            &env
+        ));
+        assert!(run_value_matches(
+            r"c:\program files\vendor\CASH-HTTP.EXE /min",
+            &plain,
+            &env
+        ));
+        assert!(run_value_matches(
+            r"%ProgramFiles%\Vendor\cash-http.exe",
+            &plain,
+            &env
+        ));
+        assert!(!run_value_matches(
+            r"C:\Program Files\Vendor\cash-http-updater.exe",
+            &plain,
+            &env
+        ));
+        assert!(!run_value_matches(
+            r#""C:\Other\cash-http.exe""#,
+            &plain,
+            &env
+        ));
+        // Программа без полного пути с процессом не сопоставляется.
+        assert!(!run_value_matches("cash-http.exe", &plain, &env));
+        assert_eq!(expand_env_vars("100%", &env), "100%");
+        assert_eq!(expand_env_vars("%NOPE%\\a", &env), "%NOPE%\\a");
+    }
+
+    /// Регрессия: конфликтующий сервер и посторонняя программа запущены одним python.exe с
+    /// разными сценариями — отключается только запись автозапуска сервера.
+    #[test]
+    fn interpreter_autostart_requires_same_arguments() {
+        let env = |_: &str| None;
+        let py = r"C:\Python312\python.exe";
+        let server = launch(py, &[r"C:\Kassa\http_server.py", "--port", "5893"]);
+        let ours = r#""C:\Python312\python.exe" C:\Kassa\http_server.py --port 5893"#;
+        let unrelated = r#""C:\Python312\python.exe" C:\Tools\backup.py"#;
+        let bare = r#""C:\Python312\python.exe""#;
+        let other_case = r#""C:\Python312\python.exe" C:\KASSA\http_server.py --port 5893"#;
+        assert!(run_value_matches(ours, &server, &env));
+        assert!(!run_value_matches(unrelated, &server, &env));
+        assert!(!run_value_matches(bare, &server, &env));
+        assert!(!run_value_matches(other_case, &server, &env));
+        // Кавычки в записи Run не мешают: сравниваются разобранные аргументы.
+        assert!(run_value_matches(
+            r#"C:\Python312\python.exe "C:\Kassa\http_server.py" --port "5893""#,
+            &server,
+            &env
+        ));
+        let owner = PortOwner {
+            pid: 7,
+            exe_path: Some(py.into()),
+            command_line: Some(r#"python  "C:\Kassa\http_server.py" --port 5893"#.into()),
+            ..Default::default()
+        };
+        assert_eq!(ProcessLaunch::of(&owner), Some(server));
+        // Командная строка неизвестна — сопоставлять не с чем.
+        let unknown = PortOwner {
+            command_line: None,
+            ..owner
+        };
+        assert_eq!(ProcessLaunch::of(&unknown), None);
+    }
+
+    /// Ярлык MS-SHLLINK для проверок.
+    #[derive(Default)]
+    struct Lnk<'a> {
+        id_list: bool,
+        path: Option<&'a str>,
+        unicode_info: bool,
+        name: Option<&'a str>,
+        args: Option<&'a str>,
+        env_target: Option<&'a str>,
+    }
+
+    fn put_u32(b: &mut [u8], off: usize, v: u32) {
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn utf16z(s: &str) -> Vec<u8> {
+        s.encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+
+    impl Lnk<'_> {
+        fn build(&self) -> Vec<u8> {
+            let mut flags = 0x80u32;
+            if self.id_list {
+                flags |= 0x1;
+            }
+            if self.path.is_some() {
+                flags |= 0x2;
+            }
+            if self.name.is_some() {
+                flags |= 0x4;
+            }
+            if self.args.is_some() {
+                flags |= 0x20;
+            }
+            if self.env_target.is_some() {
+                flags |= 0x200;
+            }
+            let mut b = vec![0u8; 0x4C];
+            put_u32(&mut b, 0, 0x4C);
+            b[4..20].copy_from_slice(&SHELL_LINK_CLSID);
+            put_u32(&mut b, 0x14, flags);
+            if self.id_list {
+                // Один элемент IDList с посторонними байтами и завершающий ноль.
+                let item = utf16z(r"C:\Decoy\python.exe");
+                let size = u16::try_from(item.len() + 2 + 2).unwrap_or(0);
+                b.extend_from_slice(&size.to_le_bytes());
+                b.extend_from_slice(&u16::try_from(item.len() + 2).unwrap_or(0).to_le_bytes());
+                b.extend_from_slice(&item);
+                b.extend_from_slice(&[0, 0]);
+            }
+            if let Some(p) = self.path {
+                let header = if self.unicode_info { 0x24 } else { 0x1C };
+                let mut info = vec![0u8; header];
+                let volume_off = info.len();
+                let mut volume = vec![0u8; 0x11];
+                put_u32(&mut volume, 0, 0x11);
+                put_u32(&mut volume, 4, 3);
+                put_u32(&mut volume, 12, 0x10);
+                info.extend_from_slice(&volume);
+                let base_off = info.len();
+                let (ansi, _, _) = encoding_rs::WINDOWS_1251.encode(p);
+                info.extend_from_slice(&ansi);
+                info.push(0);
+                let suffix_off = info.len();
+                info.push(0);
+                let (mut base_w, mut suffix_w) = (0, 0);
+                if self.unicode_info {
+                    base_w = info.len();
+                    info.extend_from_slice(&utf16z(p));
+                    suffix_w = info.len();
+                    info.extend_from_slice(&utf16z(""));
+                }
+                let total = u32::try_from(info.len()).unwrap_or(0);
+                put_u32(&mut info, 0, total);
+                put_u32(&mut info, 4, u32::try_from(header).unwrap_or(0));
+                put_u32(&mut info, 8, 1);
+                put_u32(&mut info, 12, u32::try_from(volume_off).unwrap_or(0));
+                put_u32(&mut info, 0x10, u32::try_from(base_off).unwrap_or(0));
+                put_u32(&mut info, 0x18, u32::try_from(suffix_off).unwrap_or(0));
+                if self.unicode_info {
+                    put_u32(&mut info, 0x1C, u32::try_from(base_w).unwrap_or(0));
+                    put_u32(&mut info, 0x20, u32::try_from(suffix_w).unwrap_or(0));
+                }
+                b.extend_from_slice(&info);
+            }
+            for s in [self.name, self.args].into_iter().flatten() {
+                let units: Vec<u16> = s.encode_utf16().collect();
+                b.extend_from_slice(&u16::try_from(units.len()).unwrap_or(0).to_le_bytes());
+                b.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+            }
+            if let Some(t) = self.env_target {
+                let mut block = vec![0u8; 0x314];
+                put_u32(&mut block, 0, 0x314);
+                put_u32(&mut block, 4, 0xA000_0001);
+                let (ansi, _, _) = encoding_rs::WINDOWS_1251.encode(t);
+                block[8..8 + ansi.len()].copy_from_slice(&ansi);
+                let wide = utf16z(t);
+                block[8 + 260..8 + 260 + wide.len()].copy_from_slice(&wide);
+                b.extend_from_slice(&block);
+            }
+            b.extend_from_slice(&[0, 0, 0, 0]);
+            b
+        }
+    }
+
+    #[test]
+    fn shell_links_are_parsed_by_structure() -> R {
+        let exe = r"C:\Program Files\Vendor\cash-http.exe";
+        let l = parse_shell_link(
+            &Lnk {
+                id_list: true,
+                path: Some(exe),
+                unicode_info: true,
+                name: Some("Касса"),
+                args: Some(r#"-tray "C:\data dir""#),
+                ..Default::default()
+            }
+            .build(),
+        )
+        .ok_or("ярлык не разобран")?;
+        assert_eq!(l.target.as_deref(), Some(exe));
+        assert_eq!(l.arguments, r#"-tray "C:\data dir""#);
+
+        let ansi = parse_shell_link(
+            &Lnk {
+                path: Some(r"C:\Касса\web.exe"),
+                ..Default::default()
+            }
+            .build(),
+        )
+        .ok_or("ANSI-ярлык не разобран")?;
+        assert_eq!(ansi.target.as_deref(), Some(r"C:\Касса\web.exe"));
+        assert_eq!(ansi.arguments, "");
+
+        // Путь с переменными окружения важнее LinkInfo.
+        let env = parse_shell_link(
+            &Lnk {
+                path: Some(r"C:\Program Files\V\k.exe"),
+                env_target: Some(r"%ProgramFiles%\V\k.exe"),
+                ..Default::default()
+            }
+            .build(),
+        )
+        .ok_or("ярлык с переменными не разобран")?;
+        assert_eq!(env.target.as_deref(), Some(r"%ProgramFiles%\V\k.exe"));
+
+        // Только IDList — путь неизвестен.
+        let id_only = parse_shell_link(
+            &Lnk {
+                id_list: true,
+                ..Default::default()
+            }
+            .build(),
+        )
+        .ok_or("ярлык без LinkInfo не разобран")?;
+        assert_eq!(id_only.target, None);
+
+        // Не ярлык и обрезанный файл.
+        assert_eq!(parse_shell_link(b"L\0\0\0garbage"), None);
+        let full = Lnk {
+            path: Some(exe),
+            args: Some("-x"),
+            ..Default::default()
+        }
+        .build();
+        for cut in [0, 0x10, 0x4C, 0x60, full.len() - 6] {
+            assert_eq!(parse_shell_link(&full[..cut]), None, "обрезка {cut}");
+        }
+        Ok(())
+    }
+
+    /// Регрессия: путь программы, встретившийся где угодно в ярлыке (описание, IDList,
+    /// аргументы), не делает ярлык автозапуском этой программы.
+    #[test]
+    fn shortcuts_match_target_and_arguments_not_substrings() -> R {
+        let env = |n: &str| (n == "ProgramFiles").then(|| r"C:\Program Files".to_string());
+        let py = r"C:\Python312\python.exe";
+        let server = launch(py, &[r"C:\Kassa\http_server.py"]);
+        let parse = |l: Lnk| parse_shell_link(&l.build()).ok_or("ярлык не разобран");
+
+        let ours = parse(Lnk {
+            path: Some(py),
+            args: Some(r#""C:\Kassa\http_server.py""#),
+            ..Default::default()
+        })?;
+        assert!(shortcut_matches(&ours, &server, &env));
+
+        let unrelated = parse(Lnk {
+            path: Some(py),
+            args: Some(r"C:\Tools\backup.py"),
+            ..Default::default()
+        })?;
+        assert!(!shortcut_matches(&unrelated, &server, &env));
+
+        // Путь сервера только в описании и аргументах другой программы.
+        let mention = parse(Lnk {
+            path: Some(r"C:\Tools\editor.exe"),
+            name: Some(r"C:\Python312\python.exe C:\Kassa\http_server.py"),
+            args: Some(r"C:\Python312\python.exe"),
+            ..Default::default()
+        })?;
+        assert!(!shortcut_matches(&mention, &server, &env));
+        assert!(!shortcut_matches(
+            &mention,
+            &launch(r"C:\Python312\python.exe", &[]),
+            &env
+        ));
+
+        // Ярлык только с IDList (путь в нём лишь «встречается») — не кандидат.
+        let id_only = parse(Lnk {
+            id_list: true,
+            ..Default::default()
+        })?;
+        assert!(!shortcut_matches(
+            &id_only,
+            &launch(r"C:\Decoy\python.exe", &[]),
+            &env
+        ));
+
+        // Обычная программа: совпадает по файлу (с переменными окружения).
+        let plain = parse(Lnk {
+            path: Some(r"C:\Program Files\V\k.exe"),
+            env_target: Some(r"%ProgramFiles%\V\K.EXE"),
+            args: Some("/tray"),
+            ..Default::default()
+        })?;
+        assert!(shortcut_matches(
+            &plain,
+            &launch(r"C:\Program Files\V\k.exe", &[]),
+            &env
+        ));
+        Ok(())
+    }
+
+    // --- Подтверждение на экране и привязка к процессу ---------------------------------
+
+    struct FakeHost {
+        /// Ответы `owners` по очереди (последний повторяется).
+        answers: std::cell::RefCell<Vec<Vec<PortOwner>>>,
+        executed: std::cell::RefCell<Vec<StopPlan>>,
+        restored: std::cell::RefCell<Vec<DisabledRecord>>,
+    }
+
+    impl FakeHost {
+        fn new(answers: Vec<Vec<PortOwner>>) -> Self {
+            Self {
+                answers: std::cell::RefCell::new(answers),
+                executed: std::cell::RefCell::new(Vec::new()),
+                restored: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl StopHost for FakeHost {
+        fn owners(&self, _ports: &[u16]) -> Vec<PortOwner> {
+            let mut a = self.answers.borrow_mut();
+            if a.len() > 1 {
+                a.remove(0)
+            } else {
+                a.first().cloned().unwrap_or_default()
+            }
+        }
+        fn decide(&self, owner: &PortOwner) -> Resolution {
+            decide_windows(owner, 1, ROOT)
+        }
+        fn plan(&self, owner: &PortOwner, resolution: &Resolution) -> Result<StopPlan, String> {
+            Ok(StopPlan {
+                owner: owner.clone(),
+                resolution: resolution.clone(),
+                disable: DisablePlan {
+                    service: None,
+                    terminate: Some((
+                        owner.pid,
+                        owner.exe_path.clone().unwrap_or_default(),
+                        owner.started_unix_ms,
+                    )),
+                    run_values: vec![RunEntry {
+                        hive: "HKCU".into(),
+                        key: RUN_KEYS[0].1.into(),
+                        name: "KassaHttp".into(),
+                        value: r#""C:\Python312\python.exe" C:\Kassa\http_server.py"#.into(),
+                        expand: false,
+                    }],
+                    startup_moves: vec![(
+                        r"C:\Users\u\Start Menu\Programs\Startup\Kassa.lnk".into(),
+                        r"C:\Users\u\AppData\Local\OpenKKM\disabled-startup\1-Kassa.lnk".into(),
+                    )],
+                },
+                previous_start: None,
+                autostart_untouched: None,
+            })
+        }
+        fn execute(&self, plan: &StopPlan, _record: Option<&Path>) -> Result<String, String> {
+            self.executed.borrow_mut().push(plan.clone());
+            Ok("выполнено".into())
+        }
+        fn restore(&self, _record: &Path, rec: &DisabledRecord) -> Result<String, String> {
+            self.restored.borrow_mut().push(rec.clone());
+            Ok("возвращено".into())
+        }
+    }
+
+    fn python_server(pid: u32, started: i64) -> PortOwner {
+        PortOwner {
+            pid,
+            name: "python.exe".into(),
+            exe_path: Some(r"C:\Python312\python.exe".into()),
+            started_unix_ms: Some(started),
+            command_line: Some(r#""C:\Python312\python.exe" C:\Kassa\http_server.py"#.into()),
+            ..Default::default()
+        }
+    }
+
+    fn answer(a: Confirmation) -> impl Fn(&str) -> Confirmation {
+        move |_| a
+    }
+
+    #[test]
+    fn stopping_requires_yes_in_the_native_dialog() {
+        let owner = python_server(4321, 1_700_000_000_000);
+        // Нет рабочего стола (служба Windows, Linux, проверки) — отказ без изменений.
+        let host = FakeHost::new(vec![vec![owner.clone()]]);
+        let r = confirm_and_stop(&host, &[5893], 4321, None, &answer(Confirmation::NoDesktop));
+        assert!(
+            matches!(&r, Err(StopRefusal::Refused(m)) if m.contains("без рабочего стола") && m.contains("вручную")),
+            "{r:?}"
+        );
+        assert!(host.executed.borrow().is_empty());
+
+        let host = FakeHost::new(vec![vec![owner.clone()]]);
+        let r = confirm_and_stop(&host, &[5893], 4321, None, &answer(Confirmation::No));
+        assert_eq!(r, Err(StopRefusal::Declined));
+        assert!(host.executed.borrow().is_empty());
+
+        let host = FakeHost::new(vec![vec![owner.clone()]]);
+        let r = confirm_and_stop(&host, &[5893], 4321, None, &answer(Confirmation::Busy));
+        assert!(matches!(r, Err(StopRefusal::Refused(_))));
+        assert!(host.executed.borrow().is_empty());
+
+        // «Да» — выполняется ровно показанный список.
+        let host = FakeHost::new(vec![vec![owner.clone()]]);
+        let shown = std::cell::RefCell::new(String::new());
+        let confirm = |t: &str| {
+            *shown.borrow_mut() = t.to_string();
+            Confirmation::Yes
+        };
+        assert_eq!(
+            confirm_and_stop(&host, &[5893], 4321, None, &confirm),
+            Ok("выполнено".into())
+        );
+        let executed = host.executed.borrow();
+        assert_eq!(executed.len(), 1);
+        let text = shown.borrow();
+        assert!(text.contains("PID 4321"), "{text}");
+        assert!(text.contains(r"C:\Python312\python.exe"));
+        assert!(text.contains(r"C:\Kassa\http_server.py"));
+        assert!(text.contains("«KassaHttp»"));
+        assert!(text.contains("Kassa.lnk"));
+        assert!(text.contains("Запущена: "));
+        assert!(text.contains("По умолчанию — «Нет»"));
+        for rv in &executed[0].disable.run_values {
+            assert!(text.contains(&rv.value));
+        }
+    }
+
+    /// Регрессия: после ответа «Да» PID занят другим процессом (другое время запуска, путь
+    /// или командная строка) — ничего не выполняется.
+    #[test]
+    fn swapped_process_after_confirmation_is_refused() {
+        let first = python_server(4321, 1_700_000_000_000);
+        let mut later_start = first.clone();
+        later_start.started_unix_ms = Some(1_700_000_999_000);
+        let mut other_exe = first.clone();
+        other_exe.exe_path = Some(r"C:\Other\python.exe".into());
+        let mut other_cmd = first.clone();
+        other_cmd.command_line = Some(r"python C:\Tools\backup.py".into());
+        for swapped in [vec![later_start], vec![other_exe], vec![other_cmd], vec![]] {
+            let host = FakeHost::new(vec![vec![first.clone()], swapped.clone()]);
+            let r = confirm_and_stop(&host, &[5893], 4321, None, &answer(Confirmation::Yes));
+            assert!(
+                matches!(&r, Err(StopRefusal::Refused(m)) if m.contains("ничего не изменено")),
+                "{swapped:?}: {r:?}"
+            );
+            assert!(host.executed.borrow().is_empty());
+        }
+        // Процесс OpenKKM или системный — окно даже не показывается.
+        let host = FakeHost::new(vec![vec![PortOwner {
+            pid: 4,
+            ..Default::default()
+        }]]);
+        let asked = std::cell::Cell::new(false);
+        let r = confirm_and_stop(&host, &[5893], 4, None, &|_| {
+            asked.set(true);
+            Confirmation::Yes
+        });
+        assert!(matches!(r, Err(StopRefusal::Refused(_))));
+        assert!(!asked.get());
+    }
+
+    #[test]
+    fn plan_text_lists_exact_changes() {
+        let owner = owner(
+            8,
+            Some(r"C:\Program Files\Vendor\svc.exe"),
+            &[("VendorHttp", "Касса HTTP")],
+        );
+        let plan = StopPlan {
+            owner: owner.clone(),
+            resolution: Resolution::StopService(owner.services[0].clone()),
+            disable: DisablePlan {
+                service: Some("VendorHttp".into()),
+                ..Default::default()
+            },
+            previous_start: Some("auto".into()),
+            autostart_untouched: None,
+        };
+        let t = stop_plan_text(&plan);
+        assert!(
+            t.contains("остановит службу «Касса HTTP» (VendorHttp)"),
+            "{t}"
+        );
+        assert!(t.contains("«Отключена» (сейчас: auto)"));
+        assert!(!t.contains("завершит процесс"));
+        assert!(!t.contains("удалит запись автозапуска"));
+
+        let unknown = StopPlan {
+            owner: python_server(9, 1_700_000_000_000),
+            resolution: Resolution::TerminateProcess,
+            disable: DisablePlan {
+                terminate: Some((9, r"C:\Python312\python.exe".into(), None)),
+                ..Default::default()
+            },
+            previous_start: None,
+            autostart_untouched: Some("не удалось прочитать командную строку процесса".into()),
+        };
+        let t = stop_plan_text(&unknown);
+        assert!(t.contains("завершит процесс PID 9"));
+        assert!(t.contains("автозапуск не изменит: не удалось прочитать"));
+        let none = StopPlan {
+            autostart_untouched: None,
+            ..unknown
+        };
+        assert!(stop_plan_text(&none).contains("автозапуск не изменится"));
+    }
+
+    #[test]
+    fn restore_requires_confirmation_and_unchanged_list() -> R {
+        let dir = TempDir::new()?;
+        let path = dir.path().join(RECORD_FILE);
+        let host = FakeHost::new(vec![]);
+        // Пустой список — ничего не спрашивается.
+        assert_eq!(
+            confirm_and_restore(&host, &path, &|_| Confirmation::Yes),
+            Ok("Отключённых программ нет".into())
+        );
+        let rec = DisabledRecord {
+            entries: vec![
+                DisabledEntry::WindowsService {
+                    name: "VendorHttp".into(),
+                    display_name: "Касса HTTP".into(),
+                    previous_start: "auto".into(),
+                },
+                DisabledEntry::Process {
+                    name: "python.exe".into(),
+                    exe_path: r"C:\Python312\python.exe".into(),
+                    args: vec![r"C:\Kassa\http_server.py".into()],
+                },
+            ],
+        };
+        rec.save(&path)?;
+        let r = confirm_and_restore(&host, &path, &answer(Confirmation::NoDesktop));
+        assert!(
+            matches!(&r, Err(StopRefusal::Refused(m)) if m.contains("вручную") && m.contains("VendorHttp")),
+            "{r:?}"
+        );
+        assert_eq!(
+            confirm_and_restore(&host, &path, &answer(Confirmation::No)),
+            Err(StopRefusal::Declined)
+        );
+        assert!(host.restored.borrow().is_empty());
+
+        // Список подменён, пока окно было открыто.
+        let changed = |_: &str| {
+            let mut other = rec.clone();
+            other.entries.truncate(1);
+            let _ = other.save(&path);
+            Confirmation::Yes
+        };
+        let r = confirm_and_restore(&host, &path, &changed);
+        assert!(matches!(r, Err(StopRefusal::Refused(_))), "{r:?}");
+        assert!(host.restored.borrow().is_empty());
+
+        rec.save(&path)?;
+        let shown = std::cell::RefCell::new(String::new());
+        let yes = |t: &str| {
+            *shown.borrow_mut() = t.to_string();
+            Confirmation::Yes
+        };
+        assert_eq!(
+            confirm_and_restore(&host, &path, &yes),
+            Ok("возвращено".into())
+        );
+        assert_eq!(host.restored.borrow().as_slice(), &[rec]);
+        assert!(shown.borrow().contains(r"C:\Kassa\http_server.py"));
+        assert!(shown.borrow().contains("служба «Касса HTTP» (VendorHttp)"));
+        Ok(())
+    }
+
+    #[test]
+    fn old_process_records_without_arguments_still_load() -> R {
+        let rec: DisabledRecord = serde_json::from_str(
+            r#"{"entries":[{"kind":"process","name":"k.exe","exe_path":"C:\\P\\k.exe"}]}"#,
+        )?;
+        assert_eq!(
+            rec.entries,
+            vec![DisabledEntry::Process {
+                name: "k.exe".into(),
+                exe_path: r"C:\P\k.exe".into(),
+                args: vec![],
+            }]
+        );
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn without_windows_there_is_no_desktop_to_ask() {
+        assert_eq!(native_confirm("?"), Confirmation::NoDesktop);
     }
 }
