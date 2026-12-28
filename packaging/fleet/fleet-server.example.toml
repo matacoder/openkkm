@@ -1,0 +1,18 @@
+# Пример конфигурации сервера парка для контейнера (полное описание — docs/FLEET.md).
+# Токены: `docker run --rm openkkm-fleet-server gen-token`; здесь хранятся только SHA-256.
+
+# В контейнере сервер слушает все интерфейсы; снаружи порт публикуется только на
+# 127.0.0.1 хоста, а HTTPS обеспечивает обратный прокси сети.
+bind = "0.0.0.0:8790"
+admin_token_sha256 = "<sha256 токена администратора>"
+state_file = "/var/lib/openkkm-fleet/fleet-state.json"
+
+[thresholds]
+ofd_unsent_hours = 24
+fn_expiry_days = 30
+offline_minutes = 30
+
+# [[points]]
+# id = "msk-001"
+# name = "Москва, Тверская 1"
+# token_sha256 = "<sha256 токена точки>"

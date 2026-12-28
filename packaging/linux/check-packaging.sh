@@ -2122,14 +2122,95 @@ for d in 'scripts/build-linux-packages.sh' 'openkkm_${VERSION}_amd64.deb' \
         err "release.yml: нет «$d»"
     fi
 done
+# shellcheck disable=SC2016 # ищется буквальный текст
 for d in 'scripts/build-linux-packages.sh' 'scripts/test-linux-packages.sh' 'lintian' \
-    'dpkg-deb --contents' 'rpm -qlp' 'ubuntu:22.04' 'debian:12' 'rockylinux:8' 'almalinux:9'; do
+    'dpkg-deb --contents' 'rpm -qlp' 'ubuntu:22.04' 'debian:12' 'rockylinux:8' 'almalinux:9' \
+    'cargo build --release -p openkkm-fleet --bin openkkm-fleet-server' \
+    '--bin openkkm-fleet-server --target "$TARGET.$GLIBC_MAX"' \
+    'for NAME in openkkm-server openkkm-fleet-server' \
+    'docker build -f packaging/fleet/Dockerfile'; do
     if grep -v '^[[:space:]]*#' "$CI_YML" | grep -qF -- "$d"; then
         ok "ci.yml: $d"
     else
         err "ci.yml: нет «$d»"
     fi
 done
+# Образ в CI только собирается: ни входа в реестр, ни публикации.
+for f in "$CI_YML" "$RELEASE_YML"; do
+    if grep -v '^[[:space:]]*#' "$f" | grep -qE 'docker (login|push)|docker/login-action|docker/build-push-action'; then
+        err "$(basename "$f"): образ Docker публикуется в реестр"
+    else
+        ok "$(basename "$f"): образ Docker в реестр не публикуется"
+    fi
+done
+
+# Сервер парка (docs/FLEET.md) в релизе: сборка для Windows и Linux (glibc 2.28), оба файла
+# в артефактах и в SHA256SUMS.txt (подпись SHA256SUMS.txt.sig покрывает и их).
+# shellcheck disable=SC2016 # ищется буквальный текст
+for d in '-p openkkm-fleet --bin openkkm-server --bin openkkm-fleet-server' \
+    '--bin openkkm-fleet-server --target "$TARGET.$GLIBC_MAX"' \
+    'for NAME in openkkm-server openkkm-fleet-server' \
+    'Copy-Item target/release/openkkm-fleet-server.exe openkkm-fleet-server-windows-x86_64.exe' \
+    'cp "target/$TARGET/release/openkkm-fleet-server" openkkm-fleet-server-linux-x86_64'; do
+    if grep -v '^[[:space:]]*#' "$RELEASE_YML" | grep -qF -- "$d"; then
+        ok "release.yml: $d"
+    else
+        err "release.yml: нет «$d»"
+    fi
+done
+SUMS_FILES=$(grep -v '^[[:space:]]*#' "$RELEASE_YML" | sed -n 's/^[[:space:]]*FILES="\(.*\)"[[:space:]]*$/\1/p')
+for a in openkkm-server-windows-x86_64.exe openkkm-server-linux-x86_64 \
+    openkkm-fleet-server-windows-x86_64.exe openkkm-fleet-server-linux-x86_64 \
+    openkkm-linux-x86_64-packaging.tar.gz; do
+    case " $SUMS_FILES " in
+    *" $a "*) ok "release.yml: $a в SHA256SUMS.txt" ;;
+    *) err "release.yml: $a нет в списке FILES для SHA256SUMS.txt" ;;
+    esac
+    if awk -v a="$a" '{ sub(/\r$/, "") } /^      - uses: actions\/upload-artifact@v4/ { s = 1 } s && $1 == a { f = 1 }
+        /^  publish:/ { s = 0 } END { exit !f }' "$RELEASE_YML"; then
+        ok "release.yml: $a в артефактах сборки"
+    else
+        err "release.yml: $a нет в артефактах сборки (upload-artifact)"
+    fi
+done
+if awk '/^      - name: Подпись Ed25519/ { s = 1 } s && /-in SHA256SUMS.txt -out SHA256SUMS.txt.sig/ { f = 1 }
+    END { exit !f }' "$RELEASE_YML"; then
+    ok "release.yml: подписывается SHA256SUMS.txt со всеми файлами"
+else
+    err "release.yml: нет подписи SHA256SUMS.txt"
+fi
+# Самообновление кассы выбирает только файлы openkkm-server-*: сервер парка не подхватит.
+UPDATER_RS=$DIR/../../crates/openkkm-server/src/updater.rs
+if sed -n '/^fn expected_binary_asset_names/,/^}/p' "$UPDATER_RS" | grep -q 'fleet'; then
+    err "updater.rs: среди файлов самообновления есть сервер парка"
+else
+    ok "updater.rs: самообновление не выбирает сервер парка"
+fi
+
+# Образ Docker сервера парка: многоэтапная сборка, не root, том состояния, проверка /health.
+FLEET_DOCKERFILE=$DIR/../fleet/Dockerfile
+echo "Образ сервера парка: $FLEET_DOCKERFILE"
+if [ -f "$FLEET_DOCKERFILE" ]; then
+    for d in 'FROM rust:1-bookworm AS builder' \
+        'cargo build --release --locked -p openkkm-fleet --bin openkkm-fleet-server' \
+        'COPY --from=builder /app/target/release/openkkm-fleet-server /usr/local/bin/openkkm-fleet-server' \
+        'USER openkkm-fleet:openkkm-fleet' \
+        'VOLUME ["/var/lib/openkkm-fleet"]' \
+        'ENV OPENKKM_FLEET_CONFIG=/etc/openkkm-fleet/fleet-server.toml' \
+        'ENV OPENKKM_FLEET_HEALTH_URL=http://127.0.0.1:8790/health' \
+        'HEALTHCHECK ' \
+        'ENTRYPOINT ["openkkm-fleet-server"]'; do
+        require_line "$FLEET_DOCKERFILE" "$d"
+    done
+    if grep -v '^[[:space:]]*#' "$FLEET_DOCKERFILE" | grep -qE '^USER[[:space:]]+(root|0)([:[:space:]]|$)'; then
+        err "Dockerfile: сервер парка запускается от root"
+    fi
+    for f in "$DIR/../fleet/Dockerfile.dockerignore" "$DIR/../fleet/fleet-server.example.toml"; do
+        if [ -f "$f" ]; then ok "есть $(basename "$f")"; else err "нет файла $f"; fi
+    done
+else
+    err "нет файла $FLEET_DOCKERFILE"
+fi
 
 # Проверка юнита средствами systemd (если доступно). Бинарника в CI нет, поэтому
 # ExecStart подменяется на /bin/true — проверяется синтаксис остальных директив.

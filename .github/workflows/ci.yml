@@ -53,6 +53,59 @@ jobs:
       - name: check-packaging.sh
         run: sh packaging/linux/check-packaging.sh
 
+  # Сервер парка (docs/FLEET.md) публикуется в релизе: выпускная сборка для Windows так же,
+  # как в release.yml (Linux — в задаче linux-glibc228).
+  fleet-windows:
+    name: Сборка сервера парка (Windows, release)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo build
+        run: cargo build --release -p openkkm-fleet --bin openkkm-fleet-server
+
+      - name: Запуск --version
+        shell: pwsh
+        run: ./target/release/openkkm-fleet-server.exe --version
+
+  # Образ Docker сервера парка только собирается и проверяется (в реестр не публикуется):
+  # контейнер с примером конфигурации должен ответить на /health.
+  fleet-docker:
+    name: Образ Docker сервера парка
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: docker build
+        run: docker build -f packaging/fleet/Dockerfile -t openkkm-fleet-server:ci .
+
+      - name: Запуск контейнера и /health
+        run: |
+          mkdir -p fleet-ci
+          TOKEN=$(docker run --rm openkkm-fleet-server:ci gen-token | sed -n 's/^token_sha256[^:]*: //p')
+          [ ${#TOKEN} -eq 64 ] || { echo "gen-token не выдал SHA-256" >&2; exit 1; }
+          sed "s/^admin_token_sha256 = .*/admin_token_sha256 = \"$TOKEN\"/" \
+            packaging/fleet/fleet-server.example.toml > fleet-ci/fleet-server.toml
+          docker volume create fleet-ci-state
+          docker run -d --name fleet-ci -p 127.0.0.1:8790:8790 \
+            -v "$PWD/fleet-ci/fleet-server.toml:/etc/openkkm-fleet/fleet-server.toml:ro" \
+            -v fleet-ci-state:/var/lib/openkkm-fleet openkkm-fleet-server:ci
+          for _ in $(seq 1 30); do
+            STATUS=$(docker inspect -f '{{.State.Health.Status}}' fleet-ci)
+            [ "$STATUS" = healthy ] && break
+            sleep 2
+          done
+          docker logs fleet-ci
+          [ "$STATUS" = healthy ] || { echo "Контейнер не стал healthy: $STATUS" >&2; exit 1; }
+          curl -fsS http://127.0.0.1:8790/health
+          [ "$(docker inspect -f '{{.Config.User}}' fleet-ci)" != "" ] || { echo "Контейнер запущен от root" >&2; exit 1; }
+          docker stop fleet-ci
+          docker rm fleet-ci
+
   linux-glibc228:
     name: Сборка Linux (glibc 2.28, Astra Linux SE 1.7)
     runs-on: ubuntu-22.04
@@ -84,25 +137,29 @@ jobs:
           tool: cargo-zigbuild
 
       - name: cargo zigbuild
-        run: cargo zigbuild --release -p openkkm-server --target "$TARGET.$GLIBC_MAX"
+        run: cargo zigbuild --release -p openkkm-server -p openkkm-fleet --bin openkkm-server --bin openkkm-fleet-server --target "$TARGET.$GLIBC_MAX"
 
       - name: Проверка максимальной версии glibc
         run: |
-          BIN="target/$TARGET/release/openkkm-server"
-          MAX=$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -1)
-          echo "Максимальная требуемая версия glibc: $MAX (допустимо не выше $GLIBC_MAX)"
-          if [ -z "$MAX" ]; then
-            echo "Не удалось определить версии glibc в $BIN" >&2
-            exit 1
-          fi
-          HIGHEST=$(printf '%s\n%s\n' "$MAX" "$GLIBC_MAX" | sort -V | tail -1)
-          if [ "$HIGHEST" != "$GLIBC_MAX" ]; then
-            echo "Бинарник требует glibc $MAX — выше $GLIBC_MAX, на Astra Linux SE 1.7 не запустится" >&2
-            exit 1
-          fi
+          for NAME in openkkm-server openkkm-fleet-server; do
+            BIN="target/$TARGET/release/$NAME"
+            MAX=$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -1)
+            echo "$NAME: максимальная требуемая версия glibc: $MAX (допустимо не выше $GLIBC_MAX)"
+            if [ -z "$MAX" ]; then
+              echo "Не удалось определить версии glibc в $BIN" >&2
+              exit 1
+            fi
+            HIGHEST=$(printf '%s\n%s\n' "$MAX" "$GLIBC_MAX" | sort -V | tail -1)
+            if [ "$HIGHEST" != "$GLIBC_MAX" ]; then
+              echo "Бинарник $NAME требует glibc $MAX — выше $GLIBC_MAX, на Astra Linux SE 1.7 не запустится" >&2
+              exit 1
+            fi
+          done
 
       - name: Переименование
-        run: cp "target/$TARGET/release/openkkm-server" openkkm-server-linux-x86_64
+        run: |
+          cp "target/$TARGET/release/openkkm-server" openkkm-server-linux-x86_64
+          "target/$TARGET/release/openkkm-fleet-server" --version
 
       - uses: actions/upload-artifact@v4
         with:

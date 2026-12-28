@@ -1,0 +1,6 @@
+# Контекст сборки образа сервера парка: нужны только Cargo.toml, Cargo.lock и crates/.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+crates/**/target/
