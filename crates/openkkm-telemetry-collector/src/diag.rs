@@ -1,20 +1,25 @@
 //! Приём диагностического снимка (`diag`) события `diag_snapshot`: только ключи белого
-//! списка, короткие скалярные значения, ограниченный размер. Неизвестные ключи и значения
-//! неподходящего вида отбрасываются — на случай ошибки клиента или подделки запроса.
+//! списка; каждое строковое поле проверяется своим строгим правилом (перечень значений,
+//! версия из цифр, `COMn`, имя файла компонента производителя); ограниченный размер.
+//! Неизвестные ключи и значения неподходящего вида отбрасываются — на случай ошибки клиента или подделки запроса.
 
 use serde_json::{Map, Value};
 
 /// Предел размера очищенного снимка в JSON, байт.
 pub const MAX_DIAG_BYTES: usize = 4096;
-/// Предел длины строкового значения.
-const MAX_STR: usize = 48;
 /// Предел числа элементов списка.
 const MAX_LIST: usize = 16;
 
 #[derive(Clone, Copy)]
 enum Spec {
-    /// Строка-идентификатор: латиница, цифры, `._-`.
-    Ident,
+    /// Версия PowerShell, CLR или файла: массив из 1–4 целых до 65535.
+    VersionArray,
+    /// Версия ОС: массив из 1–4 целых до `u32::MAX`.
+    OsVersionArray,
+    /// Версия OpenKKM (`0.8.2`, `0.9.0-rc.1`).
+    AppVersion,
+    /// Имя порта `COMn`, `tty`, `other`.
+    ComPort,
     /// Целое число.
     Int,
     Bool,
@@ -86,8 +91,8 @@ const DEVICE_KINDS: &[&str] = &[
 const BRIDGE: &[(&str, Spec)] = &[
     ("powershell", Spec::OneOf(BITNESS)),
     ("process", Spec::OneOf(BITNESS)),
-    ("ps_version", Spec::Ident),
-    ("clr_version", Spec::Ident),
+    ("ps_version", Spec::VersionArray),
+    ("clr_version", Spec::VersionArray),
     ("stage", Spec::OneOf(STAGES)),
     ("code", Spec::Int),
     ("bad_image_format", Spec::Bool),
@@ -106,7 +111,7 @@ const DC_DLL: &[(&str, Spec)] = &[
             "Other",
         ]),
     ),
-    ("file_version", Spec::Ident),
+    ("file_version", Spec::VersionArray),
     (
         "pe",
         Spec::OneOf(&[
@@ -133,7 +138,7 @@ const DC_SERVICE: &[(&str, Spec)] = &[
 ];
 
 const COM_PORT: &[(&str, Spec)] = &[
-    ("port", Spec::Ident),
+    ("port", Spec::ComPort),
     ("lock", Spec::OneOf(&["free", "locked", "not_checked"])),
     (
         "locker",
@@ -186,27 +191,106 @@ const ROOT: &[(&str, Spec)] = &[
     ("com_port", Spec::Obj(COM_PORT)),
     ("conflicts", Spec::OneOfList(CONFLICTS)),
     ("failing_checks", Spec::ObjList(CHECK)),
-    ("app_version", Spec::Ident),
-    ("os", Spec::Ident),
-    ("os_version", Spec::Ident),
-    ("arch", Spec::Ident),
+    ("app_version", Spec::AppVersion),
+    (
+        "os",
+        Spec::OneOf(&[
+            "windows", "linux", "macos", "freebsd", "netbsd", "openbsd", "android", "ios",
+        ]),
+    ),
+    ("os_version", Spec::OsVersionArray),
+    (
+        "arch",
+        Spec::OneOf(&[
+            "x86_64",
+            "x86",
+            "aarch64",
+            "arm",
+            "riscv64",
+            "loongarch64",
+            "powerpc64",
+            "s390x",
+        ]),
+    ),
 ];
 
-/// Идентификатор: латиница, цифры, `._-` и пробел (имя файла `DC Service.exe`), до
-/// [`MAX_STR`] символов, не более 6 цифр подряд (номера карт, ИНН и серийные номера длиннее).
-fn ident(v: &Value) -> Option<Value> {
-    let s = v.as_str()?.trim();
-    let mut run = 0;
-    for c in s.chars() {
-        if !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ')) {
-            return None;
-        }
-        run = if c.is_ascii_digit() { run + 1 } else { 0 };
-        if run > 6 {
-            return None;
-        }
+/// Предел части версии PowerShell, CLR и файла PE.
+const MAX_VERSION_PART: u64 = 65_535;
+/// Предел части версии ОС (номер сборки).
+const MAX_OS_VERSION_PART: u64 = u32::MAX as u64;
+
+/// Версия — массив из 1–4 неотрицательных целых, каждое не больше `max`. Строки,
+/// вложенные значения, отрицательные и дробные числа не принимаются.
+fn version_array(v: &Value, max: u64) -> Option<Value> {
+    let items = v.as_array()?;
+    if !(1..=4).contains(&items.len()) {
+        return None;
     }
-    (!s.is_empty() && s.len() <= MAX_STR).then(|| Value::String(s.to_string()))
+    let nums: Vec<u64> = items
+        .iter()
+        .map(|i| i.as_u64().filter(|n| *n <= max))
+        .collect::<Option<_>>()?;
+    Some(Value::from(nums))
+}
+
+/// Массив чисел версии через точку (для сводки).
+fn dotted(v: Option<&Value>) -> Option<String> {
+    let parts: Vec<String> = v?
+        .as_array()?
+        .iter()
+        .map(|n| n.as_u64().map(|n| n.to_string()))
+        .collect::<Option<_>>()?;
+    (!parts.is_empty()).then(|| parts.join("."))
+}
+
+/// Версия OpenKKM: `a.b.c` (до 4 цифр в части) и необязательный суффикс `-rc.1`.
+fn app_version(v: &Value) -> Option<Value> {
+    let s = v.as_str()?;
+    let (core, suffix) = s.split_once('-').unwrap_or((s, ""));
+    let parts: Vec<&str> = core.split('.').collect();
+    let ok = parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| (1..=4).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+        && (suffix.is_empty()
+            || (suffix.len() <= 16
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b == b'.' || b.is_ascii_digit())
+                && suffix.bytes().filter(u8::is_ascii_digit).count() <= 3));
+    ok.then(|| Value::String(s.to_string()))
+}
+
+/// Имя порта: `COMn` (до 3 цифр), `tty` или `other`.
+fn com_port(v: &Value) -> Option<Value> {
+    let s = v.as_str()?;
+    let ok = matches!(s, "tty" | "other")
+        || s.strip_prefix("COM")
+            .is_some_and(|n| (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()));
+    ok.then(|| Value::String(s.to_string()))
+}
+
+/// Имя файла известного компонента производителя: `DCService.exe`, `fptr10_web.exe` …
+/// Латиница, цифры (всего не больше 3), пробел, `._-`; до 40 символов.
+fn vendor_exe(v: &Value) -> Option<Value> {
+    const PREFIXES: &[&str] = &[
+        "dualconnector",
+        "dc",
+        "openkkm",
+        "atol",
+        "fptr",
+        "webrequestskkt",
+    ];
+    let s = v.as_str()?;
+    let low = s.to_ascii_lowercase();
+    let ok = (5..=40).contains(&s.len())
+        && low.ends_with(".exe")
+        && !s.contains("..")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-'))
+        && s.bytes().filter(u8::is_ascii_digit).count() <= 3
+        && PREFIXES.iter().any(|p| low.starts_with(p));
+    ok.then(|| Value::String(s.to_string()))
 }
 
 fn one_of(v: &Value, allowed: &[&str]) -> Option<Value> {
@@ -216,7 +300,10 @@ fn one_of(v: &Value, allowed: &[&str]) -> Option<Value> {
 
 fn clean(v: &Value, spec: Spec) -> Option<Value> {
     match spec {
-        Spec::Ident => ident(v),
+        Spec::VersionArray => version_array(v, MAX_VERSION_PART),
+        Spec::OsVersionArray => version_array(v, MAX_OS_VERSION_PART),
+        Spec::AppVersion => app_version(v),
+        Spec::ComPort => com_port(v),
         Spec::Int => v
             .as_i64()
             .filter(|n| (-99_999..=99_999).contains(n))
@@ -224,20 +311,7 @@ fn clean(v: &Value, spec: Spec) -> Option<Value> {
         Spec::Bool => v.as_bool().map(Value::Bool),
         Spec::Obj(fields) => clean_obj(v, fields),
         Spec::OneOf(allowed) => one_of(v, allowed),
-        Spec::VendorExe => ident(v).filter(|n| {
-            let low = n.as_str().unwrap_or_default().to_ascii_lowercase();
-            low.ends_with(".exe")
-                && [
-                    "dualconnector",
-                    "dc",
-                    "openkkm",
-                    "atol",
-                    "fptr",
-                    "webrequestskkt",
-                ]
-                .iter()
-                .any(|k| low.starts_with(k))
-        }),
+        Spec::VendorExe => vendor_exe(v),
         Spec::OneOfList(allowed) => {
             let items: Vec<Value> = v
                 .as_array()?
@@ -286,7 +360,7 @@ pub fn summary(diag: &Value) -> String {
     let mut parts: Vec<String> = Vec::new();
     match s(diag, &["transport"]) {
         Some("dc_dll") => {
-            let ver = s(diag, &["dc_dll", "file_version"]).unwrap_or("?");
+            let ver = dotted(diag.pointer("/dc_dll/file_version")).unwrap_or_else(|| "?".into());
             let mut p = format!("DC-DLL v{ver}");
             if let Some(pe) = s(diag, &["dc_dll", "pe"]) {
                 p.push_str(&format!(", {pe}"));
@@ -368,17 +442,17 @@ mod tests {
             "driver_stage": "exchange",
             "exchange_code": 13,
             "dc_dll": {
-                "found": true, "location": "ProgramFilesX86", "file_version": "1.4.2.10",
+                "found": true, "location": "ProgramFilesX86", "file_version": [1, 4, 2, 10],
                 "pe": "x86", "dotnet": true,
-                "bridge": {"powershell": "x86", "process": "x86", "ps_version": "5.1.26100.1",
-                           "clr_version": "4.0.30319.42000", "stage": "exchange", "code": 13,
+                "bridge": {"powershell": "x86", "process": "x86", "ps_version": [5, 1, 26100, 1],
+                           "clr_version": [4, 0, 30319, 42000], "stage": "exchange", "code": 13,
                            "bad_image_format": false, "bitness_retry": false}
             },
             "dc_service": {"state": "running", "process_running": true, "http_port": 9015, "http_answers": false},
             "com_port": {"port": "COM6", "lock": "locked", "locker": "unknown"},
             "conflicts": ["dualconnector_service"],
             "failing_checks": [{"id": "busy-com", "severity": "error"}],
-            "app_version": "0.8.1", "os": "windows", "os_version": "10.26100", "arch": "x86_64"
+            "app_version": "0.8.1", "os": "windows", "os_version": [10, 26100], "arch": "x86_64"
         })
     }
 
@@ -480,5 +554,114 @@ mod tests {
         );
         assert!(!line.contains('\n'));
         assert_eq!(summary(&json!({})), "");
+    }
+
+    /// Ревью: `com_port.port` и другие строковые поля принимали IP-адреса и номера карт.
+    #[test]
+    fn every_string_field_rejects_ips_cards_emails_and_paths() {
+        let hostile = [
+            "192.168.1.25",
+            "4276 1234 5678 9012",
+            "4276123456789012",
+            "ivan@example.ru",
+            "C:\\Users\\Иван\\x.dll",
+            "/home/ivan",
+            "https://gateway.example/dc?token=SecretKey",
+            "COM6 ",
+            "COM1234",
+            "DC 4276 1234.exe",
+            "dc@x.exe",
+        ];
+        let fields: &[&[&str]] = &[
+            &["trigger"],
+            &["device_kind"],
+            &["transport"],
+            &["failure"],
+            &["driver_stage"],
+            &["app_version"],
+            &["os"],
+            &["os_version"],
+            &["arch"],
+            &["dc_dll", "location"],
+            &["dc_dll", "file_version"],
+            &["dc_dll", "pe"],
+            &["dc_dll", "bridge", "powershell"],
+            &["dc_dll", "bridge", "process"],
+            &["dc_dll", "bridge", "ps_version"],
+            &["dc_dll", "bridge", "clr_version"],
+            &["dc_dll", "bridge", "stage"],
+            &["dc_service", "state"],
+            &["com_port", "port"],
+            &["com_port", "lock"],
+            &["com_port", "locker"],
+            &["com_port", "locker_process"],
+        ];
+        for path in fields {
+            for value in hostile {
+                let mut raw = sample();
+                let mut slot = &mut raw;
+                for key in &path[..path.len() - 1] {
+                    slot = &mut slot[*key];
+                }
+                if let Some(last) = path.last() {
+                    slot[*last] = json!(value);
+                }
+                let clean = sanitize_diag(&raw).unwrap_or_default();
+                let mut got = &clean;
+                for key in *path {
+                    got = &got[*key];
+                }
+                assert!(got.is_null(), "{path:?} принял {value}: {got}");
+            }
+        }
+        for value in hostile {
+            let mut raw = sample();
+            raw["conflicts"] = json!([value]);
+            raw["failing_checks"] = json!([{"id": value, "severity": value}]);
+            let clean = sanitize_diag(&raw).unwrap_or_default();
+            assert_eq!(clean["conflicts"], json!([]));
+            assert_eq!(clean["failing_checks"], json!([]));
+        }
+        // Допустимые значения проходят.
+        for (port, ok) in [
+            ("COM6", true),
+            ("COM123", true),
+            ("tty", true),
+            ("com6", false),
+        ] {
+            assert_eq!(com_port(&json!(port)).is_some(), ok, "{port}");
+        }
+        // Версии — только массивы из 1–4 неотрицательных целых в пределах.
+        for (v, ok) in [
+            (json!([5, 1, 26100, 1]), true),
+            (json!([4, 0, 30319, 42000]), true),
+            (json!([1, 4, 2, 10]), true),
+            (json!([2]), true),
+            (json!([65535, 0]), true),
+            (json!([65536, 0]), false),
+            (json!("5.1.26100.1"), false),
+            (json!([]), false),
+            (json!([1, 2, 3, 4, 5]), false),
+            (json!([1, -1]), false),
+            (json!([1.5]), false),
+            (json!([1, "2"]), false),
+            (json!([[1], 2]), false),
+            (json!({"major": 1}), false),
+            (json!([1e30]), false),
+            (json!([u64::MAX]), false),
+        ] {
+            assert_eq!(version_array(&v, MAX_VERSION_PART).is_some(), ok, "{v}");
+        }
+        assert!(version_array(&json!([10, 4_000_000_000_u64]), MAX_OS_VERSION_PART).is_some());
+        assert!(version_array(&json!([10, 5_000_000_000_u64]), MAX_OS_VERSION_PART).is_none());
+        assert_eq!(dotted(Some(&json!([1, 4, 2, 10]))), Some("1.4.2.10".into()));
+        assert_eq!(dotted(Some(&json!("1.4"))), None);
+        for (v, ok) in [
+            ("0.8.2", true),
+            ("0.9.0-rc.1", true),
+            ("0.8.2-4276123", false),
+        ] {
+            assert_eq!(app_version(&json!(v)).is_some(), ok, "{v}");
+        }
     }
 }

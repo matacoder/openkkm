@@ -28,8 +28,8 @@ pub struct PeInfo {
     pub bitness: PeBitness,
     /// Образ — сборка .NET (есть заголовок CLI).
     pub dotnet: bool,
-    /// Версия файла из `VS_FIXEDFILEINFO` (`a.b.c.d`).
-    pub file_version: Option<String>,
+    /// Версия файла из `VS_FIXEDFILEINFO`: четыре числа `a.b.c.d`.
+    pub file_version: Option<[u16; 4]>,
 }
 
 const IMAGE_FILE_MACHINE_I386: u16 = 0x014c;
@@ -73,8 +73,9 @@ fn rva_to_offset(b: &[u8], sections: usize, count: usize, rva: u32) -> Option<us
     None
 }
 
-/// Версия файла: первая структура `VS_FIXEDFILEINFO` (сигнатура и `dwStrucVersion` 1.0).
-fn fixed_file_version(b: &[u8]) -> Option<String> {
+/// Версия файла: первая структура `VS_FIXEDFILEINFO` (сигнатура и `dwStrucVersion` 1.0),
+/// четыре числа `dwFileVersionMS`/`dwFileVersionLS`.
+fn fixed_file_version(b: &[u8]) -> Option<[u16; 4]> {
     let mut start = 0;
     while let Some(pos) = b
         .get(start..)?
@@ -85,13 +86,9 @@ fn fixed_file_version(b: &[u8]) -> Option<String> {
         if u32_at(b, off + 4) == Some(0x0001_0000) {
             let ms = u32_at(b, off + 8)?;
             let ls = u32_at(b, off + 12)?;
-            return Some(format!(
-                "{}.{}.{}.{}",
-                ms >> 16,
-                ms & 0xffff,
-                ls >> 16,
-                ls & 0xffff
-            ));
+            let hi = |v: u32| u16::try_from(v >> 16).unwrap_or(u16::MAX);
+            let lo = |v: u32| u16::try_from(v & 0xffff).unwrap_or(u16::MAX);
+            return Some([hi(ms), lo(ms), hi(ls), lo(ls)]);
         }
         start = off + 1;
     }
@@ -278,7 +275,7 @@ pub(crate) mod tests {
                 Some(PeInfo {
                     bitness,
                     dotnet,
-                    file_version: Some("2.1.30.7".into()),
+                    file_version: Some([2, 1, 30, 7]),
                 }),
                 "{machine:#x} {flags:?}"
             );

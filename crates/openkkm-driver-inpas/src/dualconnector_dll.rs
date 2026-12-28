@@ -69,10 +69,10 @@ struct BridgeResponse {
     fields: BTreeMap<String, String>,
     /// Версия PowerShell моста (`$PSVersionTable.PSVersion`), если мост её сообщил.
     #[serde(default)]
-    ps: Option<String>,
+    ps: Option<serde_json::Value>,
     /// Версия среды CLR моста (`[Environment]::Version`).
     #[serde(default)]
-    clr: Option<String>,
+    clr: Option<serde_json::Value>,
     /// Размер указателя процесса моста (`[IntPtr]::Size`): 4 — x86, 8 — x64.
     #[serde(default)]
     ptr: Option<u8>,
@@ -93,12 +93,31 @@ pub struct BridgeTrace {
     pub powershell_x86: Option<bool>,
     /// Загрузка повторялась в PowerShell другой разрядности.
     pub bitness_retry: bool,
-    /// Версия PowerShell моста (как её сообщил мост, без проверки).
-    pub ps_version: Option<String>,
-    /// Версия CLR моста (как её сообщил мост, без проверки).
-    pub clr_version: Option<String>,
+    /// Числа версии PowerShell моста (`Major`, `Minor`, `Build`, `Revision`).
+    pub ps_version: Option<Vec<u32>>,
+    /// Числа версии CLR моста.
+    pub clr_version: Option<Vec<u32>>,
     /// Размер указателя процесса моста.
     pub ptr_size: Option<u8>,
+}
+
+/// Числа версии из ответа моста: массив из 1–4 неотрицательных целых (`System.Version`).
+/// Неопределённые последние части (`-1`) отбрасываются; строки, вложенные значения,
+/// отрицательные числа в середине и числа больше `u32` не принимаются.
+pub fn version_numbers(v: &serde_json::Value) -> Option<Vec<u32>> {
+    let items = v.as_array()?;
+    if items.is_empty() || items.len() > 4 {
+        return None;
+    }
+    let nums: Vec<i64> = items
+        .iter()
+        .map(serde_json::Value::as_i64)
+        .collect::<Option<_>>()?;
+    let defined = nums.iter().rposition(|n| *n >= 0)? + 1;
+    nums[..defined]
+        .iter()
+        .map(|n| u32::try_from(*n).ok())
+        .collect()
 }
 
 static LAST_BRIDGE_TRACE: std::sync::Mutex<Option<BridgeTrace>> = std::sync::Mutex::new(None);
@@ -134,8 +153,8 @@ fn trace_from_response(resp: &BridgeResponse, ps_exe: &Path, bitness_retry: bool
         bad_image_format: resp.bad_image_format,
         powershell_x86: Some(is_syswow_powershell(ps_exe)),
         bitness_retry,
-        ps_version: resp.ps.clone(),
-        clr_version: resp.clr.clone(),
+        ps_version: resp.ps.as_ref().and_then(version_numbers),
+        clr_version: resp.clr.as_ref().and_then(version_numbers),
         ptr_size: resp.ptr,
     }
 }
@@ -383,8 +402,8 @@ try {
     }
     $res = [OpenKkmDcBridge]::Execute($dllPath, [int]$req.timeout_ms, $inDict)
     try {
-        $res['ps'] = $PSVersionTable.PSVersion.ToString()
-        $res['clr'] = [Environment]::Version.ToString()
+        $okkPsVer = $PSVersionTable.PSVersion; $res['ps'] = @($okkPsVer.Major, $okkPsVer.Minor, $okkPsVer.Build, $okkPsVer.Revision)
+        $okkClrVer = [Environment]::Version; $res['clr'] = @($okkClrVer.Major, $okkClrVer.Minor, $okkClrVer.Build, $okkClrVer.Revision)
         $res['ptr'] = [IntPtr]::Size
     } catch {}
     [Console]::Out.Write(($res | ConvertTo-Json -Depth 4 -Compress))
@@ -1099,7 +1118,7 @@ mod tests {
     #[test]
     fn bridge_trace_keeps_runtime_versions_and_bitness() -> Result<()> {
         let resp: BridgeResponse = serde_json::from_str(
-            r#"{"ok":false,"code":13,"stage":"exchange","bad_image_format":false,"fields":{},"ps":"5.1.26100.1","clr":"4.0.30319.42000","ptr":4}"#,
+            r#"{"ok":false,"code":13,"stage":"exchange","bad_image_format":false,"fields":{},"ps":[5,1,26100,1],"clr":[4,0,30319,42000],"ptr":4}"#,
         )
         .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
         let trace = trace_from_response(
@@ -1111,7 +1130,23 @@ mod tests {
         assert_eq!(trace.code, 13);
         assert_eq!(trace.powershell_x86, Some(true));
         assert_eq!(trace.ptr_size, Some(4));
-        assert_eq!(trace.clr_version.as_deref(), Some("4.0.30319.42000"));
+        assert_eq!(trace.clr_version, Some(vec![4, 0, 30319, 42000]));
+        assert_eq!(trace.ps_version, Some(vec![5, 1, 26100, 1]));
+        // Неопределённые части версии (-1) отбрасываются, строки и мусор не принимаются.
+        assert_eq!(
+            version_numbers(&serde_json::json!([5, 1, -1, -1])),
+            Some(vec![5, 1])
+        );
+        for bad in [
+            serde_json::json!("5.1.26100.1"),
+            serde_json::json!([5, -2, 1]),
+            serde_json::json!([1, 2, 3, 4, 5]),
+            serde_json::json!([1, "x"]),
+            serde_json::json!([[1]]),
+            serde_json::json!([]),
+        ] {
+            assert_eq!(version_numbers(&bad), None, "{bad}");
+        }
         // Старый мост (без версий) по-прежнему разбирается.
         let old: BridgeResponse = serde_json::from_str(r#"{"ok":false,"code":-1,"stage":"trust"}"#)
             .map_err(|e| OpenKkmError::Internal(e.to_string()))?;

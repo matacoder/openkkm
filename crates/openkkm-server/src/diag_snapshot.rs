@@ -141,12 +141,12 @@ pub struct BridgeDiag {
     pub powershell: Bitness,
     /// Разрядность процесса моста по `[IntPtr]::Size`.
     pub process: Bitness,
-    /// Версия Windows PowerShell (`5.1.x`), только цифры и точки.
+    /// Числа версии Windows PowerShell (`[5, 1, 26100, 1]`), каждое не больше 65535.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ps_version: Option<String>,
-    /// Версия CLR .NET (`4.0.30319.x`), только цифры и точки.
+    pub ps_version: Option<Vec<u32>>,
+    /// Числа версии CLR .NET (`[4, 0, 30319, 42000]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clr_version: Option<String>,
+    pub clr_version: Option<Vec<u32>>,
     /// Этап моста из белого списка (`load`, `init`, `exchange`, `worker_timeout` …).
     pub stage: String,
     /// Код `InitResources`/`Exchange`.
@@ -162,9 +162,9 @@ pub struct DcDllDiag {
     pub found: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<DllLocation>,
-    /// Версия файла `a.b.c.d`.
+    /// Числа версии файла из `VS_FIXEDFILEINFO` (`[1, 4, 2, 10]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_version: Option<String>,
+    pub file_version: Option<Vec<u16>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pe: Option<PeBitness>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -283,9 +283,9 @@ pub struct DiagSnapshot {
     pub failing_checks: Vec<CheckDiag>,
     pub app_version: String,
     pub os: String,
-    /// Версия ОС: `основная.сборка` (например, `10.26100`).
+    /// Числа версии ОС: основная и сборка (например, `[10, 26100]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub os_version: Option<String>,
+    pub os_version: Option<Vec<u32>>,
     pub arch: String,
 }
 
@@ -372,15 +372,27 @@ pub struct DiagFacts {
 // Обезличивание.
 // ---------------------------------------------------------------------------------------
 
-/// Версия вида `a.b[.c[.d]]` из цифр (до 4 частей, каждая до 6 цифр).
-pub fn sanitize_version(raw: &str) -> Option<String> {
-    let v = raw.trim();
-    let parts: Vec<&str> = v.split('.').collect();
-    let ok = (1..=4).contains(&parts.len())
-        && parts
-            .iter()
-            .all(|p| (1..=6).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
-    ok.then(|| v.to_string())
+/// Предел части версии PowerShell, CLR и файла PE (`System.Version`, `VS_FIXEDFILEINFO`).
+pub const MAX_VERSION_PART: u32 = 65_535;
+
+/// Числа версии из структурированного источника: 1–4 части, каждая не больше `max`.
+pub fn bounded_version(parts: &[u32], max: u32) -> Option<Vec<u32>> {
+    ((1..=4).contains(&parts.len()) && parts.iter().all(|p| *p <= max)).then(|| parts.to_vec())
+}
+
+/// Числа версии из строки ОС вида `6.8.0` (только цифры и точки, 1–4 части).
+fn dotted_numbers(s: &str) -> Option<Vec<u32>> {
+    let parts: Vec<u32> = s
+        .split('.')
+        .map(|p| {
+            if (1..=9).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()) {
+                p.parse().ok()
+            } else {
+                None
+            }
+        })
+        .collect::<Option<_>>()?;
+    bounded_version(&parts, u32::MAX)
 }
 
 /// Этап драйвера — только известные значения.
@@ -494,6 +506,11 @@ pub fn stage_and_code_from_text(text: &str) -> (Option<String>, Option<i32>) {
             .char_indices()
             .find(|(i, c)| !(c.is_ascii_digit() || (*i == 0 && *c == '-')))
             .map_or(rest.len(), |(i, _)| i);
+        // Число — часть длинной группы цифр (номер карты, ИНН): не код.
+        let tail = rest[end..].trim_start_matches([' ', '-', '.', ',']);
+        if tail.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
         rest[..end]
             .parse::<i32>()
             .ok()
@@ -529,36 +546,46 @@ fn vendor_process_name(name: &str, exe: &str) -> Option<String> {
         && file.to_ascii_lowercase().ends_with(".exe")
         && file
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-'));
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-'))
+        && !file.contains("..")
+        && file.bytes().filter(u8::is_ascii_digit).count() <= 3;
     ok.then(|| file.to_string())
 }
 
-/// Версия ОС `основная.сборка` из ответов sysinfo (`11 (26100)`/`10.0.26100`, `26100`).
-pub fn sanitize_os_version(os_version: Option<&str>, kernel: Option<&str>) -> Option<String> {
-    let digits = |s: &str| -> Option<String> {
-        let d: String = s
-            .trim_start()
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        (1..=6).contains(&d.len()).then_some(d)
-    };
-    let major = os_version.and_then(digits);
-    // Номер сборки: последнее число в версии ядра (Windows — `26100`, Linux — `6.8.0-…`
-    // даёт основную версию ядра).
+/// Версия ОС `[основная, сборка]` из ответов sysinfo (`11 (26100)`, `26100`); на Linux —
+/// основная версия дистрибутива и числа версии ядра (`6.8.0` из `6.8.0-45-generic`).
+pub fn sanitize_os_version(os_version: Option<&str>, kernel: Option<&str>) -> Option<Vec<u32>> {
+    // Основная версия ОС: 1–2 цифры в начале (`11 (26100)`, `24.04`), за ними — конец
+    // строки, пробел или точка (иначе это часть длинного числа).
+    let major = os_version.and_then(|s| {
+        let s = s.trim_start();
+        let d: String = s.chars().take_while(char::is_ascii_digit).collect();
+        let next = s[d.len()..].chars().next();
+        ((1..=2).contains(&d.len()) && matches!(next, None | Some(' ' | '.')))
+            .then(|| d.parse::<u32>().ok())
+            .flatten()
+    });
+    // Номер сборки (Windows — `26100`) или версия ядра: строка целиком — число или версия.
     let build = kernel.and_then(|k| {
-        if cfg!(windows) || k.bytes().all(|b| b.is_ascii_digit()) {
-            digits(k)
+        let k = k.trim();
+        if cfg!(windows) && !k.bytes().all(|b| b.is_ascii_digit()) {
+            None
         } else {
-            sanitize_version(k.split(['-', '+', ' ']).next().unwrap_or(""))
+            dotted_numbers(k.split(['-', '+']).next().unwrap_or(""))
         }
     });
-    match (major, build) {
-        (Some(m), Some(b)) => Some(format!("{m}.{b}")),
-        (Some(m), None) => Some(m),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
+    let mut out: Vec<u32> = major.into_iter().collect();
+    out.extend(build.unwrap_or_default());
+    out.truncate(4);
+    (!out.is_empty()).then_some(out)
+}
+
+/// Текст ошибки говорит о занятом последовательном порте (`COM6: Отказано в доступе`,
+/// `Порт занят`). Порт при этом не открывается — только разбор уже полученной ошибки.
+pub fn is_port_busy_error(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let mentions_port = lower.contains("com") || lower.contains("порт") || lower.contains("port");
+    mentions_port && crate::diagnostics::is_busy_serial_error_text(text)
 }
 
 /// Сборка снимка из сырых сведений: всё, что попадает в результат, проходит белый список.
@@ -578,8 +605,14 @@ pub fn build_snapshot(f: &DiagFacts) -> DiagSnapshot {
             Some(8) => Bitness::X64,
             _ => Bitness::Unknown,
         },
-        ps_version: t.ps_version.as_deref().and_then(sanitize_version),
-        clr_version: t.clr_version.as_deref().and_then(sanitize_version),
+        ps_version: t
+            .ps_version
+            .as_deref()
+            .and_then(|v| bounded_version(v, MAX_VERSION_PART)),
+        clr_version: t
+            .clr_version
+            .as_deref()
+            .and_then(|v| bounded_version(v, MAX_VERSION_PART)),
         stage: sanitize_stage(&t.stage).unwrap_or_else(|| "other".to_string()),
         code: t.code.clamp(-99_999, 99_999),
         bad_image_format: t.bad_image_format,
@@ -595,8 +628,8 @@ pub fn build_snapshot(f: &DiagFacts) -> DiagSnapshot {
         file_version: f
             .dll_pe
             .as_ref()
-            .and_then(|pe| pe.file_version.as_deref())
-            .and_then(sanitize_version),
+            .and_then(|pe| pe.file_version)
+            .map(|v| v.to_vec()),
         pe: f.dll_pe.as_ref().map(|pe| pe.bitness),
         dotnet: f.dll_pe.as_ref().map(|pe| pe.dotnet),
         bridge,
@@ -933,8 +966,10 @@ pub fn device_dll_path(transport: &TransportConfig) -> Option<String> {
 // Сбор сведений на кассе (в фоне, с ограничением времени).
 // ---------------------------------------------------------------------------------------
 
-/// Собирает сырые сведения для снимка устройства `num_device`. Не трогает устройство:
-/// COM-порт проверяется, только если ни одна команда сейчас не выполняется.
+/// Собирает сырые сведения для снимка устройства `num_device`. Ничего не открывает:
+/// ни один COM-порт не проверяется (его в этот момент может захватывать драйвер устройства,
+/// например при переподключении ККТ). Занятость порта берётся только из текста последней
+/// ошибки устройства; активная проверка портов — только в ручной диагностике.
 pub(crate) async fn collect_facts(
     manager: &crate::manager::DeviceManager,
     num_device: u32,
@@ -945,10 +980,14 @@ pub(crate) async fn collect_facts(
     let cfg = manager.config_snapshot().await;
     let dev = cfg.devices.iter().find(|d| d.num_device == num_device)?;
     let transport = dev.transport.clone();
-    let scan = crate::diagnostics::scan_host(manager).await;
+    let scan = crate::diagnostics::scan_host(manager, crate::diagnostics::ComProbing::Off).await;
     let report = crate::diagnostics::report_from_scan(manager, &scan).await;
     let busy_online = manager.busy_online_endpoints();
-    let has_work = manager.has_device_work();
+    let last_error = manager
+        .snapshots()
+        .into_iter()
+        .find(|s| s.num_device == num_device)
+        .and_then(|s| s.last_error);
     let checks: Vec<(String, String)> = report
         .checks
         .into_iter()
@@ -963,18 +1002,14 @@ pub(crate) async fn collect_facts(
             .as_deref()
             .and_then(|p| crate::pe_info::read_pe_info(Path::new(p)));
         let com = device_com_port(&transport).map(|port| {
-            let held_by_self = busy_online.contains(&format!("serial://{port}"))
-                || openkkm_transport::serial::try_acquire_port_guard(&port).is_none();
-            let locked = if scan.locked_ports.iter().any(|(p, _)| p == &port) {
-                Some(true)
-            } else if held_by_self || has_work {
-                None
-            } else {
-                Some(crate::diagnostics::is_com_port_access_denied(&port).is_some())
-            };
+            let held_by_self = busy_online.contains(&format!("serial://{port}"));
+            let busy_by_error = [Some(error_text.as_str()), last_error.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(is_port_busy_error);
             RawComPort {
                 port,
-                locked,
+                locked: busy_by_error.then_some(true),
                 held_by_self,
             }
         });
@@ -1178,16 +1213,14 @@ mod tests {
     #[test]
     fn sanitizers_keep_only_allowlisted_shapes() {
         assert_eq!(
-            sanitize_version("5.1.26100.2161"),
-            Some("5.1.26100.2161".into())
+            bounded_version(&[5, 1, 26100, 2161], MAX_VERSION_PART),
+            Some(vec![5, 1, 26100, 2161])
         );
-        assert_eq!(
-            sanitize_version("4.0.30319.42000"),
-            Some("4.0.30319.42000".into())
-        );
-        assert_eq!(sanitize_version("1.2.3.4.5"), None);
-        assert_eq!(sanitize_version("1.2-beta"), None);
-        assert_eq!(sanitize_version("1234567.1"), None);
+        assert_eq!(bounded_version(&[1, 2, 3, 4, 5], MAX_VERSION_PART), None);
+        assert_eq!(bounded_version(&[], MAX_VERSION_PART), None);
+        assert_eq!(bounded_version(&[1, 70_000], MAX_VERSION_PART), None);
+        assert_eq!(dotted_numbers("6.8.0"), Some(vec![6, 8, 0]));
+        assert_eq!(dotted_numbers("6.8 Иван"), None);
         assert_eq!(sanitize_port_name("COM6"), "COM6");
         assert_eq!(sanitize_port_name(r"\\.\COM12"), "COM12");
         assert_eq!(sanitize_port_name("/dev/ttyUSB0"), "tty");
@@ -1206,7 +1239,7 @@ mod tests {
         assert_eq!(sanitize_stage("evil"), None);
         assert_eq!(
             sanitize_os_version(Some("11 (26100)"), Some("26100")),
-            Some("11.26100".into())
+            Some(vec![11, 26100])
         );
         assert_eq!(sanitize_os_version(None, None), None);
     }
@@ -1262,7 +1295,7 @@ mod tests {
             dll_pe: Some(PeInfo {
                 bitness: PeBitness::X86,
                 dotnet: true,
-                file_version: Some("1.0.0.0 Иван".into()),
+                file_version: Some([1, 4, 2, 10]),
             }),
             bridge: Some(BridgeTrace {
                 stage: "exchange".into(),
@@ -1270,8 +1303,8 @@ mod tests {
                 bad_image_format: false,
                 powershell_x86: Some(true),
                 bitness_retry: false,
-                ps_version: Some("5.1.26100.1 C:\\Users\\Иван".into()),
-                clr_version: Some("4.0.30319.42000".into()),
+                ps_version: Some(vec![5, 1, 26100, 99_999]),
+                clr_version: Some(vec![4, 0, 30319, 42000]),
                 ptr_size: Some(4),
             }),
             services: vec![
@@ -1364,13 +1397,17 @@ mod tests {
         let dll = snap.dc_dll.as_ref();
         assert_eq!(dll.and_then(|d| d.location), Some(DllLocation::Other));
         assert_eq!(dll.and_then(|d| d.pe), Some(PeBitness::X86));
-        assert_eq!(dll.and_then(|d| d.file_version.clone()), None);
+        // Версия файла вида адреса IPv4 передаётся: это числа, а не текст.
+        assert_eq!(
+            dll.and_then(|d| d.file_version.clone()),
+            Some(vec![1, 4, 2, 10])
+        );
         let bridge = dll.and_then(|d| d.bridge.clone());
         assert_eq!(bridge.as_ref().map(|b| b.powershell), Some(Bitness::X86));
         assert_eq!(bridge.as_ref().and_then(|b| b.ps_version.clone()), None);
         assert_eq!(
             bridge.and_then(|b| b.clr_version),
-            Some("4.0.30319.42000".into())
+            Some(vec![4, 0, 30319, 42000])
         );
         assert_eq!(
             snap.dc_service.map(|s| (s.state, s.http_answers)),
@@ -1399,7 +1436,7 @@ mod tests {
                 "other"
             ]
         );
-        assert_eq!(snap.os_version.as_deref(), Some("11.26100"));
+        assert_eq!(snap.os_version, Some(vec![11, 26100]));
         Ok(())
     }
 
@@ -1479,5 +1516,138 @@ mod tests {
         );
         assert!(sig.starts_with("InpasSmartSale|protocol|"));
         assert!(!sig.contains("4276380012345678"));
+    }
+
+    static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn counting_probe(_port: &str) -> Option<String> {
+        PROBES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some("Отказано в доступе".into())
+    }
+
+    /// Ревью: автоматический снимок открывал COM-порты устройств и мог перехватить порт ККТ
+    /// во время её переподключения. Теперь порты открывает только ручная диагностика.
+    #[tokio::test]
+    async fn automatic_snapshot_never_opens_com_ports() -> Result<(), Box<dyn std::error::Error>> {
+        use openkkm_core::config::{AppConfig, DeviceKind};
+        use std::sync::atomic::Ordering;
+        let mut cfg = AppConfig::default();
+        cfg.server.allow_emulator = true;
+        cfg.server.data_dir.clear();
+        cfg.telemetry.enabled = false;
+        let mut dev = cfg.devices.first().cloned().ok_or("нет тестового слота")?;
+        dev.num_device = 7;
+        dev.id_device = "test-com250".into();
+        dev.kind = DeviceKind::ShtrihM;
+        dev.transport = TransportConfig::Serial {
+            port: "COM250".into(),
+            baud_rate: 115_200,
+            timeout_ms: 100,
+        };
+        cfg.devices.push(dev);
+        let mgr = crate::manager::DeviceManager::new(cfg, None)?;
+        mgr.set_com_probe(counting_probe);
+        // Ручная диагностика проверяет порт (через подменённую функцию).
+        let _ = crate::diagnostics::run_diagnostics(&mgr).await;
+        assert!(
+            PROBES.load(Ordering::SeqCst) > 0,
+            "ручная диагностика не проверила порт"
+        );
+        PROBES.store(0, Ordering::SeqCst);
+        let fire = Fire {
+            trigger: DiagTrigger::InitError,
+            failure: FailureCategory::Init,
+            consecutive_failures: 1,
+        };
+        let facts = collect_facts(
+            &mgr,
+            7,
+            fire,
+            "ShtrihM".into(),
+            "Ошибка транспорта (COM250): Отказано в доступе".into(),
+        )
+        .await
+        .ok_or("снимок не собран")?;
+        assert_eq!(PROBES.load(Ordering::SeqCst), 0, "снимок открыл COM-порт");
+        // Занятость порта — только из текста ошибки.
+        assert_eq!(facts.com.as_ref().and_then(|c| c.locked), Some(true));
+        let snap = build_snapshot(&facts);
+        assert_eq!(snap.com_port.map(|c| c.lock), Some(PortLock::Locked));
+        Ok(())
+    }
+
+    #[test]
+    fn port_busy_is_read_from_error_text_only() {
+        assert!(is_port_busy_error(
+            "Ошибка транспорта (COM6): Отказано в доступе"
+        ));
+        assert!(is_port_busy_error("ATOL DTO10 код 3: Порт занят"));
+        assert!(!is_port_busy_error("Терминал занят, повторите позже"));
+        assert!(!is_port_busy_error("INPAS: обмен, код 13"));
+    }
+
+    /// Ревью: строковые поля снимка — IP-адреса, номера карт, e-mail, пути и адреса URL
+    /// не проходят ни в одно поле.
+    #[test]
+    fn every_string_input_is_rejected_when_hostile() -> Result<(), serde_json::Error> {
+        let hostile = [
+            "192.168.1.25",
+            "4276 1234 5678 9012",
+            "4276123456789012",
+            "ivan@example.ru",
+            "C:\\Users\\Иван\\x.dll",
+            "/home/ivan/x",
+            "https://gateway.example/dc?token=SecretKey",
+            "DC 4276 1234.exe",
+        ];
+        for value in hostile {
+            let mut f = hostile_facts();
+            f.device_kind = value.into();
+            f.error_text = format!("Ошибка протокола: stage={value} код {value}");
+            f.dll_pe = Some(PeInfo {
+                bitness: PeBitness::X86,
+                dotnet: true,
+                file_version: Some([2, 1, 0, 1234]),
+            });
+            f.bridge = Some(BridgeTrace {
+                stage: value.into(),
+                code: 1,
+                bad_image_format: false,
+                powershell_x86: Some(true),
+                bitness_retry: false,
+                ps_version: Some(vec![u32::MAX, 1]),
+                clr_version: Some(vec![1, 2, 3, 4, 5]),
+                ptr_size: Some(4),
+            });
+            f.com = Some(RawComPort {
+                port: value.into(),
+                locked: Some(true),
+                held_by_self: false,
+            });
+            f.foreign_port_owners = vec![PortOwner {
+                name: value.into(),
+                exe_path: Some(value.into()),
+                serial_devices: vec![value.into()],
+                ..PortOwner::default()
+            }];
+            f.checks = vec![(value.into(), "error".into())];
+            f.os_version = Some(value.into());
+            f.kernel_version = Some(value.into());
+            let json = serde_json::to_string(&build_snapshot(&f))?;
+            for leak in [
+                "192.168",
+                "4276",
+                "ivan",
+                "Иван",
+                "Users",
+                "home",
+                "gateway",
+                "SecretKey",
+                "@",
+            ] {
+                assert!(!json.contains(leak), "{value}: утечка {leak}: {json}");
+            }
+        }
+        Ok(())
     }
 }

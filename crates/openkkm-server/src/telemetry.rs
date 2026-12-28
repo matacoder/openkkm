@@ -245,13 +245,37 @@ pub fn sanitize_error_message(raw: &str) -> String {
 /// результата (`max_chars`). Используется диагностическим архивом для строк журнала.
 pub fn sanitize_free_text(raw: &str, max_chars: usize) -> String {
     let (head, truncated) = truncate_for_sanitize(raw);
-    redact_sensitive(&redact_codes_and_quotes(head, truncated))
+    let head = redact_urls(head);
+    redact_sensitive(&redact_codes_and_quotes(&head, truncated))
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
         .take(max_chars)
         .collect()
+}
+
+/// Адреса вида `схема://…` целиком (до пробела) заменяются на `[URL]`: в пути и
+/// параметрах бывают токены, логины и адреса.
+pub fn redact_urls(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find("://") {
+        let before = &rest[..pos];
+        let scheme_len = before
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+            .count();
+        let scheme_start = pos - scheme_len;
+        let after = &rest[pos + 3..];
+        let end = after.find(char::is_whitespace).unwrap_or(after.len());
+        out.push_str(&rest[..scheme_start]);
+        out.push_str("[URL]");
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn ipv4_len(s: &str) -> Option<usize> {
@@ -583,11 +607,12 @@ impl TelemetryReporter {
     }
 
     /// Событие `diag_snapshot` с обезличенным снимком (только при включённой телеметрии).
+    /// Свободного текста ошибки в событии нет: он мог содержать адрес с токеном и другие
+    /// данные, которые не распознаёт очистка; этап и код ошибки передаются в снимке.
     pub fn report_diag(
         &self,
         device_kind: &str,
         command: Option<&str>,
-        raw_message: &str,
         snapshot: crate::diag_snapshot::DiagSnapshot,
     ) {
         let error_code = snapshot.exchange_code.map(|c| c.to_string());
@@ -597,7 +622,7 @@ impl TelemetryReporter {
             command.map(str::to_string),
             Some(snapshot.failure.as_str().to_string()),
             error_code,
-            Some(raw_message),
+            None,
             None,
         ) else {
             return;
@@ -659,13 +684,14 @@ mod tests {
         ] {
             assert_eq!(sanitize_error_message(value), "[NUM]");
         }
-        for value in [
-            "host=10.1.2.3",
-            "http://192.168.1.45:5555/api",
-            "127.0.0.1:80",
-        ] {
+        for value in ["host=10.1.2.3", "127.0.0.1:80"] {
             assert!(sanitize_error_message(value).contains("[IP]"));
         }
+        // Адрес со схемой удаляется целиком.
+        assert_eq!(
+            sanitize_error_message("http://192.168.1.45:5555/api"),
+            "[URL]"
+        );
         assert_eq!(
             sanitize_error_message("mail=ivan+test@example.ru"),
             "[EMAIL]"
@@ -933,19 +959,16 @@ mod tests {
             os_version: None,
             arch: "x86_64".into(),
         };
-        reporter.report_diag(
-            "InpasSmartSale",
-            Some("Settlement"),
-            "INPAS: обмен, код 13, карта 4276380012345678",
-            snap.clone(),
-        );
+        reporter.report_diag("InpasSmartSale", Some("Settlement"), snap.clone());
         let ev = rx.try_recv()?;
         assert_eq!(ev.event_type, "diag_snapshot");
         assert_eq!(ev.error_category.as_deref(), Some("protocol"));
         assert_eq!(ev.error_code.as_deref(), Some("13"));
         assert_eq!(ev.diag.as_deref(), Some(&snap));
         let json = serde_json::to_string(&ev)?;
-        assert!(!json.contains("4276380012345678"));
+        // Свободного текста ошибки в снимке нет.
+        assert_eq!(ev.sanitized_message, None);
+        assert!(!json.contains("sanitized_message"));
         assert!(json.contains("\"diag\":{"));
         // Обычные события поле diag не содержат.
         reporter.report_error(None, "List", "test", "x", 0);
@@ -953,8 +976,41 @@ mod tests {
         assert!(!plain.contains("diag"));
         // Выключенная телеметрия — снимок не отправляется.
         reporter.set_enabled(false);
-        reporter.report_diag("InpasSmartSale", None, "x", snap);
+        reporter.report_diag("InpasSmartSale", None, snap);
         assert!(rx.try_recv().is_err());
         Ok(())
+    }
+
+    /// Ревью: адрес DualConnector HTTP с токеном попадал в текст ошибки телеметрии целиком.
+    #[test]
+    fn urls_are_removed_entirely() {
+        for raw in [
+            "Ошибка транспорта (https://gateway.example/dc?token=SecretKey): нет связи",
+            "нет связи с https://gateway.example/dc?token=SecretKey",
+            "url=http://user:pass@10.0.0.5:9015/path?k=SecretKey отказ",
+            "ftp://files.example/SecretKey",
+            "(wss://ws.example/SecretKey)",
+        ] {
+            let clean = sanitize_error_message(raw);
+            assert!(clean.contains("[URL]"), "{raw} → {clean}");
+            for leak in [
+                "SecretKey",
+                "gateway",
+                "token",
+                "user:pass",
+                "10.0.0.5",
+                "example",
+            ] {
+                assert!(!clean.contains(leak), "{leak} в {clean}");
+            }
+        }
+        assert_eq!(
+            sanitize_error_message(
+                "Ошибка транспорта (https://gateway.example/dc?token=SecretKey): нет связи"
+            ),
+            "Ошибка транспорта ([URL] нет связи"
+        );
+        assert_eq!(redact_urls("без адреса"), "без адреса");
+        assert_eq!(redact_urls("a://b c://d e"), "[URL] [URL] e");
     }
 }

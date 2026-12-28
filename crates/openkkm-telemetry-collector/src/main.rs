@@ -171,6 +171,11 @@ impl IncomingEvent {
         if let Some(msg) = &mut self.sanitized_message {
             clean(msg, 300);
         }
+        // У снимка свободного текста нет (этап и код — в самом снимке): текст старого или
+        // поддельного клиента не сохраняется и не уходит в Telegram.
+        if self.event_type == "diag_snapshot" {
+            self.sanitized_message = None;
+        }
         // Снимок принимается только у события diag_snapshot.
         self.diag = self
             .diag
@@ -1061,6 +1066,11 @@ document.getElementById('exp').onclick = async event => {
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   } catch { alert('Не удалось скачать события'); }
 };
+// Версии в снимке — массивы чисел; показываем их через точку (`[1,4,2,10]` → `1.4.2.10`).
+function diagVersion(key, value) {
+  if (key.endsWith('_version') && Array.isArray(value) && value.every(Number.isInteger)) return value.join('.');
+  return value;
+}
 // Диагностический снимок — свёрнутым блоком; только textContent, без разметки из данных.
 function diagDetails(diag) {
   const details = document.createElement('details');
@@ -1068,7 +1078,7 @@ function diagDetails(diag) {
   summary.textContent = 'Диагностика';
   const pre = document.createElement('pre');
   pre.className = 'diag';
-  pre.textContent = JSON.stringify(diag, null, 2);
+  pre.textContent = JSON.stringify(diag, diagVersion, 2);
   details.append(summary, pre);
   return details;
 }
@@ -1427,11 +1437,12 @@ mod tests {
         let body = json!({
             "instance_id": "one", "app_version": "0.8.1", "os": "windows", "arch": "x86_64",
             "event_type": "diag_snapshot", "device_kind": "InpasSmartSale",
-            "command": "Settlement", "sanitized_message": "INPAS: обмен, код 13",
+            "command": "Settlement",
+            "sanitized_message": "нет связи https://gateway.example/dc?token=SecretKey",
             "diag": {
                 "schema": 1, "trigger": "repeated_failures", "transport": "dc_dll",
                 "driver_stage": "exchange", "exchange_code": 13,
-                "dc_dll": {"found": true, "file_version": "1.4.2.10", "pe": "x86",
+                "dc_dll": {"found": true, "file_version": [1, 4, 2, 10], "pe": "x86",
                            "path": "C:\\Users\\Иван\\DualConnector.dll",
                            "bridge": {"powershell": "x86"}},
                 "dc_service": {"state": "running", "http_answers": true},
@@ -1448,6 +1459,9 @@ mod tests {
         // Старый клиент без поля diag и чужое поле diag у обычной ошибки.
         let mut old = sample()?;
         old.diag = Some(json!({"transport": "serial"}));
+        old.sanitized_message = Some(
+            "Ошибка транспорта (https://gateway.example/dc?token=SecretKey): нет связи".into(),
+        );
         let resp = client
             .post(format!("http://{addr}/api/v1/events"))
             .json(&old)
@@ -1471,7 +1485,17 @@ mod tests {
             ),
             "{alert}"
         );
-        for leak in ["Иван", "KASSA", "10.1.2.3", "hostname", "path"] {
+        assert!(export.contains("<URL>"), "{export}");
+        for leak in [
+            "Иван",
+            "KASSA",
+            "10.1.2.3",
+            "hostname",
+            "path",
+            "SecretKey",
+            "gateway",
+            "token=",
+        ] {
             assert!(!export.contains(leak), "{leak} в {export}");
             assert!(!alert.contains(leak), "{leak} в {alert}");
         }
@@ -1485,6 +1509,12 @@ mod tests {
             lines[1].get("diag").is_none(),
             "diag только у diag_snapshot"
         );
+        // У снимка свободного текста нет, у обычной ошибки адрес заменён целиком.
+        assert!(lines[0]["sanitized_message"].is_null());
+        assert_eq!(
+            lines[1]["sanitized_message"],
+            json!("Ошибка транспорта (<URL> нет связи")
+        );
         Ok(())
     }
 
@@ -1492,7 +1522,8 @@ mod tests {
     fn dashboard_renders_diag_as_text_only() {
         assert!(!DASHBOARD_JS.contains("innerHTML"));
         assert!(!DASHBOARD_JS.contains("insertAdjacentHTML"));
-        assert!(DASHBOARD_JS.contains("pre.textContent = JSON.stringify(diag, null, 2)"));
+        assert!(DASHBOARD_JS.contains("pre.textContent = JSON.stringify(diag, diagVersion, 2)"));
+        assert!(DASHBOARD_JS.contains("value.join('.')"));
         assert!(DASHBOARD_JS.contains("createElement('details')"));
     }
 

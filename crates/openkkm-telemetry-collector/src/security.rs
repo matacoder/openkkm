@@ -451,10 +451,35 @@ fn scrub_names(text: &str) -> String {
     out.join(" ")
 }
 
+/// Заменитель адреса `схема://…`.
+pub const PH_URL: &str = "<URL>";
+
+/// Адреса вида `схема://…` целиком (до пробела) заменяются на [`PH_URL`]: в пути и
+/// параметрах бывают токены, логины и адреса.
+pub fn strip_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("://") {
+        let scheme_len = rest[..pos]
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+            .count();
+        let after = &rest[pos + 3..];
+        let end = after.find(char::is_whitespace).unwrap_or(after.len());
+        out.push_str(&rest[..pos - scheme_len]);
+        out.push_str(PH_URL);
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Серверная очистка ПДн. `names` включает эвристику ФИО (для свободного текста
 /// сообщений; для идентификаторов вида `RegisterCheck` не применяется).
+/// Адреса `схема://…` удаляются целиком.
 pub fn scrub_pii(text: &str, names: bool) -> String {
-    let text = scrub_digits(&scrub_tokens(text));
+    let text = scrub_digits(&scrub_tokens(&strip_urls(text)));
     if names {
         scrub_names(&text)
     } else {

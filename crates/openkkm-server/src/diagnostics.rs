@@ -291,7 +291,7 @@ pub(crate) fn is_com_port_access_denied(port_name: &str) -> Option<String> {
 /// Run a full live diagnostics scan of conflicting services/processes, COM locks,
 /// DualConnector 2.0 availability, slot layout, and offline hardware.
 pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
-    let scan = scan_host(manager).await;
+    let scan = scan_host(manager, ComProbing::Active).await;
     report_from_scan(manager, &scan).await
 }
 
@@ -319,8 +319,22 @@ fn uses_dualconnector(cfg: &openkkm_core::config::AppConfig) -> bool {
     })
 }
 
+/// Проверка COM-порта: открывает порт и возвращает причину отказа, если он занят.
+pub(crate) type ComProbe = fn(&str) -> Option<String>;
+
+/// Открывать ли COM-порты при обходе.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComProbing {
+    /// Ручная диагностика: порты устройств открываются для проверки.
+    Active,
+    /// Автоматический снимок телеметрии: ни один COM-порт не открывается (порт может
+    /// в этот момент захватывать драйвер, не использующий общую блокировку портов).
+    Off,
+}
+
 /// Обход компьютера (в блокирующей задаче).
-pub(crate) async fn scan_host(manager: &DeviceManager) -> HostScan {
+pub(crate) async fn scan_host(manager: &DeviceManager, probing: ComProbing) -> HostScan {
+    let probe: Option<ComProbe> = (probing == ComProbing::Active).then(|| manager.com_probe());
     let cfg = manager.config_snapshot().await;
     let uses_connector = uses_dualconnector(&cfg);
     let busy_online = manager.busy_online_endpoints();
@@ -376,7 +390,10 @@ pub(crate) async fn scan_host(manager: &DeviceManager) -> HostScan {
             let mut sorted_ports: Vec<String> = ports_to_check.into_iter().collect();
             sorted_ports.sort();
             for port in sorted_ports {
-                if let Some(reason) = is_com_port_access_denied(&port) {
+                let Some(probe) = probe else {
+                    break;
+                };
+                if let Some(reason) = probe(&port) {
                     locked.push((port, reason));
                 }
             }
