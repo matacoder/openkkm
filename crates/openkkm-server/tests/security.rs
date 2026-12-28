@@ -49,19 +49,40 @@ fn execute(headers: &[(&str, &str)]) -> Request<Body> {
 }
 
 #[tokio::test]
-async fn empty_allowlist_rejects_foreign_origin_but_keeps_native_and_local_clients() {
+async fn empty_allowlist_supports_web_native_and_local_clients() {
     let (app, mgr) = app_with(|_| {});
-    // Раньше пустой список пропускал любой Origin (в т.ч. text/plain без preflight).
-    let evil = send(
-        &app,
-        execute(&[
-            ("Origin", "https://evil.example"),
-            ("Content-Type", "text/plain"),
-        ]),
-    )
-    .await;
-    assert_eq!(evil.status(), StatusCode::UNAUTHORIZED);
-
+    for origin in ["https://pos.example.ru", "https://app.buenoscrm.ru"] {
+        for host in ["localhost:5893", "127.0.0.1:5893"] {
+            let headers = [("Origin", origin), ("Host", host)];
+            let request = |method: &str, path: &str| {
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("Origin", origin)
+                    .header("Host", host)
+            };
+            let preflight = request("OPTIONS", "/Execute")
+                .header("Access-Control-Request-Method", "POST")
+                .header("Access-Control-Request-Private-Network", "true")
+                .body(Body::empty())
+                .unwrap_or_else(|_| unreachable!());
+            let health = request("GET", "/health")
+                .body(Body::empty())
+                .unwrap_or_else(|_| unreachable!());
+            for req in [preflight, execute(&headers), health] {
+                let options = req.method() == "OPTIONS";
+                let resp = send(&app, req).await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                assert_eq!(resp.headers()["access-control-allow-origin"], origin);
+                if options {
+                    assert_eq!(
+                        resp.headers()["access-control-allow-private-network"],
+                        "true"
+                    );
+                }
+            }
+        }
+    }
     for headers in [
         vec![],
         vec![("Origin", "http://localhost:3000")],
@@ -82,6 +103,72 @@ async fn empty_allowlist_rejects_foreign_origin_but_keeps_native_and_local_clien
     )
     .await;
     assert_eq!(same.status(), StatusCode::OK);
+    mgr.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn invalid_origins_and_foreign_admin_requests_are_rejected() {
+    let (app, mgr) = app_with(|_| {});
+    for origin in [
+        "null",
+        "file://",
+        "javascript:alert(1)",
+        "bad",
+        "https://bad host",
+        "https://:443",
+        "https://example.org:bad",
+        "https://example.org:65536",
+        "https://example.org/path",
+    ] {
+        let req = execute(&[("Origin", origin)]);
+        assert_eq!(
+            guard_request(
+                req.method(),
+                "/Execute",
+                req.headers(),
+                "127.0.0.1",
+                &[],
+                false
+            ),
+            RequestGuard::BadOrigin
+        );
+        let resp = send(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(!resp.headers().contains_key("access-control-allow-origin"));
+    }
+    for (method, path) in [
+        ("GET", "/api/devices"),
+        ("GET", "/api/security"),
+        ("POST", "/api/security"),
+        ("DELETE", "/api/devices/1"),
+        ("OPTIONS", "/api/security"),
+        ("GET", "/"),
+        ("GET", "/setup"),
+        ("GET", "/swagger"),
+    ] {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("Origin", "https://evil.example")
+            .header("Host", "localhost:5893")
+            .body(Body::empty())
+            .unwrap_or_else(|_| unreachable!());
+        let blocked = path.starts_with("/api/") && method != "OPTIONS";
+        if blocked {
+            assert_eq!(
+                guard_request(req.method(), path, req.headers(), "127.0.0.1", &[], false),
+                RequestGuard::BadOrigin
+            );
+        }
+        let resp = send(&app, req).await;
+        if blocked {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert!(
+            !resp.headers().contains_key("access-control-allow-origin"),
+            "{method} {path}"
+        );
+    }
     mgr.shutdown_all().await;
 }
 
@@ -423,12 +510,13 @@ fn machine_hostname_match_is_exact() {
 // списку разрешённых источников (вшитый в расширение список мог устареть).
 #[tokio::test]
 async fn extension_requests_are_checked_against_current_page_allowlist() {
-    let (app, mgr) = app_with(|c| c.server.allowed_origins = vec!["https://crm.example.ru".into()]);
+    let (app, mgr) =
+        app_with(|c| c.server.allowed_origins = vec!["https://app.buenoscrm.ru".into()]);
     let ext = openkkm_server::browsers::extension_origin();
     let cases: [(Option<&str>, StatusCode); 5] = [
         (None, StatusCode::UNAUTHORIZED),
-        (Some("https://removed.example.ru"), StatusCode::UNAUTHORIZED),
-        (Some("https://crm.example.ru"), StatusCode::OK),
+        (Some("https://evil.example"), StatusCode::UNAUTHORIZED),
+        (Some("https://app.buenoscrm.ru"), StatusCode::OK),
         (Some("http://localhost:3000"), StatusCode::OK),
         (Some(ext.as_str()), StatusCode::OK),
     ];
@@ -440,7 +528,16 @@ async fn extension_requests_are_checked_against_current_page_allowlist() {
         let r = send(&app, execute(&headers)).await;
         assert_eq!(r.status(), expected, "{page:?}");
     }
-    // Удаление домена из списка действует сразу, без переустановки расширения.
+    for (origin, status) in [
+        ("https://app.buenoscrm.ru", StatusCode::OK),
+        ("https://evil.example", StatusCode::UNAUTHORIZED),
+    ] {
+        assert_eq!(
+            send(&app, execute(&[("Origin", origin)])).await.status(),
+            status
+        );
+    }
+    // Очистка списка сразу открывает доступ веб-кассам.
     mgr.update_security(String::new(), String::new(), vec![], None)
         .await
         .unwrap_or_else(|_| unreachable!());
@@ -448,11 +545,29 @@ async fn extension_requests_are_checked_against_current_page_allowlist() {
         &app,
         execute(&[
             ("Origin", ext.as_str()),
-            (PAGE_ORIGIN_HEADER, "https://crm.example.ru"),
+            (PAGE_ORIGIN_HEADER, "https://app.buenoscrm.ru"),
         ]),
     )
     .await;
-    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(r.status(), StatusCode::OK);
+    for headers in [
+        vec![("Origin", ext.as_str())],
+        vec![("Origin", ext.as_str()), (PAGE_ORIGIN_HEADER, "null")],
+    ] {
+        let req = execute(&headers);
+        assert_eq!(
+            guard_request(
+                req.method(),
+                "/Execute",
+                req.headers(),
+                "127.0.0.1",
+                &[],
+                false
+            ),
+            RequestGuard::BadPageOrigin
+        );
+        assert_eq!(send(&app, req).await.status(), StatusCode::UNAUTHORIZED);
+    }
     // Два значения заголовка — отказ.
     let mut req = execute(&[("Origin", ext.as_str())]);
     for v in ["http://localhost", "https://evil.example"] {

@@ -519,8 +519,8 @@ async fn endpoint_returns_zip_only_to_trusted_requests() -> TestResult {
                 ("Origin", "https://crm.example.ru"),
                 (CSRF_HEADER, csrf),
             ],
-            StatusCode::FORBIDDEN,
-            "разрешённый, но не локальный источник",
+            StatusCode::UNAUTHORIZED,
+            "внешний источник разрешён только для кассовых запросов",
         ),
         (
             vec![

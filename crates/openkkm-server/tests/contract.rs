@@ -1279,13 +1279,13 @@ async fn http_level_contract() -> TestResult {
     assert_eq!(default_kkt.body["Status"], json!(0));
     assert_eq!(default_kkt.body["NumDevice"], json!(1));
 
-    // Чужой Origin — 401 с телом ExecuteResponse; без пароля — без WWW-Authenticate (иначе
+    // Непрозрачный Origin — 401 с телом ExecuteResponse; без пароля — без WWW-Authenticate (иначе
     // браузер показал бы окно ввода пароля). Origin этого компьютера — разрешён (CORS).
     let foreign = send(
         &app,
         "POST",
         "/Execute",
-        &[("Origin", "https://contract.invalid")],
+        &[("Origin", "null")],
         Some(r#"{"Command":"List"}"#.into()),
     )
     .await?;
@@ -1382,7 +1382,7 @@ async fn http_level_contract() -> TestResult {
         "POST",
         "/Execute",
         &[
-            ("Origin", "https://contract.invalid"),
+            ("Origin", "null"),
             ("Authorization", token.as_str()),
         ],
         Some(r#"{"Command":"List"}"#.into()),

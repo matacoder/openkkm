@@ -204,7 +204,7 @@ async fn cors_preflight_mirrors_origin_credentials_custom_headers_and_private_ne
     let mut cfg = AppConfig::default();
     cfg.server.allow_emulator = true;
     cfg.server.data_dir = String::new();
-    // CORS отражает только источники из списка разрешённых (пустой список — только локальные).
+    // CORS отражает только источники из списка разрешённых.
     cfg.server.allowed_origins = vec!["https://crm.example.ru".to_string()];
     let mgr = DeviceManager::new(cfg, None).unwrap_or_else(|_| unreachable!());
     let app = build_router(AppState {

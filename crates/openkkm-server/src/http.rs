@@ -77,18 +77,18 @@ pub struct AppState {
 //   ограничиваются по источнику — браузер всегда добавляет `Origin` к
 //   кросс-доменным и POST-запросам, поэтому подделать «нативный» запрос со
 //   страницы нельзя;
-// * с заголовком `Origin` разрешены: локальные источники
-//   (`localhost`/`127.0.0.1`/`[::1]` на любом порту), страница самого сервера
-//   (Origin совпадает с Host), собственное расширение OpenKKM и источники из
-//   `allowed_origins`. Пустой список больше НЕ означает «любые источники»;
-// * CORS отражает только разрешённые источники;
+// * при пустом списке веб-кассам разрешены любые источники HTTP(S). При
+//   непустом — локальные страницы, сам сервер и источники из списка.
+//   Расширение OpenKKM передаёт ровно один источник страницы для проверки;
+// * для /api/* и страниц с CSRF-токеном CORS доступен только локальным
+//   источникам и страницам самого сервера, независимо от списка;
 // * `Host` проверяется против DNS rebinding: IP-адреса не перепривязываются,
 //   поэтому допустимы всегда (при bind на loopback — только loopback-адреса);
 //   доменные имена — `localhost`, `*.localhost`, хосты из `allowed_origins`,
 //   а при bind на 0.0.0.0/LAN — ещё имя компьютера или любое имя, если задан
 //   пароль Basic Auth (страница злоумышленника не знает пароля);
-// * мутирующие запросы к `/api/*` с заголовком `Origin` принимаются только с
-//   локального источника или со страницы самого сервера и только с заголовком
+// * для всех запросов к `/api/*` с Origin действует та же строгая проверка,
+//   а для изменений дополнительно требуется заголовок
 //   `X-OpenKKM-CSRF`, значение которого встроено в страницу Web UI.
 // ---------------------------------------------------------------------------
 
@@ -149,7 +149,16 @@ fn origin_scheme_host(origin: &str) -> Option<(&str, String)> {
         return None;
     }
     let authority = rest.parse::<axum::http::uri::Authority>().ok()?;
-    Some((scheme, authority.host().to_ascii_lowercase()))
+    // Authority допускает пустой хост и не проверяет числовой диапазон порта.
+    let host = authority.host();
+    if host.is_empty() || (rest != host && authority.port_u16().is_none()) {
+        return None;
+    }
+    Some((scheme, host.to_ascii_lowercase()))
+}
+
+fn is_http_origin(origin: &str) -> bool {
+    origin_scheme_host(origin).is_some_and(|(scheme, _)| scheme == "http" || scheme == "https")
 }
 
 /// Локальный источник: `http(s)://localhost|127.0.0.1|[::1]` на любом порту.
@@ -178,6 +187,10 @@ pub fn is_same_origin(origin: &str, host: Option<&str>) -> bool {
 
 /// Разрешён ли браузерный источник для `/Execute` и CORS.
 pub fn origin_allowed(origin: &str, host: Option<&str>, allowed_origins: &[String]) -> bool {
+    if allowed_origins.is_empty() {
+        return is_http_origin(origin)
+            || origin.eq_ignore_ascii_case(&crate::browsers::extension_origin());
+    }
     let origin = origin.trim();
     is_local_origin(origin)
         || is_same_origin(origin, host)
@@ -187,7 +200,7 @@ pub fn origin_allowed(origin: &str, host: Option<&str>, allowed_origins: &[Strin
             .any(|o| normalize_origin(o).eq_ignore_ascii_case(origin))
 }
 
-/// Разрешён ли источник для мутирующих админских запросов `/api/*`.
+/// Разрешён ли источник для админских запросов `/api/*`.
 pub fn admin_origin_allowed(origin: &str, host: Option<&str>) -> bool {
     is_local_origin(origin.trim()) || is_same_origin(origin.trim(), host)
 }
@@ -309,6 +322,10 @@ fn extension_page_origin_allowed(headers: &HeaderMap, allowed_origins: &[String]
     let Ok(page) = value.to_str() else {
         return false;
     };
+    if allowed_origins.is_empty() {
+        return is_http_origin(page)
+            || page.eq_ignore_ascii_case(&crate::browsers::extension_origin());
+    }
     let page = page.trim();
     is_local_origin(page)
         || page.eq_ignore_ascii_case(&crate::browsers::extension_origin())
@@ -336,6 +353,12 @@ pub fn guard_request(
         let Ok(origin) = value.to_str() else {
             return RequestGuard::BadOrigin;
         };
+        if path.starts_with("/api/") && *method != Method::OPTIONS {
+            if !admin_origin_allowed(origin, host) {
+                return RequestGuard::BadOrigin;
+            }
+            continue;
+        }
         if !origin_allowed(origin, host, allowed_origins) {
             return RequestGuard::BadOrigin;
         }
@@ -346,9 +369,6 @@ pub fn guard_request(
             && !extension_page_origin_allowed(headers, allowed_origins)
         {
             return RequestGuard::BadPageOrigin;
-        }
-        if path.starts_with("/api/") && is_mutating(method) && !admin_origin_allowed(origin, host) {
-            return RequestGuard::BadOrigin;
         }
     }
     if has_origin && path.starts_with("/api/") && is_mutating(method) {
@@ -558,6 +578,8 @@ pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::async_predicate(
             move |origin: header::HeaderValue, parts: &axum::http::request::Parts| {
+                let path = parts.uri.path();
+                let admin = path.starts_with("/api/") || matches!(path, "/" | "/setup" | "/swagger");
                 let mgr = cors_mgr.clone();
                 let host = parts
                     .headers
@@ -568,6 +590,9 @@ pub fn build_router(state: AppState) -> Router {
                     let Ok(origin) = origin.to_str() else {
                         return false;
                     };
+                    if admin {
+                        return admin_origin_allowed(origin, host.as_deref());
+                    }
                     let cfg = mgr.config_snapshot().await;
                     origin_allowed(origin, host.as_deref(), &cfg.server.allowed_origins)
                 }

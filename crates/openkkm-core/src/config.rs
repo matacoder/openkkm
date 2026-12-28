@@ -243,8 +243,8 @@ pub struct ServerConfig {
     pub onboarding_completed: bool,
     /// Automatically open the Settings / Setup UI window on interactive launch.
     pub open_ui_on_start: bool,
-    /// Дополнительные разрешённые источники (Origin) браузерных запросов. Пустой список —
-    /// только этот компьютер (localhost, 127.0.0.1, [::1]) и страницы самого сервера.
+    /// Дополнительные разрешённые источники (Origin) браузерных запросов. При пустом списке
+    /// к /Execute и /health могут обращаться любые сайты по HTTP и HTTPS.
     pub allowed_origins: Vec<String>,
     /// Окно (с), в котором повтор идентичной денежной команды БЕЗ IdCommand распознаётся
     /// как повтор после обрыва связи.
