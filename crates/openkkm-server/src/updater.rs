@@ -838,6 +838,18 @@ fn expected_binary_asset_names() -> &'static [&'static str] {
     }
 }
 
+/// Файл сервера в релизе: только точное совпадение имени (без учёта регистра) с одним из
+/// `candidates`, первый кандидат — предпочтительный. В релизе лежат и другие программы
+/// (`openkkm-fleet-server-*`, пакеты), поэтому поиск по префиксу или подстроке недопустим.
+fn select_binary_asset<'a>(
+    assets: &'a [GithubAsset],
+    candidates: &[&str],
+) -> Option<&'a GithubAsset> {
+    candidates
+        .iter()
+        .find_map(|c| assets.iter().find(|a| a.name.eq_ignore_ascii_case(c)))
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut ctx = Context::new(&SHA256);
     ctx.update(bytes);
@@ -1379,10 +1391,7 @@ impl AutoUpdater {
                 Ok(rel) => {
                     let newer = is_newer_version(&st.current_version, &rel.tag_name);
                     let candidates = expected_binary_asset_names();
-                    let bin_asset = rel
-                        .assets
-                        .iter()
-                        .find(|a| candidates.iter().any(|c| a.name.eq_ignore_ascii_case(c)));
+                    let bin_asset = select_binary_asset(&rel.assets, candidates);
                     let sha_asset = rel
                         .assets
                         .iter()
@@ -1702,6 +1711,81 @@ impl AutoUpdater {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn release_assets(names: &[&str]) -> Vec<GithubAsset> {
+        names
+            .iter()
+            .map(|n| GithubAsset {
+                name: (*n).to_string(),
+                browser_download_url: format!("https://example.invalid/{n}"),
+            })
+            .collect()
+    }
+
+    const WIN_CANDIDATES: &[&str] = &["openkkm-server-windows-x86_64.exe", "openkkm-server.exe"];
+    const LINUX_CANDIDATES: &[&str] = &["openkkm-server-linux-x86_64", "openkkm-server"];
+
+    /// В релизе рядом с сервером лежит сервер парка с похожим именем: самообновление
+    /// должно выбрать только файл openkkm-server, в каком бы порядке ни шли файлы.
+    #[test]
+    fn binary_asset_selection_ignores_fleet_server_and_packages() {
+        let mut assets = release_assets(&[
+            "openkkm-fleet-server-windows-x86_64.exe",
+            "openkkm-fleet-server-linux-x86_64",
+            "openkkm-linux-x86_64-packaging.tar.gz",
+            "openkkm_0.8.1_amd64.deb",
+            "openkkm-0.8.1-1.x86_64.rpm",
+            "openkkm-server-windows-x86_64.exe",
+            "openkkm-server-linux-x86_64",
+            "SHA256SUMS.txt",
+            "SHA256SUMS.txt.sig",
+        ]);
+        for _ in 0..2 {
+            let win = select_binary_asset(&assets, WIN_CANDIDATES);
+            assert_eq!(
+                win.map(|a| a.name.as_str()),
+                Some("openkkm-server-windows-x86_64.exe")
+            );
+            let lin = select_binary_asset(&assets, LINUX_CANDIDATES);
+            assert_eq!(
+                lin.map(|a| a.name.as_str()),
+                Some("openkkm-server-linux-x86_64")
+            );
+            assets.reverse();
+        }
+        for c in expected_binary_asset_names() {
+            assert!(
+                !c.contains("fleet"),
+                "кандидат {c} указывает на сервер парка"
+            );
+        }
+        let current = select_binary_asset(&assets, expected_binary_asset_names());
+        assert!(current.is_none_or(|a| a.name.starts_with("openkkm-server")));
+    }
+
+    /// Релиз только с сервером парка (без файла сервера) не даёт файла для обновления.
+    #[test]
+    fn binary_asset_selection_without_server_asset_is_none() {
+        let assets = release_assets(&[
+            "openkkm-fleet-server-windows-x86_64.exe",
+            "openkkm-fleet-server-linux-x86_64",
+            "openkkm-server-linux-x86_64.sig",
+            "SHA256SUMS.txt",
+        ]);
+        assert!(select_binary_asset(&assets, WIN_CANDIDATES).is_none());
+        assert!(select_binary_asset(&assets, LINUX_CANDIDATES).is_none());
+    }
+
+    /// Предпочтителен первый кандидат, даже если запасное имя идёт в релизе раньше.
+    #[test]
+    fn binary_asset_selection_prefers_first_candidate() {
+        let assets = release_assets(&["openkkm-server", "openkkm-server-linux-x86_64"]);
+        let lin = select_binary_asset(&assets, LINUX_CANDIDATES);
+        assert_eq!(
+            lin.map(|a| a.name.as_str()),
+            Some("openkkm-server-linux-x86_64")
+        );
+    }
 
     /// Ревью: новый бинарник, который не запускается или не сообщает версию релиза, не
     /// должен заменять рабочий.

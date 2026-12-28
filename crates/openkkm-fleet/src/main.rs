@@ -18,8 +18,14 @@ use openkkm_fleet::server::{router, FleetState};
 struct Cli {
     #[command(subcommand)]
     command: Option<Cmd>,
-    /// Файл конфигурации сервера парка.
-    #[arg(long, short, default_value = "fleet-server.toml", global = true)]
+    /// Файл конфигурации сервера парка (или переменная окружения OPENKKM_FLEET_CONFIG).
+    #[arg(
+        long,
+        short,
+        env = "OPENKKM_FLEET_CONFIG",
+        default_value = "fleet-server.toml",
+        global = true
+    )]
     config: PathBuf,
 }
 
@@ -80,6 +86,31 @@ async fn main() {
     std::process::exit(code);
 }
 
+/// Ctrl+C или SIGTERM (так останавливают systemd и `docker stop`): после него состояние
+/// точек сохраняется в `state_file`.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(e) => {
+                tracing::warn!("не удалось подписаться на SIGTERM: {e}");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 async fn serve(config_path: &std::path::Path) -> Result<(), String> {
     let text = std::fs::read_to_string(config_path)
         .map_err(|e| format!("не удалось прочитать {}: {e}", config_path.display()))?;
@@ -109,9 +140,7 @@ async fn serve(config_path: &std::path::Path) -> Result<(), String> {
     tracing::info!("Сервер парка OpenKKM слушает http://{bind}");
     let app = router(std::sync::Arc::clone(&st));
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|e| format!("ошибка HTTP-сервера: {e}"))?;
     st.persist_if_dirty(&state_file)?;
