@@ -762,7 +762,13 @@ async fn wizard_apply_devices(
 ) -> Response {
     let current = state.manager.config_snapshot().await;
     for c in &mut body.devices {
-        restore_device_secrets(&mut c.config, &current.devices);
+        if let Err(e) = restore_device_secrets(&mut c.config, &current.devices) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e })),
+            )
+                .into_response();
+        }
     }
     match state.manager.apply_wizard_devices(body.devices).await {
         Ok(count) => Json(json!({ "ok": true, "count": count })).into_response(),
@@ -1076,19 +1082,50 @@ pub fn mask_device_secrets(devices: &mut [DeviceConfig]) {
 }
 
 /// Маска вместо пароля облачной кассы при сохранении означает «пароль не менялся».
-pub fn restore_device_secrets(cfg: &mut DeviceConfig, current: &[DeviceConfig]) {
+///
+/// Сохранённый пароль переносится, только если адрес API и логин те же, что у сохранённого
+/// устройства этого слота: иначе клиент, которому разрешено менять устройства, мог бы
+/// указать свой адрес и получить пароль при подключении. При смене адреса или логина пароль
+/// нужно ввести заново — ошибка с пояснением.
+pub fn restore_device_secrets(
+    cfg: &mut DeviceConfig,
+    current: &[DeviceConfig],
+) -> Result<(), String> {
+    let num = cfg.num_device;
     let Some(s) = cfg.atol_online.as_mut() else {
-        return;
+        return Ok(());
     };
     if s.password != DEVICE_SECRET_MASK {
-        return;
+        return Ok(());
     }
-    s.password = current
+    let stored = current
         .iter()
-        .find(|d| d.num_device == cfg.num_device)
+        .find(|d| d.num_device == num)
         .and_then(|d| d.atol_online.as_ref())
-        .map(|c| c.password.clone())
-        .unwrap_or_default();
+        .filter(|c| !c.password.is_empty());
+    let Some(stored) = stored else {
+        return Err(
+            "Введите пароль облачной кассы АТОЛ Онлайн: сохранённого пароля для этого \
+             устройства нет"
+                .into(),
+        );
+    };
+    if stored.normalized_base_url() != s.normalized_base_url() {
+        return Err(
+            "Адрес API АТОЛ Онлайн изменён: введите пароль облачной кассы заново, \
+             сохранённый пароль для нового адреса не используется"
+                .into(),
+        );
+    }
+    if stored.login.trim() != s.login.trim() {
+        return Err(
+            "Логин АТОЛ Онлайн изменён: введите пароль облачной кассы заново, сохранённый \
+             пароль для нового логина не используется"
+                .into(),
+        );
+    }
+    s.password.clone_from(&stored.password);
+    Ok(())
 }
 
 async fn list_devices(State(state): State<AppState>) -> Response {
@@ -1103,7 +1140,13 @@ async fn upsert_device(
     Json(mut cfg): Json<DeviceConfig>,
 ) -> Response {
     let current = state.manager.config_snapshot().await;
-    restore_device_secrets(&mut cfg, &current.devices);
+    if let Err(e) = restore_device_secrets(&mut cfg, &current.devices) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response();
+    }
     match state.manager.upsert_device(cfg).await {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
         Err(e) => (

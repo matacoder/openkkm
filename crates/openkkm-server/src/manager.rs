@@ -1248,6 +1248,11 @@ pub struct DeviceManager {
     autostart_lock: tokio::sync::Mutex<()>,
     /// Ссылка на себя: изменение набора устройств выполняется в отдельной задаче
     /// (см. [`DeviceManager::run_detached`]).
+    /// Каталог данных (`server.data_dir`), `None` — данные не сохраняются (тесты).
+    data_dir: Option<PathBuf>,
+    /// Идентификатор установки для `external_id` облачной кассы АТОЛ Онлайн: читается
+    /// из каталога данных (или создаётся) при первом запуске такого устройства.
+    atol_online_installation: std::sync::Mutex<Option<String>>,
     self_ref: std::sync::Weak<DeviceManager>,
 }
 
@@ -1272,7 +1277,11 @@ impl DeviceManager {
         let dedup_completed_without_id = config.server.dedup_completed_without_id;
         let auto_ids = restore_auto_ids(&store, auto_id_dedup_window);
 
+        let data_dir =
+            (!config.server.data_dir.is_empty()).then(|| PathBuf::from(&config.server.data_dir));
         let mgr = Arc::new_cyclic(|self_ref| Self {
+            data_dir,
+            atol_online_installation: std::sync::Mutex::new(None),
             self_ref: self_ref.clone(),
             config_path,
             config: RwLock::new(config.clone()),
@@ -1318,12 +1327,39 @@ impl DeviceManager {
         Ok(mgr)
     }
 
+    /// Постоянный идентификатор установки для облачной кассы АТОЛ Онлайн
+    /// (`<data_dir>/atol_online_installation_id`, рядом с журналом команд).
+    fn atol_online_installation_id(&self) -> Result<String> {
+        let mut slot = self
+            .atol_online_installation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(id) = slot.as_ref() {
+            return Ok(id.clone());
+        }
+        let id = match &self.data_dir {
+            Some(dir) => openkkm_driver_atol_online::installation::load_or_create(dir)?,
+            None => {
+                tracing::warn!(
+                    "Каталог данных не задан: идентификатор установки для АТОЛ Онлайн действует \
+                     только до перезапуска"
+                );
+                openkkm_driver_atol_online::installation::ephemeral()?
+            }
+        };
+        *slot = Some(id.clone());
+        Ok(id)
+    }
+
     fn build_driver(&self, cfg: DeviceConfig) -> Result<Box<dyn DeviceDriver>> {
         match cfg.kind {
             DeviceKind::KktEmulator => Ok(Box::new(KktEmulatorDriver::new(cfg))),
             DeviceKind::GateEmulator => Ok(Box::new(GateEmulatorDriver::new(cfg))),
             DeviceKind::Atol5 => Ok(Box::new(Atol5Driver::auto(cfg)?)),
-            DeviceKind::AtolOnline => Ok(Box::new(AtolOnlineDriver::new(cfg)?)),
+            DeviceKind::AtolOnline => {
+                let installation = self.atol_online_installation_id()?;
+                Ok(Box::new(AtolOnlineDriver::new(cfg, &installation)?))
+            }
             DeviceKind::ShtrihM => {
                 let transport = build_transport(&cfg.transport)?;
                 Ok(Box::new(ShtrihDriver::new(cfg, transport)))
@@ -2584,6 +2620,15 @@ impl DeviceManager {
                         sb.pilot_library_path.as_deref(),
                     )?;
                 }
+            }
+            // Пароль облачной кассы уходит по адресу API: только https (http — лишь для
+            // адреса на этом компьютере).
+            if let Some(s) = cfg
+                .atol_online
+                .as_ref()
+                .filter(|_| cfg.kind == DeviceKind::AtolOnline)
+            {
+                s.checked_base_url()?;
             }
             if let TransportConfig::DualConnectorDll { dll_path, .. } = &cfg.transport {
                 use openkkm_driver_inpas::dualconnector_dll::DualConnectorDllClient;

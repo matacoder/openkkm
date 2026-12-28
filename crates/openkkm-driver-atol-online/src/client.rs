@@ -61,6 +61,9 @@ pub struct ApiReply {
     pub token: Option<String>,
     #[serde(default)]
     pub payload: Option<Value>,
+    /// `external_id` документа (ответ на запрос результата обработки, раздел 5.3).
+    #[serde(default)]
+    pub external_id: Option<String>,
 }
 
 /// Итог HTTP-обмена.
@@ -109,6 +112,9 @@ impl AtolOnlineApi {
     ) -> Result<Self> {
         let http = reqwest::Client::builder()
             .connect_timeout(timeout.min(Duration::from_secs(10)))
+            // Перенаправления не выполняются: иначе пароль из запроса `getToken` ушёл бы
+            // по адресу, который назвал сервер (или посредник), а не по адресу из настроек.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| OpenKkmError::Internal(format!("HTTP-клиент: {}", describe(e))))?;
         Ok(Self {
@@ -130,6 +136,12 @@ impl AtolOnlineApi {
             Err(e) => return Exchange::Unknown(describe(e)),
         };
         let http = resp.status().as_u16();
+        if resp.status().is_redirection() {
+            return Exchange::Unknown(format!(
+                "HTTP {http}: сервис перенаправил запрос на другой адрес, перенаправления \
+                 не выполняются — проверьте адрес API (api_url)"
+            ));
+        }
         let bytes = match resp.bytes().await {
             Ok(b) => b,
             Err(e) => return Exchange::Unknown(describe(e)),
