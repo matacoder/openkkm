@@ -1254,6 +1254,8 @@ pub struct DeviceManager {
     /// из каталога данных (или создаётся) при первом запуске такого устройства.
     atol_online_installation: std::sync::Mutex<Option<String>>,
     self_ref: std::sync::Weak<DeviceManager>,
+    /// Правила и ограничение частоты диагностических снимков телеметрии.
+    diag_limiter: std::sync::Mutex<crate::diag_snapshot::DiagRateLimiter>,
 }
 
 impl DeviceManager {
@@ -1283,6 +1285,7 @@ impl DeviceManager {
             data_dir,
             atol_online_installation: std::sync::Mutex::new(None),
             self_ref: self_ref.clone(),
+            diag_limiter: std::sync::Mutex::new(Default::default()),
             config_path,
             config: RwLock::new(config.clone()),
             lifecycle: Arc::new(RwLock::new(())),
@@ -1443,6 +1446,7 @@ impl DeviceManager {
         let idle_close_secs = cfg.atol.as_ref().map(|a| a.idle_close_secs).unwrap_or(0);
         let mut enabled = cfg.enabled;
         let telemetry = self.telemetry.clone();
+        let mgr_weak = self.self_ref.clone();
         let store = Arc::clone(&self.store);
         let audit = Arc::clone(&self.audit);
         let shutdown_wait = IN_FLIGHT_SHUTDOWN_WAIT;
@@ -1483,6 +1487,15 @@ impl DeviceManager {
                             Some(&err_str),
                             None,
                         );
+                        if let Some(mgr) = mgr_weak.upgrade() {
+                            mgr.observe_for_diag(
+                                num,
+                                &kind_label,
+                                "init",
+                                crate::diag_snapshot::Observation::InitError,
+                                &err_str,
+                            );
+                        }
                     }
                 }
                 let _ = status_tx.send(DeviceStatusSnapshot {
@@ -4485,7 +4498,7 @@ impl DeviceManager {
             );
         }
 
-        match reply_rx.await {
+        let resp = match reply_rx.await {
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) => {
                 // Драйверы сами возвращают Indeterminate, когда запрос мог дойти до устройства:
@@ -4521,7 +4534,85 @@ impl DeviceManager {
                     "требуется сверка: устройство не вернуло ответ".into(),
                 ),
             ),
+        };
+        self.observe_response_for_diag(num_device, &resp);
+        resp
+    }
+
+    /// Учёт исхода команды правилами диагностического снимка телеметрии.
+    fn observe_response_for_diag(&self, num_device: u32, resp: &CommandResponse) {
+        if !self.telemetry.is_enabled() {
+            return;
         }
+        let Some(obs) = crate::diag_snapshot::observation_for(resp) else {
+            return;
+        };
+        let kind = self
+            .actors
+            .get(&num_device)
+            .map(|h| format!("{:?}", h.config.kind))
+            .unwrap_or_default();
+        self.observe_for_diag(num_device, &kind, &resp.command, obs, &resp.error);
+    }
+
+    /// Правила диагностического снимка: при срабатывании снимок собирается в фоновой
+    /// задаче с ограничением времени и не задерживает команды. Только при включённой
+    /// телеметрии.
+    pub(crate) fn observe_for_diag(
+        &self,
+        num_device: u32,
+        device_kind: &str,
+        command: &str,
+        obs: crate::diag_snapshot::Observation,
+        error_text: &str,
+    ) {
+        use crate::diag_snapshot::{self as ds, Observation};
+        if !self.telemetry.is_enabled() {
+            return;
+        }
+        let failure = match obs {
+            Observation::Success => None,
+            Observation::InitError => Some(ds::FailureCategory::Init),
+            Observation::Indeterminate => Some(ds::FailureCategory::Indeterminate),
+            Observation::Failure(ds::FailureCategory::Other) => None,
+            Observation::Failure(cat) => Some(cat),
+        };
+        let signature = failure
+            .map(|cat| ds::error_signature(device_kind, cat, error_text))
+            .unwrap_or_default();
+        let fire = self
+            .diag_limiter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .observe(num_device, obs, &signature, Utc::now());
+        let Some(fire) = fire else {
+            return;
+        };
+        let Some(mgr) = self.self_ref.upgrade() else {
+            return;
+        };
+        let kind = device_kind.to_string();
+        let command = crate::telemetry::sanitize_command_name(command);
+        let text = error_text.to_string();
+        tokio::spawn(async move {
+            let collected = tokio::time::timeout(
+                ds::COLLECT_BUDGET,
+                ds::collect_facts(&mgr, num_device, fire, kind.clone(), text.clone()),
+            )
+            .await;
+            match collected {
+                Ok(Some(facts)) => {
+                    let snapshot = ds::build_snapshot(&facts);
+                    mgr.telemetry
+                        .report_diag(&kind, Some(&command), &text, snapshot);
+                }
+                Ok(None) => tracing::debug!(num_device, "Диагностический снимок не собран"),
+                Err(_) => tracing::debug!(
+                    num_device,
+                    "Диагностический снимок не собран за отведённое время"
+                ),
+            }
+        });
     }
 
     /// Проверка драйвером ККТ всех вариантов чека, которые могут быть отправлены после

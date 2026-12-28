@@ -1,5 +1,6 @@
 //! Легковесный сервер приёма анонимной телеметрии и ошибок OpenKKM (для деплоя в Dokploy на openkkm.ru).
 
+mod diag;
 mod security;
 
 use axum::extract::{ConnectInfo, Query, Request, State};
@@ -86,6 +87,9 @@ struct IncomingEvent {
     sanitized_message: Option<String>,
     #[serde(default)]
     latency_ms: Option<u64>,
+    /// Диагностический снимок события `diag_snapshot` (белый список — `diag.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diag: Option<serde_json::Value>,
     #[serde(default = "Utc::now")]
     timestamp: DateTime<Utc>,
 }
@@ -167,6 +171,12 @@ impl IncomingEvent {
         if let Some(msg) = &mut self.sanitized_message {
             clean(msg, 300);
         }
+        // Снимок принимается только у события diag_snapshot.
+        self.diag = self
+            .diag
+            .take()
+            .filter(|_| self.event_type == "diag_snapshot")
+            .and_then(|d| diag::sanitize_diag(&d));
         self.timestamp = self.timestamp.min(Utc::now());
         [
             &self.instance_id,
@@ -586,17 +596,10 @@ async fn ingest_event(
     let result = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         let _guard = guard;
         append_event(&state.data_file, &ev)?;
-        if matches!(ev.event_type.as_str(), "error" | "init_error") && !state.alerts.is_closed() {
-            let text = format!(
-                "⚠️ OpenKKM ошибка (v{} / {})\nТип: {}\nУстройство: {}\nКоманда: {}\nДетали: {}",
-                ev.app_version,
-                ev.os,
-                ev.event_type,
-                ev.device_kind.as_deref().unwrap_or("—"),
-                ev.command.as_deref().unwrap_or("—"),
-                ev.sanitized_message.as_deref().unwrap_or("—"),
-            );
-            let _ = state.alerts.try_send(text);
+        if let Some(text) = alert_text(&ev) {
+            if !state.alerts.is_closed() {
+                let _ = state.alerts.try_send(text);
+            }
         }
         state
             .history
@@ -612,6 +615,33 @@ async fn ingest_event(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     (StatusCode::ACCEPTED, Json(json!({"ok":true}))).into_response()
+}
+
+/// Текст алерта в Telegram для ошибок и диагностических снимков (из очищенного события).
+fn alert_text(ev: &IncomingEvent) -> Option<String> {
+    if !matches!(
+        ev.event_type.as_str(),
+        "error" | "init_error" | "diag_snapshot"
+    ) {
+        return None;
+    }
+    let mut text = format!(
+        "⚠️ OpenKKM ошибка (v{} / {})\nТип: {}\nУстройство: {}\nКоманда: {}\nДетали: {}",
+        ev.app_version,
+        ev.os,
+        ev.event_type,
+        ev.device_kind.as_deref().unwrap_or("—"),
+        ev.command.as_deref().unwrap_or("—"),
+        ev.sanitized_message.as_deref().unwrap_or("—"),
+    );
+    if let Some(d) = &ev.diag {
+        let line = diag::summary(d);
+        if !line.is_empty() {
+            text.push_str("\nДиагностика: ");
+            text.push_str(&line);
+        }
+    }
+    Some(text)
 }
 
 async fn get_stats(State(st): State<Arc<CollectorState>>, headers: HeaderMap) -> Response {
@@ -1002,7 +1032,8 @@ h1{font-size:18px;letter-spacing:-.01em;margin:0 0 12px}
 a.btn{background:var(--accent);color:#fff;padding:6px 12px;border-radius:7px;text-decoration:none;font-size:12.5px;font-weight:600}
 table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px;background:var(--surface);border:1px solid var(--line);border-radius:10px;overflow:hidden}
 th,td{padding:9px 12px;border-bottom:1px solid var(--line);text-align:left}th{color:var(--muted);background:var(--subtle);font-weight:600}
-.err{color:var(--err);font-weight:600}.ok{color:var(--ok);font-weight:600}</style></head>
+.err{color:var(--err);font-weight:600}.ok{color:var(--ok);font-weight:600}
+summary{cursor:pointer;color:var(--accent);font-size:12px}pre.diag{font:12px/1.4 ui-monospace,Consolas,monospace;white-space:pre-wrap;margin:6px 0 0;max-width:640px}</style></head>
 <body><h1>OpenKKM — Анонимная наблюдаемость (openkkm.ru)</h1>
 <div class="bar"><span id="sum">Загрузка...</span><a class="btn" id="exp" href="#">Скачать JSONL</a></div>
 <table><thead><tr><th>Время (UTC)</th><th>Тип</th><th>Версия</th><th>Устройство</th><th>Команда</th><th>Сообщение (без ПДн)</th></tr></thead><tbody id="tb"></tbody></table>
@@ -1030,17 +1061,29 @@ document.getElementById('exp').onclick = async event => {
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   } catch { alert('Не удалось скачать события'); }
 };
+// Диагностический снимок — свёрнутым блоком; только textContent, без разметки из данных.
+function diagDetails(diag) {
+  const details = document.createElement('details');
+  const summary = document.createElement('summary');
+  summary.textContent = 'Диагностика';
+  const pre = document.createElement('pre');
+  pre.className = 'diag';
+  pre.textContent = JSON.stringify(diag, null, 2);
+  details.append(summary, pre);
+  return details;
+}
 async function load(){
   const d = await (await request('/api/v1/stats')).json();
   document.getElementById('sum').textContent = `Всего событий: ${d.total} • Активных касс (24ч): ${d.active_instances_24h} • Версии: ${JSON.stringify(d.by_version)} • По типам: ${JSON.stringify(d.by_type)}`;
   const tb = document.getElementById('tb'); tb.replaceChildren();
   for(const e of d.recent){
     const tr = document.createElement('tr');
-    const cls = (e.event_type === 'error' || e.event_type === 'init_error') ? 'err' : 'ok';
+    const cls = (e.event_type === 'error' || e.event_type === 'init_error' || e.event_type === 'diag_snapshot') ? 'err' : 'ok';
     [e.timestamp, e.event_type, 'v' + e.app_version + ' (' + e.os + ')', e.device_kind, e.command, e.sanitized_message].forEach((value,i) => {
       const td = document.createElement('td');
       td.textContent = value || '—';
       if (i === 1) td.className = cls;
+      if (i === 5 && e.diag && typeof e.diag === 'object') td.appendChild(diagDetails(e.diag));
       tr.appendChild(td);
     });
     tb.appendChild(tr);
@@ -1370,6 +1413,89 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn ingest_diag_snapshot_strips_unknown_and_reaches_alert_and_export(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let file = temp_file("diag");
+        let _ = std::fs::remove_file(&file);
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut state = test_state(file.clone());
+        state.alerts = tx;
+        state.dashboard_token = Some(TEST_TOKEN.into());
+        let (addr, server) = serve_state(state).await?;
+        let client = test_client()?;
+        let body = json!({
+            "instance_id": "one", "app_version": "0.8.1", "os": "windows", "arch": "x86_64",
+            "event_type": "diag_snapshot", "device_kind": "InpasSmartSale",
+            "command": "Settlement", "sanitized_message": "INPAS: обмен, код 13",
+            "diag": {
+                "schema": 1, "trigger": "repeated_failures", "transport": "dc_dll",
+                "driver_stage": "exchange", "exchange_code": 13,
+                "dc_dll": {"found": true, "file_version": "1.4.2.10", "pe": "x86",
+                           "path": "C:\\Users\\Иван\\DualConnector.dll",
+                           "bridge": {"powershell": "x86"}},
+                "dc_service": {"state": "running", "http_answers": true},
+                "com_port": {"port": "COM6", "lock": "locked", "locker": "unknown"},
+                "hostname": "KASSA-IVANOV", "ip": "10.1.2.3"
+            }
+        });
+        let resp = client
+            .post(format!("http://{addr}/api/v1/events"))
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        // Старый клиент без поля diag и чужое поле diag у обычной ошибки.
+        let mut old = sample()?;
+        old.diag = Some(json!({"transport": "serial"}));
+        let resp = client
+            .post(format!("http://{addr}/api/v1/events"))
+            .json(&old)
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let alert = rx.recv().await.unwrap_or_default();
+        let export = client
+            .get(format!("http://{addr}/api/v1/export"))
+            .bearer_auth(TEST_TOKEN)
+            .send()
+            .await?
+            .text()
+            .await?;
+        let _ = std::fs::remove_file(&file);
+        server.abort();
+        assert!(
+            alert.contains(
+                "Диагностика: DC-DLL v1.4.2.10, x86, PowerShell x86, этап exchange код 13, \
+                 служба: запущена, HTTP отвечает, COM6 занят: другой процесс"
+            ),
+            "{alert}"
+        );
+        for leak in ["Иван", "KASSA", "10.1.2.3", "hostname", "path"] {
+            assert!(!export.contains(leak), "{leak} в {export}");
+            assert!(!alert.contains(leak), "{leak} в {alert}");
+        }
+        let lines: Vec<serde_json::Value> = export
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["diag"]["dc_dll"]["pe"], json!("x86"));
+        assert!(
+            lines[1].get("diag").is_none(),
+            "diag только у diag_snapshot"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dashboard_renders_diag_as_text_only() {
+        assert!(!DASHBOARD_JS.contains("innerHTML"));
+        assert!(!DASHBOARD_JS.contains("insertAdjacentHTML"));
+        assert!(DASHBOARD_JS.contains("pre.textContent = JSON.stringify(diag, null, 2)"));
+        assert!(DASHBOARD_JS.contains("createElement('details')"));
+    }
+
     fn test_client() -> reqwest::Result<reqwest::Client> {
         reqwest::Client::builder()
             .no_proxy()
@@ -1604,6 +1730,7 @@ mod tests {
             error_code: None,
             sanitized_message: Some("test error".to_string()),
             latency_ms: Some(120),
+            diag: None,
             timestamp: Utc::now(),
         };
         let line = serde_json::to_string(&ev).unwrap_or_default();

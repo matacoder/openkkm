@@ -67,6 +67,77 @@ struct BridgeResponse {
     bad_image_format: bool,
     #[serde(default)]
     fields: BTreeMap<String, String>,
+    /// Версия PowerShell моста (`$PSVersionTable.PSVersion`), если мост её сообщил.
+    #[serde(default)]
+    ps: Option<String>,
+    /// Версия среды CLR моста (`[Environment]::Version`).
+    #[serde(default)]
+    clr: Option<String>,
+    /// Размер указателя процесса моста (`[IntPtr]::Size`): 4 — x86, 8 — x64.
+    #[serde(default)]
+    ptr: Option<u8>,
+}
+
+/// Технические сведения о последнем запуске моста DualConnector.dll — для обезличенного
+/// диагностического снимка телеметрии. Не содержит полей SAPacket, путей и данных карты.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BridgeTrace {
+    /// Этап, на котором мост завершился: `trust`, `load`, `init`, `fields`, `exchange`,
+    /// `bridge`, `input` или сбой процесса моста `worker_*`.
+    pub stage: String,
+    /// Код возврата `InitResources`/`Exchange` (`-1` — не дошли до вызова).
+    pub code: i32,
+    /// Загрузка DLL не удалась из-за разрядности (`BadImageFormatException`).
+    pub bad_image_format: bool,
+    /// Использован 32-разрядный PowerShell (`SysWOW64`); `None` — неизвестно.
+    pub powershell_x86: Option<bool>,
+    /// Загрузка повторялась в PowerShell другой разрядности.
+    pub bitness_retry: bool,
+    /// Версия PowerShell моста (как её сообщил мост, без проверки).
+    pub ps_version: Option<String>,
+    /// Версия CLR моста (как её сообщил мост, без проверки).
+    pub clr_version: Option<String>,
+    /// Размер указателя процесса моста.
+    pub ptr_size: Option<u8>,
+}
+
+static LAST_BRIDGE_TRACE: std::sync::Mutex<Option<BridgeTrace>> = std::sync::Mutex::new(None);
+
+/// Сведения о последнем запуске моста DualConnector.dll в этом процессе.
+pub fn last_bridge_trace() -> Option<BridgeTrace> {
+    LAST_BRIDGE_TRACE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn record_bridge_trace(trace: BridgeTrace) {
+    *LAST_BRIDGE_TRACE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(trace);
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_syswow_powershell(ps_exe: &Path) -> bool {
+    ps_exe
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .contains("syswow64")
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn trace_from_response(resp: &BridgeResponse, ps_exe: &Path, bitness_retry: bool) -> BridgeTrace {
+    BridgeTrace {
+        stage: resp.stage.clone(),
+        code: resp.code,
+        bad_image_format: resp.bad_image_format,
+        powershell_x86: Some(is_syswow_powershell(ps_exe)),
+        bitness_retry,
+        ps_version: resp.ps.clone(),
+        clr_version: resp.clr.clone(),
+        ptr_size: resp.ptr,
+    }
 }
 
 /// Static PowerShell + embedded C# bridge script.
@@ -311,6 +382,11 @@ try {
         }
     }
     $res = [OpenKkmDcBridge]::Execute($dllPath, [int]$req.timeout_ms, $inDict)
+    try {
+        $res['ps'] = $PSVersionTable.PSVersion.ToString()
+        $res['clr'] = [Environment]::Version.ToString()
+        $res['ptr'] = [IntPtr]::Size
+    } catch {}
     [Console]::Out.Write(($res | ConvertTo-Json -Depth 4 -Compress))
 } catch {
     $errResp = @{ ok = $false; stage = 'bridge'; code = -1 } | ConvertTo-Json -Compress
@@ -541,12 +617,20 @@ impl DualConnectorDllClient {
         .kill_on_drop(true)
         .creation_flags(CREATE_NO_WINDOW);
 
-        let worker_error = |stage: &'static str| match financial_op {
-            Some(op) => Self::uncertain_diag(op, stage, None, None, None, None),
-            None => OpenKkmError::Protocol {
-                protocol: "INPAS-DC-DLL".into(),
-                message: format!("Сбой моста INPAS (stage={stage})"),
-            },
+        let worker_error = |stage: &'static str| {
+            record_bridge_trace(BridgeTrace {
+                stage: stage.to_string(),
+                code: -1,
+                powershell_x86: Some(is_syswow_powershell(ps_exe)),
+                ..BridgeTrace::default()
+            });
+            match financial_op {
+                Some(op) => Self::uncertain_diag(op, stage, None, None, None, None),
+                None => OpenKkmError::Protocol {
+                    protocol: "INPAS-DC-DLL".into(),
+                    message: format!("Сбой моста INPAS (stage={stage})"),
+                },
+            }
         };
         let mut child = cmd.spawn().map_err(|_| worker_error("worker_spawn"))?;
         let failed = || worker_error("worker_io");
@@ -643,6 +727,7 @@ impl DualConnectorDllClient {
                     is_financial.then_some(req_op.as_str()),
                 )
                 .await?;
+                record_bridge_trace(trace_from_response(&resp, ps_exe, idx > 0));
                 if Self::retry_load(&resp) && idx + 1 < candidates.len() {
                     tracing::info!(
                         ps = %ps_exe.display(),
@@ -687,6 +772,9 @@ impl DualConnectorDllClient {
                 stage: "exchange".into(),
                 bad_image_format: false,
                 fields,
+                ps: None,
+                clr: None,
+                ptr: None,
             },
             !matches!(op.as_str(), ops::SERVICE | ops::TEST_LINK),
         )
@@ -785,6 +873,9 @@ mod tests {
                     ("15".into(), host.into()),
                     ("19".into(), "4276111122223333".into()),
                 ]),
+                ps: None,
+                clr: None,
+                ptr: None,
             };
             assert!(!DualConnectorDllClient::retry_load(&resp));
             assert!(
@@ -865,6 +956,9 @@ mod tests {
                 stage: "exchange".to_string(),
                 bad_image_format: false,
                 fields: out_fields,
+                ps: None,
+                clr: None,
+                ptr: None,
             },
             true,
         );
@@ -926,6 +1020,9 @@ mod tests {
                 stage: "exchange".into(),
                 bad_image_format: false,
                 fields,
+                ps: None,
+                clr: None,
+                ptr: None,
             },
         )
     }
@@ -988,11 +1085,41 @@ mod tests {
                 stage: "exchange".to_string(),
                 bad_image_format: false,
                 fields: BTreeMap::new(),
+                ps: None,
+                clr: None,
+                ptr: None,
             },
             true,
         );
         assert!(
             matches!(res, Err(OpenKkmError::Indeterminate(s)) if s.contains("stage=exchange, ex=-12, st=-, host=-, cr=-"))
         );
+    }
+
+    #[test]
+    fn bridge_trace_keeps_runtime_versions_and_bitness() -> Result<()> {
+        let resp: BridgeResponse = serde_json::from_str(
+            r#"{"ok":false,"code":13,"stage":"exchange","bad_image_format":false,"fields":{},"ps":"5.1.26100.1","clr":"4.0.30319.42000","ptr":4}"#,
+        )
+        .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        let trace = trace_from_response(
+            &resp,
+            Path::new(r"C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe"),
+            false,
+        );
+        assert_eq!(trace.stage, "exchange");
+        assert_eq!(trace.code, 13);
+        assert_eq!(trace.powershell_x86, Some(true));
+        assert_eq!(trace.ptr_size, Some(4));
+        assert_eq!(trace.clr_version.as_deref(), Some("4.0.30319.42000"));
+        // Старый мост (без версий) по-прежнему разбирается.
+        let old: BridgeResponse = serde_json::from_str(r#"{"ok":false,"code":-1,"stage":"trust"}"#)
+            .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        assert_eq!(old.ps, None);
+        record_bridge_trace(trace);
+        // Другие тесты моста могут записать свои сведения параллельно.
+        assert!(last_bridge_trace().is_some());
+        assert!(DC_BRIDGE_PS_SCRIPT.contains("[IntPtr]::Size"));
+        Ok(())
     }
 }
