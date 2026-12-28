@@ -1256,6 +1256,8 @@ pub struct DeviceManager {
     self_ref: std::sync::Weak<DeviceManager>,
     /// Правила и ограничение частоты диагностических снимков телеметрии.
     diag_limiter: std::sync::Mutex<crate::diag_snapshot::DiagRateLimiter>,
+    /// Проверка COM-порта ручной диагностикой (подменяется в тестах).
+    com_probe: std::sync::OnceLock<crate::diagnostics::ComProbe>,
 }
 
 impl DeviceManager {
@@ -1286,6 +1288,7 @@ impl DeviceManager {
             atol_online_installation: std::sync::Mutex::new(None),
             self_ref: self_ref.clone(),
             diag_limiter: std::sync::Mutex::new(Default::default()),
+            com_probe: std::sync::OnceLock::new(),
             config_path,
             config: RwLock::new(config.clone()),
             lifecycle: Arc::new(RwLock::new(())),
@@ -4539,6 +4542,20 @@ impl DeviceManager {
         resp
     }
 
+    /// Функция проверки COM-порта для ручной диагностики.
+    pub(crate) fn com_probe(&self) -> crate::diagnostics::ComProbe {
+        self.com_probe
+            .get()
+            .copied()
+            .unwrap_or(crate::diagnostics::is_com_port_access_denied)
+    }
+
+    /// Подмена проверки COM-порта (тесты).
+    #[cfg(test)]
+    pub(crate) fn set_com_probe(&self, probe: crate::diagnostics::ComProbe) {
+        let _ = self.com_probe.set(probe);
+    }
+
     /// Учёт исхода команды правилами диагностического снимка телеметрии.
     fn observe_response_for_diag(&self, num_device: u32, resp: &CommandResponse) {
         if !self.telemetry.is_enabled() {
@@ -4603,8 +4620,7 @@ impl DeviceManager {
             match collected {
                 Ok(Some(facts)) => {
                     let snapshot = ds::build_snapshot(&facts);
-                    mgr.telemetry
-                        .report_diag(&kind, Some(&command), &text, snapshot);
+                    mgr.telemetry.report_diag(&kind, Some(&command), snapshot);
                 }
                 Ok(None) => tracing::debug!(num_device, "Диагностический снимок не собран"),
                 Err(_) => tracing::debug!(
