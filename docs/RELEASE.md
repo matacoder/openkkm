@@ -22,8 +22,8 @@
 ## Как выпускается релиз
 
 ```sh
-git tag v0.6.13
-git push origin v0.6.13
+git tag v0.8.1
+git push origin v0.8.1
 ```
 
 Тег вида `vX.Y.Z` запускает `release.yml`:
@@ -31,19 +31,23 @@ git push origin v0.6.13
 | Задание | Что делает |
 |---|---|
 | `verify` | `cargo clippy … -D warnings` и `cargo test --workspace` на Windows и Ubuntu 22.04 |
-| `windows` | `cargo build --release -p openkkm-server`, файл `openkkm-server-windows-x86_64.exe` |
-| `linux` | проверка упаковки, `cargo zigbuild --release -p openkkm-server --target x86_64-unknown-linux-gnu.2.28`, проверка версии glibc (не выше 2.28), бинарник и архив упаковки, пакеты `.deb` и `.rpm` (`scripts/build-linux-packages.sh`: nfpm фиксированной версии с проверкой SHA-256, `dpkg-deb`, `lintian`, `rpm -qip`) |
+| `windows` | `cargo build --release` сервера и сервера парка, файлы `openkkm-server-windows-x86_64.exe` и `openkkm-fleet-server-windows-x86_64.exe` |
+| `linux` | проверка упаковки, `cargo zigbuild --release` сервера и сервера парка (`--target x86_64-unknown-linux-gnu.2.28`), проверка версии glibc обоих бинарников (не выше 2.28), бинарники и архив упаковки, пакеты `.deb` и `.rpm` (`scripts/build-linux-packages.sh`: nfpm фиксированной версии с проверкой SHA-256, `dpkg-deb`, `lintian`, `rpm -qip`) |
 | `publish` | `SHA256SUMS.txt`, подпись `SHA256SUMS.txt.sig` (если задан ключ), публикация в GitHub Releases |
 
 ### Имена файлов релиза
 
 Программа ищет файлы обновления по точным именам (`openkkm-server-*`, `SHA256SUMS.txt`,
-`SHA256SUMS.txt.sig`), поэтому менять их нельзя; имена пакетов содержат версию:
+`SHA256SUMS.txt.sig`), поэтому менять их нельзя; имена пакетов содержат версию. Файлы
+сервера парка (`openkkm-fleet-server-*`) самообновление кассы не выбирает никогда — сравнение
+идёт по точному имени, а не по префиксу:
 
 | Файл | Назначение |
 |---|---|
 | `openkkm-server-windows-x86_64.exe` | сервер для Windows x86_64 |
 | `openkkm-server-linux-x86_64` | сервер для Linux x86_64 (glibc ≥ 2.28) |
+| `openkkm-fleet-server-windows-x86_64.exe` | сервер мониторинга парка для Windows x86_64 (с v0.8.1, см. [`FLEET.md`](FLEET.md)) |
+| `openkkm-fleet-server-linux-x86_64` | сервер мониторинга парка для Linux x86_64 (glibc ≥ 2.28, с v0.8.1) |
 | `openkkm-linux-x86_64-packaging.tar.gz` | `install.sh`, юнит systemd, правила udev (см. [`LINUX.md`](LINUX.md)) |
 | `openkkm_<версия>_amd64.deb` | пакет для Debian, Ubuntu, Astra Linux (см. «Установка пакетом» в [`LINUX.md`](LINUX.md)) |
 | `openkkm-<версия>-1.x86_64.rpm` | пакет для RHEL, AlmaLinux, Rocky Linux, РЕД ОС, ALT |
@@ -58,9 +62,11 @@ git push origin v0.6.13
 ```text
 3f2a…c9d1  openkkm-server-windows-x86_64.exe
 8b7e…04aa  openkkm-server-linux-x86_64
+2c91…7d3e  openkkm-fleet-server-windows-x86_64.exe
+6e05…a418  openkkm-fleet-server-linux-x86_64
 51c0…e7f2  openkkm-linux-x86_64-packaging.tar.gz
-9d4e…1b70  openkkm_0.8.0_amd64.deb
-a6f3…5c28  openkkm-0.8.0-1.x86_64.rpm
+9d4e…1b70  openkkm_0.8.1_amd64.deb
+a6f3…5c28  openkkm-0.8.1-1.x86_64.rpm
 ```
 
 Проверка вручную: `sha256sum -c SHA256SUMS.txt --ignore-missing`.

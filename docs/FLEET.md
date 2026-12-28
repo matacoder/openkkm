@@ -5,7 +5,8 @@
 точка пропала со связи. Сервер парка разворачивает **сама сеть** — на своём сервере или
 виртуальной машине. Разработчики OpenKKM данные парка не получают.
 
-Статус: первый этап, войдёт в `v0.8.0`.
+Статус: первый этап. Мониторинг на кассе — с `v0.8.0`; готовые файлы сервера парка в
+релизе и образ Docker — с `v0.8.1`.
 
 ## Чем это отличается от телеметрии
 
@@ -80,7 +81,130 @@ allow_insecure_http = false
 ## Сервер парка
 
 Отдельная программа `openkkm-fleet-server` (пакет `crates/openkkm-fleet`), не связанная
-с сайтом и коллектором телеметрии openkkm.ru.
+с сайтом и коллектором телеметрии openkkm.ru. Касса и сервер парка обновляются
+независимо: самообновление кассы выбирает только файлы `openkkm-server-*` и сервер парка
+не подхватывает, а сам сервер парка обновляется вручную (новый файл из релиза или новый
+образ).
+
+### Установка из релиза
+
+На странице релиза GitHub (с `v0.8.1`) лежат готовые файлы:
+
+| Файл | Система |
+|---|---|
+| `openkkm-fleet-server-linux-x86_64` | Linux x86_64, glibc ≥ 2.28 (Astra Linux SE 1.7, Debian 10+, RHEL 8+, РЕД ОС, ALT) |
+| `openkkm-fleet-server-windows-x86_64.exe` | Windows x86_64 |
+
+Их суммы — в `SHA256SUMS.txt` того же релиза (он подписан вместе с остальными файлами,
+см. [RELEASE.md](RELEASE.md)).
+
+**Linux** (служба systemd):
+
+```sh
+VER=v0.8.1
+BASE=https://github.com/matacoder/openkkm/releases/download/$VER
+curl -fLO "$BASE/openkkm-fleet-server-linux-x86_64"
+curl -fLO "$BASE/SHA256SUMS.txt"
+sha256sum -c SHA256SUMS.txt --ignore-missing   # должно быть «openkkm-fleet-server-linux-x86_64: OK»
+
+sudo install -m 0755 openkkm-fleet-server-linux-x86_64 /usr/local/bin/openkkm-fleet-server
+sudo useradd --system --home-dir /var/lib/openkkm-fleet --shell /usr/sbin/nologin openkkm-fleet
+sudo install -d -m 0750 /etc/openkkm-fleet
+sudo install -m 0640 -g openkkm-fleet fleet-server.toml /etc/openkkm-fleet/fleet-server.toml
+```
+
+В `fleet-server.toml` для службы укажите `state_file = "/var/lib/openkkm-fleet/fleet-state.json"`
+(каталог создаёт systemd, см. `StateDirectory`). Юнит `/etc/systemd/system/openkkm-fleet.service`:
+
+```ini
+[Unit]
+Description=Сервер мониторинга парка касс OpenKKM
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=openkkm-fleet
+Group=openkkm-fleet
+Environment=OPENKKM_FLEET_CONFIG=/etc/openkkm-fleet/fleet-server.toml
+ExecStart=/usr/local/bin/openkkm-fleet-server serve
+WorkingDirectory=/var/lib/openkkm-fleet
+StateDirectory=openkkm-fleet
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now openkkm-fleet
+curl -fsS http://127.0.0.1:8790/health   # {"status":"ok"}
+```
+
+При остановке (`systemctl stop`, SIGTERM) сервер сохраняет состояние точек в `state_file`.
+
+**Windows.** Скачайте `openkkm-fleet-server-windows-x86_64.exe` и `SHA256SUMS.txt`,
+сверьте сумму и запустите:
+
+```powershell
+(Get-FileHash .\openkkm-fleet-server-windows-x86_64.exe -Algorithm SHA256).Hash.ToLower()
+Select-String openkkm-fleet-server-windows-x86_64.exe .\SHA256SUMS.txt   # суммы должны совпасть
+.\openkkm-fleet-server-windows-x86_64.exe serve --config C:\openkkm-fleet\fleet-server.toml
+```
+
+Для постоянной работы зарегистрируйте программу как службу средствами Windows (например,
+планировщиком заданий «при запуске системы») с тем же `--config`; относительный
+`state_file` считается от рабочего каталога, поэтому лучше указать полный путь.
+
+### Образ Docker
+
+Образ собирается из исходников самой сетью (в публичный реестр он не публикуется):
+
+```sh
+docker build -f packaging/fleet/Dockerfile -t openkkm-fleet-server .
+docker run --rm openkkm-fleet-server gen-token
+```
+
+Внутри образа: программа работает от пользователя `openkkm-fleet` (uid 10001), конфигурация
+читается из `OPENKKM_FLEET_CONFIG` (`/etc/openkkm-fleet/fleet-server.toml`), состояние —
+в томе `/var/lib/openkkm-fleet`, проверка работоспособности — `curl` на
+`http://127.0.0.1:8790/health` внутри контейнера (адрес меняется переменной
+`OPENKKM_FLEET_HEALTH_URL`, если в `bind` другой порт). Пример конфигурации для
+контейнера — `packaging/fleet/fleet-server.example.toml` (`bind = "0.0.0.0:8790"`,
+`state_file` в томе).
+
+Пример `docker-compose.yml`:
+
+```yaml
+services:
+  openkkm-fleet:
+    build:
+      context: .
+      dockerfile: packaging/fleet/Dockerfile
+    image: openkkm-fleet-server
+    restart: unless-stopped
+    environment:
+      OPENKKM_FLEET_CONFIG: /etc/openkkm-fleet/fleet-server.toml
+    volumes:
+      - ./fleet-server.toml:/etc/openkkm-fleet/fleet-server.toml:ro
+      - openkkm_fleet_state:/var/lib/openkkm-fleet
+    ports:
+      # только на 127.0.0.1 хоста: снаружи — через обратный прокси с HTTPS
+      - "127.0.0.1:8790:8790"
+
+volumes:
+  openkkm_fleet_state:
+```
+
+Для состояния используйте именованный том: каталог хоста, примонтированный вместо него,
+должен принадлежать uid 10001, иначе сервер не сможет сохранить состояние.
+
+### Сборка из исходников
 
 ```sh
 cargo build --release -p openkkm-fleet
@@ -104,7 +228,7 @@ ofd_unsent_hours = 24              # документ не передан в О�
 fn_expiry_days = 30                # до конца срока ФН осталось меньше — предупреждение (≤ 7 дн. — ошибка)
 offline_minutes = 30               # нет «пульса» дольше — «нет связи»
 outdated_ffd = ["1.0", "1.05", "1.1"]
-# min_openkkm_version = "0.8.0"
+# min_openkkm_version = "0.8.1"
 [thresholds.min_firmware]
 Atol5 = "5.16"
 
@@ -188,4 +312,4 @@ update_window = { days = [7], start = "03:00", end = "06:00", utc_offset_minutes
 - уведомления о проблемах (Telegram, e-mail) и история состояния точек;
 - изменение окон обновлений и списка точек через API сервера парка без перезапуска;
 - групповые операции (запуск обновления, сбор диагностического архива по запросу);
-- готовый образ Docker и пакеты для сервера парка.
+- пакеты `.deb` и `.rpm` для сервера парка.
