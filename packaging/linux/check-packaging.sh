@@ -382,6 +382,7 @@ run_install_fn() {
         # Каталоги поиска журнала команд прежней установки — во временном каталоге.
         export CONFIG_DIR="$FT"
         export DATA_DIR="$FT/varlib"
+        export INSTALLER_STATE_DIR="$FT/installer"
         if [ -n "${TEST_DEST_DIR:-}" ]; then
             export BIN_DEST="$TEST_DEST_DIR/openkkm-server"
             export UNIT_DEST="$TEST_DEST_DIR/openkkm.service"
@@ -1661,7 +1662,7 @@ out_has() {
 }
 reset_conflict() {
     reset_fakes
-    rm -rf "$FT/varlib"
+    rm -rf "$FT/varlib" "$FT/installer"
     unset CONFLICT_INPUT CONFLICT_SS FAKE_SS_FAIL FAKE_OTHER_RC
     OPENKKM_INTERACTIVE=0 OPENKKM_STOP_CONFLICTING=0
     export OPENKKM_INTERACTIVE OPENKKM_STOP_CONFLICTING
@@ -1722,7 +1723,7 @@ if [ "$(grep -c 'disable --now' "$FT/log")" = 1 ]; then
 else
     err "install.sh: disable --now вызван $(grep -c 'disable --now' "$FT/log") раз"
 fi
-file_is "$FT/varlib/disabled-conflicts.list" "kassa-web.service enabled active" \
+file_is "$FT/installer/disabled-conflicts.list" "kassa-web.service enabled active" \
     "отключённая служба записана для возврата"
 
 reset_conflict
@@ -1730,7 +1731,7 @@ OPENKKM_STOP_CONFLICTING=1
 expect "--stop-conflicting без терминала — служба отключена без вопроса" 0 conflict_run check_port_conflicts
 log_has "systemctl disable --now kassa-web.service"
 expect "повторное отключение не затирает записанное состояние" 0 conflict_run check_port_conflicts
-file_is "$FT/varlib/disabled-conflicts.list" "kassa-web.service enabled active" \
+file_is "$FT/installer/disabled-conflicts.list" "kassa-web.service enabled active" \
     "в списке одна запись о службе"
 
 reset_conflict
@@ -1739,7 +1740,7 @@ FAKE_OTHER_RC=1
 export FAKE_OTHER_RC
 expect "служба не останавливается — сообщение, установка продолжается" 0 conflict_run check_port_conflicts
 out_has "не удалось остановить службу kassa-web.service"
-if [ -e "$FT/varlib/disabled-conflicts.list" ]; then
+if [ -e "$FT/installer/disabled-conflicts.list" ]; then
     err "install.sh: неостановленная служба записана как отключённая"
 else
     ok "install.sh: неостановленная служба не записана как отключённая"
@@ -1771,15 +1772,15 @@ expect "порт открыт systemd (PID 1) — подсказка про со
 out_has "systemctl list-sockets"
 
 reset_conflict
-mkdir -p "$FT/varlib"
+mkdir -p "$FT/varlib" "$FT/installer"
 printf 'kassa-web.service enabled active\nidle.service disabled inactive\nbad;name.service enabled active\n' \
-    >"$FT/varlib/disabled-conflicts.list"
+    >"$FT/installer/disabled-conflicts.list"
 expect "--restore-conflicting — службы возвращены" 0 conflict_run restore_conflicting
 log_has "systemctl enable kassa-web.service"
 log_has "systemctl start kassa-web.service"
 log_lacks "idle.service" "выключенная до отключения служба не включается"
 log_lacks "bad;name" "недопустимое имя службы не передаётся systemctl"
-if [ -e "$FT/varlib/disabled-conflicts.list" ]; then
+if [ -e "$FT/installer/disabled-conflicts.list" ]; then
     err "install.sh: список отключённых служб остался после возврата"
 else
     ok "install.sh: список отключённых служб удалён после возврата"
@@ -1787,14 +1788,140 @@ fi
 out_has "снова займут порт 6000"
 
 reset_conflict
-mkdir -p "$FT/varlib"
-printf 'kassa-web.service enabled active\n' >"$FT/varlib/disabled-conflicts.list"
+mkdir -p "$FT/varlib" "$FT/installer"
+printf 'kassa-web.service enabled active\n' >"$FT/installer/disabled-conflicts.list"
 FAKE_OWNER=openkkm
 export FAKE_OWNER
 expect "--restore-conflicting: список не root — отказ" fail conflict_run restore_conflicting
 log_lacks "systemctl enable" "чужой список не используется"
+
+# Список отключённых служб: каталог root вне каталога данных, ссылки не используются.
 reset_conflict
-rm -rf "$FT/proc" "$FT/varlib"
+OPENKKM_STOP_CONFLICTING=1
+expect "отключённая служба записана в каталог установщика" 0 conflict_run check_port_conflicts
+file_is "$FT/installer/disabled-conflicts.list" "kassa-web.service enabled active" \
+    "список — в каталоге установщика, а не в каталоге данных"
+log_has "chmod 0755 $FT/installer"
+if [ -e "$FT/varlib/disabled-conflicts.list" ]; then
+    err "install.sh: список записан в каталог данных службы"
+else
+    ok "install.sh: в каталоге данных службы списка нет"
+fi
+leftover=$(find "$FT/installer" -maxdepth 1 -name '.disabled-conflicts.*' | head -n 1)
+if [ -n "$leftover" ]; then
+    err "install.sh: после записи списка остался временный файл"
+else
+    ok "install.sh: список записан через временный файл без остатков"
+fi
+
+# Символические ссылки (в Git Bash для Windows — только с MSYS=winsymlinks:nativestrict).
+mkdir -p "$FT/lncheck"
+: >"$FT/lncheck/t"
+ln -s "$FT/lncheck/t" "$FT/lncheck/l" 2>/dev/null || true
+if [ -L "$FT/lncheck/l" ]; then
+    rm -rf "$FT/lncheck"
+    plant_link() {
+        # plant_link <цель> <ссылка>
+        mkdir -p "$(dirname "$2")"
+        ln -s "$1" "$2"
+    }
+    wal_text='{"seq":1,"op":"sale"}'
+
+    # Ссылка на журнал команд вместо списка: запись отклонена, WAL не тронут.
+    reset_conflict
+    mkdir -p "$FT/varlib"
+    printf '%s\n' "$wal_text" >"$FT/varlib/commands_wal.jsonl"
+    plant_link "$FT/varlib/commands_wal.jsonl" "$FT/installer/disabled-conflicts.list"
+    OPENKKM_STOP_CONFLICTING=1
+    expect "ссылка на журнал команд вместо списка — запись отклонена, установка продолжается" 0 \
+        conflict_run check_port_conflicts
+    file_is "$FT/varlib/commands_wal.jsonl" "$wal_text" "журнал команд не изменён ссылкой"
+    log_lacks "commands_wal.jsonl" "владелец и права журнала команд не меняются"
+    out_has "символическая ссылка"
+    out_has "systemctl enable --now kassa-web.service"
+    if [ -L "$FT/installer/disabled-conflicts.list" ]; then
+        ok "install.sh: подложенная ссылка не заменена файлом молча"
+    else
+        err "install.sh: подложенная ссылка исчезла"
+    fi
+
+    # Ссылка на конфигурацию: права 0644 ей не выставляются.
+    reset_conflict
+    cp "$FT/config-orig" "$FT/openkkm.toml"
+    plant_link "$FT/openkkm.toml" "$FT/installer/disabled-conflicts.list"
+    OPENKKM_STOP_CONFLICTING=1
+    expect "ссылка на конфигурацию вместо списка — запись отклонена" 0 conflict_run check_port_conflicts
+    log_lacks "openkkm.toml" "права и владелец конфигурации не меняются"
+    if cmp -s "$FT/config-orig" "$FT/openkkm.toml"; then
+        ok "install.sh: конфигурация не изменена ссылкой"
+    else
+        err "install.sh: конфигурация изменена через ссылку"
+    fi
+
+    # Сам каталог установщика — ссылка в каталог данных службы.
+    reset_conflict
+    mkdir -p "$FT/varlib"
+    plant_link "$FT/varlib" "$FT/installer"
+    OPENKKM_STOP_CONFLICTING=1
+    expect "каталог установщика — ссылка — запись отклонена" 0 conflict_run check_port_conflicts
+    if [ -e "$FT/varlib/disabled-conflicts.list" ]; then
+        err "install.sh: список записан по ссылке на каталог данных"
+    else
+        ok "install.sh: по ссылке на каталог данных ничего не записано"
+    fi
+    expect "--restore-conflicting: каталог установщика — ссылка — отказ" fail \
+        conflict_run restore_conflicting
+    log_lacks "systemctl enable" "по ссылке на каталог службы ничего не возвращается"
+
+    # Ссылка в прежнем месте (каталог данных): запись идёт в каталог установщика, WAL цел.
+    reset_conflict
+    mkdir -p "$FT/varlib"
+    printf '%s\n' "$wal_text" >"$FT/varlib/commands_wal.jsonl"
+    plant_link "$FT/varlib/commands_wal.jsonl" "$FT/varlib/disabled-conflicts.list"
+    OPENKKM_STOP_CONFLICTING=1
+    expect "ссылка в прежнем месте списка не используется" 0 conflict_run check_port_conflicts
+    file_is "$FT/varlib/commands_wal.jsonl" "$wal_text" "журнал команд не изменён (прежнее место)"
+    file_is "$FT/installer/disabled-conflicts.list" "kassa-web.service enabled active" \
+        "список записан в каталог установщика"
+
+    # --restore-conflicting по ссылке: отказ, systemctl не вызывается, WAL цел.
+    reset_conflict
+    mkdir -p "$FT/varlib" "$FT/installer"
+    printf 'kassa-web.service enabled active\n' >"$FT/varlib/commands_wal.jsonl"
+    plant_link "$FT/varlib/commands_wal.jsonl" "$FT/installer/disabled-conflicts.list"
+    expect "--restore-conflicting: список — ссылка — отказ" fail conflict_run restore_conflicting
+    log_lacks "systemctl enable" "список по ссылке не используется"
+    file_is "$FT/varlib/commands_wal.jsonl" "kassa-web.service enabled active" \
+        "журнал команд не изменён при возврате"
+else
+    rm -rf "$FT/lncheck"
+    echo "  пропуск: символьные ссылки не поддерживаются (Git Bash без MSYS=winsymlinks:nativestrict) — случаи «список отключённых служб — ссылка»"
+fi
+
+# Прежнее место списка (каталог данных, сборки до 0.8.0) при возврате не читается.
+reset_conflict
+mkdir -p "$FT/varlib"
+printf 'kassa-web.service enabled active\n' >"$FT/varlib/disabled-conflicts.list"
+expect "--restore-conflicting: список в каталоге данных не используется" 0 conflict_run restore_conflicting
+log_lacks "systemctl enable" "службы из прежнего места не возвращаются"
+out_has "прежнее место списка) не используется"
+
+# Каталог установщика не root — запись отклонена.
+reset_conflict
+mkdir -p "$FT/installer"
+FAKE_OWNER=openkkm
+export FAKE_OWNER
+OPENKKM_STOP_CONFLICTING=1
+expect "каталог установщика не root — запись отклонена" 0 conflict_run check_port_conflicts
+out_has "а не root: список отключённых служб не записан"
+if [ -e "$FT/installer/disabled-conflicts.list" ]; then
+    err "install.sh: список записан в каталог не root"
+else
+    ok "install.sh: в каталог не root ничего не записано"
+fi
+
+reset_conflict
+rm -rf "$FT/proc" "$FT/varlib" "$FT/installer"
 unset OPENKKM_PROC_ROOT RUN_INSTALL_OUT OPENKKM_INTERACTIVE OPENKKM_STOP_CONFLICTING
 
 reset_fakes

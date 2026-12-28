@@ -774,8 +774,11 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
     }
 
     // Службы, отключённые установщиком Linux, возвращает только он (нужны права root).
-    if !cfg!(windows) && !cfg.server.data_dir.is_empty() {
-        let list = std::path::Path::new(&cfg.server.data_dir)
+    // Список лежит в каталоге root (/var/lib/openkkm-installer), а не в каталоге данных
+    // службы: прежнее место (каталог данных) не читается — его мог подменить пользователь
+    // службы.
+    if !cfg!(windows) {
+        let list = std::path::Path::new(crate::port_conflict::LINUX_INSTALLER_STATE_DIR)
             .join(crate::port_conflict::LINUX_CONFLICTS_FILE);
         if let Ok(text) = std::fs::read_to_string(&list) {
             let units = crate::port_conflict::parse_linux_conflicts_list(&text);
@@ -884,11 +887,10 @@ fn port_owner_check(
         ));
     }
     let confirm = format!(
-        "{}\n\nOpenKKM остановит её и отключит автозапуск. Вернуть: «Диагностика» → «Вернуть отключённую программу».",
-        crate::port_conflict::confirm_text(port, owner)
-            .split("\n\n")
-            .next()
-            .unwrap_or_default()
+        "{}\n\nOpenKKM покажет на экране этого компьютера окно подтверждения с точным списком \
+         изменений (служба, записи автозапуска, ярлыки) и выполнит их только после ответа «Да» \
+         в нём. Вернуть: «Диагностика» → «Вернуть отключённую программу».",
+        crate::port_conflict::conflict_text(port, owner)
     );
     let action = |label: &str| DiagnosticFixAction {
         action: "stop_port_owner".to_string(),
@@ -958,7 +960,8 @@ fn disabled_programs_check(rec: &crate::port_conflict::DisabledRecord) -> Diagno
             needs_admin: cfg!(windows),
             confirm: Some(
                 "Вернуть автозапуск и запустить отключённые программы? Они снова займут порт \
-                 OpenKKM, если он не изменён."
+                 OpenKKM, если он не изменён. OpenKKM покажет на экране этого компьютера окно \
+                 подтверждения со списком возвращаемого."
                     .to_string(),
             ),
         }),
@@ -1100,24 +1103,13 @@ pub async fn apply_diagnostic_fix(
             let mut ports = vec![cfg.server.port];
             ports.extend(cfg.server.https_port);
             let res = tokio::task::spawn_blocking(move || {
-                // Решение принимается заново по текущим данным ОС: PID должен по-прежнему
-                // слушать порт OpenKKM, и его можно остановить.
                 let Some(pid) = pid else {
                     return Err("Некорректный PID процесса".to_string());
                 };
-                let owner = ports
-                    .iter()
-                    .flat_map(|p| crate::port_conflict::find_port_owners(*p).owners)
-                    .find(|o| o.pid == pid)
-                    .ok_or_else(|| format!("Процесс PID {pid} уже не занимает порт OpenKKM"))?;
-                let resolution = crate::port_conflict::decide(&owner);
-                if !resolution.is_actionable() {
-                    return Err(format!(
-                        "OpenKKM не останавливает {}",
-                        crate::port_conflict::describe(&owner)
-                    ));
-                }
-                crate::port_conflict::stop_owner(&owner, &resolution, record.as_deref())
+                // Запрос веб-панели или другого клиента API — не согласие пользователя:
+                // сервер сам показывает окно подтверждения на экране этого компьютера с
+                // точным процессом и списком изменений и действует только после «Да».
+                crate::port_conflict::stop_port_owner_confirmed(&ports, pid, record.as_deref())
             })
             .await
             .unwrap_or_else(|e| Err(format!("Ошибка выполнения: {e}")));
@@ -1137,11 +1129,11 @@ pub async fn apply_diagnostic_fix(
         "restore_disabled_programs" => {
             let cfg = manager.config_snapshot().await;
             let res = match crate::port_conflict::record_path(&cfg.server.data_dir) {
-                Some(path) => {
-                    tokio::task::spawn_blocking(move || crate::port_conflict::restore_all(&path))
-                        .await
-                        .unwrap_or_else(|e| Err(format!("Ошибка выполнения: {e}")))
-                }
+                Some(path) => tokio::task::spawn_blocking(move || {
+                    crate::port_conflict::restore_all_confirmed(&path)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Ошибка выполнения: {e}"))),
                 None => Err("Каталог данных не задан".to_string()),
             };
             match res {

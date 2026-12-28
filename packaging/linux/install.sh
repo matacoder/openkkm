@@ -861,8 +861,14 @@ package_remove() {
 #     OPENKKM_STOP_CONFLICTING=1)
 #   без терминала, режим пакета           — служба не трогается: предупреждение с точными
 #                                           командами, установка продолжается.
-# Остановленные службы записываются в $DATA_DIR/disabled-conflicts.list («юнит
+# Остановленные службы записываются в $INSTALLER_STATE_DIR/disabled-conflicts.list («юнит
 # состояние-автозапуска состояние-работы»), их возвращает install.sh --restore-conflicting.
+# Каталог $INSTALLER_STATE_DIR (/var/lib/openkkm-installer) принадлежит root (0755), писать
+# в него может только root; каталог данных службы ($DATA_DIR) для списка не используется —
+# его владелец пользователь службы, он мог бы подменить файл символической ссылкой (на
+# журнал команд или конфигурацию). Символические ссылки и файлы не root отвергаются, список
+# записывается атомарно (временный файл в том же каталоге и mv). Список прежнего места
+# ($DATA_DIR/disabled-conflicts.list, сборки до 0.8.0) не читается.
 # Сам OpenKKM (юнит openkkm.service), PID 1 (активация по сокету) и процессы без системной
 # службы не останавливаются никогда — о них только сообщается.
 
@@ -871,8 +877,79 @@ PROC_ROOT=${OPENKKM_PROC_ROOT:-/proc}
 # 1 — останавливать занявшую порт службу без вопроса (--stop-conflicting).
 STOP_CONFLICTING=${OPENKKM_STOP_CONFLICTING:-0}
 
+# Каталог установщика (только root): список служб, отключённых установщиком.
+INSTALLER_STATE_DIR=${INSTALLER_STATE_DIR:-/var/lib/openkkm-installer}
+
 conflicts_file() {
-    printf '%s\n' "$DATA_DIR/disabled-conflicts.list"
+    printf '%s\n' "$INSTALLER_STATE_DIR/disabled-conflicts.list"
+}
+
+# Каталог установщика есть, это настоящий каталог (не ссылка) с владельцем root и правами
+# 0755; нет — создаётся. Иначе — ошибка (код 1), ничего не пишется.
+ensure_installer_state_dir() {
+    d=$INSTALLER_STATE_DIR
+    if [ -L "$d" ]; then
+        report "$d — символическая ссылка, а не каталог: список отключённых служб не записан"
+        return 1
+    fi
+    if [ ! -e "$d" ]; then
+        mkdir -m 0755 "$d" 2>/dev/null || {
+            report "не удалось создать каталог $d"
+            return 1
+        }
+    elif [ ! -d "$d" ]; then
+        report "$d — не каталог: список отключённых служб не записан"
+        return 1
+    fi
+    d_owner=$(stat -c %U "$d" 2>/dev/null || true)
+    if [ "$d_owner" != root ]; then
+        report "каталог $d принадлежит «$d_owner», а не root: список отключённых служб не записан"
+        return 1
+    fi
+    chown root:root "$d" 2>/dev/null || true
+    chmod 0755 "$d" 2>/dev/null || true
+    return 0
+}
+
+# Файл списка $1 можно читать и заменять: его нет, или это обычный файл (не символическая
+# ссылка) с владельцем root.
+conflicts_file_safe() {
+    if [ -L "$1" ]; then
+        report "$1 — символическая ссылка: список не используется"
+        return 1
+    fi
+    [ -e "$1" ] || return 0
+    if [ ! -f "$1" ]; then
+        report "$1 — не обычный файл: список не используется"
+        return 1
+    fi
+    f_owner=$(stat -c %U "$1" 2>/dev/null || true)
+    if [ "$f_owner" != root ]; then
+        report "$1 принадлежит «$f_owner», а не root: список не используется"
+        return 1
+    fi
+    return 0
+}
+
+# Атомарно записать в список $1 текст из стандартного ввода: временный файл в том же
+# каталоге (mktemp, 0600 → 0644) и mv поверх (ссылка на месте файла заменяется, а не
+# используется). Пустой текст удаляет список.
+write_conflicts_file() {
+    w_tmp=$(mktemp "$(dirname "$1")/.disabled-conflicts.XXXXXX") || return 1
+    if ! cat >"$w_tmp"; then
+        rm -f "$w_tmp"
+        return 1
+    fi
+    if [ ! -s "$w_tmp" ]; then
+        rm -f "$w_tmp" "$1"
+        return 0
+    fi
+    chown root:root "$w_tmp" 2>/dev/null || true
+    chmod 0644 "$w_tmp" 2>/dev/null || true
+    if ! mv -f "$w_tmp" "$1"; then
+        rm -f "$w_tmp"
+        return 1
+    fi
 }
 
 # HTTP-порт из конфигурации (по умолчанию 5893).
@@ -979,14 +1056,17 @@ valid_unit_name() {
 # списке остаётся состояние до первого отключения.
 record_conflict() {
     f=$(conflicts_file)
-    mkdir -p "$(dirname "$f")" 2>/dev/null || true
+    if ! ensure_installer_state_dir || ! conflicts_file_safe "$f"; then
+        report "вернуть службу $1 можно вручную: systemctl enable --now $1"
+        return 0
+    fi
     if [ -f "$f" ] && awk -v u="$1" '$1 == u { found = 1 } END { exit !found }' "$f"; then
         return 0
     fi
-    if printf '%s %s %s\n' "$1" "$2" "$3" >>"$f"; then
-        chown root:root "$f" 2>/dev/null || true
-        chmod 0644 "$f" 2>/dev/null || true
-    else
+    if ! {
+        [ ! -f "$f" ] || cat "$f"
+        printf '%s %s %s\n' "$1" "$2" "$3"
+    } | write_conflicts_file "$f"; then
         report "не удалось записать $f — вернуть службу $1 можно вручную: systemctl enable --now $1"
     fi
 }
@@ -1063,12 +1143,22 @@ check_port_conflicts() {
 # было до отключения). Список принадлежит root; чужой файл не используется.
 restore_conflicting() {
     f=$(conflicts_file)
+    legacy="$DATA_DIR/disabled-conflicts.list"
+    if [ -e "$legacy" ] || [ -L "$legacy" ]; then
+        info "ВНИМАНИЕ: $legacy (прежнее место списка) не используется — каталог данных принадлежит пользователю службы. Если там перечислены нужные службы, верните их вручную: systemctl enable --now <служба>"
+    fi
+    if [ -L "$INSTALLER_STATE_DIR" ] || { [ -e "$INSTALLER_STATE_DIR" ] && [ ! -d "$INSTALLER_STATE_DIR" ]; }; then
+        fail "$INSTALLER_STATE_DIR — не каталог (символическая ссылка?) — список не используется; верните службы вручную: systemctl enable --now <служба>"
+    fi
+    if [ -d "$INSTALLER_STATE_DIR" ]; then
+        d_owner=$(stat -c %U "$INSTALLER_STATE_DIR" 2>/dev/null || true)
+        [ "$d_owner" = root ] || fail "каталог $INSTALLER_STATE_DIR принадлежит «$d_owner», а не root — список не используется; верните службы вручную: systemctl enable --now <служба>"
+    fi
+    conflicts_file_safe "$f" || fail "список $f не используется; верните службы вручную: systemctl enable --now <служба>"
     if [ ! -s "$f" ]; then
         info "служб, отключённых установщиком, нет ($f)"
         return 0
     fi
-    owner=$(stat -c %U "$f" 2>/dev/null || true)
-    [ "$owner" = root ] || fail "$f принадлежит «$owner», а не root — список не используется; верните службы вручную: systemctl enable --now <служба>"
     left=""
     rc=0
     while read -r unit en act; do
@@ -1093,10 +1183,9 @@ restore_conflicting() {
             rc=1
         fi
     done <"$f"
-    if [ -n "$left" ]; then
-        printf '%s' "$left" >"$f"
-    else
-        rm -f "$f"
+    if ! printf '%s' "$left" | write_conflicts_file "$f"; then
+        report "не удалось обновить $f"
+        rc=1
     fi
     info "ВНИМАНИЕ: возвращённые службы снова займут порт $(config_port). Чтобы OpenKKM работал одновременно с ними, укажите ему другой port в $CONFIG_FILE и выполните systemctl restart openkkm"
     return "$rc"
