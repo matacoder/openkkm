@@ -59,8 +59,8 @@ git push origin v0.6.13
 3f2a…c9d1  openkkm-server-windows-x86_64.exe
 8b7e…04aa  openkkm-server-linux-x86_64
 51c0…e7f2  openkkm-linux-x86_64-packaging.tar.gz
-9d4e…1b70  openkkm_0.7.1_amd64.deb
-a6f3…5c28  openkkm-0.7.1-1.x86_64.rpm
+9d4e…1b70  openkkm_0.7.2_amd64.deb
+a6f3…5c28  openkkm-0.7.2-1.x86_64.rpm
 ```
 
 Проверка вручную: `sha256sum -c SHA256SUMS.txt --ignore-missing`.
