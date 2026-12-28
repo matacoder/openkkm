@@ -30,6 +30,9 @@ pub struct TelemetryEvent {
     pub sanitized_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
+    /// Обезличенный диагностический снимок (только у `diag_snapshot`), см. [`crate::diag_snapshot`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diag: Option<Box<crate::diag_snapshot::DiagSnapshot>>,
     pub timestamp: DateTime<Utc>,
 }
 
@@ -91,7 +94,9 @@ pub fn sanitize_command_name(cmd: &str) -> String {
 /// Тип события — только из белого списка.
 pub fn sanitize_event_type(event_type: &str) -> String {
     match event_type {
-        "startup" | "heartbeat" | "error" | "init_error" | "discovery" => event_type.to_owned(),
+        "startup" | "heartbeat" | "error" | "init_error" | "discovery" | "diag_snapshot" => {
+            event_type.to_owned()
+        }
         _ => "other".to_owned(),
     }
 }
@@ -533,10 +538,34 @@ impl TelemetryReporter {
         raw_message: Option<&str>,
         latency_ms: Option<u64>,
     ) {
-        if !self.is_enabled() {
-            return;
+        if let Some(ev) = self.build_event(
+            event_type,
+            device_kind,
+            command,
+            error_category,
+            error_code,
+            raw_message,
+            latency_ms,
+        ) {
+            let _ = self.tx.try_send(ev);
         }
-        let ev = TelemetryEvent {
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_event(
+        &self,
+        event_type: &str,
+        device_kind: Option<String>,
+        command: Option<String>,
+        error_category: Option<String>,
+        error_code: Option<String>,
+        raw_message: Option<&str>,
+        latency_ms: Option<u64>,
+    ) -> Option<TelemetryEvent> {
+        if !self.is_enabled() {
+            return None;
+        }
+        Some(TelemetryEvent {
             instance_id: self.instance_id.clone(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             os: std::env::consts::OS.to_string(),
@@ -548,8 +577,32 @@ impl TelemetryReporter {
             error_code: error_code.as_deref().map(sanitize_identifier),
             sanitized_message: raw_message.map(sanitize_error_message),
             latency_ms,
+            diag: None,
             timestamp: Utc::now(),
+        })
+    }
+
+    /// Событие `diag_snapshot` с обезличенным снимком (только при включённой телеметрии).
+    pub fn report_diag(
+        &self,
+        device_kind: &str,
+        command: Option<&str>,
+        raw_message: &str,
+        snapshot: crate::diag_snapshot::DiagSnapshot,
+    ) {
+        let error_code = snapshot.exchange_code.map(|c| c.to_string());
+        let Some(mut ev) = self.build_event(
+            "diag_snapshot",
+            Some(device_kind.to_string()),
+            command.map(str::to_string),
+            Some(snapshot.failure.as_str().to_string()),
+            error_code,
+            Some(raw_message),
+            None,
+        ) else {
+            return;
         };
+        ev.diag = Some(Box::new(snapshot));
         let _ = self.tx.try_send(ev);
     }
 
@@ -853,5 +906,55 @@ mod tests {
             sanitize_error_message("поле \"а\" и «б» и „в“ и “г” пусто, \"незакрыто"),
             "поле [TEXT] и [TEXT] и [TEXT] и [TEXT] пусто, \"незакрыто"
         );
+    }
+
+    #[test]
+    fn diag_snapshot_event_carries_typed_snapshot() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::diag_snapshot::{DiagSnapshot, DiagTrigger, FailureCategory, TransportKind};
+        assert_eq!(sanitize_event_type("diag_snapshot"), "diag_snapshot");
+        let (tx, mut rx) = mpsc::channel(4);
+        let reporter = TelemetryReporter::for_tests(tx);
+        let snap = DiagSnapshot {
+            schema: 1,
+            trigger: DiagTrigger::RepeatedFailures,
+            device_kind: "InpasSmartSale".into(),
+            transport: TransportKind::DcDll,
+            failure: FailureCategory::Protocol,
+            consecutive_failures: 2,
+            driver_stage: Some("exchange".into()),
+            exchange_code: Some(13),
+            dc_dll: None,
+            dc_service: None,
+            com_port: None,
+            conflicts: Vec::new(),
+            failing_checks: Vec::new(),
+            app_version: "0.0.0".into(),
+            os: "windows".into(),
+            os_version: None,
+            arch: "x86_64".into(),
+        };
+        reporter.report_diag(
+            "InpasSmartSale",
+            Some("Settlement"),
+            "INPAS: обмен, код 13, карта 4276380012345678",
+            snap.clone(),
+        );
+        let ev = rx.try_recv()?;
+        assert_eq!(ev.event_type, "diag_snapshot");
+        assert_eq!(ev.error_category.as_deref(), Some("protocol"));
+        assert_eq!(ev.error_code.as_deref(), Some("13"));
+        assert_eq!(ev.diag.as_deref(), Some(&snap));
+        let json = serde_json::to_string(&ev)?;
+        assert!(!json.contains("4276380012345678"));
+        assert!(json.contains("\"diag\":{"));
+        // Обычные события поле diag не содержат.
+        reporter.report_error(None, "List", "test", "x", 0);
+        let plain = serde_json::to_string(&rx.try_recv()?)?;
+        assert!(!plain.contains("diag"));
+        // Выключенная телеметрия — снимок не отправляется.
+        reporter.set_enabled(false);
+        reporter.report_diag("InpasSmartSale", None, "x", snap);
+        assert!(rx.try_recv().is_err());
+        Ok(())
     }
 }

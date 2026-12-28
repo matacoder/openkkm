@@ -66,28 +66,31 @@ pub struct DiagnosticFixResponse {
 }
 
 #[derive(Debug, Clone)]
-struct RunningProcessInfo {
-    pid: u32,
-    name: String,
-    exe_path: String,
+pub(crate) struct RunningProcessInfo {
+    pub(crate) pid: u32,
+    pub(crate) name: String,
+    pub(crate) exe_path: String,
 }
 
 #[derive(Debug, Clone)]
-struct WindowsServiceInfo {
-    name: String,
-    display_name: String,
-    running: bool,
+pub(crate) struct WindowsServiceInfo {
+    pub(crate) name: String,
+    pub(crate) display_name: String,
+    pub(crate) running: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConflictCategory {
+pub(crate) enum ConflictCategory {
     AtolWebServer,
     DualConnectorService,
     WatchDog,
     DuplicateOpenKkm,
 }
 
-fn classify_process_or_service(name: &str, display_or_cmd: &str) -> Option<ConflictCategory> {
+pub(crate) fn classify_process_or_service(
+    name: &str,
+    display_or_cmd: &str,
+) -> Option<ConflictCategory> {
     let n = name.to_ascii_lowercase();
     let d = display_or_cmd.to_ascii_lowercase();
     let combined = format!("{n} {d}");
@@ -265,7 +268,7 @@ pub fn is_busy_serial_error_text(msg: &str) -> bool {
 
 /// Probe a COM port non-destructively to detect foreign locks (`ERROR_ACCESS_DENIED` / sharing violation).
 /// Acquires the in-process port guard first so diagnostics NEVER races OpenKKM's own device actors!
-fn is_com_port_access_denied(port_name: &str) -> Option<String> {
+pub(crate) fn is_com_port_access_denied(port_name: &str) -> Option<String> {
     let canonical = openkkm_transport::serial::canonical_port_name(port_name);
     let _guard = openkkm_transport::serial::try_acquire_port_guard(&canonical)?;
     match serialport::new(&canonical, 115_200)
@@ -288,23 +291,44 @@ fn is_com_port_access_denied(port_name: &str) -> Option<String> {
 /// Run a full live diagnostics scan of conflicting services/processes, COM locks,
 /// DualConnector 2.0 availability, slot layout, and offline hardware.
 pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
-    let cfg = manager.config_snapshot().await;
-    let uses_connector = cfg.devices.iter().any(|d| {
+    let scan = scan_host(manager).await;
+    report_from_scan(manager, &scan).await
+}
+
+/// Результат обхода компьютера: процессы, службы, DualConnector, занятые COM-порты и
+/// владельцы HTTP-порта OpenKKM. Содержит сырые имена и пути — в телеметрию не передаётся
+/// (см. [`crate::diag_snapshot`], где из него строится обезличенный снимок).
+pub(crate) struct HostScan {
+    pub(crate) procs: Vec<RunningProcessInfo>,
+    pub(crate) services: Vec<WindowsServiceInfo>,
+    pub(crate) dc_port: u16,
+    pub(crate) dc_listening: bool,
+    pub(crate) locked_ports: Vec<(String, String)>,
+    pub(crate) port_owners: Vec<(u16, PortListeners)>,
+    pub(crate) configured_serial: Vec<String>,
+}
+
+fn uses_dualconnector(cfg: &openkkm_core::config::AppConfig) -> bool {
+    cfg.devices.iter().any(|d| {
         d.enabled
             && d.kind == DeviceKind::InpasSmartSale
             && matches!(
                 d.transport,
                 TransportConfig::Http { .. } | TransportConfig::DualConnectorDll { .. }
             )
-    });
-    let snaps = manager.snapshots();
+    })
+}
+
+/// Обход компьютера (в блокирующей задаче).
+pub(crate) async fn scan_host(manager: &DeviceManager) -> HostScan {
+    let cfg = manager.config_snapshot().await;
+    let uses_connector = uses_dualconnector(&cfg);
     let busy_online = manager.busy_online_endpoints();
 
     let mut http_ports = vec![cfg.server.port];
     if let Some(p) = cfg.server.https_port.filter(|p| *p != cfg.server.port) {
         http_ports.push(p);
     }
-    let record_path = crate::port_conflict::record_path(&cfg.server.data_dir);
     let (procs, services, dc_port, dc_listening, locked_ports, port_owners, configured_serial) =
         tokio::task::spawn_blocking(move || {
             let procs = list_running_processes();
@@ -385,6 +409,36 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
                 Vec::new(),
             )
         });
+    HostScan {
+        procs,
+        services,
+        dc_port,
+        dc_listening,
+        locked_ports,
+        port_owners,
+        configured_serial,
+    }
+}
+
+/// Отчёт диагностики по результату обхода.
+pub(crate) async fn report_from_scan(
+    manager: &DeviceManager,
+    scan: &HostScan,
+) -> DiagnosticsReport {
+    let cfg = manager.config_snapshot().await;
+    let uses_connector = uses_dualconnector(&cfg);
+    let snaps = manager.snapshots();
+    let record_path = crate::port_conflict::record_path(&cfg.server.data_dir);
+    let HostScan {
+        procs,
+        services,
+        dc_port,
+        dc_listening,
+        locked_ports,
+        port_owners,
+        configured_serial,
+    } = scan;
+    let (dc_port, dc_listening) = (*dc_port, *dc_listening);
 
     let mut checks = Vec::new();
 
@@ -393,7 +447,7 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
     let dc_dll_path = openkkm_driver_inpas::dualconnector_dll::find_installed_dualconnector_dll();
     let inpas_uses_dc = uses_connector;
     let mut seen_services = HashSet::new();
-    for svc in &services {
+    for svc in services {
         let Some(cat) = classify_process_or_service(&svc.name, &svc.display_name) else {
             continue;
         };
@@ -492,7 +546,7 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
 
     // 2. Detect conflicting processes (extra openkkm-server, WEB Requests KKT, Software WatchDog, DualConnector)
     let mut java_procs = Vec::new();
-    for p in &procs {
+    for p in procs {
         let low = p.name.to_ascii_lowercase();
         if low.starts_with("java") || low.contains("openjdk") {
             java_procs.push(format!("{} (PID {})", p.name, p.pid));
@@ -619,7 +673,7 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
     }
 
     // 4. Busy / Access-Denied COM ports
-    for (port, reason) in &locked_ports {
+    for (port, reason) in locked_ports {
         let java_hint = if !java_procs.is_empty() {
             format!(
                 " Также в системе запущены Java-процессы: {} (часто это служба DualConnector / EoU / УТМ).",
@@ -648,7 +702,7 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
 
     // 4a. HTTP-порт OpenKKM слушает ещё и другая программа (например, она обновилась и
     // снова заняла порт на другом адресе) — учётная система может попадать к ней.
-    for (port, listeners) in &port_owners {
+    for (port, listeners) in port_owners {
         for owner in &listeners.owners {
             let resolution = crate::port_conflict::decide(owner);
             if resolution == Resolution::OpenKkm {
@@ -658,8 +712,8 @@ pub async fn run_diagnostics(manager: &DeviceManager) -> DiagnosticsReport {
                 *port,
                 owner,
                 &resolution,
-                &locked_ports,
-                &configured_serial,
+                locked_ports,
+                configured_serial,
             ));
         }
         if listeners.unidentified
