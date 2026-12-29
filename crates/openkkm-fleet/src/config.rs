@@ -301,6 +301,22 @@ pub fn check_url(name: &str, url: &str, allow_http: bool) -> Result<String, Stri
     Ok(url.trim().to_string())
 }
 
+/// Адрес Bot API (`telegram.api_base_url`): как [`check_url`], но ещё и без параметров
+/// (`?…`) — из него составляется адрес запроса с токеном бота, и токен не должен оказаться
+/// внутри параметров. Возвращает разобранный адрес: путь запроса добавляется сегментами.
+pub fn parse_api_base_url(name: &str, url: &str, allow_http: bool) -> Result<reqwest::Url, String> {
+    let checked = check_url(name, url, allow_http)?;
+    let parsed =
+        reqwest::Url::parse(&checked).map_err(|_| format!("{name}: некорректный адрес"))?;
+    if parsed.query().is_some() {
+        return Err(format!("{name}: адрес без параметров (?…)"));
+    }
+    if parsed.cannot_be_a_base() {
+        return Err(format!("{name}: некорректный адрес"));
+    }
+    Ok(parsed)
+}
+
 /// Внешний адрес страницы парка (`public_url`): `http://` или `https://`, с узлом, без
 /// логина и пароля, параметров (`?…`) и фрагмента (`#…`) — адрес попадает в тексты
 /// сообщений, и секреты в нём недопустимы. Ссылки из него строятся через [`reqwest::Url`].
@@ -366,7 +382,7 @@ impl NotifyConfig {
                     "telegram.chat_id: числовой идентификатор чата или @имя канала".into(),
                 ));
             }
-            check_url(
+            parse_api_base_url(
                 "telegram.api_base_url",
                 &t.api_base_url,
                 self.allow_insecure_http,
@@ -713,6 +729,33 @@ secret_env = "HOOK_SECRET"
             "https://h.example.ru/alerts"
         );
         Ok(())
+    }
+
+    #[test]
+    fn api_base_url_without_query_fragment_and_credentials() {
+        let cfg = |u: &str| {
+            FleetServerConfig::from_toml(&text(&format!(
+                "[notify.telegram]\nbot_token = \"123456:ABC\"\nchat_id = \"1\"\napi_base_url = \"{u}\"\n"
+            )))
+        };
+        assert!(cfg("https://api.telegram.org").is_ok());
+        assert!(cfg("https://relay.example.ru/tg/").is_ok());
+        for (bad, why) in [
+            ("https://relay.example.ru/?x=", "параметров"),
+            ("https://relay.example.ru/?", "параметров"),
+            ("https://relay.example.ru/#x", "фрагмента"),
+            ("https://user:pass@relay.example.ru/", "логина"),
+            ("https://user@relay.example.ru/", "логина"),
+        ] {
+            let err = cfg(bad).err().unwrap_or_default();
+            assert!(err.contains("telegram.api_base_url"), "{bad}: {err}");
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+        // У webhook параметры в адресе допустимы.
+        assert!(FleetServerConfig::from_toml(&text(
+            "[notify.webhook]\nurl = \"https://h.example.ru/hook?key=1\"\n"
+        ))
+        .is_ok());
     }
 
     #[test]

@@ -333,8 +333,10 @@ impl FleetState {
     /// запомнить, о каких проблемах точек сообщено (`sets`): так в файле состояния отметка
     /// «сообщено» и недоставленные события всегда согласованы. Ссылки на страницы точек
     /// добавляются здесь. Файл состояния помечается к записи при новых событиях или при
-    /// изменении состава проблем, их важности или ступени (не текста).
-    pub fn commit_alerts(&self, sets: HashMap<String, KnownSet>, alerts: &mut [Alert]) {
+    /// изменении состава проблем, их важности или ступени (не текста). `lost` — сколько
+    /// подтверждённых событий не попало ни в одну очередь (отложены из-за заполненной
+    /// очереди и устарели): прибавляется к счётчику пропущенных каждого канала.
+    pub fn commit_alerts(&self, sets: HashMap<String, KnownSet>, alerts: &mut [Alert], lost: u64) {
         if let Some(base) = &self.public_url {
             for a in alerts.iter_mut() {
                 a.url = notify::point_link(base, &a.point_id);
@@ -377,6 +379,12 @@ impl FleetState {
                     q.items.push_back((*next_seq, a.clone()));
                 }
                 q.wake.notify_one();
+                changed = true;
+            }
+        }
+        if lost > 0 {
+            for q in store.outbox.values_mut() {
+                q.dropped = q.dropped.saturating_add(lost);
                 changed = true;
             }
         }

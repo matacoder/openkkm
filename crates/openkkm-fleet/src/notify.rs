@@ -22,7 +22,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::config::{check_url, parse_public_url, NotifyConfig, SecretString};
+use crate::config::{check_url, parse_api_base_url, parse_public_url, NotifyConfig, SecretString};
 use crate::history::{known_set, KnownProblem, KnownSet};
 use crate::problems::{changed_text, resolved_text, Problem, Severity};
 use crate::server::FleetState;
@@ -139,6 +139,9 @@ struct Track {
     cycles: u32,
     /// О каком состоянии уже сообщено.
     notified: Option<Obs>,
+    /// Подтверждённое изменение отложено: очередь исправного канала была заполнена. Если
+    /// изменение пропадёт, так и не попав в очередь, оно учитывается как пропущенное.
+    deferred: bool,
     num_device: Option<u32>,
     message: String,
 }
@@ -221,12 +224,15 @@ impl Debouncer {
     ) -> Vec<Alert> {
         let mut budget = st.outbox_room();
         let mut deferred = 0usize;
+        let mut lost = 0u64;
         let mut alerts = Vec::new();
         let mut sets = HashMap::with_capacity(results.len());
         for (id, problems) in results {
-            let (a, d) = self.observe_limited(id, &st.point_name(id), problems, now, &mut budget);
+            let (a, d, l) =
+                self.observe_limited(id, &st.point_name(id), problems, now, &mut budget);
             alerts.extend(a);
             deferred = deferred.saturating_add(d);
+            lost = lost.saturating_add(l);
             sets.insert(id.clone(), self.notified_set(id));
         }
         if deferred > 0 {
@@ -235,7 +241,13 @@ impl Debouncer {
                 "Очередь уведомлений заполнена: события будут отправлены после освобождения очереди"
             );
         }
-        st.commit_alerts(sets, &mut alerts);
+        if lost > 0 {
+            tracing::warn!(
+                lost,
+                "Отложенные события устарели, не дождавшись места в очереди: учтены как пропущенные"
+            );
+        }
+        st.commit_alerts(sets, &mut alerts, lost);
         alerts
     }
 
@@ -260,6 +272,7 @@ impl Debouncer {
                         since: long_ago,
                         cycles: self.s.confirm_cycles,
                         notified: Some(obs),
+                        deferred: false,
                         num_device: k.num_device,
                         message: k.message.clone(),
                     },
@@ -284,7 +297,10 @@ impl Debouncer {
 
     /// Учесть текущие проблемы точки; не больше `budget` событий (остальные подтверждённые
     /// изменения не отмечаются как сообщённые и формируются на следующем пересчёте).
-    /// Возвращает события и число отложенных.
+    /// Отложенное изменение, которое пропало, так и не попав в очередь (проблема устранилась
+    /// раньше, чем освободилось место), учитывается как пропущенное: о нём сообщит строка
+    /// «пропущено событий» в следующем сообщении каждого канала.
+    /// Возвращает события, число отложенных и число пропущенных.
     fn observe_limited(
         &mut self,
         point_id: &str,
@@ -292,7 +308,7 @@ impl Debouncer {
         problems: &[Problem],
         now: DateTime<Utc>,
         budget: &mut usize,
-    ) -> (Vec<Alert>, usize) {
+    ) -> (Vec<Alert>, usize, u64) {
         let cur: HashMap<String, &Problem> = problems.iter().map(|p| (p.key(), p)).collect();
         let tracks = self.tracks.entry(point_id.to_string()).or_default();
         for (key, p) in &cur {
@@ -301,6 +317,7 @@ impl Debouncer {
                 since: now,
                 cycles: 0,
                 notified: None,
+                deferred: false,
                 num_device: p.num_device,
                 message: p.message.clone(),
             });
@@ -308,6 +325,7 @@ impl Debouncer {
         let s = &self.s;
         let mut alerts = Vec::new();
         let mut deferred = 0usize;
+        let mut lost = 0u64;
         tracks.retain(|key, t| {
             let present = cur.get(key);
             let obs = present
@@ -327,9 +345,16 @@ impl Debouncer {
                 t.cycles = 1;
             }
             let stable = t.cycles >= s.confirm_cycles && now - t.since >= s.confirm_delay;
+            // Отложенное изменение пропало: вернулось сообщённое состояние (подтверждённо,
+            // или проблемы нет вовсе — тогда отметка удаляется сразу).
+            if t.deferred && t.observed == t.notified && (stable || t.notified.is_none()) {
+                t.deferred = false;
+                lost = lost.saturating_add(1);
+            }
             if stable && t.observed != t.notified {
                 if *budget == 0 {
                     deferred = deferred.saturating_add(1);
+                    t.deferred = true;
                     return true;
                 }
                 let (kind, problem, severity, message) = match (&t.notified, &t.observed) {
@@ -387,10 +412,11 @@ impl Debouncer {
                     url: None,
                 });
                 t.notified = t.observed.clone();
+                t.deferred = false;
             }
             t.observed.is_some() || t.notified.is_some()
         });
-        (alerts, deferred)
+        (alerts, deferred, lost)
     }
 }
 
@@ -631,18 +657,20 @@ impl Channels {
                         "bot_token: некорректный токен бота (ожидается вид 123456:ABC…)".into(),
                     ));
                 }
-                let base = check_url(
+                let mut endpoint = parse_api_base_url(
                     "telegram.api_base_url",
                     &t.api_base_url,
                     cfg.allow_insecure_http,
                 )
                 .map_err(ctx)?;
+                endpoint
+                    .path_segments_mut()
+                    .map_err(|()| ctx("telegram.api_base_url: некорректный адрес".into()))?
+                    .pop_if_empty()
+                    .push(&format!("bot{}", token.expose()))
+                    .push("sendMessage");
                 Some(Telegram {
-                    endpoint: SecretString::new(format!(
-                        "{}/bot{}/sendMessage",
-                        base.trim_end_matches('/'),
-                        token.expose()
-                    )),
+                    endpoint: SecretString::new(endpoint.to_string()),
                     token,
                     chat_id: t.chat_id.trim().to_string(),
                     thread_id: t.message_thread_id,
@@ -721,7 +749,8 @@ impl Channels {
             }
         };
         let status = resp.status();
-        if status.is_success() {
+        // Webhook: доставлено при любом ответе 2xx.
+        if status.is_success() && !telegram {
             return Ok(());
         }
         let header_wait = retry_after_header(&resp);
@@ -733,6 +762,40 @@ impl Channels {
             .and_then(|v| v.as_str())
             .map(|d| format!(": {}", clip_chars(&redact(d, &secrets), 200)))
             .unwrap_or_default();
+        let mut status = status;
+        if status.is_success() {
+            // Telegram Bot API: доставлено, только если в ответе `"ok": true`. Ответ 2xx без
+            // этого (промежуточный сервер, страница HTML) — не доставка; код ошибки берётся
+            // из `error_code`, а без него попытка повторяется.
+            let json = parsed.as_ref();
+            if json
+                .and_then(|v| v.get("ok"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                return Ok(());
+            }
+            let code = json
+                .and_then(|v| v.get("error_code"))
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|c| u16::try_from(c).ok())
+                .and_then(|c| reqwest::StatusCode::from_u16(c).ok())
+                .filter(|c| c.is_client_error() || c.is_server_error());
+            match code {
+                Some(c) => status = c,
+                None => {
+                    let what = if json.is_some() {
+                        "без «ok: true»"
+                    } else {
+                        "не JSON"
+                    };
+                    return Err(Failure::Retry(
+                        format!("ответ {} {what}{description}", status.as_u16()),
+                        None,
+                    ));
+                }
+            }
+        }
         let msg = format!("ответ {}{description}", status.as_u16());
         if status.is_redirection() {
             return Err(Failure::Fatal(format!(

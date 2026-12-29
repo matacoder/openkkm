@@ -323,6 +323,8 @@ struct Req {
 struct Fake {
     reqs: Arc<Mutex<Vec<Req>>>,
     statuses: Arc<Mutex<VecDeque<u16>>>,
+    /// Ответы как есть (код, тело) — раньше `statuses`.
+    raw: Arc<Mutex<VecDeque<(u16, &'static str)>>>,
 }
 
 impl Fake {
@@ -344,6 +346,10 @@ async fn fake_handler(
             headers,
             body,
         });
+    }
+    if let Some((code, text)) = f.raw.lock().ok().and_then(|mut r| r.pop_front()) {
+        let status = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
+        return (status, text).into_response();
     }
     let code = f
         .statuses
@@ -488,6 +494,101 @@ async fn telegram_retries_and_hides_token() -> TestResult {
         .unwrap_or_default();
     assert!(err.contains("ошибка сети"), "{err}");
     assert!(!err.contains("ABC-def"), "{err}");
+    Ok(())
+}
+
+fn push_raw(f: &Fake, replies: &[(u16, &'static str)]) {
+    if let Ok(mut r) = f.raw.lock() {
+        r.extend(replies.iter().copied());
+    }
+}
+
+#[tokio::test]
+async fn telegram_success_requires_ok_true() -> TestResult {
+    // 200 без «ok: true» (HTML промежуточного сервера, «ok: false» без кода) — не доставка,
+    // попытка повторяется; затем настоящий ответ Bot API.
+    let (base, f) = fake(&[]).await?;
+    push_raw(
+        &f,
+        &[
+            (200, "<html>шлюз</html>"),
+            (200, r#"{"ok":false,"description":"нет"}"#),
+        ],
+    );
+    let ch = channels(&telegram_cfg(&base))?;
+    let r = ch.send_test().await;
+    assert!(r.iter().all(|(_, r)| r.is_ok()), "{r:?}");
+    assert_eq!(f.reqs().len(), 3);
+
+    // Все попытки — 200 без «ok: true»: не доставлено.
+    let (base, f) = fake(&[]).await?;
+    push_raw(&f, &[(200, "<html></html>"), (200, "{}"), (200, "")]);
+    let r = channels(&telegram_cfg(&base))?.send_test().await;
+    let err = r
+        .first()
+        .and_then(|(_, r)| r.clone().err())
+        .ok_or("ожидалась ошибка")?;
+    assert_eq!(f.reqs().len(), 3, "{err}");
+
+    // 200 с «ok: false» и error_code 400 — не повторяется; 429 — повторяется.
+    let (base, f) = fake(&[]).await?;
+    push_raw(
+        &f,
+        &[(
+            200,
+            r#"{"ok":false,"error_code":400,"description":"Bad Request"}"#,
+        )],
+    );
+    let r = channels(&telegram_cfg(&base))?.send_test().await;
+    let err = r
+        .first()
+        .and_then(|(_, r)| r.clone().err())
+        .ok_or("ожидалась ошибка")?;
+    assert!(err.contains("400"), "{err}");
+    assert_eq!(f.reqs().len(), 1);
+    let (base, f) = fake(&[]).await?;
+    push_raw(
+        &f,
+        &[(
+            200,
+            r#"{"ok":false,"error_code":429,"parameters":{"retry_after":0}}"#,
+        )],
+    );
+    let r = channels(&telegram_cfg(&base))?.send_test().await;
+    assert!(r.iter().all(|(_, r)| r.is_ok()), "{r:?}");
+    assert_eq!(f.reqs().len(), 2);
+
+    // Webhook: любой ответ 2xx — доставка.
+    let (base, f) = fake(&[]).await?;
+    push_raw(&f, &[(204, "")]);
+    let r = channels(&format!("[notify.webhook]\nurl = \"{base}/hook\"\n"))?
+        .send_test()
+        .await;
+    assert!(r.iter().all(|(_, r)| r.is_ok()), "{r:?}");
+    assert_eq!(f.reqs().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn telegram_endpoint_is_built_from_segments() -> TestResult {
+    let (base, f) = fake(&[]).await?;
+    let ch = channels(&format!(
+        "[notify.telegram]\nbot_token = \"{BOT_TOKEN}\"\nchat_id = \"1\"\napi_base_url = \"{base}/relay/tg\"\n"
+    ))?;
+    ch.send_test().await;
+    assert_eq!(
+        f.reqs().first().map(|r| r.path.clone()),
+        Some(format!("/relay/tg/bot{BOT_TOKEN}/sendMessage"))
+    );
+    // Параметры и фрагмент в адресе Bot API отклоняются: токен не попадает в параметры.
+    for bad in [format!("{base}/?x="), format!("{base}/#x")] {
+        let err = channels(&format!(
+            "[notify.telegram]\nbot_token = \"{BOT_TOKEN}\"\nchat_id = \"1\"\napi_base_url = \"{bad}\"\n"
+        ))
+        .err()
+        .unwrap_or_default();
+        assert!(err.contains("telegram.api_base_url"), "{bad}: {err}");
+    }
     Ok(())
 }
 
@@ -646,7 +747,7 @@ async fn sender_groups_events_and_respects_rate_limit() -> TestResult {
             ..alert(&format!("p-{i}"), AlertKind::Problem)
         })
         .collect();
-    st.commit_alerts(HashMap::new(), &mut alerts);
+    st.commit_alerts(HashMap::new(), &mut alerts, 0);
     assert!(wait_for(|| !f.reqs().is_empty()).await);
     let reqs = f.reqs();
     assert_eq!(reqs.len(), 1, "три события — одно сообщение");
@@ -661,7 +762,7 @@ async fn sender_groups_events_and_respects_rate_limit() -> TestResult {
         "доставленное удаляется из очереди"
     );
     // Второе сообщение — не раньше чем через минуту (max_per_minute = 1).
-    st.commit_alerts(HashMap::new(), &mut [alert("p-9", AlertKind::Resolved)]);
+    st.commit_alerts(HashMap::new(), &mut [alert("p-9", AlertKind::Resolved)], 0);
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(f.reqs().len(), 1);
     assert_eq!(st.outbox_len(CHANNEL_TELEGRAM), 1, "событие ждёт в очереди");
@@ -677,7 +778,7 @@ async fn failed_delivery_stays_queued_and_is_retried() -> TestResult {
     let (base, f) = fake(&[503, 503, 503]).await?;
     let st = fleet(&telegram_cfg(&base))?;
     let tasks = spawn_senders(Arc::clone(&st), fleet_channels(&st)?, senders(0, 60));
-    st.commit_alerts(HashMap::new(), &mut [alert("p-0", AlertKind::Problem)]);
+    st.commit_alerts(HashMap::new(), &mut [alert("p-0", AlertKind::Problem)], 0);
     assert!(wait_for(|| f.reqs().len() >= 4).await, "{}", f.reqs().len());
     assert!(wait_for(|| st.outbox_len(CHANNEL_TELEGRAM) == 0).await);
     assert!(texts(&f).iter().all(|t| t.contains("Магазин p-0")));
@@ -733,7 +834,7 @@ async fn undelivered_events_survive_restart() -> TestResult {
         t.abort();
     }
     // Канал убран из конфигурации — его очередь отбрасывается.
-    restarted.commit_alerts(HashMap::new(), &mut [alert("p-1", AlertKind::Problem)]);
+    restarted.commit_alerts(HashMap::new(), &mut [alert("p-1", AlertKind::Problem)], 0);
     assert_eq!(restarted.outbox_len(CHANNEL_TELEGRAM), 1);
     restarted.register_outbox(&[CHANNEL_WEBHOOK], 100);
     assert_eq!(restarted.outbox_len(CHANNEL_TELEGRAM), 0);
@@ -783,5 +884,80 @@ fn full_queue_defers_events_instead_of_losing_them() -> Result<(), String> {
     assert_eq!(st.outbox_len(T), 10);
     let (_, _, dropped) = st.outbox_peek(T, MAX_BATCH).ok_or("пусто")?;
     assert_eq!(dropped, 10);
+    Ok(())
+}
+
+#[test]
+fn deferred_event_that_disappears_is_counted_as_dropped() -> TestResult {
+    const T: &str = CHANNEL_TELEGRAM;
+    let st = fleet(&telegram_cfg("http://127.0.0.1:9"))?;
+    let _wakes = st.register_outbox(&[T], 10);
+    let mut d = Debouncer::new(settings(2, 0));
+    let offline = || vec![p("offline", None, Severity::Error, "Нет связи")];
+    // Очередь исправного канала заполнена (отправка ограничена max_per_minute).
+    let mut results: Vec<(String, Vec<Problem>)> =
+        (0..10).map(|i| (format!("x-{i}"), offline())).collect();
+    d.observe_fleet(&st, &results, t(0));
+    assert_eq!(d.observe_fleet(&st, &results, t(1)).len(), 10);
+    // Точка y пропала, проблема подтверждена, но места нет — событие отложено…
+    results.push(("y".to_string(), offline()));
+    assert!(d.observe_fleet(&st, &results, t(2)).is_empty());
+    assert!(d.observe_fleet(&st, &results, t(3)).is_empty());
+    let dropped = |st: &FleetState| st.outbox_peek(T, MAX_BATCH).map(|(_, _, n)| n);
+    assert_eq!(
+        dropped(&st),
+        Some(0),
+        "пока проблема есть — только отложено"
+    );
+    // …и точка вернулась раньше, чем освободилось место: событие учтено как пропущенное.
+    if let Some((_, problems)) = results.last_mut() {
+        problems.clear();
+    }
+    assert!(d.observe_fleet(&st, &results, t(4)).is_empty());
+    assert_eq!(dropped(&st), Some(1));
+    assert!(d.observe_fleet(&st, &results, t(5)).is_empty());
+    assert_eq!(dropped(&st), Some(1), "учитывается один раз");
+
+    // Счётчик сохраняется вместе с очередью.
+    let dir = std::env::temp_dir().join(format!(
+        "openkkm-fleet-lost-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("state.json");
+    st.persist_if_dirty(&path)?;
+    let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(raw["outbox"][T]["dropped"], 1);
+
+    // Отложено устранение уже сообщённой проблемы, а проблема вернулась — тоже пропуск.
+    let (batch, last, n) = st.outbox_peek(T, MAX_BATCH).ok_or("пусто")?;
+    assert_eq!(batch.len(), 10);
+    st.outbox_ack(T, last, n);
+    let mut d = Debouncer::new(settings(1, 0));
+    let mut points: Vec<(String, Vec<Problem>)> =
+        (0..10).map(|i| (format!("z-{i}"), offline())).collect();
+    points.push(("w".to_string(), offline()));
+    assert_eq!(d.observe_fleet(&st, &points, t(10)).len(), 10);
+    assert_eq!(d.observe_fleet(&st, &points, t(11)).len(), 0);
+    let (batch, last, n) = st.outbox_peek(T, MAX_BATCH).ok_or("пусто")?;
+    st.outbox_ack(T, last, n);
+    assert_eq!(batch.len(), 10);
+    assert_eq!(d.observe_fleet(&st, &points, t(12)).len(), 1, "w сообщена");
+    // Заполнить очередь снова.
+    let fill: Vec<(String, Vec<Problem>)> = (0..9).map(|i| (format!("v-{i}"), offline())).collect();
+    assert_eq!(d.observe_fleet(&st, &fill, t(13)).len(), 9);
+    assert_eq!(st.outbox_len(T), 10);
+    let mut w = vec![("w".to_string(), Vec::new())];
+    assert!(
+        d.observe_fleet(&st, &w, t(14)).is_empty(),
+        "устранение отложено"
+    );
+    if let Some((_, problems)) = w.last_mut() {
+        *problems = offline();
+    }
+    assert!(d.observe_fleet(&st, &w, t(15)).is_empty());
+    assert_eq!(dropped(&st), Some(1));
     Ok(())
 }
