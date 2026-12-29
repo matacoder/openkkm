@@ -414,6 +414,59 @@ pub async fn exchange_command(
     }))
 }
 
+/// Отправка команды, на которую ККТ не отвечает (перезагрузка `FE F3`), так же, как в
+/// официальном драйвере производителя (`github.com/shtrih-m/javapos_shtrih`,
+/// `PrinterProtocol_1.send` при `hasAnswer = false`): `ENQ` → `NAK` («ожидание команды»)
+/// → кадр команды. Ни подтверждение кадра, ни ответ не ожидаются: ККТ уходит в перезагрузку.
+///
+/// Ошибка до отправки кадра — команда не отправлялась (повтор допустим). Ошибка записи
+/// самого кадра — исход неизвестен ([`OpenKkmError::Indeterminate`]).
+pub async fn send_without_reply(
+    transport: &mut dyn ByteTransport,
+    payload: &[u8],
+    io_timeout: Duration,
+) -> Result<()> {
+    let frame = encode_frame(payload)?;
+    let mut last_err = None;
+    for attempt in 1..=SEND_ATTEMPTS {
+        transport.purge_rx().await;
+        if let Err(e) = transport.write_all(&[ENQ], io_timeout).await {
+            last_err = Some(e);
+            continue;
+        }
+        match transport.read_byte(io_timeout).await {
+            Ok(NAK) => {
+                return transport
+                    .write_all(&frame, io_timeout)
+                    .await
+                    .map_err(|e| indeterminate(payload, e));
+            }
+            Ok(ACK) => {
+                // Готов ответ на прежнюю команду: читается и отбрасывается, ККТ — в ожидании.
+                match read_response_frame(transport, io_timeout).await {
+                    Ok(stale) => tracing::warn!(
+                        attempt,
+                        code = %hex(command_code(&stale)),
+                        "Отброшен неполученный ранее ответ ККТ Штрих-М"
+                    ),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Ok(other) => {
+                last_err = Some(OpenKkmError::Protocol {
+                    protocol: "ShtrihM".to_string(),
+                    message: format!("Неожиданный ответ Штрих-М на ENQ: 0x{other:02X}"),
+                });
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| OpenKkmError::Protocol {
+        protocol: "ShtrihM".to_string(),
+        message: "ККТ Штрих-М не готова принять команду".into(),
+    }))
+}
+
 /// Human-readable Russian error description for common Shtrih-M error codes.
 pub fn describe_shtrih_error(code: u8) -> &'static str {
     match code {

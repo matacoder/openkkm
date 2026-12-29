@@ -13,5 +13,9 @@ chrono.workspace = true
 encoding_rs.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+# Виртуальное время в тестах графика ожидания связи после перезагрузки ККТ.
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true
