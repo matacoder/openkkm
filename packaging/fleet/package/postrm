@@ -1,0 +1,7 @@
+#!/bin/sh
+# Рабочая конфигурация и состояние парка остаются у администратора.
+set -e
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+fi
+exit 0

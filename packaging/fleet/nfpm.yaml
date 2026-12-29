@@ -1,0 +1,73 @@
+name: openkkm-fleet
+arch: amd64
+platform: linux
+version: ${OPENKKM_VERSION}
+version_schema: none
+release: "${OPENKKM_RELEASE}"
+section: misc
+priority: optional
+maintainer: OpenKKM <d@mtkv.ru>
+vendor: OpenKKM
+homepage: https://openkkm.ru
+license: MIT or Apache-2.0
+description: |-
+  Сервер мониторинга парка касс OpenKKM
+  Служба принимает сведения о состоянии точек, хранит историю событий,
+  отправляет уведомления и управляет окнами обновлений касс.
+  Конфигурация службы — /etc/openkkm-fleet/fleet-server.toml.
+
+contents:
+  - src: build/openkkm-fleet-server
+    dst: /usr/bin/openkkm-fleet-server
+    file_info:
+      mode: 0755
+  - src: packaging/fleet/openkkm-fleet.service
+    dst: /lib/systemd/system/openkkm-fleet.service
+    file_info:
+      mode: 0644
+  - src: packaging/fleet/fleet-server.example.toml
+    dst: /etc/openkkm-fleet/fleet-server.example.toml
+    type: config|noreplace
+    file_info:
+      mode: 0644
+  - src: build/FLEET.md.gz
+    dst: /usr/share/doc/openkkm-fleet/FLEET.md.gz
+    file_info:
+      mode: 0644
+  - src: packaging/fleet/package/copyright
+    dst: /usr/share/doc/openkkm-fleet/copyright
+    file_info:
+      mode: 0644
+  - src: build/changelog.gz
+    dst: /usr/share/doc/openkkm-fleet/changelog.gz
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: packaging/fleet/package/postinst
+  preremove: packaging/fleet/package/prerm
+  postremove: packaging/fleet/package/postrm
+
+overrides:
+  deb:
+    # Только библиотеки, с которыми связан бинарник (objdump -p: NEEDED), и systemd.
+    depends:
+      - libc6 (>= 2.28)
+      - libgcc-s1 | libgcc1
+      - systemd
+  rpm:
+    # Библиотеки — по сонеймам (одинаково для RHEL, Alma, Rocky, РЕД ОС и ALT), а также
+    # useradd и groupadd (shadow-utils) и systemd.
+    depends:
+      - libc.so.6(GLIBC_2.28)(64bit)
+      - libgcc_s.so.1()(64bit)
+      - shadow-utils
+      - systemd
+
+deb:
+  # Без release: имя openkkm-fleet_<версия>_amd64.deb, версия пакета — <версия>.
+  fields:
+    Bugs: https://github.com/matacoder/openkkm/issues
+rpm:
+  group: Applications/System
+  summary: Сервер мониторинга парка касс OpenKKM

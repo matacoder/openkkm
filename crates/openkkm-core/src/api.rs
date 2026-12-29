@@ -232,6 +232,14 @@ pub struct CommandRequest {
     pub bottom_string: Option<String>,
     #[serde(rename = "CodeQR")]
     pub code_qr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print_qr: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sbp_qr_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sbp_order_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sbp_description: Option<String>,
     pub tare_weight: Option<f64>,
     pub sound: Option<bool>,
 }
@@ -454,6 +462,12 @@ pub struct CommandResponse {
     pub url: Option<String>,
     #[serde(rename = "QRCode", skip_serializing_if = "Option::is_none")]
     pub qr_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sbp_qr_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sbp_status: Option<crate::sbp::SbpPaymentStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sbp_trx_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub info: Option<KktInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub sbp: SbpConfig,
     pub server: ServerConfig,
     pub discovery: DiscoveryConfig,
     pub telemetry: TelemetryConfig,
@@ -17,6 +19,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            sbp: SbpConfig::default(),
             server: ServerConfig::default(),
             discovery: DiscoveryConfig::default(),
             telemetry: TelemetryConfig::default(),
@@ -2365,4 +2368,50 @@ fn legacy_telemetry_defaults_and_roundtrip() -> std::result::Result<(), Box<dyn 
         cfg.telemetry.diagnostic_label
     );
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SbpProviderKind {
+    #[default]
+    Emulator,
+    Raiffeisen,
+    Tochka,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SbpConfig {
+    pub enabled: bool,
+    pub provider: SbpProviderKind,
+    pub api_base_url: Option<String>,
+    pub merchant_id: String,
+    pub account_id: String,
+    pub secret_token: String,
+    pub qr_ttl_secs: u64,
+    pub poll_interval_ms: u64,
+    pub auto_print_qr: bool,
+    pub allow_insecure_http: bool,
+}
+impl std::fmt::Debug for SbpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SbpConfig")
+            .field("provider", &self.provider)
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
+impl Default for SbpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: SbpProviderKind::Emulator,
+            api_base_url: None,
+            merchant_id: String::new(),
+            account_id: String::new(),
+            secret_token: String::new(),
+            qr_ttl_secs: 300,
+            poll_interval_ms: 1500,
+            auto_print_qr: false,
+            allow_insecure_http: false,
+        }
+    }
 }

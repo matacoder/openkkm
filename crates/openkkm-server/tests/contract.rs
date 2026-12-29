@@ -1381,10 +1381,7 @@ async fn http_level_contract() -> TestResult {
         &secured,
         "POST",
         "/Execute",
-        &[
-            ("Origin", "null"),
-            ("Authorization", token.as_str()),
-        ],
+        &[("Origin", "null"), ("Authorization", token.as_str())],
         Some(r#"{"Command":"List"}"#.into()),
     )
     .await?;

@@ -131,9 +131,18 @@ impl SecretSource<'_> {
 
     /// Прочитать секрет. Ошибки не содержат значения секрета.
     pub fn resolve(&self) -> Result<Option<SecretString>, String> {
+        self.read(false)
+    }
+
+    /// Пробелы могут быть частью пароля. Управляющие символы отвергаем до обрезки.
+    pub(crate) fn resolve_password(&self) -> Result<Option<SecretString>, String> {
+        self.read(true)
+    }
+
+    fn read(&self, password: bool) -> Result<Option<SecretString>, String> {
         self.validate(false)?;
         let value = if let Some(p) = self.plain {
-            p.expose().trim().to_string()
+            p.expose().to_string()
         } else if let Some(var) = self.env {
             std::env::var(var)
                 .map_err(|_| format!("{}: переменная окружения {var} не задана", self.name))?
@@ -148,13 +157,23 @@ impl SecretSource<'_> {
         } else {
             return Ok(None);
         };
-        let value = value.trim();
-        if value.is_empty() {
+        if password && value.chars().any(char::is_control) {
+            return Err("SMTP: недопустимый символ в пароле".into());
+        }
+        let value = if password {
+            value.as_str()
+        } else {
+            value.trim()
+        };
+        if value.trim().is_empty() {
             return Err(format!("{}: пустое значение", self.name));
         }
         Ok(Some(SecretString::new(value)))
     }
 }
+
+mod email;
+pub use email::{EmailConfig, SmtpTlsMode};
 
 fn default_min_severity() -> Severity {
     Severity::Error
@@ -196,6 +215,7 @@ pub struct NotifyConfig {
     pub telegram: Option<TelegramConfig>,
     #[serde(default)]
     pub webhook: Option<WebhookConfig>,
+    pub email: Option<EmailConfig>,
 }
 
 fn default_confirm_cycles() -> u32 {
@@ -343,9 +363,9 @@ pub fn parse_public_url(url: &str) -> Result<reqwest::Url, String> {
 impl NotifyConfig {
     pub fn validate(&self) -> Result<(), String> {
         let ctx = |e: String| format!("[notify] {e}");
-        if self.telegram.is_none() && self.webhook.is_none() {
+        if self.telegram.is_none() && self.webhook.is_none() && self.email.is_none() {
             return Err(ctx(
-                "укажите хотя бы один канал: [notify.telegram] или [notify.webhook]".into(),
+                "укажите хотя бы один канал: [notify.email], [notify.telegram] или [notify.webhook]".into(),
             ));
         }
         if !(1..=100).contains(&self.confirm_cycles) {
@@ -368,6 +388,9 @@ impl NotifyConfig {
         }
         if let Some(u) = &self.public_url {
             parse_public_url(u).map_err(ctx)?;
+        }
+        if let Some(e) = &self.email {
+            e.validate(self.allow_insecure_http)?;
         }
         if let Some(t) = &self.telegram {
             t.token_source().validate(true).map_err(ctx)?;
@@ -428,7 +451,7 @@ impl Default for Thresholds {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupConfig {
     /// Окно автоустановки обновлений для всех точек группы.
@@ -436,7 +459,7 @@ pub struct GroupConfig {
     pub update_window: Option<UpdateWindow>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PointConfig {
     /// Идентификатор точки (тот же, что `point_id` в `[fleet]` на кассе).

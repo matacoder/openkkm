@@ -17,6 +17,19 @@ use tokio::sync::broadcast;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LiveServerEvent {
+    SbpQrCreated {
+        qr_id: String,
+        payload: String,
+        amount: f64,
+        svg: String,
+        expires_at: i64,
+    },
+    SbpQrPaid {
+        qr_id: String,
+    },
+    SbpQrCancelled {
+        qr_id: String,
+    },
     Barcode {
         num_device: u32,
         device_name: String,

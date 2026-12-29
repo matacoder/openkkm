@@ -1,16 +1,17 @@
-//! Уведомления о проблемах точек: Telegram Bot API и webhook (POST JSON).
+//! Уведомления о проблемах точек: SMTP, Telegram Bot API и webhook (POST JSON).
 //!
 //! * пересчёт проблем идёт в отдельной задаче ([`run_evaluator`]), приём «пульса» её не ждёт;
 //! * защита от «мигания» ([`Debouncer`]): проблема и её устранение должны держаться
 //!   `confirm_cycles` пересчётов подряд и не меньше `confirm_secs`;
 //! * подтверждённые события в той же блокировке, что и отметка «о чём сообщено», кладутся в
 //!   очередь каждого канала (она хранится в файле состояния), поэтому событие не теряется
-//!   ни при остановке сервера, ни при сбое отправки: из очереди канала оно удаляется только
-//!   после успешной доставки в этот канал ([`spawn_senders`]);
+//!   при остановке сервера или временном сбое отправки ([`spawn_senders`]);
 //! * за `group_secs` события собираются в одно сообщение, сообщений — не больше
 //!   `max_per_minute` в минуту на канал ([`RateLimiter`]);
 //! * отправка — с тайм-аутами, без перенаправлений, с повторами и растущей паузой;
-//! * токен бота и секрет webhook в журналы и тексты ошибок не попадают.
+//! * пароль SMTP, токен бота и секрет webhook в журналы и тексты ошибок не попадают.
+
+mod smtp;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -47,7 +48,9 @@ const MAX_FAILURE_PAUSE: Duration = Duration::from_secs(300);
 
 /// Канал Telegram (имя очереди в файле состояния).
 pub const CHANNEL_TELEGRAM: &str = "telegram";
-/// Канал webhook (имя очереди в файле состояния).
+/// Канал электронной почты.
+pub const CHANNEL_EMAIL: &str = "email";
+/// Канал webhook.
 pub const CHANNEL_WEBHOOK: &str = "webhook";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,7 +230,16 @@ impl Debouncer {
         let mut lost = 0u64;
         let mut alerts = Vec::new();
         let mut sets = HashMap::with_capacity(results.len());
+        if let Some(ids) = st.managed_ids() {
+            self.tracks.retain(|id, _| ids.contains(id));
+        }
         for (id, problems) in results {
+            if st.muted(id, now) {
+                self.tracks.remove(id);
+                self.seed(&HashMap::from([(id.clone(), known_set(problems))]));
+                sets.insert(id.clone(), self.notified_set(id));
+                continue;
+            }
             let (a, d, l) =
                 self.observe_limited(id, &st.point_name(id), problems, now, &mut budget);
             alerts.extend(a);
@@ -581,6 +593,7 @@ pub struct Channels {
     client: reqwest::Client,
     telegram: Option<Telegram>,
     webhook: Option<Webhook>,
+    email: Option<crate::config::EmailConfig>,
     retries: u32,
     backoff: Duration,
     public_url: Option<reqwest::Url>,
@@ -595,10 +608,17 @@ fn redact(text: &str, secrets: &[&str]) -> String {
     out
 }
 
+impl Failure {
+    fn message(self) -> String {
+        match self {
+            Self::Fatal(e) | Self::Retry(e, _) => e,
+        }
+    }
+}
 enum Failure {
-    /// Повторить (сеть, 5xx, 429); `Some` — пауза, которую попросил сервер.
+    /// Повторить (сеть, HTTP 5xx, 429 или SMTP 4xx); `Some` — пауза, которую попросил сервер.
     Retry(String, Option<Duration>),
-    /// Не повторять (4xx, перенаправление).
+    /// Не повторять запрос (HTTP 4xx, перенаправление или SMTP 5xx).
     Fatal(String),
 }
 
@@ -684,6 +704,10 @@ impl Channels {
                 secret: w.secret_source().resolve().map_err(ctx)?,
             }),
         };
+        let mut email = cfg.email.clone();
+        if let Some(c) = &mut email {
+            c.password = c.password_source().resolve_password()?;
+        }
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
@@ -699,6 +723,7 @@ impl Channels {
             client,
             telegram,
             webhook,
+            email,
             retries: cfg.retries,
             backoff,
             public_url: cfg
@@ -718,6 +743,9 @@ impl Channels {
     /// Настроенные каналы (имена очередей).
     pub fn names(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
+        if self.email.is_some() {
+            out.push(CHANNEL_EMAIL);
+        }
         if self.telegram.is_some() {
             out.push(CHANNEL_TELEGRAM);
         }
@@ -729,6 +757,9 @@ impl Channels {
 
     fn secrets(&self) -> Vec<&str> {
         let mut s = Vec::new();
+        if let Some(p) = self.email.as_ref().and_then(|c| c.password.as_ref()) {
+            s.push(p.expose());
+        }
         if let Some(t) = &self.telegram {
             s.push(t.token.expose());
             s.push(t.endpoint.expose());
@@ -882,7 +913,10 @@ impl Channels {
         channel: &str,
         text: &str,
         payload: &serde_json::Value,
-    ) -> Result<(), String> {
+    ) -> Result<(), Failure> {
+        if let (CHANNEL_EMAIL, Some(c)) = (channel, &self.email) {
+            return smtp::send(c, text, self.retries, self.backoff).await;
+        }
         match channel {
             CHANNEL_TELEGRAM => match &self.telegram {
                 Some(t) => self.send_telegram(t, text).await,
@@ -894,6 +928,7 @@ impl Channels {
             },
             other => Err(format!("неизвестный канал «{other}»")),
         }
+        .map_err(|e| Failure::Retry(e, None))
     }
 
     /// Отправить пакет событий в канал; ошибки записываются в журнал (без секретов).
@@ -903,6 +938,16 @@ impl Channels {
         alerts: &[Alert],
         dropped: u64,
     ) -> Result<(), String> {
+        self.send_batch(channel, alerts, dropped)
+            .await
+            .map_err(Failure::message)
+    }
+    async fn send_batch(
+        &self,
+        channel: &str,
+        alerts: &[Alert],
+        dropped: u64,
+    ) -> Result<(), Failure> {
         let link = self.fleet_link();
         let text = format_text(alerts, dropped, link.as_deref());
         let payload = json!({
@@ -915,7 +960,9 @@ impl Channels {
         let r = self.send_one(channel, &text, &payload).await;
         match &r {
             Ok(()) => tracing::info!(channel, events = alerts.len(), "Уведомление отправлено"),
-            Err(e) => tracing::warn!(channel, "Уведомление не отправлено: {e}"),
+            Err(Failure::Retry(e, _) | Failure::Fatal(e)) => {
+                tracing::warn!(channel, "Уведомление не отправлено: {e}")
+            }
         }
         r
     }
@@ -957,7 +1004,12 @@ impl Channels {
             } else {
                 name
             };
-            out.push((label, self.send_one(name, &text, &payload).await));
+            out.push((
+                label,
+                self.send_one(name, &text, &payload)
+                    .await
+                    .map_err(Failure::message),
+            ));
         }
         out
     }
@@ -1007,9 +1059,7 @@ pub fn spawn_senders(
         .collect()
 }
 
-/// Отправка очереди одного канала: пакет удаляется из очереди только после успешной
-/// доставки; при неудаче (все повторы исчерпаны, ответ 4xx) пакет остаётся первым в
-/// очереди и отправляется снова после растущей паузы.
+/// Временная ошибка оставляет пакет в очереди. Окончательный отказ SMTP завершает доставку.
 async fn run_channel(
     st: Arc<FleetState>,
     channels: Arc<Channels>,
@@ -1036,8 +1086,8 @@ async fn run_channel(
             continue;
         };
         limiter.record(Instant::now());
-        match channels.send_to(channel, &batch, dropped).await {
-            Ok(()) => {
+        match channels.send_batch(channel, &batch, dropped).await {
+            Ok(()) | Err(Failure::Fatal(_)) => {
                 st.outbox_ack(channel, last, dropped);
                 pause = base_pause;
             }

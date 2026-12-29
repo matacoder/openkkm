@@ -1,0 +1,235 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Тег релиза должен совпадать с версией workspace: иначе опубликованный бинарник
+  # сообщал бы другую версию и ломал самообновление.
+  version:
+    name: Сверка тега с версией workspace
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Тег == v<версия из Cargo.toml>
+        run: sh scripts/check-release-version.sh "$GITHUB_REF_NAME"
+
+  # Обязательные проверки перед релизом (AGENTS.md, п. 3): clippy и тесты.
+  verify:
+    name: Clippy и тесты (${{ matrix.os }})
+    needs: version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Системные библиотеки (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  windows:
+    name: Сборка Windows
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo build
+        run: cargo build --release -p openkkm-server -p openkkm-fleet --bin openkkm-server --bin openkkm-fleet-server
+
+      # Сервер парка (docs/FLEET.md) — отдельный файл openkkm-fleet-server-*: самообновление
+      # кассы выбирает только точное имя openkkm-server-*, сервер парка им не подхватывается.
+      - name: Переименование
+        shell: pwsh
+        run: |
+          Copy-Item target/release/openkkm-server.exe openkkm-server-windows-x86_64.exe
+          Copy-Item target/release/openkkm-fleet-server.exe openkkm-fleet-server-windows-x86_64.exe
+          ./openkkm-fleet-server-windows-x86_64.exe --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            openkkm-server-windows-x86_64.exe
+            openkkm-fleet-server-windows-x86_64.exe
+          if-no-files-found: error
+
+  linux:
+    name: Сборка Linux (glibc 2.28)
+    needs: verify
+    runs-on: ubuntu-22.04
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+      GLIBC_MAX: "2.28"
+      PKG_CONFIG_ALLOW_CROSS: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Системные библиотеки
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev pkg-config binutils shellcheck
+
+      - name: Проверка упаковки
+        run: |
+          sh packaging/linux/check-packaging.sh
+          sh packaging/fleet/check-packaging.sh
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Цель сборки
+        run: rustup target add "$TARGET"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: zigbuild-glibc228
+
+      - uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: cargo zigbuild
+        run: cargo zigbuild --release -p openkkm-server -p openkkm-fleet --bin openkkm-server --bin openkkm-fleet-server --target "$TARGET.$GLIBC_MAX"
+
+      - name: Проверка максимальной версии glibc
+        run: |
+          for NAME in openkkm-server openkkm-fleet-server; do
+            BIN="target/$TARGET/release/$NAME"
+            MAX=$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -1)
+            echo "$NAME: максимальная требуемая версия glibc: $MAX (допустимо не выше $GLIBC_MAX)"
+            if [ -z "$MAX" ]; then
+              echo "Не удалось определить версии glibc в $BIN" >&2
+              exit 1
+            fi
+            HIGHEST=$(printf '%s\n%s\n' "$MAX" "$GLIBC_MAX" | sort -V | tail -1)
+            if [ "$HIGHEST" != "$GLIBC_MAX" ]; then
+              echo "Бинарник $NAME требует glibc $MAX — выше $GLIBC_MAX" >&2
+              exit 1
+            fi
+          done
+
+      - name: Бинарник и архив упаковки
+        run: |
+          cp "target/$TARGET/release/openkkm-server" openkkm-server-linux-x86_64
+          chmod 0755 openkkm-server-linux-x86_64
+          # Сервер парка (docs/FLEET.md) — отдельный файл, в пакеты .deb/.rpm кассы не входит.
+          cp "target/$TARGET/release/openkkm-fleet-server" openkkm-fleet-server-linux-x86_64
+          chmod 0755 openkkm-fleet-server-linux-x86_64
+          ./openkkm-fleet-server-linux-x86_64 --version
+          # Архив для install.sh — без описания и скриптов пакетов .deb/.rpm.
+          tar -czf openkkm-linux-x86_64-packaging.tar.gz --exclude=./package --exclude=./nfpm.yaml \
+            -C packaging/linux .
+
+      # Пакеты .deb и .rpm (nfpm фиксированной версии, сумма архива проверяется в скрипте).
+      - name: Пакеты .deb и .rpm
+        run: |
+          sudo apt-get install -y --no-install-recommends rpm lintian
+          VERSION=${GITHUB_REF_NAME#v}
+          sh scripts/build-linux-packages.sh openkkm-server-linux-x86_64 "$VERSION" .
+          dpkg-deb --info "openkkm_${VERSION}_amd64.deb"
+          dpkg-deb --contents "openkkm_${VERSION}_amd64.deb"
+          lintian --fail-on error --tag-display-limit 0 "openkkm_${VERSION}_amd64.deb"
+          rpm -qip "openkkm-${VERSION}-1.x86_64.rpm"
+          rpm -qlp "openkkm-${VERSION}-1.x86_64.rpm"
+          sh scripts/build-fleet-packages.sh openkkm-fleet-server-linux-x86_64 "$VERSION" .
+          dpkg-deb --info "openkkm-fleet_${VERSION}_amd64.deb"
+          dpkg-deb --contents "openkkm-fleet_${VERSION}_amd64.deb"
+          lintian --fail-on error --tag-display-limit 0 "openkkm-fleet_${VERSION}_amd64.deb"
+          rpm -qip "openkkm-fleet-${VERSION}-1.x86_64.rpm"
+          rpm -qlp "openkkm-fleet-${VERSION}-1.x86_64.rpm"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            openkkm-server-linux-x86_64
+            openkkm-fleet-server-linux-x86_64
+            openkkm-linux-x86_64-packaging.tar.gz
+            openkkm_*_amd64.deb
+            openkkm-*-1.x86_64.rpm
+            openkkm-fleet_*_amd64.deb
+            openkkm-fleet-*-1.x86_64.rpm
+          if-no-files-found: error
+
+  publish:
+    name: Публикация релиза
+    needs: [windows, linux]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: SHA256SUMS.txt
+        run: |
+          cd dist
+          VERSION=${GITHUB_REF_NAME#v}
+          # Имена openkkm-server-linux-x86_64 и SHA256SUMS.txt ищет самообновление v0.6.12+:
+          # не переименовывать. Сервер парка — openkkm-fleet-server-* (v0.8.1+).
+          FILES="openkkm-server-windows-x86_64.exe openkkm-server-linux-x86_64 openkkm-fleet-server-windows-x86_64.exe openkkm-fleet-server-linux-x86_64 openkkm-linux-x86_64-packaging.tar.gz openkkm_${VERSION}_amd64.deb openkkm-${VERSION}-1.x86_64.rpm openkkm-fleet_${VERSION}_amd64.deb openkkm-fleet-${VERSION}-1.x86_64.rpm"
+          for f in $FILES; do
+            [ -f "$f" ] || { echo "Нет файла релиза: $f" >&2; exit 1; }
+          done
+          # shellcheck disable=SC2086
+          sha256sum $FILES > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Подпись Ed25519 (SHA256SUMS.txt.sig)
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -n "$UPDATE_SIGNING_KEY" ]; then
+            KEYDIR=$(mktemp -d)
+            trap 'rm -rf "$KEYDIR"' EXIT
+            (
+              umask 077
+              printf '%s\n' "$UPDATE_SIGNING_KEY" > "$KEYDIR/key.pem"
+            )
+            openssl pkey -in "$KEYDIR/key.pem" -pubout -out "$KEYDIR/pub.pem"
+            cd dist
+            openssl pkeyutl -sign -inkey "$KEYDIR/key.pem" -rawin -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
+            openssl pkeyutl -verify -pubin -inkey "$KEYDIR/pub.pem" -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+            SIZE=$(wc -c < SHA256SUMS.txt.sig)
+            if [ "$SIZE" -ne 64 ]; then
+              echo "Подпись должна быть 64 байта, получено $SIZE" >&2
+              exit 1
+            fi
+            rm -f "$KEYDIR/key.pem"
+            echo "SHA256SUMS.txt подписан."
+          else
+            echo "::warning::Секрет UPDATE_SIGNING_KEY не задан — SHA256SUMS.txt.sig не создан."
+          fi
+
+      - name: Публикация в GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true

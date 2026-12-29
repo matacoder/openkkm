@@ -38,6 +38,14 @@ evaluate_interval_secs = 60
 # url = "https://hooks.example.ru/openkkm-fleet"
 # secret_env = "OPENKKM_FLEET_WEBHOOK_SECRET"
 
+# [notify.email]
+# smtp_host = "smtp.example.org"
+# tls = "starttls"
+# username = "fleet@example.org"
+# password_file = "/run/secrets/smtp-password"
+# from = "fleet@example.org"
+# to = ["duty@example.org"]
+
 # [[points]]
 # id = "msk-001"
 # name = "Москва, Тверская 1"

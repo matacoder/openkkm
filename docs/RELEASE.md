@@ -22,8 +22,8 @@
 ## Как выпускается релиз
 
 ```sh
-git tag v0.9.2
-git push origin v0.9.2
+git tag v0.9.3
+git push origin v0.9.3
 ```
 
 Тег вида `vX.Y.Z` запускает `release.yml`:
@@ -32,14 +32,14 @@ git push origin v0.9.2
 |---|---|
 | `verify` | `cargo clippy … -D warnings` и `cargo test --workspace` на Windows и Ubuntu 22.04 |
 | `windows` | `cargo build --release` сервера и сервера парка, файлы `openkkm-server-windows-x86_64.exe` и `openkkm-fleet-server-windows-x86_64.exe` |
-| `linux` | проверка упаковки, `cargo zigbuild --release` сервера и сервера парка (`--target x86_64-unknown-linux-gnu.2.28`), проверка версии glibc обоих бинарников (не выше 2.28), бинарники и архив упаковки, пакеты `.deb` и `.rpm` (`scripts/build-linux-packages.sh`: nfpm фиксированной версии с проверкой SHA-256, `dpkg-deb`, `lintian`, `rpm -qip`) |
+| `linux` | проверка упаковки, `cargo zigbuild --release` сервера и сервера парка (`--target x86_64-unknown-linux-gnu.2.28`), проверка версии glibc обоих бинарников (не выше 2.28), бинарники и архив упаковки, пакеты `.deb` и `.rpm` (`scripts/build-linux-packages.sh` и `scripts/build-fleet-packages.sh`: nfpm фиксированной версии с проверкой SHA-256, `dpkg-deb`, `lintian`, `rpm -qip`) |
 | `publish` | `SHA256SUMS.txt`, подпись `SHA256SUMS.txt.sig` (если задан ключ), публикация в GitHub Releases |
 
 ### Имена файлов релиза
 
 Программа ищет файлы обновления по точным именам (`openkkm-server-*`, `SHA256SUMS.txt`,
 `SHA256SUMS.txt.sig`), поэтому менять их нельзя; имена пакетов содержат версию. Файлы
-сервера парка (`openkkm-fleet-server-*`) самообновление кассы не выбирает никогда — сравнение
+сервера парка (`openkkm-fleet*`) самообновление кассы не выбирает никогда — сравнение
 идёт по точному имени, а не по префиксу:
 
 | Файл | Назначение |
@@ -51,8 +51,18 @@ git push origin v0.9.2
 | `openkkm-linux-x86_64-packaging.tar.gz` | `install.sh`, юнит systemd, правила udev (см. [`LINUX.md`](LINUX.md)) |
 | `openkkm_<версия>_amd64.deb` | пакет для Debian, Ubuntu, Astra Linux (см. «Установка пакетом» в [`LINUX.md`](LINUX.md)) |
 | `openkkm-<версия>-1.x86_64.rpm` | пакет для RHEL, AlmaLinux, Rocky Linux, РЕД ОС, ALT |
+| `openkkm-fleet_<версия>_amd64.deb` | сервер парка для Debian и Ubuntu |
+| `openkkm-fleet-<версия>-1.x86_64.rpm` | сервер парка для систем с RPM |
 | `SHA256SUMS.txt` | контрольные суммы SHA-256 всех файлов выше |
 | `SHA256SUMS.txt.sig` | подпись Ed25519 файла `SHA256SUMS.txt` |
+
+С v0.9.3 задача `linux` запускает `sh packaging/fleet/check-packaging.sh` и собирает
+оба пакета сервера парка тем же nfpm с проверкой SHA-256. До публикации проверьте
+состав через `dpkg-deb --contents` и `rpm -qlp`, результат `lintian --fail-on error`
+и наличие обеих сумм в `SHA256SUMS.txt`. На тестовом парке проверьте установку,
+`[notify.email]` через `test-notify`, ротацию токена и групповую паузу в панели
+или через `/api/v1/manage`. После перезапуска проверьте, что изменения сохранились.
+Команды установки и запросы приведены в [руководстве парка](FLEET.md).
 
 ### Формат SHA256SUMS.txt
 
@@ -65,8 +75,8 @@ git push origin v0.9.2
 2c91…7d3e  openkkm-fleet-server-windows-x86_64.exe
 6e05…a418  openkkm-fleet-server-linux-x86_64
 51c0…e7f2  openkkm-linux-x86_64-packaging.tar.gz
-9d4e…1b70  openkkm_0.9.2_amd64.deb
-a6f3…5c28  openkkm-0.9.2-1.x86_64.rpm
+9d4e…1b70  openkkm_0.9.3_amd64.deb
+a6f3…5c28  openkkm-0.9.3-1.x86_64.rpm
 ```
 
 Проверка вручную: `sha256sum -c SHA256SUMS.txt --ignore-missing`.
@@ -96,6 +106,8 @@ a6f3…5c28  openkkm-0.9.2-1.x86_64.rpm
 проверяется — в журнал пишется предупреждение, а сверка SHA-256 остаётся обязательной.
 
 ## Ключ подписи обновлений
+
+Ключ Ed25519 загружен в CI. С v0.9.3 выпускается `SHA256SUMS.txt.sig`. После проверки подписи релиза публичный ключ планируется встроить в v0.9.4.
 
 ### Генерация
 

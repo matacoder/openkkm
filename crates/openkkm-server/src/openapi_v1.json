@@ -370,6 +370,28 @@
         ],
         "type": "object"
       },
+      "CancelSbpQrRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ExecuteRequestBase"
+          },
+          {
+            "properties": {
+              "Command": {
+                "const": "CancelSbpQr"
+              },
+              "SbpQrId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "SbpQrId"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "Отменить активный QR СБП"
+      },
       "CardPaymentRequest": {
         "allOf": [
           {
@@ -680,6 +702,39 @@
         ],
         "type": "object"
       },
+      "CreateSbpQrRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ExecuteRequestBase"
+          },
+          {
+            "properties": {
+              "Amount": {
+                "exclusiveMinimum": 0,
+                "multipleOf": 0.01,
+                "type": "number"
+              },
+              "Command": {
+                "const": "CreateSbpQr"
+              },
+              "PrintQr": {
+                "type": "boolean"
+              },
+              "SbpDescription": {
+                "type": "string"
+              },
+              "SbpOrderId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "Amount"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "Создать динамический QR СБП"
+      },
       "DataProductCode": {
         "properties": {
           "BarCode": {
@@ -829,8 +884,10 @@
             "AuthorisationByPaymentCard": "#/components/schemas/CardPaymentRequest",
             "CancelAuthorisationByPaymentCard": "#/components/schemas/CardReferenceRequest",
             "CancelPaymentByPaymentCard": "#/components/schemas/CardReferenceRequest",
+            "CancelSbpQr": "#/components/schemas/CancelSbpQrRequest",
             "CloseShift": "#/components/schemas/ShiftRequest",
             "CloseShiftWithSettlement": "#/components/schemas/CloseShiftWithSettlementRequest",
+            "CreateSbpQr": "#/components/schemas/CreateSbpQrRequest",
             "DepositingCash": "#/components/schemas/CashInOutRequest",
             "DeviceTest": "#/components/schemas/KktInfoRequest",
             "DoAdditionalAction": "#/components/schemas/DoAdditionalActionRequest",
@@ -843,6 +900,7 @@
             "GetGoodCodeData": "#/components/schemas/GetGoodCodeDataRequest",
             "GetLineLength": "#/components/schemas/KktInfoRequest",
             "GetRezult": "#/components/schemas/GetRezultRequest",
+            "GetSbpStatus": "#/components/schemas/GetSbpStatusRequest",
             "GetServerData": "#/components/schemas/GetServerDataRequest",
             "GetWeight": "#/components/schemas/PeripheralRequest",
             "KkmRegOfd": "#/components/schemas/KkmRegOfdRequest",
@@ -852,6 +910,7 @@
             "OpenCashDrawer": "#/components/schemas/KktReportRequest",
             "OpenShift": "#/components/schemas/ShiftRequest",
             "PayByPaymentCard": "#/components/schemas/CardPaymentRequest",
+            "PayBySbp": "#/components/schemas/PayBySbpRequest",
             "PaymentCash": "#/components/schemas/CashInOutRequest",
             "PrintDocument": "#/components/schemas/RegisterCheckRequest",
             "PrintLineLength": "#/components/schemas/KktInfoRequest",
@@ -920,6 +979,18 @@
           },
           {
             "$ref": "#/components/schemas/PrintSbpQrRequest"
+          },
+          {
+            "$ref": "#/components/schemas/CreateSbpQrRequest"
+          },
+          {
+            "$ref": "#/components/schemas/GetSbpStatusRequest"
+          },
+          {
+            "$ref": "#/components/schemas/CancelSbpQrRequest"
+          },
+          {
+            "$ref": "#/components/schemas/PayBySbpRequest"
           },
           {
             "$ref": "#/components/schemas/OnOffUnutRequest"
@@ -1103,7 +1174,7 @@
             "type": "boolean"
           },
           "QRCode": {
-            "description": "Содержимое QR-кода чека (или ссылка СБП для PrintSbpQr)",
+            "description": "Содержимое QR-кода чека (или ссылка СБП)",
             "type": "string"
           },
           "RRNCode": {
@@ -1123,6 +1194,22 @@
           },
           "RezultProcessing": {
             "$ref": "#/components/schemas/ProcessingResult"
+          },
+          "SbpQrId": {
+            "type": "string"
+          },
+          "SbpStatus": {
+            "enum": [
+              "New",
+              "Pending",
+              "Paid",
+              "Cancelled",
+              "Expired",
+              "Error"
+            ]
+          },
+          "SbpTrxId": {
+            "type": "string"
           },
           "ServerData": {
             "$ref": "#/components/schemas/ServerData"
@@ -1308,6 +1395,28 @@
           }
         ],
         "description": "Результат ранее запущенной команды по `IdCommand` (команда сервера). Ответ — конверт\n`Command = GetRezult`, `Status = 0`, исходный ответ — в поле `Rezult` (пока команда\nвыполняется — `Rezult.Status = 1`). Команда не найдена — `Status = 3`. Без `IdCommand` —\n`Status = 3` и `ErrorKind = InvalidRequest`. Доступна и во время остановки сервера."
+      },
+      "GetSbpStatusRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ExecuteRequestBase"
+          },
+          {
+            "properties": {
+              "Command": {
+                "const": "GetSbpStatus"
+              },
+              "SbpQrId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "SbpQrId"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "Проверить состояние QR СБП"
       },
       "GetServerDataRequest": {
         "allOf": [
@@ -1923,6 +2032,42 @@
         ],
         "description": "Включить или выключить устройство (имя команды сохранено для совместимости)."
       },
+      "PayBySbpRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ExecuteRequestBase"
+          },
+          {
+            "$ref": "#/components/schemas/ReceiptProperties"
+          },
+          {
+            "properties": {
+              "Amount": {
+                "exclusiveMinimum": 0,
+                "multipleOf": 0.01,
+                "type": "number"
+              },
+              "Command": {
+                "const": "PayBySbp"
+              },
+              "PrintQr": {
+                "type": "boolean"
+              },
+              "SbpDescription": {
+                "type": "string"
+              },
+              "SbpOrderId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "Amount"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "Дождаться оплаты СБП и при наличии позиций пробить чек прихода"
+      },
       "PeripheralRequest": {
         "allOf": [
           {
@@ -2080,101 +2225,8 @@
         },
         "type": "object"
       },
-      "RegKkmOfd": {
-        "properties": {
-          "AddressSettle": {
-            "type": "string"
-          },
-          "AutomaticMode": {
-            "type": "boolean"
-          },
-          "AutomaticNumber": {
-            "type": "string"
-          },
-          "BSOMode": {
-            "type": "boolean"
-          },
-          "Command": {
-            "description": "Вид операции регистрации",
-            "type": "string"
-          },
-          "EncryptionMode": {
-            "type": "boolean"
-          },
-          "InnOfd": {
-            "type": "string"
-          },
-          "InnOrganization": {
-            "type": "string"
-          },
-          "InternetMode": {
-            "type": "boolean"
-          },
-          "NameOFD": {
-            "type": "string"
-          },
-          "NameOrganization": {
-            "type": "string"
-          },
-          "OfflineMode": {
-            "type": "boolean"
-          },
-          "PlaceSettle": {
-            "type": "string"
-          },
-          "PortServerOfd": {
-            "type": "string"
-          },
-          "PrinterAutomatic": {
-            "type": "boolean"
-          },
-          "RegNumber": {
-            "type": "string"
-          },
-          "SaleExcisableGoods": {
-            "type": "boolean"
-          },
-          "SenderEmail": {
-            "type": "string"
-          },
-          "ServiceMode": {
-            "type": "boolean"
-          },
-          "SetFfdVersion": {
-            "type": "integer"
-          },
-          "SignOfAgent": {
-            "type": "string"
-          },
-          "SignOfGambling": {
-            "type": "boolean"
-          },
-          "SignOfLottery": {
-            "type": "boolean"
-          },
-          "TaxVariant": {
-            "type": [
-              "string",
-              "integer"
-            ]
-          },
-          "UrlOfd": {
-            "type": "string"
-          },
-          "UrlServerOfd": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "Command"
-        ],
-        "type": "object"
-      },
-      "RegisterCheckRequest": {
+      "ReceiptProperties": {
         "allOf": [
-          {
-            "$ref": "#/components/schemas/ExecuteRequestBase"
-          },
           {
             "properties": {
               "AdditionalAttribute": {
@@ -2249,12 +2301,6 @@
               "ClientInfo": {
                 "description": "Наименование покупателя (тег 1227)",
                 "type": "string"
-              },
-              "Command": {
-                "enum": [
-                  "RegisterCheck",
-                  "PrintDocument"
-                ]
               },
               "CorrectionBaseDate": {
                 "description": "Дата документа основания коррекции (тег 1178)",
@@ -2420,6 +2466,117 @@
               }
             },
             "type": "object"
+          }
+        ]
+      },
+      "RegKkmOfd": {
+        "properties": {
+          "AddressSettle": {
+            "type": "string"
+          },
+          "AutomaticMode": {
+            "type": "boolean"
+          },
+          "AutomaticNumber": {
+            "type": "string"
+          },
+          "BSOMode": {
+            "type": "boolean"
+          },
+          "Command": {
+            "description": "Вид операции регистрации",
+            "type": "string"
+          },
+          "EncryptionMode": {
+            "type": "boolean"
+          },
+          "InnOfd": {
+            "type": "string"
+          },
+          "InnOrganization": {
+            "type": "string"
+          },
+          "InternetMode": {
+            "type": "boolean"
+          },
+          "NameOFD": {
+            "type": "string"
+          },
+          "NameOrganization": {
+            "type": "string"
+          },
+          "OfflineMode": {
+            "type": "boolean"
+          },
+          "PlaceSettle": {
+            "type": "string"
+          },
+          "PortServerOfd": {
+            "type": "string"
+          },
+          "PrinterAutomatic": {
+            "type": "boolean"
+          },
+          "RegNumber": {
+            "type": "string"
+          },
+          "SaleExcisableGoods": {
+            "type": "boolean"
+          },
+          "SenderEmail": {
+            "type": "string"
+          },
+          "ServiceMode": {
+            "type": "boolean"
+          },
+          "SetFfdVersion": {
+            "type": "integer"
+          },
+          "SignOfAgent": {
+            "type": "string"
+          },
+          "SignOfGambling": {
+            "type": "boolean"
+          },
+          "SignOfLottery": {
+            "type": "boolean"
+          },
+          "TaxVariant": {
+            "type": [
+              "string",
+              "integer"
+            ]
+          },
+          "UrlOfd": {
+            "type": "string"
+          },
+          "UrlServerOfd": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "Command"
+        ],
+        "type": "object"
+      },
+      "RegisterCheckRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ExecuteRequestBase"
+          },
+          {
+            "properties": {
+              "Command": {
+                "enum": [
+                  "RegisterCheck",
+                  "PrintDocument"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          {
+            "$ref": "#/components/schemas/ReceiptProperties"
           }
         ],
         "description": "Фискальный чек (`RegisterCheck`) или нефискальный документ (`PrintDocument`,\nлибо `RegisterCheck` с `IsFiscalCheck = false`).\n\nТип чека `TypeCheck`: `0` — приход, `1` — возврат прихода, `2` — коррекция прихода,\n`3` — коррекция возврата прихода, `10` — расход, `11` — возврат расхода,\n`12` — коррекция расхода, `13` — коррекция возврата расхода. Для коррекции передаются\n`CorrectionType`, `CorrectionBaseDate`, `CorrectionBaseNumber`.\n\nПри `PayByProcessing = true` и `ElectronicPayment > 0` сервер сначала проводит оплату\n(для `TypeCheck` 0 и 11) или возврат (для `TypeCheck` 1) на терминале\n`NumDeviceByProcessing`, затем пробивает чек; ответ терминала — в `RezultProcessing`."
@@ -2979,7 +3136,7 @@
     },
     "summary": "Локальный кассовый сервер OpenKKM — контракт v1",
     "title": "OpenKKM HTTP API",
-    "version": "1.0.3"
+    "version": "1.0.4"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -3782,6 +3939,153 @@
         "x-internal": true
       }
     },
+    "/api/sbp": {
+      "get": {
+        "operationId": "sbpSettings",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/InternalJson"
+          }
+        },
+        "summary": "Настройки СБП без токена",
+        "tags": [
+          "webui"
+        ],
+        "x-internal": true
+      },
+      "post": {
+        "operationId": "sbpSave",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "account_id": {
+                    "type": "string"
+                  },
+                  "allow_insecure_http": {
+                    "type": "boolean"
+                  },
+                  "api_base_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "auto_print_qr": {
+                    "type": "boolean"
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "merchant_id": {
+                    "type": "string"
+                  },
+                  "poll_interval_ms": {
+                    "maximum": 10000,
+                    "minimum": 500,
+                    "type": "integer"
+                  },
+                  "provider": {
+                    "enum": [
+                      "Emulator",
+                      "Raiffeisen",
+                      "Tochka"
+                    ]
+                  },
+                  "qr_ttl_secs": {
+                    "maximum": 3600,
+                    "minimum": 60,
+                    "type": "integer"
+                  },
+                  "secret_token": {
+                    "type": "string",
+                    "writeOnly": true
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/InternalJson"
+          }
+        },
+        "summary": "Сохранить настройки СБП",
+        "tags": [
+          "webui"
+        ],
+        "x-internal": true
+      }
+    },
+    "/api/sbp/active": {
+      "get": {
+        "operationId": "sbpActive",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/InternalJson"
+          }
+        },
+        "summary": "Активный QR СБП или null",
+        "tags": [
+          "webui"
+        ],
+        "x-internal": true
+      }
+    },
+    "/api/sbp/emulator/{qr_id}/cancel": {
+      "post": {
+        "operationId": "sbpCancel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "qr_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/InternalJson"
+          }
+        },
+        "summary": "Отменить оплату в эмуляторе",
+        "tags": [
+          "webui"
+        ],
+        "x-internal": true
+      }
+    },
+    "/api/sbp/emulator/{qr_id}/pay": {
+      "post": {
+        "operationId": "sbpPay",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "qr_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/InternalJson"
+          }
+        },
+        "summary": "Подтвердить оплату в эмуляторе",
+        "tags": [
+          "webui"
+        ],
+        "x-internal": true
+      }
+    },
     "/api/security": {
       "get": {
         "operationId": "securityGet",
@@ -4227,6 +4531,21 @@
           }
         },
         "summary": "Контракт v1 в формате JSON",
+        "tags": [
+          "webui"
+        ],
+        "x-internal": true
+      }
+    },
+    "/sbp-display": {
+      "get": {
+        "operationId": "sbpDisplay",
+        "responses": {
+          "200": {
+            "description": "Страница оплаты СБП"
+          }
+        },
+        "summary": "Экран покупателя СБП",
         "tags": [
           "webui"
         ],

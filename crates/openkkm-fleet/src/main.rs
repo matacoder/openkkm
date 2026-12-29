@@ -170,7 +170,7 @@ async fn serve(config_path: &std::path::Path) -> Result<(), String> {
     let st = FleetState::new(cfg);
     let loaded = st.load(&state_file)?;
     tracing::info!(
-        points = st.config().points.len(),
+        points = st.point_count(),
         restored = loaded,
         notify = notify_on,
         "Конфигурация сервера парка загружена"

@@ -7,7 +7,7 @@
 openapi: 3.1.0
 info:
   title: OpenKKM HTTP API
-  version: 1.0.3
+  version: 1.0.4
   summary: Локальный кассовый сервер OpenKKM — контракт v1
   description: |-
     Контракт v1 локального HTTP API OpenKKM.
@@ -719,6 +719,80 @@ paths:
           $ref: '#/components/responses/InternalOk'
         '400':
           description: Телеметрия отключена или снимок не удалось поставить в очередь
+  /sbp-display:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: sbpDisplay
+      summary: Экран покупателя СБП
+      responses:
+        '200':
+          description: Страница оплаты СБП
+  /api/sbp:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: sbpSettings
+      summary: Настройки СБП без токена
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: sbpSave
+      summary: Сохранить настройки СБП
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                enabled: {type: boolean}
+                provider: {enum: [Emulator, Raiffeisen, Tochka]}
+                api_base_url: {type: [string, 'null']}
+                merchant_id: {type: string}
+                account_id: {type: string}
+                secret_token: {type: string, writeOnly: true}
+                qr_ttl_secs: {type: integer, minimum: 60, maximum: 3600}
+                poll_interval_ms: {type: integer, minimum: 500, maximum: 10000}
+                auto_print_qr: {type: boolean}
+                allow_insecure_http: {type: boolean}
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/sbp/active:
+    get:
+      x-internal: true
+      tags: [webui]
+      operationId: sbpActive
+      summary: Активный QR СБП или null
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/sbp/emulator/{qr_id}/pay:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: sbpPay
+      summary: Подтвердить оплату в эмуляторе
+      parameters:
+        - {name: qr_id, in: path, required: true, schema: {type: string}}
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
+  /api/sbp/emulator/{qr_id}/cancel:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: sbpCancel
+      summary: Отменить оплату в эмуляторе
+      parameters:
+        - {name: qr_id, in: path, required: true, schema: {type: string}}
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
   /api/fleet:
     get:
       x-internal: true
@@ -1141,6 +1215,10 @@ components:
         - $ref: '#/components/schemas/DoAdditionalActionRequest'
         - $ref: '#/components/schemas/PrintSlipRequest'
         - $ref: '#/components/schemas/PrintSbpQrRequest'
+        - $ref: '#/components/schemas/CreateSbpQrRequest'
+        - $ref: '#/components/schemas/GetSbpStatusRequest'
+        - $ref: '#/components/schemas/CancelSbpQrRequest'
+        - $ref: '#/components/schemas/PayBySbpRequest'
         - $ref: '#/components/schemas/OnOffUnutRequest'
         - $ref: '#/components/schemas/CardPaymentRequest'
         - $ref: '#/components/schemas/CardReferenceRequest'
@@ -1177,6 +1255,10 @@ components:
           DoAdditionalAction: '#/components/schemas/DoAdditionalActionRequest'
           PrintSlip: '#/components/schemas/PrintSlipRequest'
           PrintSbpQr: '#/components/schemas/PrintSbpQrRequest'
+          CreateSbpQr: '#/components/schemas/CreateSbpQrRequest'
+          GetSbpStatus: '#/components/schemas/GetSbpStatusRequest'
+          CancelSbpQr: '#/components/schemas/CancelSbpQrRequest'
+          PayBySbp: '#/components/schemas/PayBySbpRequest'
           OnOffUnut: '#/components/schemas/OnOffUnutRequest'
           PayByPaymentCard: '#/components/schemas/CardPaymentRequest'
           AuthorisationByPaymentCard: '#/components/schemas/CardPaymentRequest'
@@ -1394,6 +1476,11 @@ components:
           properties:
             Command:
               enum: [RegisterCheck, PrintDocument]
+        - $ref: '#/components/schemas/ReceiptProperties'
+    ReceiptProperties:
+      allOf:
+        - type: object
+          properties:
             IsFiscalCheck:
               type: boolean
               description: false — нефискальный документ
@@ -1619,6 +1706,53 @@ components:
               type: array
               items:
                 $ref: '#/components/schemas/CheckString'
+    CreateSbpQrRequest:
+      description: Создать динамический QR СБП
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          required: [Amount]
+          properties:
+            Command:
+              const: CreateSbpQr
+            Amount: {type: number, exclusiveMinimum: 0, multipleOf: 0.01}
+            SbpOrderId: {type: string}
+            SbpDescription: {type: string}
+            PrintQr: {type: boolean}
+    GetSbpStatusRequest:
+      description: Проверить состояние QR СБП
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          required: [SbpQrId]
+          properties:
+            Command:
+              const: GetSbpStatus
+            SbpQrId: {type: string}
+    CancelSbpQrRequest:
+      description: Отменить активный QR СБП
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - type: object
+          required: [SbpQrId]
+          properties:
+            Command:
+              const: CancelSbpQr
+            SbpQrId: {type: string}
+    PayBySbpRequest:
+      description: Дождаться оплаты СБП и при наличии позиций пробить чек прихода
+      allOf:
+        - $ref: '#/components/schemas/ExecuteRequestBase'
+        - $ref: '#/components/schemas/ReceiptProperties'
+        - type: object
+          required: [Amount]
+          properties:
+            Command:
+              const: PayBySbp
+            Amount: {type: number, exclusiveMinimum: 0, multipleOf: 0.01}
+            SbpOrderId: {type: string}
+            SbpDescription: {type: string}
+            PrintQr: {type: boolean}
     PrintSbpQrRequest:
       description: Печать QR-кода оплаты СБП на ленте ККТ.
       allOf:
@@ -2066,9 +2200,12 @@ components:
         URL:
           type: string
           description: Ссылка на чек на сайте ОФД
+        SbpQrId: {type: string}
+        SbpStatus: {enum: [New, Pending, Paid, Cancelled, Expired, Error]}
+        SbpTrxId: {type: string}
         QRCode:
           type: string
-          description: Содержимое QR-кода чека (или ссылка СБП для PrintSbpQr)
+          description: Содержимое QR-кода чека (или ссылка СБП)
         Info:
           $ref: '#/components/schemas/KktInfo'
         Cash:

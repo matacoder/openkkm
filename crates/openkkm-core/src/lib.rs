@@ -16,3 +16,5 @@ pub use api::{CommandRequest, CommandResponse, ExecuteStatus};
 pub use config::{AppConfig, DeviceConfig, DeviceKind, TransportConfig};
 pub use driver::{DeviceDriver, DeviceHealth, DeviceStatusSnapshot};
 pub use error::{OpenKkmError, Result};
+
+pub mod sbp;

@@ -3,3 +3,4 @@
 packaging/linux/* text eol=lf
 packaging/linux/package/* text eol=lf
 packaging/fleet/* text eol=lf
+packaging/fleet/package/* text eol=lf

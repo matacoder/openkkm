@@ -40,7 +40,9 @@ pub struct PointState {
 }
 
 /// Версия формата файла состояния. Формат 1 (до истории) — просто объект «точка → состояние».
-pub const STATE_FORMAT: u64 = 2;
+pub const STATE_FORMAT: u64 = 3;
+mod manage;
+use manage::Registry;
 
 /// События точки в сводке парка.
 pub const RECENT_PER_POINT: usize = 3;
@@ -51,6 +53,8 @@ pub const MAX_EVENTS_RESPONSE: usize = 1000;
 
 #[derive(Debug, Default)]
 struct Store {
+    registry: Registry,
+    managed: bool,
     points: HashMap<String, PointState>,
     history: HashMap<String, VecDeque<FleetEvent>>,
     /// Набор проблем на последнем пересчёте (нет записи — точка ещё не пересчитывалась:
@@ -61,7 +65,7 @@ struct Store {
     /// `None` — неизвестно: уведомления выключены или файл состояния записан до появления
     /// этого поля; тогда после перезапуска исходным состоянием служит `known`.
     notified: Option<HashMap<String, KnownSet>>,
-    /// Недоставленные события по каналам уведомлений (`telegram`, `webhook`).
+    /// Недоставленные события по каналам уведомлений (`telegram`, `webhook`, `email`).
     outbox: BTreeMap<String, ChannelQueue>,
     /// Наибольшая длина очереди канала (`queue_size`).
     outbox_cap: usize,
@@ -103,6 +107,8 @@ struct SavedQueue {
 
 #[derive(Serialize)]
 struct SavedRef<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime: Option<&'a Registry>,
     format: u64,
     points: &'a HashMap<String, PointState>,
     history: &'a HashMap<String, VecDeque<FleetEvent>>,
@@ -115,6 +121,7 @@ struct SavedRef<'a> {
 
 #[derive(Deserialize)]
 struct Saved {
+    runtime: Option<Registry>,
     format: u64,
     #[serde(default)]
     points: HashMap<String, PointState>,
@@ -132,7 +139,7 @@ struct Saved {
 
 pub struct FleetState {
     cfg: FleetServerConfig,
-    index: HashMap<String, usize>,
+
     store: Mutex<Store>,
     dirty: AtomicBool,
     /// Сохранение целиком (проверка изменений, временный файл, переименование) — по одному.
@@ -143,12 +150,7 @@ pub struct FleetState {
 
 impl FleetState {
     pub fn new(cfg: FleetServerConfig) -> Arc<Self> {
-        let index = cfg
-            .points
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p.id.clone(), i))
-            .collect();
+        let registry = Registry::new(&cfg);
         let public_url = cfg
             .notify
             .as_ref()
@@ -156,20 +158,36 @@ impl FleetState {
             .and_then(|u| parse_public_url(u).ok());
         Arc::new(Self {
             cfg,
-            index,
-            store: Mutex::new(Store::default()),
+            store: Mutex::new(Store {
+                registry,
+                ..Store::default()
+            }),
             dirty: AtomicBool::new(false),
             save: Mutex::new(()),
             public_url,
         })
     }
 
+    /// Исходный файл конфигурации. Рабочий состав парка хранится в Store.
     pub fn config(&self) -> &FleetServerConfig {
         &self.cfg
     }
 
-    fn point(&self, id: &str) -> Option<&PointConfig> {
-        self.index.get(id).and_then(|i| self.cfg.points.get(*i))
+    pub(crate) fn managed_ids(&self) -> Option<std::collections::HashSet<String>> {
+        let store = self.lock();
+        store
+            .managed
+            .then(|| store.registry.points.keys().cloned().collect())
+    }
+
+    pub fn point_count(&self) -> usize {
+        self.lock().registry.points.len()
+    }
+    fn point(&self, id: &str) -> Option<PointConfig> {
+        self.lock().registry.points.get(id).cloned()
+    }
+    pub(crate) fn muted(&self, id: &str, now: DateTime<Utc>) -> bool {
+        self.lock().registry.muted(id, now)
     }
 
     /// Название точки для страниц и уведомлений (пустое — идентификатор).
@@ -209,6 +227,7 @@ impl FleetState {
         } else {
             Saved {
                 format: 1,
+                runtime: None,
                 points: serde_json::from_value(raw).map_err(broken)?,
                 history: HashMap::new(),
                 known: HashMap::new(),
@@ -218,13 +237,18 @@ impl FleetState {
         };
         let now = Utc::now();
         let mut store = self.lock();
+        if let Some(registry) = saved.runtime {
+            registry.validate(&self.cfg)?;
+            store.registry = registry;
+            store.managed = true;
+        }
         for (id, st) in saved.points {
-            if self.index.contains_key(&id) {
+            if store.registry.points.contains_key(&id) {
                 store.points.insert(id, st);
             }
         }
         for (id, mut events) in saved.history {
-            if self.index.contains_key(&id) {
+            if store.registry.points.contains_key(&id) {
                 events.make_contiguous().sort_by_key(|e| e.at);
                 prune(&mut events, &self.cfg.history, now);
                 store.history.insert(id, events);
@@ -233,25 +257,28 @@ impl FleetState {
         // Ключи пересобираются: в прежних версиях у ступеней одной проблемы (срок ФН
         // истекает/истёк) ключи были разные.
         for (id, known) in saved.known {
-            if self.index.contains_key(&id) {
+            if store.registry.points.contains_key(&id) {
                 store.known.insert(id, rekey(known));
             }
         }
         store.notified = saved.notified.map(|n| {
             n.into_iter()
-                .filter(|(id, _)| self.index.contains_key(id))
+                .filter(|(id, _)| store.registry.points.contains_key(id))
                 .map(|(id, set)| (id, rekey(set)))
                 .collect()
         });
         // Очереди каналов: длина ограничивается при регистрации каналов (`queue_size`).
         let Store {
-            outbox, next_seq, ..
+            outbox,
+            next_seq,
+            registry,
+            ..
         } = &mut *store;
         outbox.clear();
         for (name, q) in saved.outbox {
             let mut items = VecDeque::new();
             for a in q.events {
-                if self.index.contains_key(&a.point_id) {
+                if registry.points.contains_key(&a.point_id) {
                     *next_seq = next_seq.saturating_add(1);
                     items.push_back((*next_seq, a));
                 }
@@ -272,17 +299,18 @@ impl FleetState {
     /// периодически, поэтому «нет связи» фиксируется и без входящих «пульсов».
     /// Возвращает текущие проблемы каждой точки (для уведомлений).
     pub fn evaluate(&self, now: DateTime<Utc>) -> Vec<(String, Vec<Problem>)> {
-        let mut out = Vec::with_capacity(self.cfg.points.len());
+        let mut out = Vec::new();
         let mut changed = false;
         {
             let mut guard = self.lock();
             let Store {
+                registry,
                 points,
                 history,
                 known,
                 ..
             } = &mut *guard;
-            for p in &self.cfg.points {
+            for p in registry.points.values() {
                 let problems = detect(
                     points.get(&p.id).map(|s| (&s.heartbeat, s.received_at)),
                     &self.cfg.thresholds,
@@ -349,6 +377,11 @@ impl FleetState {
                 })
         };
         let mut store = self.lock();
+        let managed = store.managed;
+        let mut sets = sets;
+        if managed {
+            sets.retain(|id, _| store.registry.points.contains_key(id));
+        }
         let mut changed = store.notified.as_ref().is_none_or(|old| {
             old.len() != sets.len()
                 || sets
@@ -361,10 +394,16 @@ impl FleetState {
         if !alerts.is_empty() {
             let cap = store.outbox_cap.max(1);
             let Store {
-                outbox, next_seq, ..
+                outbox,
+                next_seq,
+                registry,
+                ..
             } = &mut *store;
             for (name, q) in outbox.iter_mut() {
-                for a in alerts.iter() {
+                for a in alerts.iter().filter(|a| {
+                    (!managed || registry.points.contains_key(&a.point_id))
+                        && !registry.muted(&a.point_id, a.at)
+                }) {
                     if q.items.len() >= cap {
                         q.items.pop_front();
                         if q.dropped == 0 {
@@ -498,8 +537,8 @@ impl FleetState {
 
     /// История точки, новые события первыми; `None` — точки нет в конфигурации.
     pub fn point_history(&self, id: &str) -> Option<Vec<FleetEvent>> {
-        self.point(id)?;
         let store = self.lock();
+        store.registry.points.get(id)?;
         Some(
             store
                 .history
@@ -582,6 +621,7 @@ impl FleetState {
                 .collect();
             serde_json::to_string(&SavedRef {
                 format: STATE_FORMAT,
+                runtime: store.managed.then_some(&store.registry),
                 points: &store.points,
                 history: &store.history,
                 known: &store.known,
@@ -635,6 +675,7 @@ pub async fn stop_and_persist(
 
 pub fn router(state: Arc<FleetState>) -> Router {
     Router::new()
+        .merge(manage::routes(state.clone()))
         .route("/health", get(|| async { Json(json!({ "status": "ok" })) }))
         .route(HEARTBEAT_PATH, post(heartbeat))
         .route("/api/v1/points", get(points_json))
@@ -658,11 +699,11 @@ async fn security_headers(req: axum::extract::Request, next: axum::middleware::N
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'"),
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'"),
     );
     h.insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static("same-origin"),
     );
     res
 }
@@ -764,10 +805,13 @@ async fn heartbeat(State(st): State<Arc<FleetState>>, headers: HeaderMap, body: 
         );
     }
     let token = bearer(&headers).unwrap_or_default();
+    let mut store = st.lock();
     let point = is_valid_point_id(&hb.point_id)
-        .then(|| st.point(&hb.point_id))
+        .then(|| store.registry.points.get(&hb.point_id).cloned())
         .flatten();
-    let expected = point.map_or_else(dummy_hash, |p| p.token_sha256.clone());
+    let expected = point
+        .as_ref()
+        .map_or_else(dummy_hash, |p| p.token_sha256.clone());
     let token_ok = token_matches(token, &expected);
     let Some(point) = point.filter(|_| token_ok) else {
         // В журнал — только корректный идентификатор, никогда не токен.
@@ -781,7 +825,6 @@ async fn heartbeat(State(st): State<Arc<FleetState>>, headers: HeaderMap, body: 
     };
     let now = Utc::now();
     {
-        let mut store = st.lock();
         if let Some(prev) = store.points.get(&point.id) {
             if now - prev.received_at < Duration::seconds(MIN_HEARTBEAT_INTERVAL_SECS) {
                 return error(StatusCode::TOO_MANY_REQUESTS, "Слишком частые сообщения");
@@ -800,7 +843,7 @@ async fn heartbeat(State(st): State<Arc<FleetState>>, headers: HeaderMap, body: 
     Json(HeartbeatResponse {
         accepted: true,
         server_time: now,
-        update_window: st.cfg.update_window_for(point),
+        update_window: store.registry.window(&point),
     })
     .into_response()
 }
@@ -836,6 +879,7 @@ pub struct FleetView {
 fn build_point_view(
     st: &FleetState,
     p: &PointConfig,
+    window: Option<UpdateWindow>,
     state: Option<&PointState>,
     recent_events: Vec<FleetEvent>,
     now: DateTime<Utc>,
@@ -845,7 +889,7 @@ fn build_point_view(
         &st.cfg.thresholds,
         now,
     );
-    let window = st.cfg.update_window_for(p);
+
     PointView {
         id: p.id.clone(),
         name: p.name.clone(),
@@ -870,12 +914,27 @@ pub fn point_detail(
     id: &str,
     now: DateTime<Utc>,
 ) -> Option<(PointView, Vec<FleetEvent>)> {
-    let p = st.point(id)?;
-    let history = st.point_history(id)?;
-    let state = st.lock().points.get(id).cloned();
+    let (p, window, state, history) = {
+        let s = st.lock();
+        let p = s.registry.points.get(id)?;
+        let history: Vec<_> = s
+            .history
+            .get(id)
+            .into_iter()
+            .flatten()
+            .rev()
+            .cloned()
+            .collect();
+        (
+            p.clone(),
+            s.registry.window(p),
+            s.points.get(id).cloned(),
+            history,
+        )
+    };
     let recent = history.iter().take(RECENT_PER_POINT).cloned().collect();
     Some((
-        build_point_view(st, p, state.as_ref(), recent, now),
+        build_point_view(st, &p, window, state.as_ref(), recent, now),
         history,
     ))
 }
@@ -884,13 +943,20 @@ pub fn point_detail(
 pub fn fleet_view(st: &FleetState, now: DateTime<Utc>) -> FleetView {
     let snapshot = st.snapshot();
     let mut recent = st.recent_per_point(RECENT_PER_POINT);
-    let mut points: Vec<PointView> = st
-        .cfg
+    let configured = st.lock().registry.clone();
+    let mut points: Vec<PointView> = configured
         .points
-        .iter()
+        .values()
         .map(|p| {
             let events = recent.remove(&p.id).unwrap_or_default();
-            build_point_view(st, p, snapshot.get(&p.id), events, now)
+            build_point_view(
+                st,
+                p,
+                configured.window(p),
+                snapshot.get(&p.id),
+                events,
+                now,
+            )
         })
         .collect();
     let rank = |p: &PointView| match p.problems.first().map(|x| x.severity) {
@@ -998,7 +1064,7 @@ pub fn esc(s: &str) -> String {
     out
 }
 
-const PAGE_STYLE: &str = "body{font-family:system-ui,sans-serif;margin:16px;color:#1b1f24;background:#f6f7f9}\
+const PAGE_STYLE: &str = "#manage{background:white;border:1px solid #d6dde5;border-radius:10px;padding:14px;margin:12px 0}#manage summary{cursor:pointer;font-weight:600}.editors{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:18px}#manage label:not([hidden]){display:block;margin:8px 0}#manage input,#manage select,#manage button{font:inherit;padding:5px;border:1px solid #95a7bb;border-radius:5px;max-width:100%;box-sizing:border-box}#manage button{cursor:pointer;margin:6px 0;background:#edf5ff}#manage fieldset{border:1px solid #d6dde5;min-width:0}#secret{background:#fff3ca;padding:10px}#secret input{width:100%}body{font-family:system-ui,sans-serif;margin:16px;color:#1b1f24;background:#f6f7f9}\
 h1{font-size:22px;margin:0 0 4px}.muted{color:#5b6470;font-size:13px}\
 .sum{display:flex;gap:12px;flex-wrap:wrap;margin:12px 0}.sum div{background:#fff;border:1px solid #d9dde3;border-radius:8px;padding:8px 12px}\
 table{border-collapse:collapse;width:100%;background:#fff;font-size:14px}th,td{border-bottom:1px solid #e3e6ea;padding:6px 8px;text-align:left;vertical-align:top}\
@@ -1082,8 +1148,13 @@ fn render_events_table(events: &[FleetEvent], names: Option<&HashMap<&str, &str>
 }
 
 fn page(title: &str, body: &str) -> String {
+    let refresh = if title == "Парк касс OpenKKM" {
+        ""
+    } else {
+        r#"<meta http-equiv="refresh" content="60">"#
+    };
     format!(
-        "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"refresh\" content=\"60\"><title>{}</title><style>{PAGE_STYLE}</style></head><body>{body}</body></html>",
+        "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">{refresh}<title>{}</title><style>{PAGE_STYLE}</style></head><body>{body}</body></html>",
         esc(title)
     )
 }
@@ -1206,7 +1277,10 @@ pub fn render_page(view: &FleetView) -> String {
         view.offline,
         render_events_table(&view.recent_events, Some(&names)),
     );
-    page("Парк касс OpenKKM", &body)
+    page(
+        "Парк касс OpenKKM",
+        &format!("{}{}", include_str!("server/manage.html"), body),
+    )
 }
 
 async fn points_page(State(st): State<Arc<FleetState>>, headers: HeaderMap) -> Response {
@@ -1981,5 +2055,236 @@ token_sha256 = "{}"
             esc("<a href=\"x\">'&'</a>"),
             "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;"
         );
+    }
+
+    async fn manage_call(
+        app: &Router,
+        method: &str,
+        path: &str,
+        data: serde_json::Value,
+        status: StatusCode,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let req = Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/manage/{path}"))
+            .header(header::AUTHORIZATION, format!("Bearer {ADMIN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(data.to_string()))?;
+        let (actual, text) = call(app, req).await?;
+        assert_eq!(actual, status, "{path}: {text}");
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    #[tokio::test]
+    async fn management_authorization_and_origin() -> TestResult {
+        let app = router(state()?);
+        for (auth, origin, status) in [
+            (None, None, StatusCode::UNAUTHORIZED),
+            (
+                Some(ADMIN),
+                Some("https://evil.example"),
+                StatusCode::FORBIDDEN,
+            ),
+            (Some(ADMIN), Some("null"), StatusCode::FORBIDDEN),
+            (Some(ADMIN), None, StatusCode::FORBIDDEN),
+            (
+                Some(ADMIN),
+                Some("https://fleet.example"),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let mut req =
+                Request::put("/api/v1/manage/groups/test").header(header::HOST, "fleet.example");
+            if let Some(t) = auth {
+                req = req.header(
+                    header::AUTHORIZATION,
+                    format!(
+                        "Basic {}",
+                        base64::engine::general_purpose::STANDARD.encode(format!("admin:{t}"))
+                    ),
+                );
+            }
+            if let Some(o) = origin {
+                req = req.header(header::ORIGIN, o);
+            }
+            assert_eq!(call(&app, req.body(Body::empty())?).await?.0, status);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manage_persist_rotate_bulk_and_delete() -> TestResult {
+        use StatusCode as S;
+        let dir = temp_dir("manage")?;
+        let path = dir.join("state.json");
+        let mut cfg = state()?.config().clone();
+        cfg.state_file = path.clone();
+        let st = FleetState::new(cfg.clone());
+        std::fs::write(&path, r#"{"format":2,"points":{}}"#)?;
+        st.load(&path)?;
+        let app = router(st.clone());
+        let window = json!({"start":"01:00","end":"03:00","days":[1,2]});
+        manage_call(
+            &app,
+            "PUT",
+            "groups/north",
+            json!({"update_window":window}),
+            S::OK,
+        )
+        .await?;
+        manage_call(
+            &app,
+            "PUT",
+            "groups/bad",
+            json!({"update_window":{"start":"25:00","end":"03:00"}}),
+            S::BAD_REQUEST,
+        )
+        .await?;
+        manage_call(
+            &app,
+            "PUT",
+            "points/new",
+            json!({"group":"unknown","generate_token":true}),
+            S::NOT_FOUND,
+        )
+        .await?;
+        let reply = manage_call(
+            &app,
+            "PUT",
+            "points/new",
+            json!({"name":"<Север>","group":"north","generate_token":true}),
+            S::OK,
+        )
+        .await?;
+        let first = reply["token"].as_str().ok_or("нет токена")?;
+        let reply = manage_call(&app, "POST", "points/new/rotate-token", json!({}), S::OK).await?;
+        let second = reply["token"].as_str().ok_or("нет токена")?;
+        assert_ne!(first, second);
+        let body = serde_json::to_vec(&hb("new", vec![]))?;
+        assert_eq!(
+            call(&app, post(Some(first), body.clone())?).await?.0,
+            S::UNAUTHORIZED
+        );
+        let (status, response) = call(&app, post(Some(second), body)?).await?;
+        assert_eq!(status, S::OK);
+        assert!(response.contains("01:00"));
+        manage_call(&app, "DELETE", "groups/north", json!({}), S::CONFLICT).await?;
+        manage_call(
+            &app,
+            "POST",
+            "bulk",
+            json!({"action":"move_group","point_ids":["new","missing"],"target_group":"msk"}),
+            S::NOT_FOUND,
+        )
+        .await?;
+        let reply = manage_call(
+            &app,
+            "POST",
+            "groups/north/bulk",
+            json!({"action":"mute","minutes":30}),
+            S::OK,
+        )
+        .await?;
+        assert_eq!(reply, json!({"ok":true,"affected":1,"point_ids":["new"]}));
+        let reply = manage_call(&app, "GET", "config", json!({}), S::OK)
+            .await?
+            .to_string();
+        assert!(!reply.contains("token") && !reply.contains(second));
+        let raw = std::fs::read_to_string(&path)?;
+        assert!(!raw.contains(second) && !raw.contains(first) && raw.contains(&sha256_hex(second)));
+        let restored = FleetState::new(cfg.clone());
+        assert_eq!(restored.load(&path)?, 1);
+        assert!(restored.muted("new", Utc::now()));
+        restored.register_outbox(&[notify::CHANNEL_EMAIL, notify::CHANNEL_TELEGRAM], 10);
+        let mut debouncer = notify::Debouncer::new(notify::DebounceSettings {
+            min_severity: Severity::Error,
+            confirm_cycles: 1,
+            confirm_delay: Duration::zero(),
+        });
+        let now = Utc::now();
+        let problem = Problem {
+            kind: "offline",
+            severity: Severity::Error,
+            num_device: None,
+            message: "Нет связи".into(),
+        };
+        let results = vec![
+            ("new".to_string(), vec![problem.clone()]),
+            ("spb-001".to_string(), vec![problem]),
+        ];
+        let alerts = debouncer.observe_fleet(&restored, &results, now);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].point_id, "spb-001");
+        for channel in [notify::CHANNEL_EMAIL, notify::CHANNEL_TELEGRAM] {
+            assert_eq!(restored.outbox_len(channel), 1);
+        }
+        let app = router(restored.clone());
+        manage_call(
+            &app,
+            "POST",
+            "bulk",
+            json!({"action":"mute","group":"north","minutes":0}),
+            S::OK,
+        )
+        .await?;
+        assert!(!restored.muted("new", Utc::now()));
+        assert!(debouncer
+            .observe_fleet(&restored, &results, Utc::now())
+            .is_empty());
+        for value in [window, json!(null)] {
+            manage_call(
+                &app,
+                "POST",
+                "bulk",
+                json!({"action":"set_window","point_ids":["new","new"],"update_window":value}),
+                S::OK,
+            )
+            .await?;
+            assert_eq!(
+                restored
+                    .point("new")
+                    .and_then(|p| p.update_window)
+                    .is_none(),
+                value.is_null()
+            );
+        }
+        manage_call(
+            &app,
+            "POST",
+            "bulk",
+            json!({"action":"move_group","point_ids":["new"],"target_group":"msk"}),
+            S::OK,
+        )
+        .await?;
+        restored.evaluate(Utc::now());
+        restored.evaluate(Utc::now() + Duration::days(1));
+        assert!(restored.point_history("new").is_some_and(|h| !h.is_empty()));
+        manage_call(
+            &app,
+            "POST",
+            "groups/msk/bulk",
+            json!({"action":"clear_history"}),
+            S::OK,
+        )
+        .await?;
+        assert_eq!(restored.point_history("new").map(|v| v.len()), Some(0));
+        manage_call(
+            &app,
+            "DELETE",
+            "groups/msk",
+            json!({"detach_points":true}),
+            S::OK,
+        )
+        .await?;
+        assert_eq!(restored.point("new").and_then(|p| p.group), None);
+        for id in ["new", "msk-001"] {
+            manage_call(&app, "DELETE", &format!("points/{id}"), json!({}), S::OK).await?;
+        }
+        let last = FleetState::new(cfg);
+        assert_eq!(last.load(&path)?, 0);
+        assert_eq!(last.point_count(), 1);
+        assert!(last.point_history("new").is_none());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

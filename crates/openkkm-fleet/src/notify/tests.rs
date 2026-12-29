@@ -961,3 +961,207 @@ fn deferred_event_that_disappears_is_counted_as_dropped() -> TestResult {
     assert_eq!(dropped(&st), Some(1));
     Ok(())
 }
+
+fn email_cfg(port: u16) -> String {
+    format!(
+        r#"[notify.email]
+smtp_host="127.0.0.1"
+smtp_port={port}
+tls="none"
+from="fleet@example.org"
+to=["a@example.org","b@example.org"]
+username="sender"
+password="secret-pass"
+"#
+    )
+}
+
+#[test]
+fn email_defaults_and_injection() -> TestResult {
+    let base = email_cfg(123)
+        .replace("smtp_port=123\n", "")
+        .replace("tls=\"none\"\n", "");
+    for (mode, port) in [("", 587), ("tls", 465), ("none", 25)] {
+        let text = if mode.is_empty() {
+            base.clone()
+        } else {
+            format!("{base}tls=\"{mode}\"")
+        };
+        let cfg = notify_cfg(&text)?.email.ok_or("нет почты")?;
+        assert_eq!(cfg.smtp_port, port);
+        assert!(!format!("{cfg:?}").contains("secret-pass"));
+    }
+    for field in [
+        "127.0.0.1",
+        "sender",
+        "fleet@example.org",
+        "a@example.org",
+        "secret-pass",
+    ] {
+        for ctl in [r"\r", r"\n", r"\u0000"] {
+            let err = notify_cfg(&base.replace(field, &format!("{field}{ctl}")))
+                .err()
+                .ok_or("принят управляющий символ")?;
+            assert!(!err.contains("secret-pass"));
+        }
+    }
+    for extra in [
+        "subject_prefix=\"x\\nBcc: y\"",
+        "password_env=\"X\"",
+        "unknown=1",
+        "smtp_port=0",
+    ] {
+        assert!(notify_cfg(&format!("{base}{extra}")).is_err());
+    }
+    let mut cfg = notify_cfg(&email_cfg(123))?;
+    cfg.allow_insecure_http = false;
+    assert!(cfg.validate().is_err());
+    assert_eq!(smtp::stuff(".один\r\n..два\r\n."), "..один\r\n...два\r\n..");
+    Ok(())
+}
+
+#[tokio::test]
+async fn smtp_protocol_retries_and_redaction() -> TestResult {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let ch = channels(&email_cfg(listener.local_addr()?.port()))?;
+    let server = tokio::spawn(async move {
+        for status in [451, 235, 535] {
+            let (socket, _) = listener.accept().await?;
+            let mut socket = BufReader::new(socket);
+            socket.write_all(b"220 localhost\r\n").await?;
+            let mut buf = String::new();
+            socket.read_line(&mut buf).await?;
+            assert!(buf.starts_with("EHLO "));
+            socket
+                .write_all(b"250-localhost\r\n250 AUTH PLAIN LOGIN\r\n")
+                .await?;
+            buf.clear();
+            socket.read_line(&mut buf).await?;
+            assert_eq!(
+                buf,
+                format!("AUTH PLAIN {}\r\n", B64.encode(b"\0sender\0secret-pass"))
+            );
+            socket
+                .write_all(format!("{status} secret-pass\r\n").as_bytes())
+                .await?;
+            if status != 235 {
+                continue;
+            }
+            for (cmd, code) in [
+                ("MAIL FROM:<fleet@example.org>", 250),
+                ("RCPT TO:<a@example.org>", 250),
+                ("RCPT TO:<b@example.org>", 250),
+                ("DATA", 354),
+            ] {
+                buf.clear();
+                socket.read_line(&mut buf).await?;
+                assert_eq!(buf, format!("{cmd}\r\n"));
+                socket
+                    .write_all(format!("{code} OK\r\n").as_bytes())
+                    .await?;
+            }
+            buf.clear();
+            while !buf.ends_with("\r\n.\r\n") {
+                assert_ne!(socket.read_line(&mut buf).await?, 0);
+            }
+            let (headers, body) = buf.split_once("\r\n\r\n").ok_or("нет тела")?;
+            assert!(headers.contains("Content-Transfer-Encoding: base64"));
+            let encoded = headers
+                .split("Subject: =?UTF-8?B?")
+                .nth(1)
+                .and_then(|v| v.split("?=").next())
+                .ok_or("нет темы")?;
+            assert!(String::from_utf8(B64.decode(encoded)?)?.contains("[OpenKKM Парк]"));
+            assert!(String::from_utf8(
+                B64.decode(body.trim_end_matches("\r\n.\r\n").replace("\r\n", ""))?
+            )?
+            .contains("проверка уведомлений"));
+            socket.write_all(b"250 OK\r\n").await?;
+            buf.clear();
+            socket.read_line(&mut buf).await?;
+            assert_eq!(buf, "QUIT\r\n");
+            socket.write_all(b"221 OK\r\n").await?;
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    });
+    let mut result = ch.send_test().await;
+    result.pop().ok_or("нет результата")?.1?;
+    let err = ch
+        .send_test()
+        .await
+        .pop()
+        .ok_or("нет результата")?
+        .1
+        .err()
+        .ok_or("ожидался отказ")?;
+    assert!(err.contains("535") && !err.contains("secret-pass"));
+    server.await?.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn smtp_outbox_survives_restart_and_stops_on_permanent_failure() -> TestResult {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let cfg = email_cfg(listener.local_addr()?.port());
+    let st = fleet(&cfg)?;
+    let tasks = spawn_senders(st.clone(), fleet_channels(&st)?, senders(0, 60));
+    st.commit_alerts(HashMap::new(), &mut [alert("p-0", AlertKind::Problem)], 0);
+    for _ in 0..3 {
+        let (mut socket, _) =
+            tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
+        socket.write_all(b"421 busy\r\n").await?;
+    }
+    for task in tasks {
+        task.abort();
+        let _ = task.await;
+    }
+    let path = std::env::temp_dir().join(crate::auth::generate_token()?);
+    st.persist_if_dirty(&path)?;
+    let restarted = fleet(&cfg)?;
+    restarted.load(&path)?;
+    std::fs::remove_file(path)?;
+    assert_eq!(restarted.outbox_len(CHANNEL_EMAIL), 1);
+    let tasks = spawn_senders(
+        restarted.clone(),
+        fleet_channels(&restarted)?,
+        senders(0, 60),
+    );
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
+    socket.write_all(b"554 rejected\r\n").await?;
+    assert!(wait_for(|| restarted.outbox_len(CHANNEL_EMAIL) == 0).await);
+    for task in tasks {
+        task.abort();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn smtp_starttls_refusal_never_sends_credentials() -> TestResult {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let ch =
+        channels(&email_cfg(listener.local_addr()?.port()).replace("\"none\"", "\"starttls\""))?;
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await?;
+        let mut io = BufReader::new(socket);
+        io.write_all(b"220 localhost\r\n").await?;
+        let mut line = String::new();
+        io.read_line(&mut line).await?;
+        assert!(line.starts_with("EHLO "));
+        io.write_all(b"250-STARTTLS\r\n250 AUTH PLAIN\r\n").await?;
+        line.clear();
+        io.read_line(&mut line).await?;
+        assert_eq!(line, "STARTTLS\r\n");
+        io.write_all(b"502 unavailable\r\n").await?;
+        line.clear();
+        assert_eq!(io.read_line(&mut line).await?, 0);
+        Ok::<_, std::io::Error>(())
+    });
+    let outcome = ch.send_test().await.pop().ok_or("нет результата")?.1;
+    assert!(outcome.is_err_and(|e| e.contains("502")));
+    server.await??;
+    Ok(())
+}

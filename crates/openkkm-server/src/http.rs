@@ -730,6 +730,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/tls/install-cert", post(install_tls_cert))
         .route("/api/telemetry/diag-now", post(diag_now))
         .route("/api/telemetry", get(get_telemetry).post(set_telemetry))
+        .route("/sbp-display", get(sbp_display))
+        .route("/api/sbp", get(get_sbp).post(set_sbp))
+        .route("/api/sbp/active", get(active_sbp))
+        .route("/api/sbp/emulator/{qr_id}/pay", post(pay_emulator))
+        .route("/api/sbp/emulator/{qr_id}/cancel", post(cancel_emulator))
         .route("/api/fleet", get(get_fleet).post(set_fleet))
         .route("/api/fleet/test", post(test_fleet))
         .route("/api/autostart", get(get_autostart).post(set_autostart))
@@ -1623,7 +1628,67 @@ async fn update_config(
     }
 }
 
-/// Real-time Server-Sent Events (SSE) stream of barcode scans, device status changes, and updates.
+async fn sbp_display() -> Html<&'static str> {
+    Html(include_str!("sbp_display.html"))
+}
+async fn get_sbp(State(state): State<AppState>) -> Response {
+    let mut c = state.manager.config_snapshot().await.sbp;
+    c.secret_token.clear();
+    let mut data = json!(c);
+    if let Some(obj) = data.as_object_mut() {
+        obj.remove("secret_token");
+    }
+    Json(data).into_response()
+}
+async fn set_sbp(State(state): State<AppState>, Json(input): Json<serde_json::Value>) -> Response {
+    let Ok(c) = serde_json::from_value(input) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"Неверный формат настроек СБП"})),
+        )
+            .into_response();
+    };
+    match state.manager.save_sbp(c).await {
+        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error":e}))).into_response(),
+    }
+}
+async fn active_sbp(State(state): State<AppState>) -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(state.manager.active_sbp().await),
+    )
+        .into_response()
+}
+async fn pay_emulator(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    emulate(state, id, headers, false).await
+}
+async fn cancel_emulator(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    emulate(state, id, headers, true).await
+}
+async fn emulate(state: AppState, id: String, headers: HeaderMap, cancel: bool) -> Response {
+    // При наличии Origin общий фильтр уже проверил CSRF. Для эмулятора Origin обязателен.
+    if !headers
+        .get(header::ORIGIN)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(is_local_origin)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match state.manager.emulate_sbp(&id, cancel).await {
+        Ok(status) => Json(json!({"status":status})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error":e}))).into_response(),
+    }
+}
+/// События устройств, платежей СБП и обновлений.
 async fn events_sse_stream(
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {

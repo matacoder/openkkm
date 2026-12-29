@@ -1819,6 +1819,8 @@ mod tests {
         let mut assets = release_assets(&[
             "openkkm-fleet-server-windows-x86_64.exe",
             "openkkm-fleet-server-linux-x86_64",
+            "openkkm-fleet_0.9.3_amd64.deb",
+            "openkkm-fleet-0.9.3-1.x86_64.rpm",
             "openkkm-linux-x86_64-packaging.tar.gz",
             "openkkm_0.8.1_amd64.deb",
             "openkkm-0.8.1-1.x86_64.rpm",
@@ -1856,6 +1858,8 @@ mod tests {
         let assets = release_assets(&[
             "openkkm-fleet-server-windows-x86_64.exe",
             "openkkm-fleet-server-linux-x86_64",
+            "openkkm-fleet_0.9.3_amd64.deb",
+            "openkkm-fleet-0.9.3-1.x86_64.rpm",
             "openkkm-server-linux-x86_64.sig",
             "SHA256SUMS.txt",
         ]);

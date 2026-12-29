@@ -278,7 +278,8 @@ pub fn diagnose_drivers() -> DriversDiagnosticReport {
         links: vec![
             DriverLink {
                 label: "Торговый эквайринг СберБизнес".to_string(),
-                url: "https://www.sberbank.ru/ru/s_m_business/bankingservice/acquiring_total".to_string(),
+                url: "https://www.sberbank.ru/ru/s_m_business/bankingservice/acquiring_total"
+                    .to_string(),
                 note: "Подключение терминалов Сбербанка и поддержка UPOS".to_string(),
             },
             DriverLink {
@@ -368,7 +369,14 @@ pub fn diagnose_drivers() -> DriversDiagnosticReport {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         openkkm_version: env!("CARGO_PKG_VERSION").to_string(),
-        drivers: vec![atol_item, inpas_item, shtrih_item, sber_item, lm_chz_item, usb_vcp_item],
+        drivers: vec![
+            atol_item,
+            inpas_item,
+            shtrih_item,
+            sber_item,
+            lm_chz_item,
+            usb_vcp_item,
+        ],
         usb_ports,
     }
 }

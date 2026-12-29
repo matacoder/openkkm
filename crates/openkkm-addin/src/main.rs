@@ -167,6 +167,8 @@ pub fn is_money_command(cmd: &str) -> bool {
     matches!(
         cmd,
         "RegisterCheck"
+            | "PayBySbp"
+            | "CreateSbpQr"
             | "PayByPaymentCard"
             | "ReturnPaymentByPaymentCard"
             | "CancelPaymentByPaymentCard"

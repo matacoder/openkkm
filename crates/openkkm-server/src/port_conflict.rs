@@ -3045,7 +3045,10 @@ mod tests {
             assert_eq!(launch.args, own_args);
             let started = me.started_unix_ms.ok_or("время запуска не прочитано")?;
             let now = chrono::Utc::now().timestamp_millis();
-            assert!(started <= now && now - started < 24 * 3600 * 1000, "{started}");
+            assert!(
+                started <= now && now - started < 24 * 3600 * 1000,
+                "{started}"
+            );
             // Повторное чтение даёт тот же процесс.
             let again = find_port_owners(port);
             let me2 = again

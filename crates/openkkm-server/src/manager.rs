@@ -68,6 +68,10 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     // Составные и обрабатываемые сервером команды устройств.
     "CloseShiftWithSettlement",
     "PrintSlip",
+    "CreateSbpQr",
+    "GetSbpStatus",
+    "CancelSbpQr",
+    "PayBySbp",
     "PrintSbpQr",
     "OnOffUnut",
     // ККТ.
@@ -590,6 +594,8 @@ fn is_money_command(cmd: &str) -> bool {
     matches!(
         cmd,
         "RegisterCheck"
+            | "PayBySbp"
+            | "CreateSbpQr"
             | "PayByPaymentCard"
             | "ReturnPaymentByPaymentCard"
             | "CancelPaymentByPaymentCard"
@@ -1305,6 +1311,7 @@ fn autostart_active_on(s: &crate::autostart::AutostartSnapshot, windows: bool) -
 /// Central supervisor coordinating per-device actors, idempotency journal,
 /// Permit Mode (Честный ЗНАК), and dynamic configuration persistence.
 pub struct DeviceManager {
+    sbp: tokio::sync::Mutex<sbp::Sessions>,
     config_path: Option<PathBuf>,
     config: RwLock<AppConfig>,
     lifecycle: Arc<RwLock<()>>,
@@ -1413,6 +1420,7 @@ impl DeviceManager {
             permit_client,
             telemetry,
             audit,
+            sbp: Default::default(),
             events_tx,
             stopping_tx: watch::channel(false).0,
             discovery_lock: tokio::sync::Mutex::new(()),
@@ -4313,7 +4321,18 @@ impl DeviceManager {
         } else {
             (None, Some(self.lifecycle.clone().read_owned().await))
         };
-        let Some(target_num) = self.resolve_device(&req) else {
+        let standalone = matches!(cmd_name.as_str(), "GetSbpStatus" | "CancelSbpQr")
+            || (matches!(cmd_name.as_str(), "CreateSbpQr" | "PayBySbp")
+                && req.check_strings.is_none()
+                && req.type_check.is_none()
+                && !req
+                    .print_qr
+                    .unwrap_or(self.config.read().await.sbp.auto_print_qr));
+        let Some(target_num) = (if standalone {
+            Some(req.num_device)
+        } else {
+            self.resolve_device(&req)
+        }) else {
             let err_msg = format!(
                 "Подходящее устройство не найдено (NumDevice={}, InnKkm={:?}, KktNumber={:?})",
                 req.num_device, req.inn_kkm, req.kkt_number
@@ -4378,7 +4397,17 @@ impl DeviceManager {
         // Сбербанка — 180 с); ожидание ответа HTTP-клиенту — не меньше этого тайм-аута.
         let client_timeout = req.timeout.filter(|v| *v > 0);
         req.timeout = client_timeout;
-        let wait_secs = self.response_wait_secs(&req, target_num, default_timeout);
+        let wait_secs = if cmd_name == "PayBySbp" {
+            // Оставляем время на регистрацию, последний опрос, отмену и отправку чека.
+            let ttl = self.config.read().await.sbp.qr_ttl_secs;
+            client_timeout
+                .unwrap_or(ttl)
+                .min(ttl)
+                .min(MAX_COMMAND_TIMEOUT_SECS)
+                + 45
+        } else {
+            self.response_wait_secs(&req, target_num, default_timeout)
+        };
         let mgr = Arc::clone(self);
         let req_clone = req.clone();
         let id_for_task = id_cmd.clone();
@@ -4721,6 +4750,39 @@ impl DeviceManager {
             "OnOffUnut" => return self.handle_on_off_unit(&req).await,
             _ => {}
         }
+
+        let pay = req.command == "PayBySbp";
+        if matches!(
+            req.command.as_str(),
+            "GetSbpStatus" | "CancelSbpQr" | "CreateSbpQr"
+        ) || pay && req.check_strings.is_none() && req.type_check.is_none()
+        {
+            return self.run_sbp(&req, pay).await;
+        }
+        if pay {
+            if let Err(e) = sbp::prepare(&mut req) {
+                return CommandResponse::error(
+                    "PayBySbp",
+                    id_cmd,
+                    target_num,
+                    ExecuteStatus::Error,
+                    e,
+                );
+            }
+        }
+        let mut resp = self.execute_prepared(target_num, req, pay).await;
+        if pay {
+            resp.command = "PayBySbp".into()
+        }
+        resp
+    }
+    async fn execute_prepared(
+        &self,
+        target_num: u32,
+        mut req: CommandRequest,
+        pay: bool,
+    ) -> CommandResponse {
+        let id_cmd = req.id_command.clone().unwrap_or_default();
         if let Err(e) = validate_acquiring_amount(&mut req) {
             return CommandResponse::from_error(&req.command, &id_cmd, target_num, &e);
         }
@@ -4829,6 +4891,21 @@ impl DeviceManager {
             }
         }
 
+        let sbp_payment = if pay {
+            let result = self.run_sbp(&req, true).await;
+            if result.sbp_status != Some(openkkm_core::sbp::SbpPaymentStatus::Paid) {
+                return result;
+            }
+            if let Some(row) = req.non_cash_payments.as_mut().and_then(|v| v.first_mut()) {
+                row.id = result
+                    .sbp_trx_id
+                    .clone()
+                    .or_else(|| result.sbp_qr_id.clone())
+            }
+            Some(result)
+        } else {
+            None
+        };
         // Optional coordinated acquiring (`PayByProcessing = true` + `ElectronicPayment > 0`).
         // Only run terminal payment/refund for Sale (0), SaleReturn (1), or BuyReturn (11) —
         // NEVER trigger a bank charge for correction receipts (2/3/12/13) or Buy (10).
@@ -5009,6 +5086,22 @@ impl DeviceManager {
         let digital_ruble = req.digital_ruble.filter(|v| *v > 0.0);
         req.num_device = target_num;
         let mut resp = self.send_to_actor(target_num, req).await;
+        if let Some(payment) = sbp_payment {
+            resp.sbp_qr_id = payment.sbp_qr_id;
+            resp.sbp_status = payment.sbp_status;
+            resp.sbp_trx_id = payment.sbp_trx_id;
+            if resp.qr_code.is_none() {
+                resp.qr_code = payment.qr_code
+            }
+            if !payment.warning.is_empty() {
+                resp.warning.push_str(&payment.warning)
+            }
+            if resp.status != ExecuteStatus::Ok {
+                resp.mark_indeterminate(
+                    "Оплата СБП получена, чек не подтверждён. Сверьте результат на ККТ до повтора",
+                )
+            }
+        }
         if !matches!(
             resp.status,
             ExecuteStatus::Ok | ExecuteStatus::AlreadyDone | ExecuteStatus::Run
@@ -7845,6 +7938,69 @@ mod late_result_tests {
         r
     }
 
+    #[tokio::test]
+    async fn sbp_fiscal_once_after_confirmation() -> Result<()> {
+        let h = harness_with(
+            1,
+            DeviceKind::KktEmulator,
+            None,
+            |c| {
+                c.devices.clear();
+                c.sbp.enabled = true;
+                c.sbp.poll_interval_ms = 500
+            },
+            |_| {},
+        )?;
+        let mut req = sale("sbp-bad")?;
+        req.command = "PayBySbp".into();
+        req.pay_by_processing = None;
+        req.electronic_payment = None;
+        req.amount = Some(9.0);
+        req.timeout = Some(3);
+        let mut events = h.mgr.subscribe_events();
+        assert_eq!(
+            h.mgr.execute_command(req.clone()).await.status,
+            ExecuteStatus::Error
+        );
+        assert!(events.try_recv().is_err());
+        for cancel in [true, false] {
+            req.id_command = Some(format!("sbp-{cancel}"));
+            req.amount = Some(10.);
+            let pay = h.mgr.execute_command(req.clone());
+            let action = async {
+                let event = tokio::time::timeout(Duration::from_secs(2), events.recv()).await;
+                let Ok(Ok(LiveServerEvent::SbpQrCreated { qr_id, .. })) = event else {
+                    return false;
+                };
+                h.mgr.emulate_sbp(&qr_id, cancel).await.is_ok()
+            };
+            let (out, done) = tokio::join!(pay, action);
+            assert!(done, "{out:?}");
+            assert!(events.try_recv().is_ok());
+            assert!(h.mgr.active_sbp().await.is_null());
+            if cancel {
+                assert_eq!(out.status, ExecuteStatus::Error);
+                assert!(sent_check(&h).is_none());
+                continue;
+            }
+            assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+            let check =
+                sent_check(&h).ok_or_else(|| OpenKkmError::InvalidRequest("Нет чека".into()))?;
+            assert_eq!(methods(&check), vec![(2, 10.)]);
+            assert_eq!(check.electronic_payment, Some(10.));
+            assert!(out.sbp_trx_id.is_some());
+            assert_eq!(
+                check
+                    .non_cash_payments
+                    .and_then(|rows| rows.into_iter().next()?.id),
+                out.sbp_trx_id
+            );
+            let replay = h.mgr.execute_command(req.clone()).await;
+            assert_eq!(replay.sbp_qr_id, out.sbp_qr_id);
+            assert_eq!(h.seen.lock().ok().map(|rows| rows.len()), Some(1));
+        }
+        Ok(())
+    }
     fn sent_check(h: &Harness) -> Option<CommandRequest> {
         h.seen
             .lock()
@@ -9987,3 +10143,6 @@ mod alias_repeat_tests {
         Ok(())
     }
 }
+
+#[path = "sbp.rs"]
+mod sbp;

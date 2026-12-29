@@ -1,0 +1,18 @@
+#!/bin/sh
+# При обновлении перезапускаем только ранее запущенную службу.
+set -e
+case "${1:-}" in
+configure | [0-9]*)
+    if ! getent group openkkm-fleet >/dev/null; then
+        groupadd --system openkkm-fleet
+    fi
+    if ! getent passwd openkkm-fleet >/dev/null; then
+        useradd --system --gid openkkm-fleet --home-dir /var/lib/openkkm-fleet --no-create-home --shell /usr/sbin/nologin openkkm-fleet
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        systemctl try-restart openkkm-fleet.service || true
+    fi
+    ;;
+esac
+exit 0

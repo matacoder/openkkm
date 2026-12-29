@@ -1,0 +1,24 @@
+[Unit]
+ConditionPathExists=/etc/openkkm-fleet/fleet-server.toml
+Description=Сервер мониторинга парка касс OpenKKM
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=openkkm-fleet
+Group=openkkm-fleet
+Environment=OPENKKM_FLEET_CONFIG=/etc/openkkm-fleet/fleet-server.toml
+ExecStart=/usr/bin/openkkm-fleet-server serve
+WorkingDirectory=/var/lib/openkkm-fleet
+StateDirectory=openkkm-fleet
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

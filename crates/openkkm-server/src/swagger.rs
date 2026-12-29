@@ -210,6 +210,7 @@ pub const SWAGGER_HTML: &str = r##"<!DOCTYPE html>
     <button class="pill active" data-cat="all" onclick="setCat('all', this)">Все</button>
     <button class="pill" data-cat="kkt" onclick="setCat('kkt', this)">Касса (ФФД 1.2)</button>
     <button class="pill" data-cat="marking" onclick="setCat('marking', this)">Честный ЗНАК</button>
+    <button class="pill" data-cat="sbp" onclick="setCat('sbp', this)">Прямой СБП</button>
     <button class="pill" data-cat="inpas" onclick="setCat('inpas', this)">Эквайринг INPAS</button>
     <button class="pill" data-cat="sys" onclick="setCat('sys', this)">Система и HTTPS</button>
   </div>
@@ -227,6 +228,30 @@ pub const SWAGGER_HTML: &str = r##"<!DOCTYPE html>
 const _tp = new URLSearchParams(location.search).get("theme");
 if (_tp === "light" || _tp === "dark") document.documentElement.setAttribute("data-theme", _tp);
 const OPS = [
+  {
+    id: "sbp_0", cat: "sbp", method: "POST", path: "/Execute", cmd: "CreateSbpQr", title: "CreateSbpQr — Создать динамический QR",
+    why: "Показывает ссылку на экране покупателя и возвращает её в QRCode.",
+    tip: "Сначала включите СБП в настройках системы. Для теста выберите эмулятор.",
+    body: { Command: "CreateSbpQr", Amount: 250, PrintQr: false }
+  },
+  {
+    id: "sbp_1", cat: "sbp", method: "POST", path: "/Execute", cmd: "GetSbpStatus", title: "GetSbpStatus — Проверить оплату",
+    why: "Возвращает состояние оплаты и идентификатор операции.",
+    tip: "Подставьте SbpQrId из ответа CreateSbpQr. Для каждого опроса используйте новый IdCommand.",
+    body: { Command: "GetSbpStatus", SbpQrId: "AD100004BAL7227F9BNP6K1141740829" }
+  },
+  {
+    id: "sbp_2", cat: "sbp", method: "POST", path: "/Execute", cmd: "CancelSbpQr", title: "CancelSbpQr — Отменить QR",
+    why: "Отменяет активный QR, если банк поддерживает отмену.",
+    tip: "Для Точка Банка дождитесь истечения срока QR и сверьте статус.",
+    body: { Command: "CancelSbpQr", SbpQrId: "AD100004BAL7227F9BNP6K1141740829" }
+  },
+  {
+    id: "sbp_3", cat: "sbp", method: "POST", path: "/Execute", cmd: "PayBySbp", title: "PayBySbp — Дождаться оплаты по СБП",
+    why: "После подтверждения оплаты пробивает чек по переданным позициям.",
+    tip: "Для новой покупки замените IdCommand. При повторе той же операции сохраните его.",
+    body: { Command: "PayBySbp", IdCommand: "sbp-demo-1", NumDevice: 1, Amount: 250, PrintQr: false, TypeCheck: 0, CheckStrings: [{Register:{Name:"Товар", Quantity:1, Price:250, Tax:22}}] }
+  },
   {
     id: "print_sbp_qr", cat: "inpas", method: "POST", path: "/Execute", cmd: "PrintSbpQr",
     title: "PrintSbpQr — Печать QR-кода оплаты СБП на чековой ленте",
@@ -445,7 +470,7 @@ function renderList() {
   });
   container.innerHTML = filtered.map((op, idx) => {
     const bodyText = op.body ? JSON.stringify(op.body, null, 2) : "";
-    const catName = { kkt: "Касса (ФФД 1.2)", marking: "Честный ЗНАК", inpas: "Эквайринг INPAS", sys: "Система" }[op.cat] || "";
+    const catName = { kkt: "Касса (ФФД 1.2)", marking: "Честный ЗНАК", sbp: "Прямой СБП", inpas: "Эквайринг INPAS", sys: "Система" }[op.cat] || "";
     return `
       <div class="op-card ${idx === 0 ? "open" : ""}" id="card-${op.id}">
         <div class="op-head" onclick="document.getElementById('card-${op.id}').classList.toggle('open')">

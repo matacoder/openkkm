@@ -806,6 +806,24 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 
     <!-- TAB: SYSTEM -->
     <div id="tab-system" class="tab-pane">
+      <form class="card" id="sbp-settings" onsubmit="saveSbp(event)">
+        <div class="card-head"><h2>Прямой СБП B2C</h2>
+          <a href="/sbp-display" target="_blank" rel="noopener">Открыть экран покупателя</a></div>
+        <label><input type="checkbox" name="enabled"> Включить СБП</label>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin:16px 0">
+          <label>Провайдер<select name="provider"><option value="Emulator">Эмулятор</option><option value="Raiffeisen">Райффайзенбанк</option><option value="Tochka">Точка Банк</option></select></label>
+          <label>Идентификатор продавца<input name="merchant_id"></label>
+          <label>Счёт и БИК (Точка Банк)<input name="account_id" placeholder="40702…/044525104"></label>
+          <label>Токен банка<input name="secret_token" type="password" autocomplete="new-password" placeholder="Оставьте пустым для сохранения"></label>
+          <label>Срок действия QR, с<input required type="number" min="60" max="3600" name="qr_ttl_secs"></label>
+          <label>Опрос банка, мс<input required type="number" min="500" max="10000" name="poll_interval_ms"></label>
+          <label>Адрес API для тестов<input type="url" name="api_base_url" placeholder="По умолчанию"></label>
+        </div>
+        <label><input name="auto_print_qr" type="checkbox"> Печатать QR на ленте</label>
+        <label><input name="allow_insecure_http" type="checkbox"> Разрешить HTTP для локальных тестов</label>
+        <p class="sub">При смене банка или адреса введите токен заново. Эмулятор не принимает реальные платежи.</p>
+        <button class="btn primary" type="submit">Сохранить настройки СБП</button> <output></output>
+      </form>
       <div class="card">
         <div class="card-head">
           <div>
@@ -2698,7 +2716,38 @@ async function testFleet() {
     if (btn) { btn.disabled = false; btn.textContent = "Проверить связь"; }
   }
 }
+async function loadSbp(){
+  const form=document.getElementById('sbp-settings');
+  if(!form)return;
+  try {
+    const response=await apiFetch('/api/sbp');
+    if(!response.ok)throw Error();
+    const settings=await response.json();
+    for(const [key,value] of Object.entries(settings)){
+      const field=form.elements.namedItem(key);
+      if(!field)continue;
+      if(field.type==='checkbox')field.checked=value;
+      else field.value=value??'';
+    }
+  } catch {form.querySelector('output').textContent='Не удалось загрузить настройки СБП'}
+}
+async function saveSbp(event){
+  event.preventDefault();
+  const form=event.target, data={};
+  for(const field of form.elements){
+    if(field.name)data[field.name]=field.type==='checkbox'?field.checked:field.type==='number'?field.valueAsNumber:field.value;
+  }
+  data.api_base_url ||= null;
+  const output=form.querySelector('output');
+  try {
+    const response=await apiFetch('/api/sbp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+    const result=await response.json();
+    output.textContent=result.ok?'Настройки СБП сохранены':result.error;
+    if(result.ok)form.elements.secret_token.value='';
+  } catch {output.textContent='Не удалось сохранить настройки СБП'}
+}
 async function loadSystemPanel() {
+  loadSbp();
   loadFleetPanel();
   try {
     const [asD, scD, telD, updD] = await Promise.all([

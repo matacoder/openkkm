@@ -1,0 +1,46 @@
+<details id="manage">
+<summary>Управление точками, группами и окнами</summary>
+<p id="result" role="status"></p>
+<div id="secret" hidden>Сохраните токен сейчас. Повторно он не отображается.
+<input readonly aria-label="Новый токен"><button id="copy">Скопировать</button><button id="hide">Скрыть</button></div>
+<div class="editors">
+<form id="point">
+<h3>Точка</h3>
+<label>Идентификатор <input name="key" list="ids" required maxlength="64"></label>
+<datalist id="ids"></datalist>
+<label>Название <input name="titleText"></label>
+<label>Группа <select name="group"></select></label>
+<small id="pause"></small>
+<div class="window"></div>
+<button>Сохранить</button> <button type="button" id="rotate">Заменить токен</button> <button type="button" id="removePoint">Удалить</button>
+<p>Для новой точки токен создаётся автоматически.</p>
+</form>
+<form id="group">
+<h3>Группа</h3>
+<label>Название <input name="key" list="names" required maxlength="64"></label>
+<datalist id="names"></datalist>
+<div class="window"></div>
+<button>Сохранить группу</button> <button type="button" id="removeGroup">Удалить</button>
+</form>
+<form id="bulk">
+<h3>Групповая операция</h3>
+<label>Группа <select name="group"></select></label>
+<label>Или идентификаторы через запятую <input name="ids"></label>
+<label>Операция <select name="operation">
+<option value="mute">Пауза уведомлений</option><option value="set_window">Задать или очистить окно</option>
+<option value="move_group">Перенести в группу</option><option value="clear_history">Очистить историю</option>
+</select></label>
+<label id="minutes">Минуты (0 — снять паузу) <input name="minutes" type="number" min="0" value="60"></label>
+<label id="target" hidden>Новая группа <select name="target"></select></label>
+<div class="window" hidden></div>
+<button>Применить</button>
+</form>
+</div>
+<template id="window">
+<fieldset><legend>Окно обновлений</legend>
+<label>С <input name="start" type="time"></label> <label>До <input name="end" type="time"></label>
+<label>Дни недели <input name="days" placeholder="1,2,3,4,5 или пусто для всех"></label>
+<label>Смещение от UTC в минутах <input name="offset" type="number" min="-720" max="840" value="180"></label>
+<small>Оставьте оба поля времени пустыми для сброса окна.</small>
+</fieldset></template>
+</details><script src="/manage.js" defer></script>

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Оплата по СБП</title>
+<style>
+body{margin:0;background:#f5f8ff;color:#142646;font:500 clamp(20px,4vmin,44px) system-ui;text-align:center;display:grid;min-height:100dvh;place-items:center}
+h1{font-size:1.15em;margin:.4em}strong{font-size:1.65em}img{display:block;width:min(90vw,60vh);margin:.35em auto}img[hidden]{display:none}
+small{color:#405777}
+</style>
+<main aria-live="polite"><h1>Ожидаем покупку</h1><strong></strong><img hidden alt="QR-код оплаты по СБП"><small></small></main>
+<script>
+const heading=document.querySelector('h1'), amount=document.querySelector('strong'), qr=document.querySelector('img'), time=document.querySelector('small');
+let active=null, generation=0;
+function clearScreen(message){
+  active=null;qr.hidden=true;qr.removeAttribute('src');heading.textContent=message;time.textContent=amount.textContent='';
+}
+function tick(){
+  if(!active)return;
+  const left=Math.ceil((active.expires_at-Date.now())/1000);
+  if(left<=0)return clearScreen('Срок действия QR истёк');
+  time.textContent='Осталось '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0');
+}
+function show(data){
+  active=data;heading.textContent='Оплата по СБП';
+  amount.textContent=data.amount.toLocaleString('ru-RU',{style:'currency',currency:'RUB'});
+  qr.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(data.svg);qr.hidden=false;tick();
+}
+const events=new EventSource('/api/events/stream');
+events.onopen=async()=>{
+  const seq=++generation;
+  const data=await (await fetch('/api/sbp/active',{cache:'no-store'})).json();
+  if(seq===generation){if(data)show(data);else clearScreen('Ожидаем покупку')}
+};
+events.addEventListener('openkkm',event=>{
+  const data=JSON.parse(event.data);
+  if(!data.type.startsWith('sbp_qr_'))return;
+  generation++;
+  if(data.type==='sbp_qr_created')show(data);
+  else if(active?.qr_id===data.qr_id)clearScreen(data.type==='sbp_qr_paid'?'Оплата получена!':'Операция отменена');
+});
+events.onerror=()=>{generation++;clearScreen('Восстанавливаем соединение…')};
+setInterval(tick,250);
+</script></html>
