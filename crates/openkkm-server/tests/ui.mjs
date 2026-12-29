@@ -237,3 +237,90 @@ test("Перезапуск связи с терминалом: кнопка бл
   assert.ok(text.includes("Перезапуск USB-устройства COM5 — ошибка"));
   assert.deepEqual(toasts,["Связь с терминалом не восстановлена"]);
 });
+
+test("Мониторинг парка: состояние, форма без токена, сохранение и проверка связи",async()=>{
+  const ctx=vm.createContext({AbortSignal:{timeout:()=>undefined}});
+  vm.runInContext([section("function esc(","function escSteps("),
+    section("// --- Мониторинг парка","async function loadSystemPanel(")].join("\n"),ctx);
+  // Выключен — одна строка, без ошибок.
+  assert.equal(ctx.fleetStatusLines({enabled:false}).map(l=>l[1]).join("|"),"Выключен — состояние точки никуда не отправляется");
+  const st={enabled:true,active:true,server:"https://fleet.example.ru",point_id:"msk-001",token_set:true,
+    interval_secs:120,respect_update_window:true,send_serial_number:false,allow_insecure_http:false,
+    last_success_at:"2026-12-27T09:00:00Z",last_error:"Нет соединения <img src=x>",consecutive_failures:3,
+    update_window:"пн 02:00–05:00 (UTC+3)",autoupdate_window:"пн 02:00–05:00 (UTC+3)",autoupdate_deferred:true};
+  const lines=Object.fromEntries(ctx.fleetStatusLines(st).map(([k,v])=>[k,v]));
+  assert.equal(lines["Сервер парка"],"https://fleet.example.ru");
+  assert.equal(lines["Токен"],"задан");
+  assert.match(lines["Последняя ошибка"],/неудач подряд: 3/);
+  assert.equal(lines["Окно автоустановки обновлений"],"пн 02:00–05:00 (UTC+3)");
+  assert.equal(lines["Автообновление"],"отложено до окна обновлений");
+  assert.match(lines["Последний успешный «пульс»"],/^\d\d\.12\.2026 \d\d:00:00$/);
+  assert.match(Object.fromEntries(ctx.fleetStatusLines({...st,respect_update_window:false}))["Окно автоустановки обновлений"],/^не соблюдается/);
+  assert.match(Object.fromEntries(ctx.fleetStatusLines({...st,config_error:"Мониторинг парка: токен короче"}))["Состояние"],/Ошибка настроек/);
+
+  const els={};
+  const el=id=>els[id]??={id,value:"",checked:false,disabled:false,textContent:"",innerHTML:"",placeholder:"",style:{},
+    classList:{set:new Set(["hidden"]),add(c){this.set.add(c)},remove(c){this.set.delete(c)}}};
+  ctx.document={getElementById:el};
+  el("fleet-token").value="старое значение";
+  ctx.renderFleetStatus(st);
+  assert.ok(!el("fleet-status").innerHTML.includes("<img"),"значения экранируются");
+  assert.ok(el("fleet-status").innerHTML.includes("&lt;img src=x&gt;"));
+  assert.equal(el("fleet-enabled").checked,true);
+  assert.equal(el("fleet-server-url").value,"https://fleet.example.ru");
+  assert.equal(el("fleet-point-id").value,"msk-001");
+  assert.equal(el("fleet-interval").value,120);
+  assert.equal(el("fleet-token").value,"","токен в форму не подставляется");
+  assert.match(el("fleet-token").placeholder,/оставьте пустым/);
+  assert.equal(el("fleet-respect-window").checked,true);
+
+  // Пустой токен не отправляется (сервер сохраняет действующий), заданный — отправляется.
+  let body=ctx.fleetFormBody();
+  assert.equal("token" in body,false);
+  assert.equal(body.interval_secs,120);
+  assert.equal(body.enabled,true);
+  el("fleet-token").value="  new-token-0123456789abcdefgh ";
+  body=ctx.fleetFormBody();
+  assert.equal(body.token,"new-token-0123456789abcdefgh");
+
+  const calls=[], toasts=[];
+  ctx.toast=m=>toasts.push(m);
+  ctx.showFailure=e=>toasts.push("ошибка: "+e.message);
+  ctx.apiJson=async(url,opts)=>{
+    calls.push([url,opts.method,JSON.parse(opts.body)]);
+    assert.equal(el("btn-fleet-save").disabled,true);
+    return {ok:true,status:{...st,enabled:false,active:false}};
+  };
+  await ctx.saveFleet();
+  assert.equal(calls[0][0],"/api/fleet");
+  assert.equal(calls[0][1],"POST");
+  assert.equal(calls[0][2].token,"new-token-0123456789abcdefgh");
+  assert.equal(el("btn-fleet-save").disabled,false);
+  assert.equal(el("fleet-token").value,"","после сохранения токен стирается из формы");
+  assert.equal(el("fleet-enabled").checked,false);
+  assert.deepEqual(toasts,["Мониторинг парка выключен"]);
+
+  // Проверка связи: кнопка блокируется, результат — текстом.
+  let release;
+  ctx.apiFetch=async(url,opts)=>{
+    assert.equal(url,"/api/fleet/test");
+    assert.equal(opts.method,"POST");
+    assert.equal(el("btn-fleet-test").disabled,true);
+    await new Promise(r=>{release=r;});
+    return {json:async()=>({ok:true,elapsed_ms:42,update_window:"пн 02:00–05:00 (UTC+3)"})};
+  };
+  const run=ctx.testFleet();
+  await new Promise(r=>setImmediate(r));
+  assert.match(el("fleet-test-result").textContent,/Отправляем/);
+  assert.equal(el("fleet-test-result").classList.set.has("hidden"),false);
+  await ctx.testFleet();  // повторное нажатие во время проверки игнорируется
+  release();
+  await run;
+  assert.equal(el("btn-fleet-test").disabled,false);
+  assert.equal(el("btn-fleet-test").textContent,"Проверить связь");
+  assert.match(el("fleet-test-result").textContent,/^Связь есть: .* 42 мс\. Окно обновлений: пн 02:00–05:00/);
+  ctx.apiFetch=async()=>({json:async()=>({ok:false,error:"Сервер парка отклонил токен точки (проверьте point_id и token)"})});
+  await ctx.testFleet();
+  assert.match(el("fleet-test-result").textContent,/^Связи нет: Сервер парка отклонил токен/);
+  assert.equal(toasts.at(-1),"Нет связи с сервером парка");
+});

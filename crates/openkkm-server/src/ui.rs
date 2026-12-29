@@ -871,6 +871,65 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           </div>
         </div>
       </div>
+
+      <div class="card" id="fleet-card">
+        <div class="card-head">
+          <div>
+            <h2>Мониторинг парка</h2>
+            <p class="sub">Состояние устройств этой точки на сервере парка вашей сети. Чеки, суммы, ИНН и ФИО не передаются. По умолчанию выключен.</p>
+          </div>
+          <button class="btn" id="btn-fleet-test" onclick="testFleet()">Проверить связь</button>
+        </div>
+        <div class="item-card">
+          <div id="fleet-status" class="meta" role="status">Загрузка…</div>
+          <div id="fleet-test-result" class="meta hidden" role="status" style="margin-top:8px;"></div>
+        </div>
+        <label class="toggle-row">
+          <div>
+            <h4>Отправлять состояние на сервер парка</h4>
+            <p>«Пульс» раз в заданный интервал. Не влияет на продажи: отправка идёт отдельно от кассовых операций.</p>
+          </div>
+          <span class="switch"><input type="checkbox" id="fleet-enabled" /><span class="slider"></span></span>
+        </label>
+        <div class="form-grid">
+          <div class="field">
+            <label for="fleet-server-url">Адрес сервера парка</label>
+            <input type="text" id="fleet-server-url" placeholder="https://fleet.example.ru" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="fleet-point-id">Идентификатор точки</label>
+            <input type="text" id="fleet-point-id" placeholder="msk-001" autocomplete="off" />
+          </div>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="fleet-token">Токен точки (выдаёт администратор сервера парка)</label>
+            <input type="password" id="fleet-token" placeholder="Не задан" autocomplete="new-password" />
+          </div>
+          <div class="field">
+            <label for="fleet-interval">Интервал «пульса», с (60–3600)</label>
+            <input type="number" id="fleet-interval" min="60" max="3600" step="1" placeholder="300" />
+          </div>
+        </div>
+        <div style="display:grid;gap:8px;margin:6px 0 12px;">
+          <label style="display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;">
+            <span class="meta">Соблюдать окно автоустановки обновлений, заданное сервером парка</span>
+            <span class="switch"><input type="checkbox" id="fleet-respect-window" checked /><span class="slider"></span></span>
+          </label>
+          <label style="display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;">
+            <span class="meta">Передавать заводской номер ККТ открыто (иначе — только псевдоним)</span>
+            <span class="switch"><input type="checkbox" id="fleet-send-serial" /><span class="slider"></span></span>
+          </label>
+          <label style="display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;">
+            <span class="meta">Разрешить http:// без шифрования (только для испытаний в закрытой сети)</span>
+            <span class="switch"><input type="checkbox" id="fleet-insecure" /><span class="slider"></span></span>
+          </label>
+        </div>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+          <button class="btn primary" id="btn-fleet-save" onclick="saveFleet()">Сохранить мониторинг парка</button>
+          <span class="meta">Применяется сразу, без перезапуска. Токен после сохранения не показывается.</span>
+        </div>
+      </div>
     </div>
 
     <!-- TAB: LOGS -->
@@ -2407,7 +2466,138 @@ async function installTrustedHttps() {
     btn.disabled = false;
   }
 }
+// --- Мониторинг парка (FLT-01): GET/POST /api/fleet, POST /api/fleet/test ---
+function fmtFleetTime(raw) {
+  if (!raw) return "";
+  const d = new Date(raw);
+  if (isNaN(d.getTime())) return String(raw);
+  const p = n => String(n).padStart(2, "0");
+  return `${p(d.getDate())}.${p(d.getMonth() + 1)}.${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+// Строки состояния: [подпись, значение, тон] (тон: ok | warn | err | "").
+function fleetStatusLines(st) {
+  if (!st || !st.enabled) {
+    return [["Состояние", "Выключен — состояние точки никуда не отправляется", ""]];
+  }
+  const lines = [];
+  if (st.config_error) lines.push(["Состояние", "Ошибка настроек: " + st.config_error, "err"]);
+  else if (st.active) lines.push(["Состояние", "Включён", "ok"]);
+  else lines.push(["Состояние", "Включён, отправка не запущена", "warn"]);
+  lines.push(["Сервер парка", st.server || "не задан", ""]);
+  lines.push(["Точка", st.point_id || "не задана", ""]);
+  lines.push(["Токен", st.token_set ? "задан" : "не задан", st.token_set ? "" : "warn"]);
+  lines.push(["Последний успешный «пульс»", st.last_success_at ? fmtFleetTime(st.last_success_at) : "ещё не было", ""]);
+  if (st.last_error) {
+    const n = st.consecutive_failures > 1 ? ` (неудач подряд: ${st.consecutive_failures})` : "";
+    lines.push(["Последняя ошибка", st.last_error + n, "err"]);
+  }
+  const win = st.respect_update_window === false
+    ? "не соблюдается" + (st.update_window ? ` (сервер парка задал ${st.update_window})` : "")
+    : (st.autoupdate_window || "без ограничений");
+  lines.push(["Окно автоустановки обновлений", win, ""]);
+  if (st.autoupdate_deferred) lines.push(["Автообновление", "отложено до окна обновлений", "warn"]);
+  return lines;
+}
+let lastFleetStatus;
+function renderFleetStatus(st, fillForm = true) {
+  lastFleetStatus = st;
+  const box = document.getElementById("fleet-status");
+  if (box) {
+    box.innerHTML = fleetStatusLines(st).map(([k, v, tone]) =>
+      `<div><span>${esc(k)}:</span> ${tone ? `<span class="badge ${tone}">${esc(v)}</span>` : `<b>${esc(v)}</b>`}</div>`).join("");
+  }
+  if (!fillForm || !st) return;
+  const set = (id, prop, v) => { const el = document.getElementById(id); if (el) el[prop] = v; };
+  set("fleet-enabled", "checked", !!st.enabled);
+  set("fleet-server-url", "value", st.server || "");
+  set("fleet-point-id", "value", st.point_id || "");
+  set("fleet-token", "value", "");
+  set("fleet-token", "placeholder", st.token_set ? "Задан — оставьте пустым, чтобы не менять" : "Не задан");
+  set("fleet-interval", "value", st.interval_secs || 300);
+  set("fleet-respect-window", "checked", st.respect_update_window !== false);
+  set("fleet-send-serial", "checked", !!st.send_serial_number);
+  set("fleet-insecure", "checked", !!st.allow_insecure_http);
+}
+// Значения формы. Пустой токен не отправляется: сервер сохраняет действующий.
+function fleetFormBody() {
+  const val = id => String(document.getElementById(id)?.value ?? "").trim();
+  const on = id => !!document.getElementById(id)?.checked;
+  const body = {
+    enabled: on("fleet-enabled"),
+    server_url: val("fleet-server-url"),
+    point_id: val("fleet-point-id"),
+    send_serial_number: on("fleet-send-serial"),
+    respect_update_window: on("fleet-respect-window"),
+    allow_insecure_http: on("fleet-insecure")
+  };
+  const interval = parseInt(val("fleet-interval"), 10);
+  if (Number.isFinite(interval)) body.interval_secs = interval;
+  const token = val("fleet-token");
+  if (token) body.token = token;
+  return body;
+}
+async function loadFleetPanel() {
+  try {
+    renderFleetStatus(await apiJson("/api/fleet", {cache: "no-store"}));
+  } catch (e) {
+    const box = document.getElementById("fleet-status");
+    if (box) box.textContent = "Не удалось получить состояние мониторинга парка: " + e.message;
+  }
+}
+let fleetBusy = false;
+async function saveFleet() {
+  if (fleetBusy) return;
+  fleetBusy = true;
+  const btn = document.getElementById("btn-fleet-save");
+  if (btn) btn.disabled = true;
+  try {
+    const d = await apiJson("/api/fleet", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(fleetFormBody())
+    });
+    renderFleetStatus(d.status);
+    toast(d.status && d.status.enabled ? "Мониторинг парка включён" : "Мониторинг парка выключен");
+  } catch (e) { showFailure(e); }
+  finally {
+    fleetBusy = false;
+    if (btn) btn.disabled = false;
+  }
+}
+function fleetTestText(r) {
+  if (r && r.ok) {
+    const win = r.update_window ? ` Окно обновлений: ${r.update_window}.` : "";
+    return `Связь есть: сервер парка принял «пульс» за ${r.elapsed_ms} мс.${win}`;
+  }
+  return "Связи нет: " + ((r && r.error) || "неизвестная ошибка");
+}
+async function testFleet() {
+  if (fleetBusy) return;
+  fleetBusy = true;
+  const btn = document.getElementById("btn-fleet-test");
+  const out = document.getElementById("fleet-test-result");
+  if (btn) { btn.disabled = true; btn.textContent = "Проверяем…"; }
+  if (out) { out.classList.remove("hidden"); out.textContent = "Отправляем «пульс» на сервер парка…"; }
+  try {
+    const r = await (await apiFetch("/api/fleet/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(fleetFormBody()),
+      signal: AbortSignal.timeout(30000)
+    })).json();
+    const text = fleetTestText(r);
+    if (out) { out.textContent = text; out.style.color = r.ok ? "var(--ok)" : "var(--err)"; }
+    toast(r.ok ? "Связь с сервером парка есть" : "Нет связи с сервером парка");
+  } catch (e) {
+    if (out) { out.textContent = "Связи нет: " + e.message; out.style.color = "var(--err)"; }
+    showFailure(e);
+  } finally {
+    fleetBusy = false;
+    if (btn) { btn.disabled = false; btn.textContent = "Проверить связь"; }
+  }
+}
 async function loadSystemPanel() {
+  loadFleetPanel();
   try {
     const [asD, scD, telD, updD] = await Promise.all([
       apiFetch("/api/autostart").then(r => r.json()),

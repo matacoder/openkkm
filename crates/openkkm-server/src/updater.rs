@@ -1212,6 +1212,13 @@ impl AutoUpdater {
         self.set_window_policy(window.map_or(WindowPolicy::Unrestricted, WindowPolicy::Window));
     }
 
+    /// Снять ограничение окном сервера парка (мониторинг выключен или окно не соблюдается):
+    /// автоустановка больше не считается отложенной до окна.
+    pub async fn release_update_window(&self) {
+        self.set_window_policy(WindowPolicy::Unrestricted);
+        self.status.write().await.deferred_until_update_window = false;
+    }
+
     /// Мониторинг парка включён, но ответа сервера парка ещё не было: автоустановка
     /// откладывается до первого ответа (иначе сразу после запуска она прошла бы вне окна).
     pub fn await_fleet_update_window(&self) {

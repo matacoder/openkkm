@@ -1342,7 +1342,12 @@ pub struct DeviceManager {
     /// сразу после записи конфигурации (единый источник истины — конфигурация).
     updater: std::sync::OnceLock<Arc<crate::updater::AutoUpdater>>,
     /// Отправка «пульса» на сервер парка (FLT-01), если сервер запущен.
-    fleet: std::sync::OnceLock<Arc<crate::fleet::FleetAgent>>,
+    /// Сменяется при изменении настроек из веб-интерфейса ([`DeviceManager::save_fleet`]).
+    fleet: std::sync::Mutex<Option<Arc<crate::fleet::FleetAgent>>>,
+    /// Сигнал остановки сервера для задачи отправки «пульса» (задаётся при запуске).
+    fleet_shutdown: std::sync::OnceLock<watch::Receiver<bool>>,
+    /// Сериализует изменения `[fleet]`: сохранение и перезапуск отправки — одной операцией.
+    fleet_lock: tokio::sync::Mutex<()>,
     /// Подмена операций автозапуска (тесты); не задана — автозапуск системы.
     autostart_ops: std::sync::OnceLock<Arc<dyn crate::autostart::AutostartOps>>,
     /// Сериализует изменения автозапуска целиком: снимок → изменение ОС → сохранение
@@ -1418,7 +1423,9 @@ impl DeviceManager {
             started_at: Utc::now(),
             takeover_token: std::sync::OnceLock::new(),
             updater: std::sync::OnceLock::new(),
-            fleet: std::sync::OnceLock::new(),
+            fleet: std::sync::Mutex::new(None),
+            fleet_shutdown: std::sync::OnceLock::new(),
+            fleet_lock: tokio::sync::Mutex::new(()),
             autostart_ops: std::sync::OnceLock::new(),
             autostart_lock: tokio::sync::Mutex::new(()),
         });
@@ -2245,24 +2252,152 @@ impl DeviceManager {
         let _ = self.updater.set(updater);
     }
 
-    /// Связать менеджер с отправкой «пульса» парка (один раз при запуске сервера).
+    /// Связать менеджер с отправкой «пульса» парка. Прежняя отправка останавливается.
     pub fn attach_fleet(&self, fleet: Arc<crate::fleet::FleetAgent>) {
-        let _ = self.fleet.set(fleet);
+        let previous = match self.fleet.lock() {
+            Ok(mut g) => g.replace(fleet),
+            Err(e) => e.into_inner().replace(fleet),
+        };
+        if let Some(old) = previous {
+            old.stop();
+        }
+    }
+
+    fn fleet_agent(&self) -> Option<Arc<crate::fleet::FleetAgent>> {
+        match self.fleet.lock() {
+            Ok(g) => g.clone(),
+            Err(e) => e.into_inner().clone(),
+        }
+    }
+
+    /// Запустить мониторинг парка по настройкам запуска (один раз при запуске сервера,
+    /// после [`Self::attach_updater`]). `shutdown_rx` — сигнал остановки сервера; он же
+    /// действует для отправки, перезапущенной после изменения настроек.
+    pub async fn start_fleet(&self, shutdown_rx: watch::Receiver<bool>) {
+        let _ = self.fleet_shutdown.set(shutdown_rx);
+        let _guard = self.fleet_lock.lock().await;
+        let cfg = self.config.read().await.fleet.clone();
+        self.apply_fleet(&cfg, None).await;
+    }
+
+    /// Остановить прежнюю отправку, согласовать с новыми настройками окно автоустановки и
+    /// запустить отправку по `cfg`. Вызывается под `fleet_lock`: две отправки одновременно
+    /// не работают.
+    async fn apply_fleet(
+        &self,
+        cfg: &openkkm_core::config::FleetConfig,
+        previous: Option<&openkkm_core::config::FleetConfig>,
+    ) {
+        // Сначала остановка: окно обновлений прежней отправки после этого не применяется.
+        let old_status = self.fleet_agent().map(|old| {
+            old.stop();
+            old.status()
+        });
+        let valid = |c: &openkkm_core::config::FleetConfig| {
+            matches!(crate::fleet::validate(c), Ok(Some(_)))
+        };
+        let same_target = previous
+            .is_some_and(|p| valid(p) && valid(cfg) && crate::fleet::same_destination(p, cfg));
+        let gated = cfg.respect_update_window && valid(cfg);
+        if let Some(updater) = self.updater.get() {
+            if !gated {
+                // Мониторинг выключен, не соблюдает окно или настроен неверно —
+                // автоустановка окном сервера парка не ограничивается.
+                updater.release_update_window().await;
+            } else {
+                let keeps_window = same_target && previous.is_some_and(|p| p.respect_update_window);
+                if !keeps_window {
+                    // Новый сервер или точка: автоустановка ждёт первого ответа.
+                    updater.await_fleet_update_window();
+                }
+            }
+        }
+        let sink: Option<crate::fleet::WindowSink> = self.updater.get().cloned().map(|u| {
+            let sink: crate::fleet::WindowSink = Arc::new(move |w| u.set_update_window(w));
+            sink
+        });
+        let shutdown = self
+            .fleet_shutdown
+            .get()
+            .cloned()
+            .unwrap_or_else(|| self.subscribe_stopping());
+        let Some(me) = self.self_ref.upgrade() else {
+            return;
+        };
+        let source: Arc<dyn crate::fleet::FleetSource> = me;
+        let agent = if previous.is_some() {
+            crate::fleet::spawn_reconfigured(cfg, source, sink, shutdown)
+        } else {
+            crate::fleet::spawn(cfg, source, sink, shutdown)
+        };
+        if same_target {
+            if let Some(old) = &old_status {
+                agent.carry_over(old);
+            }
+        }
+        self.attach_fleet(agent);
+    }
+
+    /// Сохранить изменение `[fleet]` из веб-интерфейса и применить без перезапуска.
+    /// Включённый мониторинг с неверными настройками не сохраняется.
+    pub async fn save_fleet(
+        &self,
+        update: &crate::fleet::FleetSettingsUpdate,
+    ) -> std::result::Result<crate::fleet::FleetStatus, crate::fleet::FleetSaveError> {
+        use crate::fleet::FleetSaveError;
+        let _guard = self.fleet_lock.lock().await;
+        let current = self.config.read().await.fleet.clone();
+        let next =
+            crate::fleet::merge_settings(&current, update).map_err(FleetSaveError::Invalid)?;
+        crate::fleet::validate(&next).map_err(FleetSaveError::Invalid)?;
+        self.save_config_with(|cfg| cfg.fleet = next.clone())
+            .await
+            .map_err(|e| FleetSaveError::Save(e.to_string()))?;
+        self.apply_fleet(&next, Some(&current)).await;
+        let point = if next.point_id.is_empty() {
+            "не задана".to_string()
+        } else {
+            next.point_id.clone()
+        };
+        let server = crate::fleet::display_server(next.server_url.trim());
+        self.audit.log_system(
+            "INFO",
+            &if next.enabled {
+                format!("Мониторинг парка включён в веб-интерфейсе: сервер {server}, точка {point}")
+            } else {
+                "Мониторинг парка выключен в веб-интерфейсе".to_string()
+            },
+        );
+        Ok(self.fleet_status().await)
+    }
+
+    /// Проверка связи с сервером парка: один «пульс» сейчас по сохранённым настройкам с
+    /// изменениями `update` (не сохраняются).
+    pub async fn test_fleet(
+        &self,
+        update: &crate::fleet::FleetSettingsUpdate,
+    ) -> crate::fleet::FleetTestResult {
+        let current = self.config.read().await.fleet.clone();
+        let cfg = match crate::fleet::merge_settings(&current, update) {
+            Ok(c) => c,
+            Err(e) => {
+                return crate::fleet::FleetTestResult {
+                    ok: false,
+                    server: crate::fleet::display_server(current.server_url.trim()),
+                    error: Some(e),
+                    update_window: None,
+                    elapsed_ms: 0,
+                }
+            }
+        };
+        crate::fleet::test_once(&cfg, self).await
     }
 
     /// Состояние мониторинга парка для веб-интерфейса (без токена).
     pub async fn fleet_status(&self) -> crate::fleet::FleetStatus {
-        match self.fleet.get() {
+        match self.fleet_agent() {
             Some(agent) => agent.status(),
-            None => {
-                let cfg = self.config.read().await.fleet.clone();
-                crate::fleet::FleetStatus {
-                    enabled: cfg.enabled,
-                    point_id: cfg.point_id,
-                    server: crate::fleet::display_server(&cfg.server_url),
-                    ..Default::default()
-                }
-            }
+            None => crate::fleet::configured_status(&self.config.read().await.fleet),
         }
     }
 

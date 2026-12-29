@@ -579,7 +579,8 @@ pub fn build_router(state: AppState) -> Router {
         .allow_origin(AllowOrigin::async_predicate(
             move |origin: header::HeaderValue, parts: &axum::http::request::Parts| {
                 let path = parts.uri.path();
-                let admin = path.starts_with("/api/") || matches!(path, "/" | "/setup" | "/swagger");
+                let admin =
+                    path.starts_with("/api/") || matches!(path, "/" | "/setup" | "/swagger");
                 let mgr = cors_mgr.clone();
                 let host = parts
                     .headers
@@ -647,7 +648,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/security", get(get_security).post(set_security))
         .route("/api/tls/install-cert", post(install_tls_cert))
         .route("/api/telemetry", get(get_telemetry).post(set_telemetry))
-        .route("/api/fleet", get(get_fleet))
+        .route("/api/fleet", get(get_fleet).post(set_fleet))
+        .route("/api/fleet/test", post(test_fleet))
         .route("/api/autostart", get(get_autostart).post(set_autostart))
         .route("/api/shortcuts", get(get_shortcuts).post(create_shortcuts))
         .route("/api/update/status", get(update_status))
@@ -1359,8 +1361,66 @@ async fn get_telemetry(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 /// Состояние мониторинга парка (FLT-01). Токен точки не возвращается никогда.
-async fn get_fleet(State(state): State<AppState>) -> impl IntoResponse {
-    Json(state.manager.fleet_status().await)
+async fn get_fleet(State(state): State<AppState>) -> Response {
+    Json(fleet_view(&state, state.manager.fleet_status().await).await).into_response()
+}
+
+/// Состояние мониторинга парка и окна автоустановки, как его применяет автообновление.
+async fn fleet_view(state: &AppState, status: crate::fleet::FleetStatus) -> serde_json::Value {
+    let upd = state.updater.status().await;
+    let mut v = serde_json::to_value(status).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("autoupdate_window".into(), json!(upd.update_window));
+        obj.insert(
+            "autoupdate_deferred".into(),
+            json!(upd.deferred_until_update_window),
+        );
+    }
+    v
+}
+
+/// Сохранить `[fleet]` и применить без перезапуска. Токен в ответ не попадает; пустой
+/// токен — действующий сохраняется.
+async fn set_fleet(
+    State(state): State<AppState>,
+    Json(body): Json<crate::fleet::FleetSettingsUpdate>,
+) -> Response {
+    match state.manager.save_fleet(&body).await {
+        Ok(status) => {
+            let view = fleet_view(&state, status).await;
+            Json(json!({ "ok": true, "status": view })).into_response()
+        }
+        Err(crate::fleet::FleetSaveError::Invalid(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+        Err(crate::fleet::FleetSaveError::Save(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("Не удалось сохранить настройки: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// Проверка связи: один «пульс» сейчас (ограничен по времени). Тело (необязательно) —
+/// несохранённые значения формы в формате `POST /api/fleet`.
+async fn test_fleet(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
+    let update = if body.iter().all(u8::is_ascii_whitespace) {
+        crate::fleet::FleetSettingsUpdate::default()
+    } else {
+        match serde_json::from_slice::<crate::fleet::FleetSettingsUpdate>(&body) {
+            Ok(u) => u,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "Некорректный запрос проверки связи" })),
+                )
+                    .into_response()
+            }
+        }
+    };
+    Json(state.manager.test_fleet(&update).await).into_response()
 }
 
 async fn set_telemetry(

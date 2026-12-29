@@ -19,7 +19,7 @@ use openkkm_fleet::protocol::{
     HEARTBEAT_PATH, MAX_DEVICES, MAX_HEARTBEAT_BYTES, SCHEMA_VERSION,
 };
 use openkkm_fleet::window::UpdateWindow;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -268,6 +268,86 @@ pub fn display_server(url: &str) -> String {
     format!("{scheme}://{host}")
 }
 
+/// Изменение `[fleet]` из веб-интерфейса. Отсутствующее поле — без изменений.
+///
+/// `token`: пусто или нет — действующий токен сохраняется (в ответы он не попадает, поэтому
+/// форма его не знает). `server_url`: значение, равное показанному адресу (схема и хост
+/// действующего адреса), — действующий адрес с путём сохраняется. `Debug` не реализован
+/// намеренно: токен не должен попасть в журнал.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct FleetSettingsUpdate {
+    pub enabled: Option<bool>,
+    pub server_url: Option<String>,
+    pub point_id: Option<String>,
+    pub token: Option<String>,
+    pub interval_secs: Option<u64>,
+    pub send_serial_number: Option<bool>,
+    pub respect_update_window: Option<bool>,
+    pub allow_insecure_http: Option<bool>,
+}
+
+/// Новая конфигурация `[fleet]`: `current` с изменениями `update`. Ошибка — текст для
+/// веб-интерфейса (без токена).
+pub fn merge_settings(
+    current: &FleetConfig,
+    update: &FleetSettingsUpdate,
+) -> Result<FleetConfig, String> {
+    let mut next = current.clone();
+    if let Some(v) = update.enabled {
+        next.enabled = v;
+    }
+    if let Some(url) = update.server_url.as_deref().map(str::trim) {
+        let shown = display_server(current.server_url.trim());
+        if shown.is_empty() || url != shown {
+            next.server_url = url.to_string();
+        }
+    }
+    if let Some(p) = update.point_id.as_deref() {
+        next.point_id = p.trim().to_string();
+    }
+    if let Some(t) = update.token.as_deref().map(str::trim) {
+        if !t.is_empty() {
+            next.token = t.to_string();
+        }
+    }
+    if let Some(i) = update.interval_secs {
+        if !(MIN_INTERVAL_SECS..=MAX_INTERVAL_SECS).contains(&i) {
+            return Err(format!(
+                "Мониторинг парка: интервал «пульса» (interval_secs) — от {MIN_INTERVAL_SECS} до {MAX_INTERVAL_SECS} с"
+            ));
+        }
+        next.interval_secs = i;
+    }
+    if let Some(v) = update.send_serial_number {
+        next.send_serial_number = v;
+    }
+    if let Some(v) = update.respect_update_window {
+        next.respect_update_window = v;
+    }
+    if let Some(v) = update.allow_insecure_http {
+        next.allow_insecure_http = v;
+    }
+    Ok(next)
+}
+
+/// Ошибка сохранения `[fleet]` (текст без токена).
+#[derive(Debug, Clone)]
+pub enum FleetSaveError {
+    /// Неверные настройки — ничего не сохранено (HTTP 400).
+    Invalid(String),
+    /// Не удалось записать конфигурацию — ничего не изменено (HTTP 500).
+    Save(String),
+}
+
+/// Те же сервер, точка и токен: окно обновлений, полученное по прежним настройкам,
+/// действует и для новых.
+pub fn same_destination(a: &FleetConfig, b: &FleetConfig) -> bool {
+    a.server_url.trim().trim_end_matches('/') == b.server_url.trim().trim_end_matches('/')
+        && a.point_id.trim() == b.point_id.trim()
+        && a.token.trim() == b.token.trim()
+}
+
 /// Состояние отправки для веб-интерфейса (без токена).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct FleetStatus {
@@ -276,9 +356,12 @@ pub struct FleetStatus {
     pub active: bool,
     pub server: String,
     pub point_id: String,
+    /// Токен точки задан (сам токен не возвращается).
+    pub token_set: bool,
     pub interval_secs: u64,
     pub send_serial_number: bool,
     pub respect_update_window: bool,
+    pub allow_insecure_http: bool,
     pub config_error: Option<String>,
     pub last_attempt_at: Option<DateTime<Utc>>,
     pub last_success_at: Option<DateTime<Utc>>,
@@ -291,9 +374,42 @@ pub struct FleetStatus {
 /// Работающая (или выключенная) отправка «пульса».
 pub struct FleetAgent {
     status: Mutex<FleetStatus>,
+    /// Остановка этой отправки (при изменении настроек из веб-интерфейса).
+    stop_tx: watch::Sender<bool>,
 }
 
 impl FleetAgent {
+    fn new(status: FleetStatus) -> Arc<Self> {
+        Arc::new(Self {
+            status: Mutex::new(status),
+            stop_tx: watch::channel(false).0,
+        })
+    }
+
+    /// Остановить отправку: задача завершается в ближайшей точке ожидания (текущий запрос
+    /// прерывается), окно обновлений после остановки не передаётся.
+    pub fn stop(&self) {
+        self.stop_tx.send_replace(true);
+        self.update(|s| s.active = false);
+    }
+
+    /// Перенести итоги прежней отправки на тот же сервер и точку (после изменения
+    /// интервала и т. п. время последнего «пульса» и окно остаются видны).
+    pub fn carry_over(&self, old: &FleetStatus) {
+        self.update(|s| {
+            s.last_attempt_at = old.last_attempt_at;
+            s.last_success_at = old.last_success_at;
+            s.last_error.clone_from(&old.last_error);
+            s.consecutive_failures = old.consecutive_failures;
+            s.update_window.clone_from(&old.update_window);
+        });
+    }
+
+    /// Отправка остановлена ([`Self::stop`]).
+    pub fn is_stopped(&self) -> bool {
+        *self.stop_tx.borrow()
+    }
+
     pub fn status(&self) -> FleetStatus {
         match self.status.lock() {
             Ok(s) => s.clone(),
@@ -355,6 +471,48 @@ pub fn spawn(
     spawn_with(cfg, validate(cfg), None, source, window_sink, shutdown_rx)
 }
 
+/// Первая отправка после сохранения настроек в веб-интерфейсе: разброс по точкам здесь не
+/// нужен (настройки меняют вручную на одной кассе), а результат виден сразу.
+pub const RECONFIGURE_DELAY: Duration = Duration::from_secs(3);
+
+/// Как [`spawn`], но первая отправка — через [`RECONFIGURE_DELAY`].
+pub fn spawn_reconfigured(
+    cfg: &FleetConfig,
+    source: Arc<dyn FleetSource>,
+    window_sink: Option<WindowSink>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Arc<FleetAgent> {
+    let timing = Timing {
+        initial_delay: RECONFIGURE_DELAY,
+        ..Timing::production(cfg.point_id.trim())
+    };
+    spawn_with(
+        cfg,
+        validate(cfg),
+        Some(timing),
+        source,
+        window_sink,
+        shutdown_rx,
+    )
+}
+
+/// Состояние по настройкам, до первой отправки (без токена).
+pub fn configured_status(cfg: &FleetConfig) -> FleetStatus {
+    FleetStatus {
+        enabled: cfg.enabled,
+        point_id: cfg.point_id.trim().to_string(),
+        server: display_server(cfg.server_url.trim()),
+        token_set: !cfg.token.trim().is_empty(),
+        interval_secs: cfg
+            .interval_secs
+            .clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS),
+        send_serial_number: cfg.send_serial_number,
+        respect_update_window: cfg.respect_update_window,
+        allow_insecure_http: cfg.allow_insecure_http,
+        ..FleetStatus::default()
+    }
+}
+
 fn spawn_with(
     cfg: &FleetConfig,
     target: Result<Option<FleetTarget>, String>,
@@ -363,36 +521,18 @@ fn spawn_with(
     window_sink: Option<WindowSink>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Arc<FleetAgent> {
-    let mut status = FleetStatus {
-        enabled: cfg.enabled,
-        point_id: cfg.point_id.trim().to_string(),
-        server: display_server(cfg.server_url.trim()),
-        interval_secs: cfg
-            .interval_secs
-            .clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS),
-        send_serial_number: cfg.send_serial_number,
-        respect_update_window: cfg.respect_update_window,
-        ..FleetStatus::default()
-    };
+    let mut status = configured_status(cfg);
     let target = match target {
         Ok(Some(t)) => t,
-        Ok(None) => {
-            return Arc::new(FleetAgent {
-                status: Mutex::new(status),
-            })
-        }
+        Ok(None) => return FleetAgent::new(status),
         Err(e) => {
             tracing::warn!("{e}");
             status.config_error = Some(e);
-            return Arc::new(FleetAgent {
-                status: Mutex::new(status),
-            });
+            return FleetAgent::new(status);
         }
     };
     status.active = true;
-    let agent = Arc::new(FleetAgent {
-        status: Mutex::new(status),
-    });
+    let agent = FleetAgent::new(status);
     let timing = timing.unwrap_or_else(|| Timing::production(&target.point_id));
     tracing::info!(
         server = %display_server(&target.url),
@@ -418,25 +558,23 @@ async fn run(
     window_sink: Option<WindowSink>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let client = match reqwest::Client::builder()
-        .timeout(timing.request_timeout)
-        .connect_timeout(timing.connect_timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("OpenKKM-Fleet/", env!("CARGO_PKG_VERSION")))
-        .build()
-    {
+    let client = match build_client(&timing) {
         Ok(c) => c,
         Err(e) => {
             agent.update(|s| {
                 s.active = false;
-                s.last_error = Some(format!("Не удалось создать HTTP-клиент: {e}"));
+                s.last_error = Some(e);
             });
             return;
         }
     };
+    let mut stop_rx = agent.stop_tx.subscribe();
     let mut delay = timing.initial_delay;
     let mut failures = 0u32;
     loop {
+        if *stop_rx.borrow() || *shutdown_rx.borrow() {
+            break;
+        }
         tokio::select! {
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
@@ -444,6 +582,7 @@ async fn run(
                 }
                 continue;
             }
+            _ = stop_rx.changed() => break,
             _ = tokio::time::sleep(delay) => {}
         }
         let now = Utc::now();
@@ -453,7 +592,12 @@ async fn run(
         let result = tokio::select! {
             r = send_once(&client, &target, hb) => r,
             _ = shutdown_rx.changed() => break,
+            _ = stop_rx.changed() => break,
         };
+        if agent.is_stopped() {
+            // Настройки изменились, пока шёл запрос: окно прежнего сервера не применяется.
+            break;
+        }
         match result {
             Ok(resp) => {
                 failures = 0;
@@ -483,6 +627,89 @@ async fn run(
                 });
             }
         }
+    }
+}
+
+fn build_client(timing: &Timing) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(timing.request_timeout)
+        .connect_timeout(timing.connect_timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("OpenKKM-Fleet/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("Не удалось создать HTTP-клиент: {e}"))
+}
+
+/// Предельное время проверки связи из веб-интерфейса.
+pub const TEST_DEADLINE: Duration = Duration::from_secs(20);
+
+/// Итог проверки связи с сервером парка (без токена).
+#[derive(Debug, Clone, Serialize)]
+pub struct FleetTestResult {
+    pub ok: bool,
+    pub server: String,
+    pub error: Option<String>,
+    /// Окно обновлений из ответа сервера парка.
+    pub update_window: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+/// Один «пульс» сейчас — проверка связи по настройкам `cfg` (флаг `enabled` не
+/// учитывается). Окно обновлений из ответа только показывается и автообновлению не
+/// передаётся. Не дольше [`TEST_DEADLINE`].
+pub async fn test_once(cfg: &FleetConfig, source: &dyn FleetSource) -> FleetTestResult {
+    test_once_with(
+        cfg,
+        source,
+        Timing::production(&cfg.point_id),
+        TEST_DEADLINE,
+    )
+    .await
+}
+
+async fn test_once_with(
+    cfg: &FleetConfig,
+    source: &dyn FleetSource,
+    timing: Timing,
+    deadline: Duration,
+) -> FleetTestResult {
+    let started = std::time::Instant::now();
+    let server = display_server(cfg.server_url.trim());
+    let fail = |error: String| FleetTestResult {
+        ok: false,
+        server: server.clone(),
+        error: Some(error),
+        update_window: None,
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    };
+    let probe = FleetConfig {
+        enabled: true,
+        ..cfg.clone()
+    };
+    let target = match validate(&probe) {
+        Ok(Some(t)) => t,
+        Ok(None) => return fail("Мониторинг парка не настроен".into()),
+        Err(e) => return fail(e),
+    };
+    let client = match build_client(&timing) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    let hb = build_heartbeat(&target, &source.fleet_devices(), Utc::now());
+    match tokio::time::timeout(deadline, send_once(&client, &target, hb)).await {
+        Ok(Ok(resp)) => FleetTestResult {
+            ok: true,
+            server: server.clone(),
+            error: None,
+            update_window: resp
+                .update_window
+                .filter(|w| w.validate().is_ok())
+                .as_ref()
+                .map(UpdateWindow::describe),
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        },
+        Ok(Err(e)) => fail(e),
+        Err(_) => fail("Сервер парка не ответил вовремя".into()),
     }
 }
 
@@ -946,6 +1173,129 @@ mod tests {
             .unwrap_or_default();
         assert!(!body.contains(TOKEN));
         assert!(!body.contains("7707083893"));
+        Ok(())
+    }
+
+    #[test]
+    fn merge_keeps_token_and_server_path_when_unchanged() -> TestResult {
+        let current = cfg("https://fleet.example.ru:8443/base");
+        let same = merge_settings(
+            &current,
+            &FleetSettingsUpdate {
+                server_url: Some("https://fleet.example.ru:8443".into()),
+                token: Some("   ".into()),
+                point_id: Some(" msk-002 ".into()),
+                interval_secs: Some(120),
+                ..FleetSettingsUpdate::default()
+            },
+        )?;
+        assert_eq!(same.server_url, "https://fleet.example.ru:8443/base");
+        assert_eq!(same.token, TOKEN);
+        assert_eq!(same.point_id, "msk-002");
+        assert_eq!(same.interval_secs, 120);
+        let changed = merge_settings(
+            &current,
+            &FleetSettingsUpdate {
+                server_url: Some("https://other.example.ru".into()),
+                token: Some("new-token-0123456789abcdefgh".into()),
+                enabled: Some(false),
+                ..FleetSettingsUpdate::default()
+            },
+        )?;
+        assert_eq!(changed.server_url, "https://other.example.ru");
+        assert_eq!(changed.token, "new-token-0123456789abcdefgh");
+        assert!(!changed.enabled);
+        for bad in [1, 59, 3601] {
+            let err = merge_settings(
+                &current,
+                &FleetSettingsUpdate {
+                    interval_secs: Some(bad),
+                    ..FleetSettingsUpdate::default()
+                },
+            )
+            .err()
+            .unwrap_or_default();
+            assert!(err.contains("от 60 до 3600"), "{err}");
+        }
+        Ok(())
+    }
+
+    /// Остановленная отправка больше не обращается к серверу и окно не передаёт.
+    #[tokio::test]
+    async fn stopped_agent_sends_nothing() -> TestResult {
+        let (addr, seen) = fake_fleet_server(
+            r#"{"accepted":true,"server_time":"2026-12-27T12:00:00Z","update_window":{"start":"02:00","end":"05:00"}}"#,
+        )
+        .await?;
+        let c = cfg(&format!("http://{addr}"));
+        let source = Arc::new(CountingSource(AtomicUsize::new(0)));
+        let (_tx, rx) = watch::channel(false);
+        let agent = spawn_with(&c, validate(&c), Some(fast()), source.clone(), None, rx);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(agent.status().last_success_at.is_some());
+        agent.stop();
+        assert!(!agent.status().active);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let before = seen.lock().map(|v| v.len()).unwrap_or_default();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(seen.lock().map(|v| v.len()).unwrap_or_default(), before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_once_reports_success_and_bounded_failure() -> TestResult {
+        let (addr, seen) = fake_fleet_server(
+            r#"{"accepted":true,"server_time":"2026-12-27T12:00:00Z","update_window":{"days":[1],"start":"02:00","end":"05:00"}}"#,
+        )
+        .await?;
+        let source = CountingSource(AtomicUsize::new(0));
+        // Выключенный мониторинг тоже проверяется: флаг enabled не учитывается.
+        let c = FleetConfig {
+            enabled: false,
+            ..cfg(&format!("http://{addr}"))
+        };
+        let ok = test_once_with(&c, &source, fast(), Duration::from_secs(2)).await;
+        assert!(ok.ok, "{ok:?}");
+        assert_eq!(ok.update_window.as_deref(), Some("пн 02:00–05:00 (UTC+3)"));
+        assert_eq!(seen.lock().map(|v| v.len()).unwrap_or_default(), 1);
+        assert!(!serde_json::to_string(&ok)?.contains(TOKEN));
+        // «Висящий» сервер: ответ не позже предельного времени.
+        let hanging = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let hanging_addr = hanging.local_addr()?;
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = hanging.accept().await {
+                held.push(s);
+            }
+        });
+        let slow = Timing {
+            request_timeout: Duration::from_secs(30),
+            ..fast()
+        };
+        let started = std::time::Instant::now();
+        let r = test_once_with(
+            &cfg(&format!("http://{hanging_addr}")),
+            &source,
+            slow,
+            Duration::from_millis(300),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!r.ok);
+        assert_eq!(r.error.as_deref(), Some("Сервер парка не ответил вовремя"));
+        // Неверные настройки — без обращения к сети, текст без токена.
+        let bad = test_once_with(
+            &FleetConfig {
+                point_id: "точка 1".into(),
+                ..cfg(&format!("http://{addr}"))
+            },
+            &source,
+            fast(),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(!bad.ok && bad.error.as_deref().is_some_and(|e| e.contains("point_id")));
+        assert_eq!(seen.lock().map(|v| v.len()).unwrap_or_default(), 1);
         Ok(())
     }
 
