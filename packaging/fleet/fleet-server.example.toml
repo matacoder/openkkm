@@ -12,6 +12,32 @@ ofd_unsent_hours = 24
 fn_expiry_days = 30
 offline_minutes = 30
 
+# История состояния точек (хранится в state_file).
+[history]
+max_events_per_point = 200
+max_age_days = 30
+evaluate_interval_secs = 60
+
+# Уведомления (необязательно). Проверка: `openkkm-fleet-server test-notify`.
+# Секреты лучше передавать файлом (`docker secret`, том только для чтения) или
+# переменной окружения контейнера, а не прямо в этом файле.
+# [notify]
+# min_severity = "error"
+# confirm_cycles = 2
+# group_secs = 10
+# max_per_minute = 10
+# public_url = "https://fleet.example.ru"
+#
+# [notify.telegram]
+# bot_token_file = "/run/secrets/telegram-bot-token"
+# chat_id = "-1001234567890"
+# message_thread_id = 42
+# api_base_url = "https://api.telegram.org"
+#
+# [notify.webhook]
+# url = "https://hooks.example.ru/openkkm-fleet"
+# secret_env = "OPENKKM_FLEET_WEBHOOK_SECRET"
+
 # [[points]]
 # id = "msk-001"
 # name = "Москва, Тверская 1"

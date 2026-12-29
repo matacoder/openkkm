@@ -2,7 +2,7 @@
 //! JSON API списка точек с проблемами.
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Path as AxPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -11,13 +11,14 @@ use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::auth::{sha256_hex, token_matches};
 use crate::config::{FleetServerConfig, PointConfig};
+use crate::history::{diff, known_set, prune, FleetEvent, KnownSet};
 use crate::problems::{detect, Problem, Severity};
 use crate::protocol::{
     clip, is_valid_point_id, FleetHeartbeat, HeartbeatResponse, HEARTBEAT_PATH, MAX_DEVICES,
@@ -36,10 +37,48 @@ pub struct PointState {
     pub heartbeat: FleetHeartbeat,
 }
 
+/// Версия формата файла состояния. Формат 1 (до истории) — просто объект «точка → состояние».
+pub const STATE_FORMAT: u64 = 2;
+
+/// События точки в сводке парка.
+pub const RECENT_PER_POINT: usize = 3;
+/// События парка в блоке «Последние события».
+pub const RECENT_FLEET: usize = 20;
+/// Наибольшее число событий в ответе `/api/v1/events`.
+pub const MAX_EVENTS_RESPONSE: usize = 1000;
+
+#[derive(Debug, Default)]
+struct Store {
+    points: HashMap<String, PointState>,
+    history: HashMap<String, VecDeque<FleetEvent>>,
+    /// Набор проблем на последнем пересчёте (нет записи — точка ещё не пересчитывалась:
+    /// первый пересчёт задаёт исходный набор без событий).
+    known: HashMap<String, KnownSet>,
+}
+
+#[derive(Serialize)]
+struct SavedRef<'a> {
+    format: u64,
+    points: &'a HashMap<String, PointState>,
+    history: &'a HashMap<String, VecDeque<FleetEvent>>,
+    known: &'a HashMap<String, KnownSet>,
+}
+
+#[derive(Deserialize)]
+struct Saved {
+    format: u64,
+    #[serde(default)]
+    points: HashMap<String, PointState>,
+    #[serde(default)]
+    history: HashMap<String, VecDeque<FleetEvent>>,
+    #[serde(default)]
+    known: HashMap<String, KnownSet>,
+}
+
 pub struct FleetState {
     cfg: FleetServerConfig,
     index: HashMap<String, usize>,
-    store: Mutex<HashMap<String, PointState>>,
+    store: Mutex<Store>,
     dirty: AtomicBool,
 }
 
@@ -54,7 +93,7 @@ impl FleetState {
         Arc::new(Self {
             cfg,
             index,
-            store: Mutex::new(HashMap::new()),
+            store: Mutex::new(Store::default()),
             dirty: AtomicBool::new(false),
         })
     }
@@ -67,27 +106,155 @@ impl FleetState {
         self.index.get(id).and_then(|i| self.cfg.points.get(*i))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, PointState>> {
-        // Отравленный мьютекс: данные — только последнее состояние точек, продолжаем.
+    /// Название точки для страниц и уведомлений (пустое — идентификатор).
+    pub fn point_name(&self, id: &str) -> String {
+        self.point(id)
+            .map(|p| p.name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Store> {
+        // Отравленный мьютекс: данные — только состояние и история точек, продолжаем.
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Загрузить сохранённое состояние; точки, которых больше нет в конфигурации, отбрасываются.
+    /// Читается и прежний формат файла (без истории).
     pub fn load(&self, path: &Path) -> Result<usize, String> {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(format!("не удалось прочитать {}: {e}", path.display())),
         };
-        let saved: HashMap<String, PointState> = serde_json::from_str(&text)
-            .map_err(|e| format!("файл состояния {} повреждён: {e}", path.display()))?;
+        let broken =
+            |e: serde_json::Error| format!("файл состояния {} повреждён: {e}", path.display());
+        let raw: serde_json::Value = serde_json::from_str(&text).map_err(broken)?;
+        let saved = if raw.get("format").is_some_and(serde_json::Value::is_u64) {
+            let saved: Saved = serde_json::from_value(raw).map_err(broken)?;
+            if saved.format > STATE_FORMAT {
+                return Err(format!(
+                    "файл состояния {} записан более новой версией сервера парка (формат {})",
+                    path.display(),
+                    saved.format
+                ));
+            }
+            saved
+        } else {
+            Saved {
+                format: 1,
+                points: serde_json::from_value(raw).map_err(broken)?,
+                history: HashMap::new(),
+                known: HashMap::new(),
+            }
+        };
+        let now = Utc::now();
         let mut store = self.lock();
-        for (id, st) in saved {
+        for (id, st) in saved.points {
             if self.index.contains_key(&id) {
-                store.insert(id, st);
+                store.points.insert(id, st);
             }
         }
-        Ok(store.len())
+        for (id, mut events) in saved.history {
+            if self.index.contains_key(&id) {
+                events.make_contiguous().sort_by_key(|e| e.at);
+                prune(&mut events, &self.cfg.history, now);
+                store.history.insert(id, events);
+            }
+        }
+        for (id, known) in saved.known {
+            if self.index.contains_key(&id) {
+                store.known.insert(id, known);
+            }
+        }
+        Ok(store.points.len())
+    }
+
+    /// Пересчитать проблемы всех точек и записать изменения в историю. Вызывается
+    /// периодически, поэтому «нет связи» фиксируется и без входящих «пульсов».
+    /// Возвращает текущие проблемы каждой точки (для уведомлений).
+    pub fn evaluate(&self, now: DateTime<Utc>) -> Vec<(String, Vec<Problem>)> {
+        let mut out = Vec::with_capacity(self.cfg.points.len());
+        let mut changed = false;
+        {
+            let mut guard = self.lock();
+            let Store {
+                points,
+                history,
+                known,
+            } = &mut *guard;
+            for p in &self.cfg.points {
+                let problems = detect(
+                    points.get(&p.id).map(|s| (&s.heartbeat, s.received_at)),
+                    &self.cfg.thresholds,
+                    now,
+                );
+                let current = known_set(&problems);
+                match known.get_mut(&p.id) {
+                    None => {
+                        known.insert(p.id.clone(), current);
+                        changed = true;
+                    }
+                    Some(prev) => {
+                        let (events, next) = diff(&p.id, prev, current, now);
+                        if next != *prev {
+                            *prev = next;
+                            changed = true;
+                        }
+                        if !events.is_empty() {
+                            history.entry(p.id.clone()).or_default().extend(events);
+                            changed = true;
+                        }
+                    }
+                }
+                if let Some(q) = history.get_mut(&p.id) {
+                    changed |= prune(q, &self.cfg.history, now);
+                }
+                out.push((p.id.clone(), problems));
+            }
+        }
+        if changed {
+            self.dirty.store(true, Ordering::Release);
+        }
+        out
+    }
+
+    /// Последний известный набор проблем каждой точки (исходное состояние уведомлений
+    /// после перезапуска: уже известные проблемы повторно не отправляются).
+    pub fn known_snapshot(&self) -> HashMap<String, KnownSet> {
+        self.lock().known.clone()
+    }
+
+    /// История точки, новые события первыми; `None` — точки нет в конфигурации.
+    pub fn point_history(&self, id: &str) -> Option<Vec<FleetEvent>> {
+        self.point(id)?;
+        let store = self.lock();
+        Some(
+            store
+                .history
+                .get(id)
+                .map(|q| q.iter().rev().cloned().collect())
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Последние события парка (новые первыми), строго позже `since`.
+    pub fn recent_events(&self, since: Option<DateTime<Utc>>, limit: usize) -> Vec<FleetEvent> {
+        let store = self.lock();
+        let mut all: Vec<FleetEvent> = Vec::new();
+        for q in store.history.values() {
+            all.extend(
+                q.iter()
+                    .rev()
+                    .take_while(|e| since.is_none_or(|s| e.at > s))
+                    .take(limit)
+                    .cloned(),
+            );
+        }
+        drop(store);
+        all.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.point_id.cmp(&b.point_id)));
+        all.truncate(limit);
+        all
     }
 
     /// Сохранить состояние, если оно менялось (временный файл + переименование).
@@ -97,7 +264,13 @@ impl FleetState {
         }
         let text = {
             let store = self.lock();
-            serde_json::to_string(&*store).map_err(|e| e.to_string())
+            serde_json::to_string(&SavedRef {
+                format: STATE_FORMAT,
+                points: &store.points,
+                history: &store.history,
+                known: &store.known,
+            })
+            .map_err(|e| e.to_string())
         };
         let result = text.and_then(|text| {
             let tmp = path.with_extension("tmp");
@@ -112,7 +285,15 @@ impl FleetState {
     }
 
     fn snapshot(&self) -> HashMap<String, PointState> {
-        self.lock().clone()
+        self.lock().points.clone()
+    }
+
+    fn recent_per_point(&self, n: usize) -> HashMap<String, Vec<FleetEvent>> {
+        self.lock()
+            .history
+            .iter()
+            .map(|(id, q)| (id.clone(), q.iter().rev().take(n).cloned().collect()))
+            .collect()
     }
 }
 
@@ -121,6 +302,9 @@ pub fn router(state: Arc<FleetState>) -> Router {
         .route("/health", get(|| async { Json(json!({ "status": "ok" })) }))
         .route(HEARTBEAT_PATH, post(heartbeat))
         .route("/api/v1/points", get(points_json))
+        .route("/api/v1/points/{id}/history", get(point_history_json))
+        .route("/api/v1/events", get(events_json))
+        .route("/points/{id}", get(point_page))
         .route("/", get(points_page))
         .layer(DefaultBodyLimit::max(MAX_HEARTBEAT_BYTES))
         .layer(axum::middleware::from_fn(security_headers))
@@ -262,12 +446,12 @@ async fn heartbeat(State(st): State<Arc<FleetState>>, headers: HeaderMap, body: 
     let now = Utc::now();
     {
         let mut store = st.lock();
-        if let Some(prev) = store.get(&point.id) {
+        if let Some(prev) = store.points.get(&point.id) {
             if now - prev.received_at < Duration::seconds(MIN_HEARTBEAT_INTERVAL_SECS) {
                 return error(StatusCode::TOO_MANY_REQUESTS, "Слишком частые сообщения");
             }
         }
-        store.insert(
+        store.points.insert(
             point.id.clone(),
             PointState {
                 received_at: now,
@@ -298,6 +482,8 @@ pub struct PointView {
     pub problems: Vec<Problem>,
     pub update_window: Option<UpdateWindow>,
     pub update_window_open_now: Option<bool>,
+    /// Последние события точки (новые первыми).
+    pub recent_events: Vec<FleetEvent>,
 }
 
 #[derive(Debug, Serialize)]
@@ -307,38 +493,68 @@ pub struct FleetView {
     pub with_problems: usize,
     pub offline: usize,
     pub points: Vec<PointView>,
+    /// Последние события по всему парку (новые первыми).
+    pub recent_events: Vec<FleetEvent>,
+}
+
+fn build_point_view(
+    st: &FleetState,
+    p: &PointConfig,
+    state: Option<&PointState>,
+    recent_events: Vec<FleetEvent>,
+    now: DateTime<Utc>,
+) -> PointView {
+    let problems = detect(
+        state.map(|s| (&s.heartbeat, s.received_at)),
+        &st.cfg.thresholds,
+        now,
+    );
+    let window = st.cfg.update_window_for(p);
+    PointView {
+        id: p.id.clone(),
+        name: p.name.clone(),
+        group: p.group.clone(),
+        received_at: state.map(|s| s.received_at),
+        online: state.is_some() && !problems.iter().any(|x| x.kind == "offline"),
+        openkkm_version: state.map(|s| s.heartbeat.openkkm_version.clone()),
+        os: state.map(|s| s.heartbeat.os.clone()),
+        devices: state
+            .map(|s| s.heartbeat.devices.clone())
+            .unwrap_or_default(),
+        update_window_open_now: window.as_ref().map(|w| w.allows(now)),
+        update_window: window,
+        problems,
+        recent_events,
+    }
+}
+
+/// Состояние одной точки и её полная история; `None` — точки нет в конфигурации.
+pub fn point_detail(
+    st: &FleetState,
+    id: &str,
+    now: DateTime<Utc>,
+) -> Option<(PointView, Vec<FleetEvent>)> {
+    let p = st.point(id)?;
+    let history = st.point_history(id)?;
+    let state = st.lock().points.get(id).cloned();
+    let recent = history.iter().take(RECENT_PER_POINT).cloned().collect();
+    Some((
+        build_point_view(st, p, state.as_ref(), recent, now),
+        history,
+    ))
 }
 
 /// Сводка парка: точки с проблемами — первыми (сначала с ошибками), затем по id.
 pub fn fleet_view(st: &FleetState, now: DateTime<Utc>) -> FleetView {
     let snapshot = st.snapshot();
+    let mut recent = st.recent_per_point(RECENT_PER_POINT);
     let mut points: Vec<PointView> = st
         .cfg
         .points
         .iter()
         .map(|p| {
-            let state = snapshot.get(&p.id);
-            let problems = detect(
-                state.map(|s| (&s.heartbeat, s.received_at)),
-                &st.cfg.thresholds,
-                now,
-            );
-            let window = st.cfg.update_window_for(p);
-            PointView {
-                id: p.id.clone(),
-                name: p.name.clone(),
-                group: p.group.clone(),
-                received_at: state.map(|s| s.received_at),
-                online: state.is_some() && !problems.iter().any(|x| x.kind == "offline"),
-                openkkm_version: state.map(|s| s.heartbeat.openkkm_version.clone()),
-                os: state.map(|s| s.heartbeat.os.clone()),
-                devices: state
-                    .map(|s| s.heartbeat.devices.clone())
-                    .unwrap_or_default(),
-                update_window_open_now: window.as_ref().map(|w| w.allows(now)),
-                update_window: window,
-                problems,
-            }
+            let events = recent.remove(&p.id).unwrap_or_default();
+            build_point_view(st, p, snapshot.get(&p.id), events, now)
         })
         .collect();
     let rank = |p: &PointView| match p.problems.first().map(|x| x.severity) {
@@ -353,6 +569,7 @@ pub fn fleet_view(st: &FleetState, now: DateTime<Utc>) -> FleetView {
         with_problems: points.iter().filter(|p| !p.problems.is_empty()).count(),
         offline: points.iter().filter(|p| !p.online).count(),
         points,
+        recent_events: st.recent_events(None, RECENT_FLEET),
     }
 }
 
@@ -361,6 +578,72 @@ async fn points_json(State(st): State<Arc<FleetState>>, headers: HeaderMap) -> R
         return r;
     }
     Json(fleet_view(&st, Utc::now())).into_response()
+}
+
+fn not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "Точка не найдена" })),
+    )
+        .into_response()
+}
+
+async fn point_history_json(
+    State(st): State<Arc<FleetState>>,
+    AxPath(id): AxPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = authorize_admin(&st, &headers) {
+        return r;
+    }
+    match st.point_history(&id) {
+        Some(events) => Json(json!({
+            "point_id": id,
+            "name": st.point_name(&id),
+            "events": events,
+        }))
+        .into_response(),
+        None => not_found(),
+    }
+}
+
+async fn events_json(
+    State(st): State<Arc<FleetState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = authorize_admin(&st, &headers) {
+        return r;
+    }
+    let since = match q.get("since").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(s) => match DateTime::parse_from_rfc3339(s) {
+            Ok(t) => Some(t.with_timezone(&Utc)),
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "since: время в формате RFC 3339, например 2026-12-01T00:00:00Z" })),
+                )
+                    .into_response()
+            }
+        },
+    };
+    let limit = match q.get("limit").map(|s| s.trim().parse::<usize>()) {
+        None => 100,
+        Some(Ok(n)) => n.clamp(1, MAX_EVENTS_RESPONSE),
+        Some(Err(_)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "limit: число от 1 до 1000" })),
+            )
+                .into_response()
+        }
+    };
+    Json(json!({
+        "generated_at": Utc::now(),
+        "events": st.recent_events(since, limit),
+    }))
+    .into_response()
 }
 
 /// Экранирование для HTML.
@@ -384,8 +667,134 @@ h1{font-size:22px;margin:0 0 4px}.muted{color:#5b6470;font-size:13px}\
 .sum{display:flex;gap:12px;flex-wrap:wrap;margin:12px 0}.sum div{background:#fff;border:1px solid #d9dde3;border-radius:8px;padding:8px 12px}\
 table{border-collapse:collapse;width:100%;background:#fff;font-size:14px}th,td{border-bottom:1px solid #e3e6ea;padding:6px 8px;text-align:left;vertical-align:top}\
 th{background:#eef0f3}tr.error td:first-child{border-left:4px solid #c62828}tr.warn td:first-child{border-left:4px solid #e0a100}tr.ok td:first-child{border-left:4px solid #2e7d32}\
-.p-error{color:#b71c1c}.p-warn{color:#8a6200}ul{margin:0;padding-left:18px}\
-@media (prefers-color-scheme:dark){body{background:#15181c;color:#e3e6ea}table,.sum div{background:#1d2126;border-color:#343a42}th{background:#262b31}td,th{border-color:#343a42}.muted{color:#9aa4b0}.p-error{color:#ff8a80}.p-warn{color:#ffd54f}}";
+.p-error{color:#b71c1c}.p-warn{color:#8a6200}.p-ok{color:#2e7d32}ul{margin:0;padding-left:18px}h2{font-size:17px;margin:18px 0 6px}\
+a{color:inherit}.ev{font-size:13px}\
+@media (prefers-color-scheme:dark){body{background:#15181c;color:#e3e6ea}table,.sum div{background:#1d2126;border-color:#343a42}th{background:#262b31}td,th{border-color:#343a42}.muted{color:#9aa4b0}.p-error{color:#ff8a80}.p-warn{color:#ffd54f}.p-ok{color:#81c784}}";
+
+fn event_class(e: &FleetEvent) -> &'static str {
+    if e.kind.is_recovery() {
+        "p-ok"
+    } else {
+        match e.severity {
+            Severity::Error => "p-error",
+            Severity::Warn => "p-warn",
+        }
+    }
+}
+
+fn event_time(e: &FleetEvent) -> String {
+    e.at.format("%d.%m.%Y %H:%M UTC").to_string()
+}
+
+/// Ссылка на страницу точки (идентификатор проверен при разборе конфигурации, но всё
+/// равно экранируется).
+fn point_link(id: &str, text: &str) -> String {
+    format!("<a href=\"/points/{}\">{}</a>", esc(id), esc(text))
+}
+
+/// Краткий список событий для ячейки таблицы.
+fn render_events_compact(events: &[FleetEvent]) -> String {
+    if events.is_empty() {
+        return "—".to_string();
+    }
+    let items: String = events
+        .iter()
+        .map(|e| {
+            format!(
+                "<li class=\"{}\"><span class=\"muted\">{}</span> {}</li>",
+                event_class(e),
+                event_time(e),
+                esc(&e.message)
+            )
+        })
+        .collect();
+    format!("<ul class=\"ev\">{items}</ul>")
+}
+
+/// Таблица событий; `names` — названия точек для колонки «Точка» (нет — колонки нет).
+fn render_events_table(events: &[FleetEvent], names: Option<&HashMap<&str, &str>>) -> String {
+    if events.is_empty() {
+        return "<div class=\"muted\">Событий пока нет</div>".to_string();
+    }
+    let mut rows = String::new();
+    for e in events {
+        let point = names.map_or_else(String::new, |n| {
+            let name = n.get(e.point_id.as_str()).copied().unwrap_or("");
+            format!(
+                "<td>{}<div class=\"muted\">{}</div></td>",
+                point_link(&e.point_id, &e.point_id),
+                esc(name)
+            )
+        });
+        rows.push_str(&format!(
+            "<tr><td>{}</td>{point}<td class=\"{}\">{}</td><td class=\"{}\">{}</td></tr>",
+            event_time(e),
+            event_class(e),
+            esc(e.kind.label()),
+            event_class(e),
+            esc(&e.message),
+        ));
+    }
+    let point_head = if names.is_some() {
+        "<th>Точка</th>"
+    } else {
+        ""
+    };
+    format!(
+        "<div style=\"overflow-x:auto\"><table><thead><tr><th>Время</th>{point_head}<th>Событие</th><th>Описание</th></tr></thead><tbody>{rows}</tbody></table></div>"
+    )
+}
+
+fn page(title: &str, body: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"refresh\" content=\"60\"><title>{}</title><style>{PAGE_STYLE}</style></head><body>{body}</body></html>",
+        esc(title)
+    )
+}
+
+fn render_problems(problems: &[Problem]) -> String {
+    if problems.is_empty() {
+        return "—".to_string();
+    }
+    let items: String = problems
+        .iter()
+        .map(|x| {
+            let c = match x.severity {
+                Severity::Error => "p-error",
+                Severity::Warn => "p-warn",
+            };
+            format!("<li class=\"{c}\">{}</li>", esc(&x.message))
+        })
+        .collect();
+    format!("<ul>{items}</ul>")
+}
+
+/// Страница точки: текущее состояние и полная история.
+pub fn render_point_page(p: &PointView, history: &[FleetEvent], now: DateTime<Utc>) -> String {
+    let seen = p.received_at.map_or_else(
+        || "никогда".to_string(),
+        |t| t.format("%d.%m.%Y %H:%M UTC").to_string(),
+    );
+    let title = if p.name.is_empty() {
+        p.id.clone()
+    } else {
+        format!("{} — {}", p.id, p.name)
+    };
+    let body = format!(
+        "<div class=\"muted\"><a href=\"/\">← Парк касс</a> · Обновлено {} UTC · JSON: /api/v1/points/{}/history</div>\
+<h1>{}</h1><div class=\"muted\">Группа: {} · последний «пульс»: {seen} · OpenKKM {}</div>\
+<h2>Текущие проблемы</h2>{}<h2>История ({})</h2>{}",
+        now.format("%d.%m.%Y %H:%M"),
+        esc(&p.id),
+        esc(&title),
+        esc(p.group.as_deref().unwrap_or("—")),
+        esc(p.openkkm_version.as_deref().unwrap_or("—")),
+        render_problems(&p.problems),
+        history.len(),
+        render_events_table(history, None),
+    );
+    page(&format!("{title} · Парк касс OpenKKM"), &body)
+}
 
 /// Страница парка (серверная отрисовка, без скриптов).
 pub fn render_page(view: &FleetView) -> String {
@@ -396,22 +805,8 @@ pub fn render_page(view: &FleetView) -> String {
             Some(Severity::Warn) => "warn",
             None => "ok",
         };
-        let problems = if p.problems.is_empty() {
-            "—".to_string()
-        } else {
-            let items: String = p
-                .problems
-                .iter()
-                .map(|x| {
-                    let c = match x.severity {
-                        Severity::Error => "p-error",
-                        Severity::Warn => "p-warn",
-                    };
-                    format!("<li class=\"{c}\">{}</li>", esc(&x.message))
-                })
-                .collect();
-            format!("<ul>{items}</ul>")
-        };
+        let problems = render_problems(&p.problems);
+        let events = render_events_compact(&p.recent_events);
         let devices: String = p
             .devices
             .iter()
@@ -452,23 +847,30 @@ pub fn render_page(view: &FleetView) -> String {
             },
         );
         rows.push_str(&format!(
-            "<tr class=\"{class}\"><td><b>{}</b><div class=\"muted\">{}</div></td><td>{}</td><td>{seen}<div class=\"muted\">OpenKKM {}</div></td><td>{devices}</td><td>{problems}</td><td>{window}</td></tr>",
-            esc(&p.id),
+            "<tr class=\"{class}\"><td><b>{}</b><div class=\"muted\">{}</div></td><td>{}</td><td>{seen}<div class=\"muted\">OpenKKM {}</div></td><td>{devices}</td><td>{problems}</td><td>{events}</td><td>{window}</td></tr>",
+            point_link(&p.id, &p.id),
             esc(&p.name),
             esc(p.group.as_deref().unwrap_or("—")),
             esc(p.openkkm_version.as_deref().unwrap_or("—")),
         ));
     }
-    format!(
-        "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"refresh\" content=\"60\"><title>Парк касс OpenKKM</title><style>{PAGE_STYLE}</style></head><body>\
-<h1>Парк касс OpenKKM</h1><div class=\"muted\">Обновлено {} UTC · страница обновляется раз в минуту · JSON: /api/v1/points</div>\
+    let names: HashMap<&str, &str> = view
+        .points
+        .iter()
+        .map(|p| (p.id.as_str(), p.name.as_str()))
+        .collect();
+    let body = format!(
+        "<h1>Парк касс OpenKKM</h1><div class=\"muted\">Обновлено {} UTC · страница обновляется раз в минуту · JSON: /api/v1/points, /api/v1/events</div>\
 <div class=\"sum\"><div>Точек: <b>{}</b></div><div>С проблемами: <b>{}</b></div><div>Нет связи: <b>{}</b></div></div>\
-<div style=\"overflow-x:auto\"><table><thead><tr><th>Точка</th><th>Группа</th><th>Последний «пульс»</th><th>Устройства</th><th>Проблемы</th><th>Окно обновлений</th></tr></thead><tbody>{rows}</tbody></table></div></body></html>",
+<div style=\"overflow-x:auto\"><table><thead><tr><th>Точка</th><th>Группа</th><th>Последний «пульс»</th><th>Устройства</th><th>Проблемы</th><th>События</th><th>Окно обновлений</th></tr></thead><tbody>{rows}</tbody></table></div>\
+<h2>Последние события</h2>{}",
         view.generated_at.format("%d.%m.%Y %H:%M"),
         view.total,
         view.with_problems,
         view.offline,
-    )
+        render_events_table(&view.recent_events, Some(&names)),
+    );
+    page("Парк касс OpenKKM", &body)
 }
 
 async fn points_page(State(st): State<Arc<FleetState>>, headers: HeaderMap) -> Response {
@@ -478,9 +880,32 @@ async fn points_page(State(st): State<Arc<FleetState>>, headers: HeaderMap) -> R
     Html(render_page(&fleet_view(&st, Utc::now()))).into_response()
 }
 
+async fn point_page(
+    State(st): State<Arc<FleetState>>,
+    AxPath(id): AxPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = authorize_admin(&st, &headers) {
+        return r;
+    }
+    let now = Utc::now();
+    match point_detail(&st, &id, now) {
+        Some((view, history)) => Html(render_point_page(&view, &history, now)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Html(page(
+                "Точка не найдена · Парк касс OpenKKM",
+                "<h1>Точка не найдена</h1><div class=\"muted\"><a href=\"/\">← Парк касс</a></div>",
+            )),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::EventKind;
     use crate::protocol::{DeviceLink, FleetDevice};
     use axum::body::Body;
     use axum::http::Request;
@@ -761,6 +1186,246 @@ token_sha256 = "{}"
         assert_eq!(fresh.load(&path)?, 1);
         assert!(fresh.snapshot().contains_key("msk-001"));
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn temp_dir(tag: &str) -> Result<std::path::PathBuf, std::io::Error> {
+        let dir = std::env::temp_dir().join(format!(
+            "openkkm-fleet-{tag}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    fn admin_get(uri: &str) -> Result<Request<Body>, axum::http::Error> {
+        Request::get(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {ADMIN}"))
+            .body(Body::empty())
+    }
+
+    #[tokio::test]
+    async fn offline_is_recorded_without_heartbeats() -> TestResult {
+        let st = state()?;
+        let app = router(Arc::clone(&st));
+        let t0 = Utc::now();
+        // Первый пересчёт — исходный набор, событий нет (обе точки «ещё не выходили»).
+        st.evaluate(t0);
+        assert!(st.recent_events(None, 100).is_empty());
+        call(
+            &app,
+            post(
+                Some(TOKEN_A),
+                serde_json::to_vec(&hb("msk-001", vec![device()]))?,
+            )?,
+        )
+        .await?;
+        st.evaluate(t0 + Duration::seconds(10));
+        let ev = st.point_history("msk-001").ok_or("нет точки")?;
+        assert_eq!(
+            ev.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            [EventKind::FirstSeen]
+        );
+        // Новых «пульсов» нет: через 31 минуту пересчёт сам фиксирует «нет связи».
+        st.evaluate(t0 + Duration::minutes(31));
+        st.evaluate(t0 + Duration::minutes(40));
+        let ev = st.point_history("msk-001").ok_or("нет точки")?;
+        let kinds: Vec<EventKind> = ev.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            [EventKind::Offline, EventKind::FirstSeen],
+            "новые первыми, без повторов"
+        );
+        assert_eq!(ev.first().map(|e| e.severity), Some(Severity::Error));
+        // Связь вернулась.
+        call(
+            &app,
+            post(
+                Some(TOKEN_A),
+                serde_json::to_vec(&hb("msk-001", vec![device()]))?,
+            )?,
+        )
+        .await?;
+        st.evaluate(Utc::now());
+        let ev = st.point_history("msk-001").ok_or("нет точки")?;
+        assert_eq!(ev.first().map(|e| e.kind), Some(EventKind::Online));
+        assert!(st.point_history("unknown").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn history_is_bounded_per_point() -> TestResult {
+        let cfg = FleetServerConfig::from_toml(&format!(
+            "admin_token_sha256 = \"{}\"\n[history]\nmax_events_per_point = 4\nmax_age_days = 1\n[[points]]\nid = \"a\"\ntoken_sha256 = \"{}\"\n",
+            sha256_hex(ADMIN),
+            sha256_hex(TOKEN_A)
+        ))?;
+        let st = FleetState::new(cfg);
+        let t0 = Utc::now();
+        st.lock().points.insert(
+            "a".into(),
+            PointState {
+                received_at: t0,
+                heartbeat: hb("a", vec![device()]),
+            },
+        );
+        st.evaluate(t0);
+        // Связь пропадает и возвращается: по два события на цикл «нет связи / восстановлена».
+        for i in 0..10 {
+            let at = t0 + Duration::hours(i);
+            st.lock()
+                .points
+                .entry("a".into())
+                .and_modify(|s| s.received_at = at);
+            st.evaluate(at);
+            st.evaluate(at + Duration::minutes(45));
+        }
+        let ev = st.point_history("a").ok_or("нет точки")?;
+        assert_eq!(ev.len(), 4);
+        // Через сутки после последнего события история пуста.
+        st.evaluate(t0 + Duration::hours(40));
+        assert!(st
+            .point_history("a")
+            .ok_or("нет точки")?
+            .iter()
+            .all(|e| e.at > t0 + Duration::hours(15)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_survives_restart_and_old_format_loads() -> TestResult {
+        let dir = temp_dir("hist")?;
+        let path = dir.join("state.json");
+        let st = state()?;
+        let app = router(Arc::clone(&st));
+        let t0 = Utc::now();
+        st.evaluate(t0);
+        call(
+            &app,
+            post(
+                Some(TOKEN_A),
+                serde_json::to_vec(&hb("msk-001", vec![device()]))?,
+            )?,
+        )
+        .await?;
+        st.evaluate(t0 + Duration::seconds(1));
+        st.evaluate(t0 + Duration::minutes(31));
+        assert!(st.persist_if_dirty(&path)?);
+        let text = std::fs::read_to_string(&path)?;
+        let raw: serde_json::Value = serde_json::from_str(&text)?;
+        assert_eq!(raw["format"], STATE_FORMAT);
+
+        let fresh = state()?;
+        assert_eq!(fresh.load(&path)?, 1);
+        assert_eq!(fresh.point_history("msk-001"), st.point_history("msk-001"));
+        assert_eq!(fresh.known_snapshot(), st.known_snapshot());
+        // После перезапуска известные проблемы не дают повторных событий.
+        fresh.evaluate(t0 + Duration::minutes(32));
+        assert_eq!(fresh.point_history("msk-001"), st.point_history("msk-001"));
+
+        // Прежний формат: объект «точка → состояние», без истории.
+        let old = json!({ "msk-001": raw["points"]["msk-001"].clone(), "removed-1": raw["points"]["msk-001"].clone() });
+        std::fs::write(&path, old.to_string())?;
+        let legacy = state()?;
+        assert_eq!(legacy.load(&path)?, 1);
+        assert!(legacy.point_history("msk-001").ok_or("нет")?.is_empty());
+        // Первый пересчёт после обновления — исходный набор, без потока событий.
+        legacy.evaluate(t0 + Duration::minutes(33));
+        assert!(legacy.recent_events(None, 100).is_empty());
+
+        // Файл более новой версии не читается молча.
+        std::fs::write(&path, json!({ "format": 99 }).to_string())?;
+        assert!(state()?.load(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn new_endpoints_require_admin_and_work() -> TestResult {
+        let st = state()?;
+        let app = router(Arc::clone(&st));
+        let t0 = Utc::now() - Duration::hours(2);
+        st.evaluate(t0);
+        call(
+            &app,
+            post(
+                Some(TOKEN_A),
+                serde_json::to_vec(&hb("msk-001", vec![device()]))?,
+            )?,
+        )
+        .await?;
+        st.evaluate(Utc::now());
+        for uri in [
+            "/api/v1/points/msk-001/history",
+            "/api/v1/events",
+            "/points/msk-001",
+            "/api/v1/points/unknown-1/history",
+        ] {
+            for auth in [None, Some(format!("Bearer {TOKEN_A}"))] {
+                let mut b = Request::get(uri);
+                if let Some(a) = &auth {
+                    b = b.header(header::AUTHORIZATION, a);
+                }
+                let (status, text) = call(&app, b.body(Body::empty())?).await?;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri} {auth:?}");
+                assert!(!text.contains("msk-001"), "без токена данных нет: {uri}");
+            }
+        }
+        let (status, text) = call(&app, admin_get("/api/v1/points/msk-001/history")?).await?;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&text)?;
+        assert_eq!(v["events"][0]["kind"], "first_seen");
+        assert_eq!(v["name"], "Москва <Тверская>");
+        let (status, _) = call(&app, admin_get("/api/v1/points/unknown-1/history")?).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(&app, admin_get("/points/unknown-1")?).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, text) = call(&app, admin_get("/api/v1/events")?).await?;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&text)?;
+        assert_eq!(v["events"].as_array().map(Vec::len), Some(1));
+        let future = (Utc::now() + Duration::minutes(1)).format("%Y-%m-%dT%H:%M:%SZ");
+        let (_, text) = call(&app, admin_get(&format!("/api/v1/events?since={future}"))?).await?;
+        let v: serde_json::Value = serde_json::from_str(&text)?;
+        assert_eq!(v["events"].as_array().map(Vec::len), Some(0));
+        for bad in ["/api/v1/events?since=yesterday", "/api/v1/events?limit=abc"] {
+            let (status, _) = call(&app, admin_get(bad)?).await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let (_, text) = call(&app, admin_get("/api/v1/points")?).await?;
+        let v: serde_json::Value = serde_json::from_str(&text)?;
+        assert!(v["recent_events"].is_array());
+        Ok(())
+    }
+
+    #[test]
+    fn event_blocks_are_escaped() -> TestResult {
+        let st = state()?;
+        let now = Utc::now();
+        let evil = FleetEvent {
+            at: now,
+            point_id: "msk-001".into(),
+            kind: EventKind::Problem,
+            problem: "ofd_error".into(),
+            num_device: Some(1),
+            severity: Severity::Warn,
+            message: "Устройство №1: ошибка обмена с ОФД: <script>alert('x')</script>".into(),
+        };
+        st.lock()
+            .history
+            .insert("msk-001".into(), VecDeque::from([evil]));
+        let html = render_page(&fleet_view(&st, now));
+        assert!(html.contains("Последние события"));
+        assert!(html.contains("&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;"));
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("<a href=\"/points/msk-001\">"));
+        let (view, history) = point_detail(&st, "msk-001", now).ok_or("нет точки")?;
+        let page = render_point_page(&view, &history, now);
+        assert!(page.contains("История (1)"));
+        assert!(page.contains("Москва &lt;Тверская&gt;"));
+        assert!(!page.contains("<script>") && !page.contains("<Тверская>"));
         Ok(())
     }
 

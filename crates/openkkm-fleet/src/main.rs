@@ -7,6 +7,9 @@ use std::time::Duration;
 
 use openkkm_fleet::auth::{generate_token, sha256_hex, MIN_TOKEN_LEN};
 use openkkm_fleet::config::FleetServerConfig;
+use openkkm_fleet::notify::{
+    run_evaluator, Channels, DebounceSettings, Debouncer, Notifier, SenderSettings, Watch,
+};
 use openkkm_fleet::server::{router, FleetState};
 
 #[derive(Parser)]
@@ -37,6 +40,8 @@ enum Cmd {
     GenToken,
     /// Прочитать токен из стандартного ввода и вывести его SHA-256.
     HashToken,
+    /// Отправить проверочное уведомление во все каналы из раздела [notify].
+    TestNotify,
 }
 
 #[tokio::main]
@@ -75,6 +80,13 @@ async fn main() {
                 0
             }
         }
+        Cmd::TestNotify => match test_notify(&cli.config).await {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("Ошибка: {e}");
+                1
+            }
+        },
         Cmd::Serve => match serve(&cli.config).await {
             Ok(()) => 0,
             Err(e) => {
@@ -111,19 +123,60 @@ async fn shutdown_signal() {
     }
 }
 
-async fn serve(config_path: &std::path::Path) -> Result<(), String> {
+fn load_config(config_path: &std::path::Path) -> Result<FleetServerConfig, String> {
     let text = std::fs::read_to_string(config_path)
         .map_err(|e| format!("не удалось прочитать {}: {e}", config_path.display()))?;
-    let cfg = FleetServerConfig::from_toml(&text)?;
+    FleetServerConfig::from_toml(&text)
+}
+
+async fn test_notify(config_path: &std::path::Path) -> Result<(), String> {
+    let cfg = load_config(config_path)?;
+    let Some(n) = &cfg.notify else {
+        return Err("в конфигурации нет раздела [notify]".into());
+    };
+    let channels = Channels::from_config(n)?;
+    let mut failed = false;
+    for (name, r) in channels.send_test().await {
+        match r {
+            Ok(()) => println!("{name}: проверочное сообщение отправлено"),
+            Err(e) => {
+                failed = true;
+                println!("{name}: ошибка — {e}");
+            }
+        }
+    }
+    if failed {
+        Err("не все каналы уведомлений работают".into())
+    } else {
+        Ok(())
+    }
+}
+
+async fn serve(config_path: &std::path::Path) -> Result<(), String> {
+    let cfg = load_config(config_path)?;
     let state_file = cfg.state_file.clone();
     let bind = cfg.bind.clone();
+    let interval = Duration::from_secs(cfg.history.evaluate_interval_secs);
+    let watch = match &cfg.notify {
+        None => None,
+        Some(n) => {
+            let channels = std::sync::Arc::new(Channels::from_config(n)?);
+            Some(Watch {
+                debouncer: Debouncer::new(DebounceSettings::from_config(n)),
+                notifier: Notifier::spawn(channels, SenderSettings::from_config(n)),
+            })
+        }
+    };
+    let notify_on = watch.is_some();
     let st = FleetState::new(cfg);
     let loaded = st.load(&state_file)?;
     tracing::info!(
         points = st.config().points.len(),
         restored = loaded,
+        notify = notify_on,
         "Конфигурация сервера парка загружена"
     );
+    tokio::spawn(run_evaluator(std::sync::Arc::clone(&st), interval, watch));
     let saver = std::sync::Arc::clone(&st);
     let saver_file = state_file.clone();
     tokio::spawn(async move {
