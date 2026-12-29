@@ -503,7 +503,7 @@ async fn test_endpoint_sends_one_heartbeat() -> TestResult {
         .ui(
             "POST",
             "/api/fleet/test",
-            Some(json!({"server_url": format!("http://{closed}")})),
+            Some(json!({"server_url": format!("http://{closed}"), "token": TOKEN})),
         )
         .await?;
     assert_eq!(status, StatusCode::OK);
@@ -521,6 +521,139 @@ async fn test_endpoint_sends_one_heartbeat() -> TestResult {
     assert_eq!(v["ok"], false);
     assert!(v["error"].as_str().is_some_and(|e| e.contains("point_id")));
     assert!(!h.data_text().contains(TOKEN));
+    h.finish().await;
+    Ok(())
+}
+
+/// Ревью: при пустом поле токена сохранённый токен уходил на любой новый адрес — и при
+/// проверке связи, и при сохранении. Теперь при смене сервера токен вводится заново.
+#[tokio::test]
+async fn saved_token_is_not_sent_to_a_new_server() -> TestResult {
+    let h = Harness::new()?;
+    let (status, _, _) = h
+        .ui(
+            "POST",
+            "/api/fleet",
+            Some(settings("https://fleet.invalid", "msk-001", TOKEN)),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let before = h.config_text();
+    let (evil, seen) = fake_fleet_server().await?;
+    let evil_url = format!("http://{evil}");
+    for body in [
+        json!({"server_url": evil_url}),
+        json!({"server_url": evil_url, "token": ""}),
+        json!({"server_url": evil_url, "token": "   "}),
+    ] {
+        let (status, v, text) = h.ui("POST", "/api/fleet/test", Some(body.clone())).await?;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(v["ok"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("введите токен точки заново")),
+            "{v}"
+        );
+        assert!(!text.contains(TOKEN));
+        let (status, v, text) = h.ui("POST", "/api/fleet", Some(body)).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(
+            v["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("введите токен точки заново")),
+            "{v}"
+        );
+        assert!(!text.contains(TOKEN));
+    }
+    assert_eq!(
+        seen.lock().map(|v| v.len()).unwrap_or_default(),
+        0,
+        "токен ушёл на новый сервер"
+    );
+    assert_eq!(h.config_text(), before, "ничего не сохранено");
+    // С введённым токеном — проверка идёт, новый токен уходит на новый сервер.
+    const NEW_TOKEN: &str = "NEW-FLEET-TOKEN-0123456789abcdef";
+    let (_, v, _) = h
+        .ui(
+            "POST",
+            "/api/fleet/test",
+            Some(json!({"server_url": evil_url, "token": NEW_TOKEN})),
+        )
+        .await?;
+    assert_eq!(v["ok"], true, "{v}");
+    let reqs = seen.lock().map(|v| v.clone()).unwrap_or_default();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs
+        .iter()
+        .all(|r| !r.contains(TOKEN) && r.contains(NEW_TOKEN)));
+    h.finish().await;
+    Ok(())
+}
+
+/// Ревью: частичное изменение считалось от снимка в памяти, и раздел `[fleet]` на диске
+/// заменялся целиком — токен, изменённый в файле администратором, затирался прежним.
+#[tokio::test]
+async fn partial_update_keeps_fields_edited_on_disk() -> TestResult {
+    let h = Harness::new()?;
+    let (addr, seen) = fake_fleet_server().await?;
+    let mut form = settings(&format!("http://{addr}"), "msk-disk", TOKEN);
+    form["enabled"] = json!(false);
+    let (status, _, _) = h.ui("POST", "/api/fleet", Some(form)).await?;
+    assert_eq!(status, StatusCode::OK);
+    // Администратор меняет токен прямо в файле.
+    const DISK_TOKEN: &str = "DISK-FLEET-TOKEN-0123456789abcdef";
+    let mut disk = AppConfig::load_or_default(&h.config_path)?;
+    disk.fleet.token = DISK_TOKEN.into();
+    disk.save(&h.config_path)?;
+    // Из веб-интерфейса меняют только интервал и включают мониторинг.
+    let (status, _, text) = h
+        .ui(
+            "POST",
+            "/api/fleet",
+            Some(json!({"enabled": true, "interval_secs": 120, "token": ""})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let saved = AppConfig::load_or_default(&h.config_path)?.fleet;
+    assert_eq!(saved.token, DISK_TOKEN, "токен с диска затёрт");
+    assert_eq!(saved.interval_secs, 120);
+    assert!(saved.enabled);
+    assert_eq!(h.mgr.config_snapshot().await.fleet.token, DISK_TOKEN);
+    // Отправка запущена с тем, что сохранено.
+    tokio::time::sleep(openkkm_server::fleet::RECONFIGURE_DELAY + Duration::from_secs(2)).await;
+    let reqs = seen.lock().map(|v| v.clone()).unwrap_or_default();
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    assert!(reqs
+        .iter()
+        .all(|r| r.contains(DISK_TOKEN) && !r.contains(TOKEN)));
+    let (_, v, text) = h.ui("GET", "/api/fleet", None).await?;
+    assert!(!text.contains(DISK_TOKEN));
+    assert!(v["last_success_at"].is_string(), "{v}");
+    h.finish().await;
+    Ok(())
+}
+
+/// Ревью: «Проверить связь» и сразу «Сохранить» — первый «пульс» новой отправки через
+/// 3 с получал 429 (сервер парка принимает не чаще раза в 5 с). Теперь — не раньше 6 с.
+#[tokio::test]
+async fn save_right_after_test_waits_server_min_gap() -> TestResult {
+    let h = Harness::new()?;
+    let (addr, seen) = fake_fleet_server().await?;
+    let form = settings(&format!("http://{addr}"), "msk-gap", TOKEN);
+    let (_, v, _) = h.ui("POST", "/api/fleet/test", Some(form.clone())).await?;
+    assert_eq!(v["ok"], true, "{v}");
+    let tested = std::time::Instant::now();
+    let (status, _, _) = h.ui("POST", "/api/fleet", Some(form)).await?;
+    assert_eq!(status, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(4500).saturating_sub(tested.elapsed())).await;
+    assert_eq!(
+        requests_from(&seen, "msk-gap"),
+        1,
+        "«пульс» раньше 5 с после проверки"
+    );
+    tokio::time::sleep(Duration::from_millis(8500).saturating_sub(tested.elapsed())).await;
+    assert_eq!(requests_from(&seen, "msk-gap"), 2);
     h.finish().await;
     Ok(())
 }

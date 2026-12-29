@@ -1114,6 +1114,27 @@ enum WindowPolicy {
     Window(openkkm_fleet::window::UpdateWindow),
 }
 
+/// Окно автоустановки и поколение отправки «пульса», которой разрешено его менять.
+#[derive(Debug, Clone)]
+struct WindowState {
+    policy: WindowPolicy,
+    /// Растёт при каждом применении настроек мониторинга парка
+    /// ([`AutoUpdater::begin_fleet_window`]): ответ прежней отправки (прежние сервер,
+    /// точка или выключенный мониторинг) окно уже не меняет.
+    generation: u64,
+}
+
+/// Как обойтись с окном автоустановки при применении настроек мониторинга парка.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FleetWindowStart {
+    /// Мониторинг выключен, не соблюдает окно или настроен неверно — без ограничений.
+    Release,
+    /// Новый сервер или точка — автоустановка ждёт первого ответа.
+    AwaitFirst,
+    /// Те же сервер и точка — действует полученное ранее окно.
+    Keep,
+}
+
 pub struct AutoUpdater {
     config: RwLock<UpdateConfig>,
     status: RwLock<UpdateStatus>,
@@ -1127,7 +1148,7 @@ pub struct AutoUpdater {
     releases_api: String,
     /// Окно автоустановки, опубликованное сервером парка (FLT-01); `None` — без ограничений.
     /// Действует только на автоустановку: ручная установка из веб-интерфейса не ограничена.
-    update_window: Mutex<WindowPolicy>,
+    update_window: Mutex<WindowState>,
     /// Сколько раз применялись настройки (проверка, что применение — одно на сохранение).
     #[cfg(test)]
     pub(crate) config_applies: std::sync::atomic::AtomicUsize,
@@ -1193,18 +1214,56 @@ impl AutoUpdater {
         Ok(lock)
     }
 
-    fn set_window_policy(&self, policy: WindowPolicy) {
+    fn with_window<T>(&self, f: impl FnOnce(&mut WindowState) -> T) -> T {
         match self.update_window.lock() {
-            Ok(mut w) => *w = policy,
-            Err(e) => *e.into_inner() = policy,
+            Ok(mut w) => f(&mut w),
+            Err(e) => f(&mut e.into_inner()),
         }
     }
 
+    fn set_window_policy(&self, policy: WindowPolicy) {
+        self.with_window(|w| w.policy = policy);
+    }
+
     fn window_policy(&self) -> WindowPolicy {
-        match self.update_window.lock() {
-            Ok(w) => w.clone(),
-            Err(e) => e.into_inner().clone(),
+        self.with_window(|w| w.policy.clone())
+    }
+
+    /// Применение настроек мониторинга парка: новое поколение и начальное окно — одной
+    /// операцией под блокировкой окна. Возвращает поколение для
+    /// [`Self::set_fleet_update_window`]: окно из ответа отправки прежнего поколения
+    /// больше не применяется, даже если её ответ пришёл уже после смены настроек.
+    pub async fn begin_fleet_window(&self, start: FleetWindowStart) -> u64 {
+        let generation = self.with_window(|w| {
+            w.generation = w.generation.wrapping_add(1);
+            match start {
+                FleetWindowStart::Release => w.policy = WindowPolicy::Unrestricted,
+                FleetWindowStart::AwaitFirst => w.policy = WindowPolicy::AwaitingFleet,
+                FleetWindowStart::Keep => {}
+            }
+            w.generation
+        });
+        if start == FleetWindowStart::Release {
+            self.status.write().await.deferred_until_update_window = false;
         }
+        generation
+    }
+
+    /// Окно из ответа сервера парка от отправки поколения `generation`. Применяется, только
+    /// если это поколение действующее (проверка и запись — под одной блокировкой);
+    /// `false` — устаревший ответ отброшен.
+    pub fn set_fleet_update_window(
+        &self,
+        generation: u64,
+        window: Option<openkkm_fleet::window::UpdateWindow>,
+    ) -> bool {
+        self.with_window(|w| {
+            if w.generation != generation {
+                return false;
+            }
+            w.policy = window.map_or(WindowPolicy::Unrestricted, WindowPolicy::Window);
+            true
+        })
     }
 
     /// Задать окно автоустановки от сервера парка (`None` — сервер ограничений не задал).
@@ -1215,14 +1274,16 @@ impl AutoUpdater {
     /// Снять ограничение окном сервера парка (мониторинг выключен или окно не соблюдается):
     /// автоустановка больше не считается отложенной до окна.
     pub async fn release_update_window(&self) {
-        self.set_window_policy(WindowPolicy::Unrestricted);
-        self.status.write().await.deferred_until_update_window = false;
+        self.begin_fleet_window(FleetWindowStart::Release).await;
     }
 
     /// Мониторинг парка включён, но ответа сервера парка ещё не было: автоустановка
     /// откладывается до первого ответа (иначе сразу после запуска она прошла бы вне окна).
     pub fn await_fleet_update_window(&self) {
-        self.set_window_policy(WindowPolicy::AwaitingFleet);
+        self.with_window(|w| {
+            w.generation = w.generation.wrapping_add(1);
+            w.policy = WindowPolicy::AwaitingFleet;
+        });
     }
 
     /// Текущее окно автоустановки от сервера парка.
@@ -1348,7 +1409,10 @@ impl AutoUpdater {
             held: Mutex::new(None),
             install_running: Arc::default(),
             releases_api,
-            update_window: Mutex::new(WindowPolicy::Unrestricted),
+            update_window: Mutex::new(WindowState {
+                policy: WindowPolicy::Unrestricted,
+                generation: 0,
+            }),
             #[cfg(test)]
             config_applies: Default::default(),
         })
@@ -1976,6 +2040,48 @@ mod tests {
             updater.status().await.update_window.as_deref(),
             Some("ожидается от сервера парка")
         );
+        Ok(())
+    }
+
+    /// Ревью: прежняя отправка «пульса» проверила «не остановлена» до смены настроек, а
+    /// окно записала после — и возвращала ограничение после выключения мониторинга или
+    /// снимала ожидание первого ответа нового сервера. Теперь окно прежнего поколения
+    /// отбрасывается под той же блокировкой, под которой задаётся новое.
+    #[tokio::test]
+    async fn stale_fleet_sender_cannot_overwrite_window() -> TestResult {
+        let updater = AutoUpdater::new(auto_cfg());
+        // Отправка 1 (сервер A) работает и задаёт окно.
+        let old = updater
+            .begin_fleet_window(FleetWindowStart::AwaitFirst)
+            .await;
+        assert!(updater.set_fleet_update_window(old, None));
+        assert!(updater.update_window_allows(Utc::now()));
+        // Отправка 1 получила ответ (закрытое окно) и прошла проверку «не остановлена»;
+        // в этот момент мониторинг выключают.
+        let off = updater.begin_fleet_window(FleetWindowStart::Release).await;
+        // …и только теперь отправка 1 передаёт окно — оно отброшено.
+        assert!(!updater.set_fleet_update_window(old, Some(closed_window())));
+        assert!(updater.update_window_allows(Utc::now()));
+        assert_eq!(updater.status().await.update_window, None);
+
+        // Смена сервера: новая отправка ждёт первого ответа; ответ прежней без окна
+        // («без ограничений») ожидание не снимает.
+        let new = updater
+            .begin_fleet_window(FleetWindowStart::AwaitFirst)
+            .await;
+        assert!(!updater.set_fleet_update_window(off, None));
+        assert!(!updater.update_window_allows(Utc::now()));
+        assert_eq!(
+            updater.status().await.update_window.as_deref(),
+            Some("ожидается от сервера парка")
+        );
+        // Ответ действующей отправки применяется; «те же настройки» окно сохраняют.
+        assert!(updater.set_fleet_update_window(new, Some(closed_window())));
+        let kept = updater.begin_fleet_window(FleetWindowStart::Keep).await;
+        assert!(!updater.update_window_allows(Utc::now()));
+        assert!(!updater.set_fleet_update_window(new, None));
+        assert!(updater.set_fleet_update_window(kept, None));
+        assert!(updater.update_window_allows(Utc::now()));
         Ok(())
     }
 

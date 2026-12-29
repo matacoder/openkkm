@@ -894,7 +894,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         <div class="form-grid">
           <div class="field">
             <label for="fleet-server-url">Адрес сервера парка</label>
-            <input type="text" id="fleet-server-url" placeholder="https://fleet.example.ru" autocomplete="off" />
+            <input type="text" id="fleet-server-url" placeholder="https://fleet.example.ru" autocomplete="off" oninput="fleetServerChanged()" />
           </div>
           <div class="field">
             <label for="fleet-point-id">Идентификатор точки</label>
@@ -905,6 +905,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           <div class="field">
             <label for="fleet-token">Токен точки (выдаёт администратор сервера парка)</label>
             <input type="password" id="fleet-token" placeholder="Не задан" autocomplete="new-password" />
+            <p class="meta hidden" id="fleet-token-hint" style="color:var(--warn);margin:4px 0 0;">Адрес сервера изменён — введите токен точки заново: сохранённый токен на другой сервер не отправляется.</p>
           </div>
           <div class="field">
             <label for="fleet-interval">Интервал «пульса», с (60–3600)</label>
@@ -2517,6 +2518,27 @@ function renderFleetStatus(st, fillForm = true) {
   set("fleet-respect-window", "checked", st.respect_update_window !== false);
   set("fleet-send-serial", "checked", !!st.send_serial_number);
   set("fleet-insecure", "checked", !!st.allow_insecure_http);
+  fleetServerChanged();
+}
+// Сохранённый токен уходит только на прежний сервер: при смене адреса его нужно ввести
+// заново (сервер без нового токена изменение не примет).
+function fleetServerNeedsToken() {
+  const st = lastFleetStatus;
+  if (!st || !st.token_set) return false;
+  const norm = u => String(u || "").trim().replace(/\/+$/, "").toLowerCase();
+  const typed = norm(document.getElementById("fleet-server-url")?.value);
+  const saved = norm(st.server);
+  return typed !== saved && !typed.startsWith(saved + "/");
+}
+function fleetServerChanged() {
+  const need = fleetServerNeedsToken();
+  const hint = document.getElementById("fleet-token-hint");
+  if (hint) hint.classList[need ? "remove" : "add"]("hidden");
+  const token = document.getElementById("fleet-token");
+  if (token && lastFleetStatus) {
+    token.placeholder = need ? "Введите токен заново — адрес сервера изменён"
+      : (lastFleetStatus.token_set ? "Задан — оставьте пустым, чтобы не менять" : "Не задан");
+  }
 }
 // Значения формы. Пустой токен не отправляется: сервер сохраняет действующий.
 function fleetFormBody() {

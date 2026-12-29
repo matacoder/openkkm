@@ -2299,23 +2299,25 @@ impl DeviceManager {
         let same_target = previous
             .is_some_and(|p| valid(p) && valid(cfg) && crate::fleet::same_destination(p, cfg));
         let gated = cfg.respect_update_window && valid(cfg);
-        if let Some(updater) = self.updater.get() {
-            if !gated {
-                // Мониторинг выключен, не соблюдает окно или настроен неверно —
-                // автоустановка окном сервера парка не ограничивается.
-                updater.release_update_window().await;
-            } else {
-                let keeps_window = same_target && previous.is_some_and(|p| p.respect_update_window);
-                if !keeps_window {
-                    // Новый сервер или точка: автоустановка ждёт первого ответа.
-                    updater.await_fleet_update_window();
-                }
-            }
+        let start = if !gated {
+            // Мониторинг выключен, не соблюдает окно или настроен неверно —
+            // автоустановка окном сервера парка не ограничивается.
+            crate::updater::FleetWindowStart::Release
+        } else if same_target && previous.is_some_and(|p| p.respect_update_window) {
+            crate::updater::FleetWindowStart::Keep
+        } else {
+            // Новый сервер или точка: автоустановка ждёт первого ответа.
+            crate::updater::FleetWindowStart::AwaitFirst
+        };
+        let mut sink: Option<crate::fleet::WindowSink> = None;
+        if let Some(updater) = self.updater.get().cloned() {
+            // Новое поколение задаётся атомарно с начальным окном: прежняя отправка, даже
+            // если её ответ пришёл уже после остановки, окно не перезапишет.
+            let generation = updater.begin_fleet_window(start).await;
+            sink = Some(Arc::new(move |w| {
+                updater.set_fleet_update_window(generation, w);
+            }));
         }
-        let sink: Option<crate::fleet::WindowSink> = self.updater.get().cloned().map(|u| {
-            let sink: crate::fleet::WindowSink = Arc::new(move |w| u.set_update_window(w));
-            sink
-        });
         let shutdown = self
             .fleet_shutdown
             .get()
@@ -2346,13 +2348,37 @@ impl DeviceManager {
     ) -> std::result::Result<crate::fleet::FleetStatus, crate::fleet::FleetSaveError> {
         use crate::fleet::FleetSaveError;
         let _guard = self.fleet_lock.lock().await;
-        let current = self.config.read().await.fleet.clone();
-        let next =
-            crate::fleet::merge_settings(&current, update).map_err(FleetSaveError::Invalid)?;
-        crate::fleet::validate(&next).map_err(FleetSaveError::Invalid)?;
-        self.save_config_with(|cfg| cfg.fleet = next.clone())
-            .await
-            .map_err(|e| FleetSaveError::Save(e.to_string()))?;
+        let mut app_cfg = self.config.write().await;
+        // Настройки, по которым работает текущая отправка.
+        let current = app_cfg.fleet.clone();
+        // Изменение — к разделу `[fleet]` с диска, под блокировкой файла: правки файла в
+        // обход сервера (например, новый токен) не затираются значениями из памяти.
+        let merge = |base: &openkkm_core::config::FleetConfig| {
+            let next =
+                crate::fleet::merge_settings(base, update).map_err(FleetSaveError::Invalid)?;
+            crate::fleet::validate(&next).map_err(FleetSaveError::Invalid)?;
+            Ok::<_, FleetSaveError>(next)
+        };
+        let save_err = |e: openkkm_core::OpenKkmError| FleetSaveError::Save(e.to_string());
+        let next = match self.config_path.as_deref() {
+            Some(path) => openkkm_core::config::with_config_lock(path, |guard| {
+                let disk = if path.is_file() {
+                    guard.load().map_err(save_err)?
+                } else {
+                    app_cfg.clone()
+                };
+                let next = merge(&disk.fleet)?;
+                guard
+                    .save_with(&app_cfg, |c| c.fleet = next.clone())
+                    .map_err(save_err)?;
+                Ok(next)
+            })
+            .map_err(save_err)??,
+            None => merge(&current)?,
+        };
+        app_cfg.fleet = next.clone();
+        drop(app_cfg);
+        // Отправка запускается по тому, что действительно сохранено.
         self.apply_fleet(&next, Some(&current)).await;
         let point = if next.point_id.is_empty() {
             "не задана".to_string()
