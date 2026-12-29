@@ -474,16 +474,23 @@ impl ShtrihDriver {
         }
         tracing::warn!("Штрих-М: ККТ отправлена на перезагрузку, ожидание связи");
 
+        // Перерыв связи — только сбой связи: порт не открылся или пропал, тайм-аут, нет ответа
+        // на ENQ, NAK, искажённый или неполный кадр. Ответ ККТ с кодом ошибки (байт ошибки в
+        // ответе на `0x10`) — ККТ на связи, перерывом не считается. Каждая проверка, включая
+        // открытие порта, ограничена оставшимся сроком.
         let mut waiter = RebootWaiter::new(self.reboot_schedule, timeout);
         while waiter.next_attempt().await {
-            let answered = match self.transport.ensure_connected(1).await {
-                Ok(()) => self.refresh_short_status(REBOOT_PROBE_TIMEOUT).await.is_ok(),
-                Err(_) => false,
-            };
-            if !answered {
+            let limit = waiter.probe_limit(REBOOT_PROBE_TIMEOUT);
+            let probe = waiter
+                .bounded(limit, async {
+                    self.transport.ensure_connected(1).await?;
+                    self.refresh_short_status(limit).await
+                })
+                .await;
+            if probe.is_err() {
                 self.transport.disconnect().await;
             }
-            match waiter.record(answered) {
+            match waiter.observe(&probe, OpenKkmError::is_link_failure) {
                 Some(RebootVerdict::Back) => {
                     return Ok(reboot::back_message("Штрих-М", waiter.elapsed()));
                 }
@@ -494,7 +501,7 @@ impl ShtrihDriver {
                 None => {}
             }
         }
-        Err(reboot::not_back_error("Штрих-М", waiter.elapsed()))
+        Err(waiter.expired_error("Штрих-М", ""))
     }
 
     async fn query_ofd_status(&mut self, timeout: Duration) -> Result<()> {
@@ -2284,18 +2291,71 @@ mod tests {
         silent_enq: usize,
         fault: SendFault,
     ) -> (ShtrihDriver, FrameLog) {
+        let (mock, log) = rebooting_mock(mode, silent_enq, fault, 0, None);
+        (ShtrihDriver::new(cfg(), Box::new(mock)), log)
+    }
+
+    /// Порт, чтение из которого после установки флага `hang` не завершается (тайм-аут чтения
+    /// не соблюдается — проверку ограничивает только срок ожидания перезагрузки).
+    struct HangingTransport {
+        inner: MockTransport,
+        hang: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl ByteTransport for HangingTransport {
+        fn endpoint(&self) -> String {
+            self.inner.endpoint()
+        }
+        fn is_connected(&self) -> bool {
+            self.inner.is_connected()
+        }
+        async fn connect(&mut self) -> Result<()> {
+            self.inner.connect().await
+        }
+        async fn disconnect(&mut self) {
+            self.inner.disconnect().await;
+        }
+        async fn purge_rx(&mut self) {
+            self.inner.purge_rx().await;
+        }
+        async fn write_all(&mut self, data: &[u8], timeout: Duration) -> Result<()> {
+            self.inner.write_all(data, timeout).await
+        }
+        async fn read_some(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize> {
+            if self.hang.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.inner.read_some(buf, timeout).await
+        }
+    }
+
+    /// Заглушка ККТ для перезагрузки: `silent_enq` ENQ после кадра остаются без ответа,
+    /// затем `error_answers` запросов состояния `0x10` получают ответ с кодом ошибки `0x50`;
+    /// `hang` устанавливается при записи кадра перезагрузки.
+    fn rebooting_mock(
+        mode: u8,
+        silent_enq: usize,
+        fault: SendFault,
+        error_answers: usize,
+        hang: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> (MockTransport, FrameLog) {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let log = Arc::new(Mutex::new(Vec::new()));
         let lc = Arc::clone(&log);
         let rebooted = AtomicBool::new(false);
         let status_read = AtomicBool::new(false);
         let silent = AtomicUsize::new(silent_enq);
+        let errors = AtomicUsize::new(error_answers);
         let mock = MockTransport::with_responder("shtrih-reboot", move |w| {
             if let Ok(mut g) = lc.lock() {
                 g.push((tokio::time::Instant::now(), w.to_vec()));
             }
             if w == REBOOT_FRAME {
                 rebooted.store(true, Ordering::SeqCst);
+                if let Some(h) = &hang {
+                    h.store(true, Ordering::SeqCst);
+                }
                 return vec![];
             }
             if w == [protocol::ENQ] {
@@ -2312,6 +2372,12 @@ mod tests {
             if w.first() == Some(&protocol::STX) && w.len() >= 4 {
                 let payload = &w[2..w.len() - 1];
                 let resp = match payload {
+                    [CMD_SHORT_STATUS, ..]
+                        if rebooted.load(Ordering::SeqCst) && errors.load(Ordering::SeqCst) > 0 =>
+                    {
+                        errors.fetch_sub(1, Ordering::SeqCst);
+                        vec![CMD_SHORT_STATUS, 0x50]
+                    }
                     [CMD_SHORT_STATUS, ..] => {
                         status_read.store(true, Ordering::SeqCst);
                         short_status(mode, 0x82)
@@ -2327,7 +2393,7 @@ mod tests {
         if fault == SendFault::FrameWrite {
             mock.fail_write_of(REBOOT_FRAME.to_vec());
         }
-        (ShtrihDriver::new(cfg(), Box::new(mock)), log)
+        (mock, log)
     }
 
     /// Моменты проверок связи после кадра перезагрузки: первый ENQ каждой серии.
@@ -2482,6 +2548,74 @@ mod tests {
         );
         let log = log.lock().map(|g| g.clone()).unwrap_or_default();
         assert_eq!(log.iter().filter(|(_, w)| w == &REBOOT_FRAME).count(), 1);
+    }
+
+    /// Ревью: ККТ ответила на раннюю проверку кодом ошибки (она на связи), затем нормальным
+    /// состоянием — перерыва связи не было, перезагрузка не подтверждена.
+    #[tokio::test(start_paused = true)]
+    async fn restart_device_error_answer_is_not_a_gap() {
+        let (mock, log) = rebooting_mock(0x02, 0, SendFault::None, 1, None);
+        let mut drv = ShtrihDriver::new(cfg(), Box::new(mock));
+        let res = drv.execute(&restart_request(Some(60))).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::NotConfirmed(m)) if m.contains("перерыва связи не было")),
+            "{res:?}"
+        );
+        let log = log.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(
+            probe_times(&log),
+            vec![Duration::from_secs(3), Duration::from_secs(10)]
+        );
+    }
+
+    /// Сбой связи (нет ответа на ENQ), затем нормальное состояние — «перезагружена».
+    #[tokio::test(start_paused = true)]
+    async fn restart_link_failure_then_answer_is_confirmed() -> Result<()> {
+        let (mut drv, _log) = rebooting_kkt(0x02, 3);
+        let resp = drv.execute(&restart_request(Some(60))).await?;
+        assert_eq!(resp.status, ExecuteStatus::Ok, "{resp:?}");
+        assert!(resp.message.contains("снова на связи"), "{}", resp.message);
+        Ok(())
+    }
+
+    /// После перерыва ККТ отвечает только кодом ошибки — «отвечает с ошибкой», не
+    /// «перезагружена».
+    #[tokio::test(start_paused = true)]
+    async fn restart_error_answers_after_gap_are_reported() {
+        let (mock, _log) = rebooting_mock(0x02, 3, SendFault::None, usize::MAX, None);
+        let mut drv = ShtrihDriver::new(cfg(), Box::new(mock));
+        let res = drv.execute(&restart_request(Some(60))).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::DeviceInactive(m))
+                if m.contains("снова отвечает, но с ошибкой") && m.contains("0x50")),
+            "{res:?}"
+        );
+    }
+
+    /// Ревью: ранняя проверка зависла и исчерпала срок команды — она обрывается по сроку,
+    /// попытка по графику (10 с) не делается, ответ «не ответила за 5 с».
+    #[tokio::test(start_paused = true)]
+    async fn restart_slow_probe_is_bounded_by_budget() {
+        let hang = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (mock, log) = rebooting_mock(0x02, 0, SendFault::None, 0, Some(Arc::clone(&hang)));
+        let mut drv = ShtrihDriver::new(cfg(), Box::new(HangingTransport { inner: mock, hang }));
+        let started = tokio::time::Instant::now();
+        let res = drv.execute(&restart_request(Some(5))).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::DeviceInactive(m)) if m.contains("не ответила за 5 с")),
+            "{res:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "{:?}",
+            started.elapsed()
+        );
+        let log = log.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(
+            probe_times(&log),
+            vec![Duration::from_secs(3)],
+            "попытки после срока нет"
+        );
     }
 
     #[test]

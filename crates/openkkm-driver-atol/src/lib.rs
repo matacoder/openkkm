@@ -33,6 +33,14 @@ const REBOOT_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Тайм-аут одного запроса состояния ККТ при ожидании связи после перезагрузки.
 const REBOOT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Проверка связи после перезагрузки не прошла из-за сбоя связи (перерыв связи), а не из-за
+/// ответа ККТ с кодом ошибки: общие ошибки связи ([`OpenKkmError::is_link_failure`]) и коды
+/// ДТО 10 «соединение не установлено», «нет связи», «порт занят», «порт недоступен».
+fn reboot_link_failure(e: &OpenKkmError) -> bool {
+    e.is_link_failure()
+        || matches!(e, OpenKkmError::FiscalDevice { code, .. } if dto10::is_link_error_code(*code))
+}
+
 /// Код ошибки: сверка показала, что предыдущая операция пробита, новая не выполнялась.
 pub const RECONCILED_PRINTED_CODE: i32 = -1001;
 /// Код ошибки: ККТ ответила без реквизитов, номер ФД не изменился — чек не пробит.
@@ -1043,33 +1051,37 @@ impl Atol5Driver {
         // подтверждается, только если после вызова хотя бы одна проверка не прошла, а затем
         // ККТ ответила (см. `openkkm_core::reboot`). ККТ, ответившая и на раннюю проверку, и
         // на первую попытку по графику, не перезагружалась — она не успела бы загрузиться.
+        // Перерыв связи — только сбой связи (см. `reboot_link_failure`); ответ ККТ с кодом
+        // ошибки означает, что ККТ на связи.
+        let note = if no_connection_at_call {
+            " — драйвер ККТ сообщил «нет связи» во время команды перезагрузки, поэтому команда, \
+             вероятно, до ККТ не дошла"
+        } else {
+            ""
+        };
         let mut waiter = RebootWaiter::new(self.reboot_schedule, timeout);
         while waiter.next_attempt().await {
-            let answered = self
-                .dispatch_json(&json!({ "type": "getDeviceStatus" }), REBOOT_PROBE_TIMEOUT)
-                .await
-                .is_ok();
-            if !answered {
+            // Предел проверки — не больше оставшегося срока; тайм-аут вызова DLL отрабатывает
+            // `run_dto_call` (учёт незавершённого вызова сохраняется).
+            let limit = waiter.probe_limit(REBOOT_PROBE_TIMEOUT);
+            let probe = self
+                .dispatch_json(&json!({ "type": "getDeviceStatus" }), limit)
+                .await;
+            if probe.is_err() {
                 self.connection_changed();
             }
-            match waiter.record(answered) {
+            match waiter.observe(&probe, reboot_link_failure) {
                 Some(RebootVerdict::Back) => {
                     return Ok(reboot::back_message("АТОЛ", waiter.elapsed()));
                 }
                 Some(RebootVerdict::NoGap) => {
                     tracing::warn!("АТОЛ: после команды перезагрузки перерыва связи не было");
-                    let note = if no_connection_at_call {
-                        " — драйвер ККТ сообщил «нет связи» во время команды перезагрузки, \
-                         поэтому команда, вероятно, до ККТ не дошла"
-                    } else {
-                        ""
-                    };
                     return Err(reboot::no_gap_error("АТОЛ", waiter.elapsed(), note));
                 }
                 None => {}
             }
         }
-        Err(reboot::not_back_error("АТОЛ", waiter.elapsed()))
+        Err(waiter.expired_error("АТОЛ", note))
     }
 
     /// Задание помещается в кадр прямого протокола: та же сериализация, что и при отправке
@@ -6094,6 +6106,27 @@ mod tests {
         back_after: usize,
         reboot_error: Option<i32>,
     ) -> (Atol5Driver, Arc<std::sync::Mutex<Vec<String>>>) {
+        reboot_driver_scripted(id, serial, receipt, reboot_error, move |n| {
+            if n < back_after {
+                Err(OpenKkmError::FiscalDevice {
+                    code: dto10::LIBFPTR_ERROR_NO_CONNECTION,
+                    message: "Нет связи".into(),
+                })
+            } else {
+                Ok(json!({"deviceInfo":{"serial": serial}}))
+            }
+        })
+    }
+
+    /// ККТ под ДТО 10, у которой ответ на `n`-й (с 1) запрос состояния после перезагрузки
+    /// задаёт `probe`.
+    fn reboot_driver_scripted(
+        id: &str,
+        serial: &'static str,
+        receipt: u32,
+        reboot_error: Option<i32>,
+        probe: impl Fn(usize) -> Result<Value> + Send + Sync + 'static,
+    ) -> (Atol5Driver, Arc<std::sync::Mutex<Vec<String>>>) {
         use std::sync::atomic::AtomicUsize;
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = Arc::clone(&log);
@@ -6116,13 +6149,8 @@ mod tests {
                     Ok(Value::Null)
                 }
                 "getDeviceInfo" | "getDeviceStatus" => {
-                    if rebooted.load(Ordering::SeqCst)
-                        && probes.fetch_add(1, Ordering::SeqCst) + 1 < back_after
-                    {
-                        return Err(OpenKkmError::FiscalDevice {
-                            code: dto10::LIBFPTR_ERROR_NO_CONNECTION,
-                            message: "Нет связи".into(),
-                        });
+                    if rebooted.load(Ordering::SeqCst) {
+                        return probe(probes.fetch_add(1, Ordering::SeqCst) + 1);
                     }
                     Ok(json!({"deviceInfo":{"serial": serial}}))
                 }
@@ -6220,7 +6248,11 @@ mod tests {
             "{res:?}"
         );
         assert_eq!(sent(&log, FAKE_REBOOT), 1);
-        assert_eq!(sent(&log, "getDeviceStatus"), 2, "ранняя проверка и первая попытка");
+        assert_eq!(
+            sent(&log, "getDeviceStatus"),
+            2,
+            "ранняя проверка и первая попытка"
+        );
     }
 
     /// `libfptr_device_reboot` вернул «нет связи», а ККТ затем отвечала без перерыва: «нет
@@ -6263,6 +6295,130 @@ mod tests {
         );
         assert_eq!(sent(&log, FAKE_REBOOT), 1);
         assert_eq!(sent(&log, "getDeviceStatus"), 0, "ожидания связи нет");
+    }
+
+    /// Ревью: ККТ ответила на раннюю проверку кодом ошибки (она на связи), затем нормальным
+    /// состоянием — перерыва связи не было, перезагрузка не подтверждена.
+    #[tokio::test]
+    async fn restart_kkt_device_error_answer_is_not_a_gap() {
+        let (mut drv, log) = reboot_driver_scripted(
+            "atol-reboot-deverr",
+            "00106700000096-reboot",
+            0,
+            None,
+            |n| {
+                if n == 1 {
+                    Err(OpenKkmError::FiscalDevice {
+                        code: 231,
+                        message: "Ошибка ККТ".into(),
+                    })
+                } else {
+                    Ok(json!({}))
+                }
+            },
+        );
+        let res = drv.execute(&restart_request(false)).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::NotConfirmed(m)) if m.contains("перерыва связи не было")),
+            "{res:?}"
+        );
+        assert_eq!(sent(&log, "getDeviceStatus"), 2);
+    }
+
+    /// Сбой связи (коды ДТО 10 «нет связи», «порт недоступен», «порт занят»), затем
+    /// нормальное состояние — перезагрузка подтверждена.
+    #[tokio::test]
+    async fn restart_kkt_link_failure_then_answer_is_confirmed() -> Result<()> {
+        for code in [
+            dto10::LIBFPTR_ERROR_NO_CONNECTION,
+            dto10::LIBFPTR_ERROR_PORT_NOT_AVAILABLE,
+            dto10::LIBFPTR_ERROR_PORT_BUSY,
+            dto10::LIBFPTR_ERROR_CONNECTION_DISABLED,
+        ] {
+            let (mut drv, log) = reboot_driver_scripted(
+                "atol-reboot-link",
+                "00106700000097-reboot",
+                0,
+                None,
+                move |n| {
+                    if n == 1 {
+                        Err(OpenKkmError::FiscalDevice {
+                            code,
+                            message: "Связь".into(),
+                        })
+                    } else {
+                        Ok(json!({}))
+                    }
+                },
+            );
+            let resp = drv.execute(&restart_request(false)).await?;
+            assert_eq!(resp.status, ExecuteStatus::Ok, "код {code}: {resp:?}");
+            assert_eq!(sent(&log, "getDeviceStatus"), 2, "код {code}");
+        }
+        Ok(())
+    }
+
+    /// После перерыва ККТ отвечает только кодом ошибки — не «перезагружена» и не «не
+    /// ответила», а «отвечает с ошибкой».
+    #[tokio::test]
+    async fn restart_kkt_error_answers_after_gap_are_reported() {
+        let (mut drv, _log) = reboot_driver_scripted(
+            "atol-reboot-errgap",
+            "00106700000098-reboot",
+            0,
+            None,
+            |n| {
+                if n == 1 {
+                    Err(OpenKkmError::FiscalDevice {
+                        code: dto10::LIBFPTR_ERROR_NO_CONNECTION,
+                        message: "Нет связи".into(),
+                    })
+                } else {
+                    Err(OpenKkmError::FiscalDevice {
+                        code: 231,
+                        message: "Ошибка ККТ".into(),
+                    })
+                }
+            },
+        );
+        let res = drv.execute(&restart_request(false)).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::DeviceInactive(m))
+                if m.contains("снова отвечает, но с ошибкой") && m.contains("Ошибка ККТ")),
+            "{res:?}"
+        );
+    }
+
+    /// Ревью: долгая ранняя проверка исчерпала срок ожидания — проверка обрывается по сроку,
+    /// попыток по графику больше нет, ответ «не ответила».
+    #[tokio::test]
+    async fn restart_kkt_slow_probe_is_bounded_by_budget() {
+        let (mut drv, log) =
+            reboot_driver_scripted("atol-reboot-slow", "00106700000099-reboot", 0, None, |n| {
+                if n == 1 {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                Ok(json!({}))
+            });
+        drv.reboot_schedule = RebootSchedule {
+            early_probe: Some(Duration::from_millis(2)),
+            initial_wait: Duration::from_millis(400),
+            interval: Duration::from_millis(5),
+            attempts: 4,
+            max_total: Duration::from_millis(300),
+        };
+        let started = std::time::Instant::now();
+        let res = drv.execute(&restart_request(false)).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "проверка не ограничена сроком: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(&res, Err(OpenKkmError::DeviceInactive(m)) if m.contains("не ответила")),
+            "{res:?}"
+        );
+        assert_eq!(sent(&log, "getDeviceStatus"), 1, "после срока попыток нет");
     }
 
     /// Прямой протокол: официальной команды перезагрузки нет — UnsupportedCommand.
