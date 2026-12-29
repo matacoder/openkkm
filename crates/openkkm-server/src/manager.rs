@@ -296,16 +296,76 @@ impl Drop for DeviceBusyGuard {
     }
 }
 
-/// Слот занят перезапуском связи с терминалом (освобождается при удалении).
+/// Слоты, занятые перезапуском связи с терминалом.
+type LinkRestartSet = Arc<std::sync::Mutex<std::collections::BTreeSet<u32>>>;
+
+fn lock_link_set(
+    set: &LinkRestartSet,
+) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<u32>> {
+    set.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Слоты заняты перезапуском связи с терминалом (освобождаются при удалении). Пока слот
+/// занят, набор устройств не меняется (см. [`DeviceManager::lock_devices`]).
 pub(crate) struct LinkRestartGuard {
-    map: Arc<DashMap<u32, ()>>,
-    num: u32,
+    set: LinkRestartSet,
+    nums: Vec<u32>,
+}
+
+impl LinkRestartGuard {
+    /// Занять ещё слоты `nums` (все или ни одного); `Err(n)` — слот `n` уже занят другим
+    /// перезапуском.
+    pub(crate) fn extend(&mut self, nums: &[u32]) -> std::result::Result<(), u32> {
+        let mut set = lock_link_set(&self.set);
+        let fresh: Vec<u32> = nums
+            .iter()
+            .copied()
+            .filter(|n| !self.nums.contains(n))
+            .collect();
+        if let Some(n) = fresh.iter().find(|n| set.contains(n)) {
+            return Err(*n);
+        }
+        for n in fresh {
+            set.insert(n);
+            self.nums.push(n);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for LinkRestartGuard {
     fn drop(&mut self) {
-        self.map.remove(&self.num);
+        let mut set = lock_link_set(&self.set);
+        for n in &self.nums {
+            set.remove(n);
+        }
     }
+}
+
+/// Приостановка связи с конкретным экземпляром актора (слот `num`, поколение
+/// `generation`). Пока значение живо, актор не открывает соединение и отклоняет команды;
+/// удаление значения (тайм-аут, отмена задачи, ошибка) само снимает приостановку —
+/// актор переподключается. Явное снятие — [`DeviceManager::resume_device_link`].
+pub(crate) struct LinkSuspension {
+    num: u32,
+    generation: u64,
+    lease_id: u64,
+    /// Закрытие канала (удаление значения) — сигнал актору снять приостановку.
+    _alive: oneshot::Sender<()>,
+}
+
+impl LinkSuspension {
+    pub(crate) fn num(&self) -> u32 {
+        self.num
+    }
+}
+
+/// Следующий номер поколения актора / приостановки (уникален в пределах процесса).
+static NEXT_LINK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_link_id() -> u64 {
+    NEXT_LINK_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Данные банковской операции из ответа терминала для `RezultProcessing`.
@@ -891,11 +951,25 @@ enum ActorMsg {
     /// Force-close stale connection and re-run `driver.init()`, returning the real result.
     Reconnect(oneshot::Sender<Result<()>>),
     /// Перезапуск связи с терминалом: закрыть соединение и не открывать его, пока не придёт
-    /// [`ActorMsg::Resume`] (команды в это время отклоняются). Отказ, если на устройстве
-    /// идёт операция.
-    Suspend(oneshot::Sender<Result<()>>),
-    /// Завершение перезапуска связи: снять приостановку и переподключиться (как `Reconnect`).
-    Resume(oneshot::Sender<Result<()>>),
+    /// [`ActorMsg::Resume`] с тем же `lease_id` или не закроется `lease` (команды в это время
+    /// отклоняются). Отказ, если на устройстве идёт операция, уже идёт другая приостановка
+    /// или `lease` уже закрыт (вызывающий не дождался ответа).
+    Suspend {
+        lease_id: u64,
+        lease: oneshot::Receiver<()>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    /// Завершение перезапуска связи: снять приостановку `lease_id` и переподключиться
+    /// (как `Reconnect`). Повтор и чужой `lease_id` ничего не делают (ответ `Ok`).
+    Resume {
+        lease_id: u64,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    /// Приостановка `lease_id` больше никем не удерживается (сообщение отправляет сам
+    /// актор): снять её, если она ещё действует.
+    LeaseEnded { lease_id: u64 },
+    /// Переподключение внутри актора (из `Reconnect`/`Resume`/`LeaseEnded`).
+    Relink(Option<oneshot::Sender<Result<()>>>),
     /// Поздний результат операции с точным ключом (см.
     /// [`DeviceDriver::take_late_result`]); прочие поздние результаты остаются у актора.
     TakeLateResult {
@@ -1015,6 +1089,8 @@ async fn stop_actor_until(
 
 struct DeviceHandle {
     config: DeviceConfig,
+    /// Поколение экземпляра актора: замена устройства в слоте даёт новое значение.
+    generation: u64,
     tx: mpsc::Sender<ActorMsg>,
     shift_closed: Arc<std::sync::atomic::AtomicBool>,
     status_rx: watch::Receiver<DeviceStatusSnapshot>,
@@ -1025,6 +1101,12 @@ struct DeviceHandle {
 
 /// Период опроса драйвера, пока на устройстве идёт фоновая операция.
 const IN_FLIGHT_POLL: Duration = Duration::from_secs(1);
+
+/// Сколько перезапуск связи ждёт ответа актора на приостановку (закрытие соединения).
+/// Не дождался — приостановка удаляется, актор её игнорирует или сразу снимает.
+const LINK_SUSPEND_REPLY_LIMIT: Duration = Duration::from_secs(20);
+/// Сколько ждать переподключения устройства после перезапуска связи.
+const LINK_RESUME_REPLY_LIMIT: Duration = Duration::from_secs(90);
 
 /// Сколько остановка сервера ждёт завершения фоновых операций на устройствах.
 const IN_FLIGHT_SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
@@ -1249,7 +1331,7 @@ pub struct DeviceManager {
     /// Слот → число команд, переданных актору и ещё не завершённых.
     busy_devices: Arc<DashMap<u32, usize>>,
     /// Слоты, на которых сейчас выполняется перезапуск связи с терминалом.
-    link_restarts: Arc<DashMap<u32, ()>>,
+    link_restarts: LinkRestartSet,
     /// Настройки безопасности сохранены через Web UI в этом сеансе: пара логин/пароль
     /// конфигурации (в том числе пустая) действует вместо стартовой.
     security_updated: std::sync::atomic::AtomicBool,
@@ -1331,7 +1413,7 @@ impl DeviceManager {
             permit_save_lock: tokio::sync::Mutex::new(()),
             active_commands: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             busy_devices: Arc::new(DashMap::new()),
-            link_restarts: Arc::new(DashMap::new()),
+            link_restarts: Arc::default(),
             security_updated: std::sync::atomic::AtomicBool::new(false),
             started_at: Utc::now(),
             takeover_token: std::sync::OnceLock::new(),
@@ -1461,6 +1543,9 @@ impl DeviceManager {
         };
 
         let (tx, mut rx) = mpsc::channel::<ActorMsg>(256);
+        // Слабая ссылка: снятие приостановки по закрытию аренды не держит актор живым.
+        let self_tx = tx.downgrade();
+        let generation = next_link_id();
         let (status_tx, status_rx) = watch::channel(initial_snap);
         let in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let busy_flag = Arc::clone(&in_flight);
@@ -1485,7 +1570,8 @@ impl DeviceManager {
             // В хранилище есть поздние результаты, ждущие записи «исход неизвестен» в журнал.
             let mut late_pending = false;
             // Идёт перезапуск связи с терминалом: соединение закрыто и не открывается.
-            let mut suspended = false;
+            // Значение — номер действующей приостановки (аренды).
+            let mut suspended: Option<u64> = None;
             let suspended_error = move || {
                 OpenKkmError::DeviceInactive(format!(
                     "Идёт перезапуск связи с терминалом №{num} — повторите команду через минуту"
@@ -1595,8 +1681,41 @@ impl DeviceManager {
                 let Some(msg) = maybe_msg else {
                     break;
                 };
+                // Снятие приостановки привязано к аренде: явный Resume или закрытие аренды
+                // (тайм-аут, отмена задачи, ошибка вызывающего) переподключают устройство;
+                // повтор и чужая аренда ничего не меняют.
+                let msg = match msg {
+                    ActorMsg::Reconnect(reply) if suspended.is_none() => {
+                        ActorMsg::Relink(Some(reply))
+                    }
+                    ActorMsg::Resume { lease_id, reply } => {
+                        if suspended != Some(lease_id) {
+                            let _ = reply.send(Ok(()));
+                            continue;
+                        }
+                        suspended = None;
+                        ActorMsg::Relink(Some(reply))
+                    }
+                    ActorMsg::LeaseEnded { lease_id } => {
+                        if suspended != Some(lease_id) {
+                            continue;
+                        }
+                        suspended = None;
+                        tracing::warn!(
+                            num_device = num,
+                            "Перезапуск связи с терминалом не снял приостановку сам — соединение восстанавливается автоматически"
+                        );
+                        ActorMsg::Relink(None)
+                    }
+                    other => other,
+                };
+                let suspended_now = suspended.is_some();
                 match msg {
-                    ActorMsg::Validate { reply, .. } if suspended => {
+                    ActorMsg::Resume { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    ActorMsg::LeaseEnded { .. } => {}
+                    ActorMsg::Validate { reply, .. } if suspended_now => {
                         let _ = reply.send(Err(suspended_error()));
                     }
                     ActorMsg::Validate { request, reply } => {
@@ -1672,10 +1791,27 @@ impl DeviceManager {
                         let _ = done.send(());
                         break;
                     }
-                    ActorMsg::Reconnect(reply) if suspended => {
+                    ActorMsg::Reconnect(reply) => {
                         let _ = reply.send(Err(suspended_error()));
                     }
-                    ActorMsg::Suspend(reply) => {
+                    ActorMsg::Suspend {
+                        lease_id,
+                        mut lease,
+                        reply,
+                    } => {
+                        // Вызывающий уже ушёл (не дождался ответа) — приостановка не нужна.
+                        if !matches!(lease.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                            let _ = reply.send(Err(OpenKkmError::DeviceInactive(format!(
+                                "Перезапуск связи с устройством №{num} отменён"
+                            ))));
+                            continue;
+                        }
+                        if suspended.is_some() {
+                            let _ = reply.send(Err(OpenKkmError::DeviceInactive(format!(
+                                "Связь с устройством №{num} уже приостановлена другим перезапуском"
+                            ))));
+                            continue;
+                        }
                         if driver.operation_in_flight() {
                             busy_flag.store(true, Ordering::SeqCst);
                             let _ = reply.send(Err(OpenKkmError::DeviceInactive(format!(
@@ -1684,7 +1820,15 @@ impl DeviceManager {
                             continue;
                         }
                         driver.reset_connection().await;
-                        suspended = true;
+                        suspended = Some(lease_id);
+                        let weak = self_tx.clone();
+                        tokio::spawn(async move {
+                            // Ждём закрытия аренды (удаление LinkSuspension).
+                            let _ = lease.await;
+                            if let Some(tx) = weak.upgrade() {
+                                let _ = tx.send(ActorMsg::LeaseEnded { lease_id }).await;
+                            }
+                        });
                         if enabled {
                             health = DeviceHealth::Offline;
                         }
@@ -1701,18 +1845,22 @@ impl DeviceManager {
                         });
                         let _ = reply.send(Ok(()));
                     }
-                    ActorMsg::Reconnect(reply) | ActorMsg::Resume(reply) => {
-                        suspended = false;
+                    ActorMsg::Relink(reply) => {
                         closed.store(false, Ordering::Release);
+                        let answer = |res: Result<()>| {
+                            if let Some(reply) = reply {
+                                let _ = reply.send(res);
+                            }
+                        };
                         if !enabled {
-                            let _ = reply.send(Err(OpenKkmError::DeviceInactive(format!(
+                            answer(Err(OpenKkmError::DeviceInactive(format!(
                                 "Устройство №{num} отключено"
                             ))));
                             continue;
                         }
                         if driver.operation_in_flight() {
                             busy_flag.store(true, Ordering::SeqCst);
-                            let _ = reply.send(Err(OpenKkmError::DeviceInactive(format!(
+                            answer(Err(OpenKkmError::DeviceInactive(format!(
                                 "На устройстве №{num} ещё идёт операция — переподключение отложено"
                             ))));
                             continue;
@@ -1742,7 +1890,7 @@ impl DeviceManager {
                             failed_commands,
                             unit_info: driver.list_item(enabled && health == DeviceHealth::Online),
                         });
-                        let _ = reply.send(init_res);
+                        answer(init_res);
                     }
                     ActorMsg::SetEnabled {
                         enabled: flag,
@@ -1760,7 +1908,7 @@ impl DeviceManager {
                                 driver.reset_connection().await;
                             }
                             health = DeviceHealth::Disabled;
-                        } else if suspended {
+                        } else if suspended_now {
                             // Соединение откроет завершение перезапуска связи.
                             health = DeviceHealth::Offline;
                         } else {
@@ -1791,7 +1939,7 @@ impl DeviceManager {
                         });
                         let _ = reply.send(());
                     }
-                    ActorMsg::Execute { reply, .. } if suspended => {
+                    ActorMsg::Execute { reply, .. } if suspended_now => {
                         let _ = reply.send(Err(suspended_error()));
                     }
                     ActorMsg::Execute { request, reply } => {
@@ -1913,6 +2061,7 @@ impl DeviceManager {
             num,
             DeviceHandle {
                 config: cfg,
+                generation,
                 tx,
                 status_rx,
                 shift_closed,
@@ -2607,17 +2756,44 @@ impl DeviceManager {
         self.started_at
     }
 
+    /// Ошибка «идёт перезапуск связи», если какой-либо слот занят перезапуском.
+    fn link_restart_conflict(&self) -> Option<OpenKkmError> {
+        let set = lock_link_set(&self.link_restarts);
+        let nums: Vec<String> = set.iter().map(|n| format!("№{n}")).collect();
+        (!nums.is_empty()).then(|| {
+            OpenKkmError::DeviceInactive(format!(
+                "Идёт перезапуск связи с терминалом (устройства {}) — изменить или удалить устройство можно после его завершения",
+                nums.join(", ")
+            ))
+        })
+    }
+
     async fn lock_devices(&self) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        // Перезапуск связи держит набор устройств (чтение `lifecycle`) — понятный отказ
+        // сразу, без ожидания.
+        if let Some(e) = self.link_restart_conflict() {
+            return Err(e);
+        }
         tokio::time::timeout(Duration::from_secs(2), self.lifecycle.write())
             .await
             .map_err(|_| {
-                OpenKkmError::DeviceInactive(
-                    "Выполняется команда, замена устройства отложена".into(),
-                )
+                self.link_restart_conflict().unwrap_or_else(|| {
+                    OpenKkmError::DeviceInactive(
+                        "Выполняется команда, замена устройства отложена".into(),
+                    )
+                })
             })
     }
 
-    async fn stop_slot(&self, num: u32) -> Result<bool> {
+    /// Удерживать набор устройств неизменным (на время перезапуска связи): замена и
+    /// удаление устройств ждут освобождения. `None` — набор сейчас меняется.
+    pub(crate) async fn hold_device_set(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        tokio::time::timeout(Duration::from_secs(2), self.lifecycle.clone().read_owned())
+            .await
+            .ok()
+    }
+
+    pub(crate) async fn stop_slot(&self, num: u32) -> Result<bool> {
         let Some(tx) = self.actors.get(&num).map(|h| h.tx.clone()) else {
             return Ok(false);
         };
@@ -2892,44 +3068,65 @@ impl DeviceManager {
         (ok_count, total)
     }
 
-    /// Настройки устройства из работающего слота.
-    pub(crate) fn device_config(&self, num: u32) -> Option<DeviceConfig> {
-        self.actors.get(&num).map(|h| h.config.clone())
-    }
-
     /// На устройстве идёт операция: команда передана актору и не завершена или драйвер
     /// ведёт фоновую операцию (например, оплату на PIN-pad после тайм-аута).
     pub(crate) fn device_has_operation(&self, num: u32) -> bool {
         self.busy_devices.get(&num).is_some_and(|n| *n > 0) || self.slot_in_flight(num)
     }
 
-    /// Занять слот для перезапуска связи; `None` — перезапуск уже выполняется.
-    pub(crate) fn begin_link_restart(&self, num: u32) -> Option<LinkRestartGuard> {
-        match self.link_restarts.entry(num) {
-            dashmap::mapref::entry::Entry::Occupied(_) => None,
-            dashmap::mapref::entry::Entry::Vacant(v) => {
-                v.insert(());
-                Some(LinkRestartGuard {
-                    map: Arc::clone(&self.link_restarts),
-                    num,
-                })
-            }
-        }
+    /// Настройки и поколение актора слота `num`.
+    pub(crate) fn device_slot(&self, num: u32) -> Option<(DeviceConfig, u64)> {
+        self.actors
+            .get(&num)
+            .map(|h| (h.config.clone(), h.generation))
     }
 
-    async fn link_msg(
-        &self,
+    /// Все работающие слоты: (настройки, поколение актора).
+    pub(crate) fn device_slots(&self) -> Vec<(DeviceConfig, u64)> {
+        let mut v: Vec<(DeviceConfig, u64)> = self
+            .actors
+            .iter()
+            .map(|h| (h.config.clone(), h.generation))
+            .collect();
+        v.sort_by_key(|(c, _)| c.num_device);
+        v
+    }
+
+    /// Занять слоты `nums` для перезапуска связи (все или ни одного); `None` — на одном из
+    /// них перезапуск уже выполняется.
+    pub(crate) fn begin_link_restart(&self, nums: &[u32]) -> Option<LinkRestartGuard> {
+        let mut guard = LinkRestartGuard {
+            set: Arc::clone(&self.link_restarts),
+            nums: Vec::new(),
+        };
+        guard.extend(nums).ok()?;
+        Some(guard)
+    }
+
+    /// Отправитель сообщений актору слота `num` именно поколения `generation`: слот мог
+    /// быть заменён другим экземпляром.
+    fn actor_tx(&self, num: u32, generation: u64) -> Result<mpsc::Sender<ActorMsg>> {
+        let h = self
+            .actors
+            .get(&num)
+            .ok_or_else(|| OpenKkmError::DeviceNotFound(format!("Устройство №{num} не найдено")))?;
+        if h.generation != generation {
+            return Err(OpenKkmError::Conflict(format!(
+                "Устройство №{num} было заменено во время перезапуска связи"
+            )));
+        }
+        Ok(h.tx.clone())
+    }
+
+    async fn ask_actor(
         num: u32,
-        make: fn(oneshot::Sender<Result<()>>) -> ActorMsg,
+        tx: mpsc::Sender<ActorMsg>,
+        msg: ActorMsg,
+        rrx: oneshot::Receiver<Result<()>>,
         limit: Duration,
     ) -> Result<()> {
-        let tx =
-            self.actors.get(&num).map(|h| h.tx.clone()).ok_or_else(|| {
-                OpenKkmError::DeviceNotFound(format!("Устройство №{num} не найдено"))
-            })?;
-        let (rtx, rrx) = oneshot::channel();
         let answer = tokio::time::timeout(limit, async {
-            tx.send(make(rtx)).await.ok()?;
+            tx.send(msg).await.ok()?;
             rrx.await.ok()
         })
         .await;
@@ -2944,17 +3141,57 @@ impl DeviceManager {
         }
     }
 
-    /// Закрыть соединение с устройством до [`Self::resume_device_link`]: COM-порт и
+    /// Закрыть соединение с устройством (экземпляр `generation`) до
+    /// [`Self::resume_device_link`] или удаления возвращённой приостановки: COM-порт и
     /// библиотека терминала освобождаются, команды отклоняются.
-    pub(crate) async fn suspend_device_link(&self, num: u32) -> Result<()> {
-        self.link_msg(num, ActorMsg::Suspend, Duration::from_secs(20))
+    pub(crate) async fn suspend_device_link(
+        &self,
+        num: u32,
+        generation: u64,
+    ) -> Result<LinkSuspension> {
+        self.suspend_device_link_within(num, generation, LINK_SUSPEND_REPLY_LIMIT)
             .await
     }
 
-    /// Снять приостановку и переподключиться к устройству.
-    pub(crate) async fn resume_device_link(&self, num: u32) -> Result<()> {
-        self.link_msg(num, ActorMsg::Resume, Duration::from_secs(90))
-            .await
+    pub(crate) async fn suspend_device_link_within(
+        &self,
+        num: u32,
+        generation: u64,
+        limit: Duration,
+    ) -> Result<LinkSuspension> {
+        let tx = self.actor_tx(num, generation)?;
+        let (alive, lease) = oneshot::channel();
+        // Приостановка создаётся до отправки: если ответ не дождались, она удаляется
+        // здесь же, и актор либо проигнорирует запрос, либо сразу снимет приостановку.
+        let suspension = LinkSuspension {
+            num,
+            generation,
+            lease_id: next_link_id(),
+            _alive: alive,
+        };
+        let (rtx, rrx) = oneshot::channel();
+        let msg = ActorMsg::Suspend {
+            lease_id: suspension.lease_id,
+            lease,
+            reply: rtx,
+        };
+        Self::ask_actor(num, tx, msg, rrx, limit).await?;
+        Ok(suspension)
+    }
+
+    /// Снять приостановку `suspension` и переподключиться к устройству (повтор безопасен:
+    /// актор с другой или снятой приостановкой ничего не делает).
+    pub(crate) async fn resume_device_link(&self, suspension: LinkSuspension) -> Result<()> {
+        let tx = self.actor_tx(suspension.num, suspension.generation)?;
+        let (rtx, rrx) = oneshot::channel();
+        let msg = ActorMsg::Resume {
+            lease_id: suspension.lease_id,
+            reply: rtx,
+        };
+        let res = Self::ask_actor(suspension.num, tx, msg, rrx, LINK_RESUME_REPLY_LIMIT).await;
+        // Удаление после ответа: закрытие аренды уже ничего не меняет.
+        drop(suspension);
+        res
     }
 
     async fn confirm_dc(url: &str) -> Result<Option<String>> {
