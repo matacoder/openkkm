@@ -10,6 +10,7 @@ use openkkm_core::api::{CommandRequest, CommandResponse, KktInfo, RegisterItem, 
 use openkkm_core::config::{DeviceConfig, ShtrihDeviceSettings};
 use openkkm_core::driver::DeviceDriver;
 use openkkm_core::marking::extract_unified_marking_code;
+use openkkm_core::reboot::{self, RebootSchedule, RebootWaiter, MANUAL_REBOOT_STEPS};
 use openkkm_core::tlv::{encode_tlv_list, tags, TlvField};
 use openkkm_core::{OpenKkmError, Result};
 use openkkm_transport::ByteTransport;
@@ -25,6 +26,34 @@ const U48_MAX: u64 = 0xFFFF_FFFF_FFFF;
 
 /// `0x10` Короткий запрос состояния ККТ.
 const CMD_SHORT_STATUS: u8 = protocol::CMD_SHORT_STATUS;
+/// `0xFE 0xF3` Сервисная команда «перезагрузка» (`ServiceCommand.CODE_REBOOT` официального
+/// драйвера производителя): код функции `F3` и 4 байта параметра, равные 0. ККТ не отвечает.
+/// Команда `0xFE 0xED` (перезагрузка в режим загрузчика DFU) не используется.
+const CMD_REBOOT: [u8; 6] = [0xFE, 0xF3, 0x00, 0x00, 0x00, 0x00];
+/// Тайм-аут обмена при отправке команды перезагрузки.
+const REBOOT_IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Тайм-аут запроса состояния при ожидании связи после перезагрузки.
+const REBOOT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Почему ККТ нельзя перезагружать в режиме `mode` / подрежиме `submode` (ответ `0x10`).
+///
+/// Протокол ККТ Штрих-М, режимы ККТ (младший полубайт): 1 — выдача данных; 8 — открытый
+/// документ; 10 — тестовый прогон; 11 — печать полного фискального отчёта; 12 — печать
+/// отчёта ЭКЛЗ/ФН; 13–15 — работа с фискальным подкладным документом. Подрежимы: 3 — ожидание
+/// команды продолжения печати; 4, 5 — фаза печати. В этих состояниях перезагрузка прервала бы
+/// документ или печать.
+fn reboot_blocker(mode: u8, submode: u8) -> Option<&'static str> {
+    match (mode & 0x0F, submode) {
+        (8, _) => Some("открыт документ (чек)"),
+        (13..=15, _) => Some("идёт работа с подкладным документом"),
+        (10..=12, _) => Some("идёт печать отчёта"),
+        (1, _) => Some("идёт выдача данных"),
+        (_, 3) => Some("ККТ ожидает продолжения печати"),
+        (_, 4 | 5) => Some("идёт печать"),
+        _ => None,
+    }
+}
+
 /// `0x8D` Открыть чек.
 const CMD_OPEN_RECEIPT: u8 = 0x8D;
 /// `0x88` Аннулирование чека.
@@ -259,6 +288,8 @@ pub struct ShtrihDriver {
     transport: Box<dyn ByteTransport>,
     cached_info: KktInfo,
     model_name: String,
+    /// График ожидания связи после перезагрузки ККТ (`RestartKKT`).
+    reboot_schedule: RebootSchedule,
 }
 
 /// Planned marked item status (tag 2003): 1/2 — штучный/мерный реализован, 3/4 — возвращён.
@@ -296,6 +327,7 @@ impl ShtrihDriver {
                 ..Default::default()
             },
             model_name: "Штрих-М / Ритейл-01Ф".to_string(),
+            reboot_schedule: RebootSchedule::VENDOR,
         }
     }
 
@@ -383,6 +415,68 @@ impl ShtrihDriver {
             }
         }
         Ok(())
+    }
+
+    /// Перезагрузка ККТ (`RestartKKT`) сервисной командой `FE F3`.
+    ///
+    /// Перед командой читается состояние (`0x10`): открыт документ, идёт печать или состояние
+    /// не прочитано — перезагрузка не выполняется. Закрытая смена не требуется: перезагрузка
+    /// смену не закрывает. Кадр отправляется без ожидания ответа, порт закрывается, затем
+    /// связь восстанавливается по графику производителя (10 с, далее каждые 5 с) в пределах
+    /// тайм-аута команды. Команда перезагрузки не повторяется.
+    async fn restart_kkt(&mut self, timeout: Duration) -> Result<String> {
+        let mut cmd = Vec::with_capacity(5);
+        cmd.push(CMD_SHORT_STATUS);
+        cmd.extend_from_slice(&self.pwd_le());
+        let status = self
+            .run_cmd(&cmd, REBOOT_PROBE_TIMEOUT)
+            .await
+            .map_err(|e| {
+                OpenKkmError::DeviceInactive(format!(
+                "Штрих-М: не удалось прочитать состояние ККТ ({e}) — перезагрузка не выполнялась. \
+                 Проверьте связь с ККТ и повторите. Если ККТ не отвечает — {MANUAL_REBOOT_STEPS}"
+            ))
+            })?;
+        let mode = status.get(5).copied().unwrap_or(0);
+        let submode = status.get(6).copied().unwrap_or(0);
+        if let Some(reason) = reboot_blocker(mode, submode) {
+            return Err(OpenKkmError::InvalidRequest(format!(
+                "Штрих-М: {reason} (режим {}, подрежим {submode}) — перезагрузка не выполнялась. \
+                 Завершите или отмените документ, дождитесь окончания печати и повторите RestartKKT",
+                mode & 0x0F
+            )));
+        }
+
+        let sent =
+            protocol::send_without_reply(self.transport.as_mut(), &CMD_REBOOT, REBOOT_IO_TIMEOUT)
+                .await;
+        // ККТ уходит в перезагрузку: соединение закрывается в любом случае.
+        self.transport.disconnect().await;
+        self.cached_info.session_state = 0;
+        if let Err(e) = sent {
+            if !matches!(e, OpenKkmError::Indeterminate(_)) {
+                return Err(OpenKkmError::DeviceInactive(format!(
+                    "Штрих-М: ККТ не приняла команду перезагрузки ({e}) — перезагрузка не \
+                     выполнялась. Проверьте связь с ККТ и повторите. Если ККТ не отвечает — \
+                     {MANUAL_REBOOT_STEPS}"
+                )));
+            }
+            tracing::warn!(error = %e, "Штрих-М: кадр перезагрузки, возможно, не дошёл");
+        }
+        tracing::warn!("Штрих-М: ККТ отправлена на перезагрузку, ожидание связи");
+
+        let mut waiter = RebootWaiter::new(self.reboot_schedule, timeout);
+        while waiter.next_attempt().await {
+            let back = match self.transport.ensure_connected(1).await {
+                Ok(()) => self.refresh_short_status(REBOOT_PROBE_TIMEOUT).await,
+                Err(e) => Err(e),
+            };
+            if back.is_ok() {
+                return Ok(reboot::back_message("Штрих-М", waiter.elapsed()));
+            }
+            self.transport.disconnect().await;
+        }
+        Err(reboot::not_back_error("Штрих-М", waiter.elapsed()))
     }
 
     async fn query_ofd_status(&mut self, timeout: Duration) -> Result<()> {
@@ -1159,6 +1253,13 @@ impl DeviceDriver for ShtrihDriver {
             }
             "RegisterCheck" | "PrintDocument" => {
                 self.execute_register_check(request, timeout).await
+            }
+            "RestartKKT" => {
+                let message = self.restart_kkt(timeout).await?;
+                let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
+                resp.message = message;
+                resp.info = Some(self.cached_info.clone());
+                Ok(resp)
             }
             other => Err(OpenKkmError::UnsupportedCommand(format!(
                 "ККТ Штрих-М не поддерживает команду {other}"
@@ -2136,5 +2237,157 @@ mod tests {
             drv.cached_info.session_state, 0,
             "после неполного ответа прежнее состояние смены не сохраняется"
         );
+    }
+
+    /// Журнал записей в порт: (момент виртуального времени, байты).
+    type FrameLog = Arc<Mutex<Vec<(tokio::time::Instant, Vec<u8>)>>>;
+
+    /// Кадр перезагрузки: `STX 06 FE F3 00 00 00 00 LRC`, LRC = 06^FE^F3 = 0x0B.
+    const REBOOT_FRAME: [u8; 9] = [0x02, 0x06, 0xFE, 0xF3, 0x00, 0x00, 0x00, 0x00, 0x0B];
+
+    /// ККТ, которая после кадра перезагрузки не отвечает ни на что `silent_enq` запросов ENQ
+    /// (перезагрузка), затем снова работает. Журнал: (момент виртуального времени, байты).
+    fn rebooting_kkt(mode: u8, silent_enq: usize) -> (ShtrihDriver, FrameLog) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let lc = Arc::clone(&log);
+        let rebooted = AtomicBool::new(false);
+        let silent = AtomicUsize::new(silent_enq);
+        let mock = MockTransport::with_responder("shtrih-reboot", move |w| {
+            if let Ok(mut g) = lc.lock() {
+                g.push((tokio::time::Instant::now(), w.to_vec()));
+            }
+            if w == REBOOT_FRAME {
+                rebooted.store(true, Ordering::SeqCst);
+                return vec![];
+            }
+            if w == [protocol::ENQ] {
+                let left = silent.load(Ordering::SeqCst);
+                if rebooted.load(Ordering::SeqCst) && left > 0 {
+                    silent.store(left - 1, Ordering::SeqCst);
+                    return vec![MockAction::Timeout];
+                }
+                return vec![MockAction::Bytes(vec![protocol::NAK])];
+            }
+            if w.first() == Some(&protocol::STX) && w.len() >= 4 {
+                let payload = &w[2..w.len() - 1];
+                let resp = match payload {
+                    [CMD_SHORT_STATUS, ..] => short_status(mode, 0x82),
+                    _ => default_response(payload),
+                };
+                let mut out = vec![protocol::ACK];
+                out.extend_from_slice(&protocol::encode_frame(&resp).unwrap_or_default());
+                return vec![MockAction::Bytes(out)];
+            }
+            vec![]
+        });
+        (ShtrihDriver::new(cfg(), Box::new(mock)), log)
+    }
+
+    fn restart_request(timeout: Option<u64>) -> CommandRequest {
+        CommandRequest {
+            command: "RestartKKT".to_string(),
+            num_device: 1,
+            timeout,
+            ..Default::default()
+        }
+    }
+
+    /// Кадр перезагрузки — ровно `FE F3 00 00 00 00` с LRC; после кадра ответ не ждётся
+    /// (никаких ENQ сразу после него), связь восстанавливается по графику производителя:
+    /// первая попытка через 10 с, далее каждые 5 с. Смена открыта — перезагрузка выполняется.
+    #[tokio::test(start_paused = true)]
+    async fn restart_sends_reboot_frame_without_waiting_and_reconnects_by_schedule() -> Result<()> {
+        // Две попытки связи (по 3 ENQ каждая) остаются без ответа — ККТ ещё загружается.
+        let (mut drv, log) = rebooting_kkt(0x02, 6);
+        let resp = drv.execute(&restart_request(Some(60))).await?;
+        assert_eq!(resp.status, ExecuteStatus::Ok, "{resp:?}");
+        assert!(resp.message.contains("снова на связи"), "{}", resp.message);
+        let log = log.lock().map(|g| g.clone()).unwrap_or_default();
+        let at = log.iter().position(|(_, w)| w == &REBOOT_FRAME);
+        let Some(at) = at else {
+            return Err(OpenKkmError::Internal(format!(
+                "кадр перезагрузки не отправлен: {log:?}"
+            )));
+        };
+        assert_eq!(
+            log.iter().filter(|(_, w)| w == &REBOOT_FRAME).count(),
+            1,
+            "перезагрузка не повторяется"
+        );
+        assert!(
+            !log.iter()
+                .any(|(_, w)| w.get(2..4) == Some(&[0xFE, 0xED][..])),
+            "команда DFU не отправляется"
+        );
+        assert_eq!(
+            log.get(at.wrapping_sub(1)).map(|(_, w)| w.clone()),
+            Some(vec![protocol::ENQ]),
+            "перед кадром — ENQ (ожидание команды)"
+        );
+        let t0 = log[at].0;
+        // Попытки связи: первый ENQ каждой серии после перезагрузки.
+        let mut probes: Vec<Duration> = Vec::new();
+        for (t, w) in &log[at + 1..] {
+            if w == &[protocol::ENQ] && probes.last().is_none_or(|p| t0 + *p != *t) {
+                probes.push(*t - t0);
+            }
+        }
+        assert_eq!(
+            probes.first().copied(),
+            Some(Duration::from_secs(10)),
+            "после кадра ответ не ждётся, первая попытка — через 10 с: {probes:?}"
+        );
+        assert_eq!(
+            probes.iter().take(3).copied().collect::<Vec<_>>(),
+            vec![
+                Duration::from_secs(10),
+                Duration::from_secs(15),
+                Duration::from_secs(20)
+            ],
+            "далее каждые 5 с"
+        );
+        Ok(())
+    }
+
+    /// Открытый документ (режим 8): кадр перезагрузки не отправляется.
+    #[tokio::test]
+    async fn restart_refused_with_open_document() {
+        let (mut drv, log) = rebooting_kkt(0x08, 0);
+        let res = drv.execute(&restart_request(None)).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::InvalidRequest(m)) if m.contains("открыт документ")),
+            "{res:?}"
+        );
+        let log = log.lock().map(|g| g.clone()).unwrap_or_default();
+        assert!(!log.iter().any(|(_, w)| w == &REBOOT_FRAME));
+    }
+
+    /// ККТ не вернулась за тайм-аут команды: ошибка с порядком действий, без повтора.
+    #[tokio::test(start_paused = true)]
+    async fn restart_not_back_in_time_reports_algorithm() {
+        let (mut drv, log) = rebooting_kkt(0x04, usize::MAX);
+        let res = drv.execute(&restart_request(Some(30))).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::DeviceInactive(m))
+                if m.contains("не ответила за 30 с") && m.contains("кнопкой питания")),
+            "{res:?}"
+        );
+        let log = log.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(log.iter().filter(|(_, w)| w == &REBOOT_FRAME).count(), 1);
+    }
+
+    #[test]
+    fn reboot_blocker_modes() {
+        assert!(reboot_blocker(0x02, 0).is_none());
+        assert!(reboot_blocker(0x03, 0).is_none());
+        assert!(reboot_blocker(0x04, 0).is_none());
+        assert!(reboot_blocker(0x08, 0).is_some());
+        assert!(
+            reboot_blocker(0x18, 0).is_some(),
+            "старший полубайт — статус режима"
+        );
+        assert!(reboot_blocker(0x0D, 0).is_some());
+        assert!(reboot_blocker(0x02, 5).is_some());
     }
 }

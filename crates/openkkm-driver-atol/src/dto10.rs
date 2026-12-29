@@ -7,6 +7,7 @@
 
 #![allow(unsafe_code)]
 
+use openkkm_core::reboot::MANUAL_REBOOT_STEPS;
 use openkkm_core::{OpenKkmError, Result, TransportConfig};
 use serde_json::Value;
 use std::ffi::c_void;
@@ -18,6 +19,16 @@ pub const LIBFPTR_PORT_COM: &str = "0";
 pub const LIBFPTR_PORT_USB: &str = "1";
 pub const LIBFPTR_PORT_TCPIP: &str = "2";
 pub const LIBFPTR_MODEL_ATOL_AUTO: &str = "500";
+/// `LIBFPTR_PARAM_RECEIPT_TYPE` (libfptr10.h, `enum libfptr_param`): тип открытого чека.
+pub const LIBFPTR_PARAM_RECEIPT_TYPE: i32 = 65545;
+/// `LIBFPTR_PARAM_DATA_TYPE` (libfptr10.h): тип запрашиваемых данных `libfptr_query_data`.
+pub const LIBFPTR_PARAM_DATA_TYPE: i32 = 65587;
+/// `LIBFPTR_DT_STATUS` (libfptr10.h, `enum libfptr_kkt_data_type`): общая информация и статус ККТ.
+pub const LIBFPTR_DT_STATUS: u32 = 0;
+/// `LIBFPTR_RT_CLOSED` (libfptr10.h, `enum libfptr_receipt_type`): чек закрыт.
+pub const LIBFPTR_RT_CLOSED: u32 = 0;
+/// `LIBFPTR_ERROR_NO_CONNECTION` (libfptr10.h, `enum libfptr_error`): нет связи с ККТ.
+pub const LIBFPTR_ERROR_NO_CONNECTION: i32 = 2;
 
 #[cfg(windows)]
 type WChar = u16;
@@ -36,6 +47,10 @@ type FnProcessJson = unsafe extern "C" fn(*mut c_void) -> i32;
 type FnGetParamStr = unsafe extern "C" fn(*mut c_void, i32, *mut WChar, i32) -> i32;
 type FnErrorCode = unsafe extern "C" fn(*mut c_void) -> i32;
 type FnErrorDescription = unsafe extern "C" fn(*mut c_void, *mut WChar, i32) -> i32;
+/// `int libfptr_device_reboot(libfptr_handle)`, `int libfptr_query_data(libfptr_handle)`.
+type FnHandleCall = unsafe extern "C" fn(*mut c_void) -> i32;
+type FnSetParamInt = unsafe extern "C" fn(*mut c_void, i32, u32);
+type FnGetParamInt = unsafe extern "C" fn(*mut c_void, i32) -> u32;
 
 fn to_wide_nul(s: &str) -> Vec<WChar> {
     #[cfg(windows)]
@@ -83,6 +98,12 @@ struct DynLib {
     get_param_str: FnGetParamStr,
     error_code: FnErrorCode,
     error_description: FnErrorDescription,
+    /// Необязательные символы: в старых версиях ДТО 10 их может не быть — библиотека всё
+    /// равно загружается, а команда, которой символ нужен, отклоняется с понятной ошибкой.
+    device_reboot: Option<FnHandleCall>,
+    query_data: Option<FnHandleCall>,
+    set_param_int: Option<FnSetParamInt>,
+    get_param_int: Option<FnGetParamInt>,
 }
 
 unsafe impl Send for DynLib {}
@@ -292,6 +313,14 @@ impl DynLib {
                 }
             }};
         }
+        macro_rules! opt_sym {
+            ($name:literal, $ty:ty) => {{
+                let ptr = unsafe { GetProcAddress(module, concat!($name, "\0").as_ptr()) };
+                ptr.map(|f| unsafe {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(f)
+                })
+            }};
+        }
         Ok(Self {
             module,
             create: sym!("libfptr_create", FnCreate),
@@ -306,6 +335,10 @@ impl DynLib {
             get_param_str: sym!("libfptr_get_param_str", FnGetParamStr),
             error_code: sym!("libfptr_error_code", FnErrorCode),
             error_description: sym!("libfptr_error_description", FnErrorDescription),
+            device_reboot: opt_sym!("libfptr_device_reboot", FnHandleCall),
+            query_data: opt_sym!("libfptr_query_data", FnHandleCall),
+            set_param_int: opt_sym!("libfptr_set_param_int", FnSetParamInt),
+            get_param_int: opt_sym!("libfptr_get_param_int", FnGetParamInt),
         })
     }
 
@@ -325,6 +358,16 @@ impl DynLib {
                 unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) }
             }};
         }
+        macro_rules! opt_sym {
+            ($name:literal, $ty:ty) => {{
+                let ptr = unsafe { libc::dlsym(module, concat!($name, "\0").as_ptr().cast()) };
+                if ptr.is_null() {
+                    None
+                } else {
+                    Some(unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) })
+                }
+            }};
+        }
         Ok(Self {
             module,
             create: sym!("libfptr_create", FnCreate),
@@ -339,6 +382,10 @@ impl DynLib {
             get_param_str: sym!("libfptr_get_param_str", FnGetParamStr),
             error_code: sym!("libfptr_error_code", FnErrorCode),
             error_description: sym!("libfptr_error_description", FnErrorDescription),
+            device_reboot: opt_sym!("libfptr_device_reboot", FnHandleCall),
+            query_data: opt_sym!("libfptr_query_data", FnHandleCall),
+            set_param_int: opt_sym!("libfptr_set_param_int", FnSetParamInt),
+            get_param_int: opt_sym!("libfptr_get_param_int", FnGetParamInt),
         })
     }
 }
@@ -464,6 +511,54 @@ impl AtolDto10Session {
         }
     }
 
+    /// Тип открытого чека (`LIBFPTR_PARAM_RECEIPT_TYPE`) из запроса статуса ККТ
+    /// `libfptr_query_data` с `LIBFPTR_DT_STATUS`; `LIBFPTR_RT_CLOSED` (0) — чек закрыт.
+    pub fn open_receipt_type(&self) -> Result<u32> {
+        let (Some(set_int), Some(query), Some(get_int)) = (
+            self.lib.set_param_int,
+            self.lib.query_data,
+            self.lib.get_param_int,
+        ) else {
+            return Err(missing_symbol(
+                "libfptr_query_data / libfptr_set_param_int / libfptr_get_param_int",
+            ));
+        };
+        self.ensure_open()?;
+        let rc = unsafe {
+            set_int(self.handle, LIBFPTR_PARAM_DATA_TYPE, LIBFPTR_DT_STATUS);
+            query(self.handle)
+        };
+        if rc != 0 {
+            let (code, desc) = self.last_error();
+            return Err(OpenKkmError::FiscalDevice {
+                code,
+                message: format!("АТОЛ: не удалось запросить статус ККТ: {desc}"),
+            });
+        }
+        Ok(unsafe { get_int(self.handle, LIBFPTR_PARAM_RECEIPT_TYPE) })
+    }
+
+    /// Перезагрузка ККТ методом `libfptr_device_reboot` (C API ДТО 10).
+    pub fn device_reboot(&self) -> Result<()> {
+        let Some(reboot) = self.lib.device_reboot else {
+            return Err(missing_symbol("libfptr_device_reboot"));
+        };
+        self.ensure_open()?;
+        let rc = unsafe { reboot(self.handle) };
+        if rc != 0 {
+            let (code, desc) = self.last_error();
+            return Err(OpenKkmError::FiscalDevice {
+                code,
+                message: if desc.is_empty() {
+                    format!("АТОЛ: ошибка перезагрузки ККТ, код {rc}")
+                } else {
+                    desc
+                },
+            });
+        }
+        Ok(())
+    }
+
     pub fn process_json(&self, task: &Value) -> Result<Value> {
         self.ensure_open()?;
         let json_str = serde_json::to_string(task).map_err(|e| {
@@ -513,6 +608,14 @@ impl AtolDto10Session {
 
         parse_dll_response(&resp_str)
     }
+}
+
+/// В установленной версии ДТО 10 нет символа `name`.
+fn missing_symbol(name: &str) -> OpenKkmError {
+    OpenKkmError::UnsupportedCommand(format!(
+        "АТОЛ: установленная версия драйвера ККТ v10 (ДТО 10) не содержит {name} — перезагрузка \
+         ККТ не выполнялась. Обновите ДТО 10 с fs.atol.ru или перезагрузите ККТ вручную. {MANUAL_REBOOT_STEPS}"
+    ))
 }
 
 /// Разбор JSON-ответа `processJson` при rc == 0.
@@ -599,6 +702,96 @@ mod tests {
         assert!(!candidate_library_paths(None)
             .iter()
             .any(|p| p.as_os_str() == "fptr10.dll" || p.as_os_str() == "libfptr10.so"));
+    }
+
+    mod fake {
+        use super::{c_void, WChar};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        pub static REBOOTS: AtomicUsize = AtomicUsize::new(0);
+        pub unsafe extern "C" fn create(_: *mut *mut c_void) -> i32 {
+            0
+        }
+        pub unsafe extern "C" fn destroy(_: *mut *mut c_void) {}
+        pub unsafe extern "C" fn set_setting(_: *mut c_void, _: *const WChar, _: *const WChar) {}
+        pub unsafe extern "C" fn handle_call(_: *mut c_void) -> i32 {
+            0
+        }
+        pub unsafe extern "C" fn opened(_: *mut c_void) -> i32 {
+            1
+        }
+        pub unsafe extern "C" fn set_str(_: *mut c_void, _: i32, _: *const WChar) {}
+        pub unsafe extern "C" fn get_str(_: *mut c_void, _: i32, _: *mut WChar, _: i32) -> i32 {
+            0
+        }
+        pub unsafe extern "C" fn error_description(_: *mut c_void, _: *mut WChar, _: i32) -> i32 {
+            0
+        }
+        pub unsafe extern "C" fn reboot(_: *mut c_void) -> i32 {
+            REBOOTS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        pub unsafe extern "C" fn set_int(_: *mut c_void, _: i32, _: u32) {}
+        pub unsafe extern "C" fn get_receipt_type(_: *mut c_void, param: i32) -> u32 {
+            if param == super::LIBFPTR_PARAM_RECEIPT_TYPE {
+                1
+            } else {
+                0
+            }
+        }
+    }
+
+    /// Библиотека-заглушка; `with_optional` — есть ли необязательные символы
+    /// (`libfptr_device_reboot`, `libfptr_query_data`, параметры int).
+    fn fake_session(with_optional: bool) -> AtolDto10Session {
+        let lib = DynLib {
+            #[cfg(windows)]
+            module: 0,
+            #[cfg(unix)]
+            module: std::ptr::null_mut(),
+            create: fake::create,
+            destroy: fake::destroy,
+            set_single_setting: fake::set_setting,
+            apply_single_settings: fake::handle_call,
+            open: fake::handle_call,
+            close: fake::handle_call,
+            is_opened: fake::opened,
+            set_param_str: fake::set_str,
+            process_json: fake::handle_call,
+            get_param_str: fake::get_str,
+            error_code: fake::handle_call,
+            error_description: fake::error_description,
+            device_reboot: with_optional.then_some(fake::reboot as FnHandleCall),
+            query_data: with_optional.then_some(fake::handle_call as FnHandleCall),
+            set_param_int: with_optional.then_some(fake::set_int as FnSetParamInt),
+            get_param_int: with_optional.then_some(fake::get_receipt_type as FnGetParamInt),
+        };
+        AtolDto10Session {
+            lib: Arc::new(lib),
+            handle: std::ptr::null_mut(),
+            transport_cfg: TransportConfig::Virtual,
+        }
+    }
+
+    /// Старый ДТО 10 без `libfptr_device_reboot`: библиотека работает, а перезагрузка
+    /// отклоняется как неподдерживаемая — с порядком ручной перезагрузки.
+    #[test]
+    fn missing_reboot_symbol_is_unsupported_command() {
+        use std::sync::atomic::Ordering;
+        let old = fake_session(false);
+        let before = fake::REBOOTS.load(Ordering::SeqCst);
+        for res in [old.device_reboot(), old.open_receipt_type().map(|_| ())] {
+            assert!(
+                matches!(&res, Err(OpenKkmError::UnsupportedCommand(m))
+                    if m.contains("ДТО 10") && m.contains("кнопкой питания")),
+                "{res:?}"
+            );
+        }
+        assert_eq!(fake::REBOOTS.load(Ordering::SeqCst), before);
+
+        let new = fake_session(true);
+        assert!(new.device_reboot().is_ok());
+        assert_eq!(fake::REBOOTS.load(Ordering::SeqCst), before + 1);
+        assert!(matches!(new.open_receipt_type(), Ok(1)));
     }
 
     /// Голое имя файла / относительный / UNC путь отклоняется до вызова загрузчика ОС.

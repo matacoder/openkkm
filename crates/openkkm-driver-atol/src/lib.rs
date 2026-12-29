@@ -14,6 +14,7 @@ use openkkm_core::config::{AtolDeviceSettings, DeviceConfig};
 use openkkm_core::driver::DeviceDriver;
 use openkkm_core::marking::parse_marking_code;
 use openkkm_core::money;
+use openkkm_core::reboot::{self, RebootSchedule, RebootWaiter, MANUAL_REBOOT_STEPS};
 use openkkm_core::{OpenKkmError, Result};
 use openkkm_transport::ByteTransport;
 use serde_json::{json, Value};
@@ -24,6 +25,11 @@ use std::sync::{
 };
 use std::time::Duration;
 use tokio::sync::Mutex;
+
+/// Наибольшая длительность вызова ДТО 10 «статус + перезагрузка».
+const REBOOT_CALL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Тайм-аут одного запроса состояния ККТ при ожидании связи после перезагрузки.
+const REBOOT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Код ошибки: сверка показала, что предыдущая операция пробита, новая не выполнялась.
 pub const RECONCILED_PRINTED_CODE: i32 = -1001;
@@ -60,6 +66,10 @@ trait DtoSession: Send {
     fn is_opened(&self) -> bool;
     fn close(&self);
     fn process_json(&self, task: &Value) -> Result<Value>;
+    /// Тип открытого чека из статуса ККТ (`LIBFPTR_RT_CLOSED` = 0 — чек закрыт).
+    fn open_receipt_type(&self) -> Result<u32>;
+    /// Перезагрузка ККТ (`libfptr_device_reboot`).
+    fn device_reboot(&self) -> Result<()>;
 }
 
 impl DtoSession for AtolDto10Session {
@@ -71,6 +81,12 @@ impl DtoSession for AtolDto10Session {
     }
     fn process_json(&self, task: &Value) -> Result<Value> {
         AtolDto10Session::process_json(self, task)
+    }
+    fn open_receipt_type(&self) -> Result<u32> {
+        AtolDto10Session::open_receipt_type(self)
+    }
+    fn device_reboot(&self) -> Result<()> {
+        AtolDto10Session::device_reboot(self)
     }
 }
 
@@ -131,6 +147,8 @@ pub struct Atol5Driver {
     /// Заводской номер ККТ, ожидаемый текущей командой (KktNumber запроса или заводской
     /// номер из настроек устройства). Подключена другая ККТ — операция не выполняется.
     expected_kkt: Option<String>,
+    /// График ожидания связи после перезагрузки ККТ (`RestartKKT`).
+    reboot_schedule: RebootSchedule,
 }
 
 /// События соединения во время одного задания.
@@ -356,6 +374,7 @@ impl Atol5Driver {
             conn_epoch: 0,
             holding: false,
             expected_kkt: None,
+            reboot_schedule: RebootSchedule::VENDOR,
         };
         // Подсказка по транспорту блокирует операции до определения ККТ; после получения
         // заводского номера запись другой ККТ к этой не применяется.
@@ -950,6 +969,80 @@ impl Atol5Driver {
             }
             None => self.dispatch_json(&task, timeout).await,
         }
+    }
+
+    /// Перезагрузка ККТ (`RestartKKT`) методом C API ДТО 10 `libfptr_device_reboot`.
+    ///
+    /// - Прямой протокол: официальная команда перезагрузки для него не опубликована —
+    ///   `UnsupportedCommand` с порядком ручной перезагрузки.
+    /// - Перед перезагрузкой читается статус ККТ (`libfptr_query_data`, `LIBFPTR_DT_STATUS`):
+    ///   открыт чек или статус не прочитан — перезагрузка не выполняется.
+    /// - Закрытая смена не требуется: перезагрузка смену не закрывает.
+    /// - Команда не повторяется: после перезагрузки сессия закрывается, и связь
+    ///   восстанавливается по графику [`RebootSchedule`] в пределах тайм-аута команды.
+    ///   Ответ «успешно» — только когда ККТ снова ответила на запрос состояния.
+    async fn restart_kkt(&mut self, timeout: Duration) -> Result<String> {
+        if !matches!(self.backend, AtolBackend::Dto10(_)) {
+            return Err(OpenKkmError::UnsupportedCommand(format!(
+                "АТОЛ: перезагрузка ККТ по команде выполняется только через драйвер ККТ v10 \
+                 (ДТО 10, метод libfptr_device_reboot); для прямого протокола официальная команда \
+                 перезагрузки не опубликована — перезагрузка не выполнялась. Установите ДТО 10 \
+                 (x64) с fs.atol.ru или перезагрузите ККТ вручную. {MANUAL_REBOOT_STEPS}"
+            )));
+        }
+        // Как и отмена чека — под блокировкой ККТ: другой экземпляр драйвера этой ККТ не
+        // выполняет операцию во время перезагрузки.
+        let owner = self.ensure_kkt_identified().await?;
+        let _hold = match owner.as_deref() {
+            Some(sn) => Some(Self::hold_kkt(&self.kkt_hold, sn, timeout).await?),
+            None => None,
+        };
+        let busy = Arc::clone(&self.dll_busy);
+        let hold = lock_slot(&self.kkt_hold).clone();
+        let AtolBackend::Dto10(session) = &self.backend else {
+            return Err(OpenKkmError::Internal(
+                "АТОЛ: сессия ДТО 10 недоступна".into(),
+            ));
+        };
+        let session = Arc::clone(session);
+        let sent = Self::run_dto_call(&session, &busy, hold, REBOOT_CALL_TIMEOUT, |s| {
+            let receipt = s.open_receipt_type()?;
+            if receipt != dto10::LIBFPTR_RT_CLOSED {
+                return Err(OpenKkmError::InvalidRequest(format!(
+                    "АТОЛ: на ККТ открыт чек (тип {receipt}) — перезагрузка не выполнялась. \
+                     Завершите чек или отмените его (DoAdditionalAction CancelOpenedCheck) и \
+                     повторите RestartKKT"
+                )));
+            }
+            let result = match s.device_reboot() {
+                Ok(()) => Ok(Value::Null),
+                // Связь пропала во время команды: ККТ, скорее всего, уже перезагружается —
+                // исход проверяется ожиданием связи.
+                Err(OpenKkmError::FiscalDevice {
+                    code: dto10::LIBFPTR_ERROR_NO_CONNECTION,
+                    ..
+                }) => Ok(Value::Null),
+                Err(e) => Err(e),
+            };
+            s.close();
+            result
+        })
+        .await;
+        // Состояние ККТ после перезагрузки (и после неудачной попытки) определяется заново.
+        self.connection_changed();
+        sent?;
+        tracing::warn!("АТОЛ: ККТ отправлена на перезагрузку, ожидание связи");
+        let mut waiter = RebootWaiter::new(self.reboot_schedule, timeout);
+        while waiter.next_attempt().await {
+            let probe = self
+                .dispatch_json(&json!({ "type": "getDeviceStatus" }), REBOOT_PROBE_TIMEOUT)
+                .await;
+            if probe.is_ok() {
+                return Ok(reboot::back_message("АТОЛ", waiter.elapsed()));
+            }
+            self.connection_changed();
+        }
+        Err(reboot::not_back_error("АТОЛ", waiter.elapsed()))
     }
 
     /// Задание помещается в кадр прямого протокола: та же сериализация, что и при отправке
@@ -2892,11 +2985,10 @@ impl Atol5Driver {
                 Ok(resp)
             }
             "RestartKKT" => {
-                let _ = self
-                    .run_json_task(&json!({ "type": "reboot" }), timeout)
-                    .await?;
-                self.reset_connection().await;
-                Ok(CommandResponse::ok(&request.command, id_cmd, num))
+                let message = self.restart_kkt(timeout).await?;
+                let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
+                resp.message = message;
+                Ok(resp)
             }
             "KkmRegOfd" => {
                 let Some(ref reg) = request.reg_kkm_ofd else {
@@ -2983,11 +3075,10 @@ impl Atol5Driver {
                         Ok(CommandResponse::ok(&request.command, id_cmd, num))
                     }
                     "RestartKKT" => {
-                        let _ = self
-                            .run_json_task(&json!({ "type": "reboot" }), timeout)
-                            .await?;
-                        self.reset_connection().await;
-                        Ok(CommandResponse::ok(&request.command, id_cmd, num))
+                        let message = self.restart_kkt(timeout).await?;
+                        let mut resp = CommandResponse::ok(&request.command, id_cmd, num);
+                        resp.message = message;
+                        Ok(resp)
                     }
                     _ => Ok(CommandResponse::error(
                         &request.command,
@@ -5621,6 +5712,26 @@ mod tests {
         fn process_json(&self, task: &Value) -> Result<Value> {
             (self.handler)(task["type"].as_str().unwrap_or_default())
         }
+        fn open_receipt_type(&self) -> Result<u32> {
+            fake_receipt_type(&self.handler)
+        }
+        fn device_reboot(&self) -> Result<()> {
+            (self.handler)(FAKE_REBOOT).map(|_| ())
+        }
+    }
+
+    /// Вызов `libfptr_device_reboot` в журнале заглушки (не JSON-задание).
+    const FAKE_REBOOT: &str = "<libfptr_device_reboot>";
+    /// Запрос статуса `libfptr_query_data` в журнале заглушки: ответ `{"receiptType": n}`.
+    const FAKE_RECEIPT_TYPE: &str = "<libfptr_query_data>";
+
+    fn fake_receipt_type(handler: &DtoHandler) -> Result<u32> {
+        let out = handler(FAKE_RECEIPT_TYPE)?;
+        Ok(out
+            .get("receiptType")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0))
     }
 
     fn dto_driver(
@@ -5900,6 +6011,166 @@ mod tests {
             self.opened.store(true, Ordering::SeqCst);
             (self.handler)(task["type"].as_str().unwrap_or_default())
         }
+        fn open_receipt_type(&self) -> Result<u32> {
+            self.opened.store(true, Ordering::SeqCst);
+            fake_receipt_type(&self.handler)
+        }
+        fn device_reboot(&self) -> Result<()> {
+            self.opened.store(true, Ordering::SeqCst);
+            (self.handler)(FAKE_REBOOT).map(|_| ())
+        }
+    }
+
+    /// Короткий график ожидания связи после перезагрузки для тестов.
+    const FAST_REBOOT: RebootSchedule = RebootSchedule {
+        initial_wait: Duration::from_millis(5),
+        interval: Duration::from_millis(5),
+        attempts: 4,
+        max_total: Duration::from_secs(60),
+    };
+
+    fn restart_request(via_action: bool) -> CommandRequest {
+        if via_action {
+            CommandRequest {
+                command: "DoAdditionalAction".into(),
+                additional_actions: Some("RestartKKT".into()),
+                ..Default::default()
+            }
+        } else {
+            CommandRequest {
+                command: "RestartKKT".into(),
+                ..Default::default()
+            }
+        }
+    }
+
+    /// ККТ под ДТО 10 для проверки RestartKKT: `receipt` — тип открытого чека,
+    /// `back_after` — с какого по счёту запроса состояния после перезагрузки ККТ отвечает
+    /// (`usize::MAX` — не отвечает). Журнал — все вызовы заглушки.
+    fn reboot_driver(
+        id: &str,
+        serial: &'static str,
+        receipt: u32,
+        back_after: usize,
+    ) -> (Atol5Driver, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::sync::atomic::AtomicUsize;
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&log);
+        let rebooted = Arc::new(AtomicBool::new(false));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let handler: DtoHandler = Arc::new(move |kind: &str| {
+            if let Ok(mut g) = seen.lock() {
+                g.push(kind.to_string());
+            }
+            match kind {
+                FAKE_RECEIPT_TYPE => Ok(json!({"receiptType": receipt})),
+                FAKE_REBOOT => {
+                    rebooted.store(true, Ordering::SeqCst);
+                    Ok(Value::Null)
+                }
+                "getDeviceInfo" | "getDeviceStatus" => {
+                    if rebooted.load(Ordering::SeqCst)
+                        && probes.fetch_add(1, Ordering::SeqCst) + 1 < back_after
+                    {
+                        return Err(OpenKkmError::FiscalDevice {
+                            code: dto10::LIBFPTR_ERROR_NO_CONNECTION,
+                            message: "Нет связи".into(),
+                        });
+                    }
+                    Ok(json!({"deviceInfo":{"serial": serial}}))
+                }
+                _ => Ok(json!({})),
+            }
+        });
+        let cfg = shared_cfg(id);
+        let key = Atol5Driver::device_key(&cfg);
+        let session: Box<dyn DtoSession> = Box::new(ClosingDto {
+            opened: AtomicBool::new(false),
+            handler,
+        });
+        let mut drv = Atol5Driver::build(
+            cfg,
+            AtolBackend::Dto10(Arc::new(Mutex::new(session))),
+            Some(key),
+        );
+        drv.reboot_schedule = FAST_REBOOT;
+        (drv, log)
+    }
+
+    /// RestartKKT вызывает метод C API `libfptr_device_reboot` (а не JSON-задание
+    /// `reboot`, которого нет в документации ДТО 10) — один раз, после проверки статуса, и
+    /// отвечает «успешно» только после ответа ККТ на запрос состояния.
+    #[tokio::test]
+    async fn restart_kkt_calls_device_reboot_and_waits_for_kkt() -> Result<()> {
+        for via_action in [false, true] {
+            let (mut drv, log) = reboot_driver("atol-reboot-ok", "00106700000090-reboot", 0, 3);
+            let resp = drv.execute(&restart_request(via_action)).await?;
+            assert_eq!(resp.status, ExecuteStatus::Ok, "{resp:?}");
+            assert!(resp.message.contains("снова на связи"), "{}", resp.message);
+            let calls = log.lock().map(|g| g.clone()).unwrap_or_default();
+            assert_eq!(sent(&log, FAKE_REBOOT), 1, "{calls:?}");
+            assert_eq!(
+                sent(&log, "reboot"),
+                0,
+                "JSON-задание reboot не отправляется"
+            );
+            let status_at = calls.iter().position(|k| k == FAKE_RECEIPT_TYPE);
+            let reboot_at = calls.iter().position(|k| k == FAKE_REBOOT);
+            assert!(status_at < reboot_at, "статус — до перезагрузки: {calls:?}");
+            assert!(
+                calls[reboot_at.unwrap_or(0)..]
+                    .iter()
+                    .filter(|k| *k == "getDeviceStatus")
+                    .count()
+                    >= 3,
+                "ожидание связи до ответа ККТ: {calls:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Открытый чек: перезагрузка не выполняется, ошибка с порядком действий.
+    #[tokio::test]
+    async fn restart_kkt_refused_with_open_receipt() {
+        let (mut drv, log) = reboot_driver("atol-reboot-open", "00106700000091-reboot", 1, 1);
+        let res = drv.execute(&restart_request(false)).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::InvalidRequest(m)) if m.contains("открыт чек")),
+            "{res:?}"
+        );
+        assert_eq!(sent(&log, FAKE_REBOOT), 0);
+    }
+
+    /// ККТ не вернулась в срок: ошибка «перезагрузка, ККТ не ответила» с порядком действий,
+    /// команда перезагрузки не повторяется.
+    #[tokio::test]
+    async fn restart_kkt_not_back_reports_algorithm_without_retry() {
+        let (mut drv, log) =
+            reboot_driver("atol-reboot-lost", "00106700000092-reboot", 0, usize::MAX);
+        let res = drv.execute(&restart_request(false)).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::DeviceInactive(m))
+                if m.contains("не ответила") && m.contains("кнопкой питания")),
+            "{res:?}"
+        );
+        assert_eq!(sent(&log, FAKE_REBOOT), 1, "перезагрузка не повторяется");
+        assert_eq!(
+            sent(&log, "getDeviceStatus"),
+            FAST_REBOOT.attempts as usize,
+            "попытки связи — по графику"
+        );
+    }
+
+    /// Прямой протокол: официальной команды перезагрузки нет — UnsupportedCommand.
+    #[tokio::test]
+    async fn restart_kkt_native_protocol_is_unsupported() {
+        let mut drv = test_driver();
+        let res = drv.execute(&restart_request(false)).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::UnsupportedCommand(m))
+                if m.contains("ДТО 10") && m.contains("кнопкой питания")),
+            "{res:?}"
+        );
     }
 
     /// ККТ, у которой смена закрыта до openShift; `serial` — заводской номер в
