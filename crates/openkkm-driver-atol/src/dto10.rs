@@ -7,6 +7,7 @@
 
 #![allow(unsafe_code)]
 
+use crate::marking_diag;
 use openkkm_core::reboot::MANUAL_REBOOT_STEPS;
 use openkkm_core::{OpenKkmError, Result, TransportConfig};
 use serde_json::Value;
@@ -615,14 +616,14 @@ impl AtolDto10Session {
 
         if rc != 0 {
             let (code, desc) = self.last_error();
-            return Err(OpenKkmError::FiscalDevice {
+            return Err(marking_diag::explain(OpenKkmError::FiscalDevice {
                 code,
                 message: if desc.is_empty() {
                     format!("Ошибка АТОЛ DTO10, код {rc}")
                 } else {
                     desc
                 },
-            });
+            }));
         }
 
         parse_dll_response(&resp_str)
@@ -655,14 +656,14 @@ pub(crate) fn parse_dll_response(resp_str: &str) -> Result<Value> {
         .and_then(Value::as_i64)
         .filter(|code| *code != 0)
     {
-        return Err(OpenKkmError::FiscalDevice {
+        return Err(marking_diag::explain(OpenKkmError::FiscalDevice {
             code: code as i32,
             message: response
                 .get("errorDescription")
                 .and_then(Value::as_str)
                 .unwrap_or("Ошибка задания АТОЛ DTO10")
                 .to_owned(),
-        });
+        }));
     }
     Ok(response)
 }
@@ -692,6 +693,27 @@ mod tests {
             Err(OpenKkmError::FiscalDevice { code: 5, .. })
         ));
         Ok(())
+    }
+
+    /// Ошибка маркировки из ответа задания дополняется причиной и порядком действий,
+    /// которые `/Execute` переносит в `Message`.
+    #[test]
+    fn marking_error_reply_carries_reason_and_steps() {
+        let parsed = parse_dll_response(r#"{"errorCode":417,"errorDescription":"Ошибка"}"#);
+        assert!(parsed.is_err(), "ошибка не распознана");
+        let Err(err) = parsed else { return };
+        let resp = openkkm_core::CommandResponse::from_error("RegisterCheck", "1", 0, &err);
+        assert!(
+            resp.error
+                .contains("есть неотправленные уведомления о реализации маркированных товаров"),
+            "{}",
+            resp.error
+        );
+        assert!(
+            resp.message.starts_with("Что сделать: 1) "),
+            "{}",
+            resp.message
+        );
     }
 
     /// Автопоиск не содержит голых имён/относительных путей и путей вне каталогов установки.
