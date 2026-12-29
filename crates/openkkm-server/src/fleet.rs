@@ -82,23 +82,45 @@ pub fn validate(cfg: &FleetConfig) -> Result<Option<FleetTarget>, String> {
             "Мониторинг парка: не задан или некорректен адрес сервера парка (server_url)".into()
         });
     }
-    let after_scheme = url.split_once("://").map_or("", |(_, r)| r);
-    let authority = after_scheme.split('/').next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') || url.contains(['?', '#', ' ']) {
+    // Разбор тем же разборщиком, что у HTTP-клиента: адрес, который клиент не примет
+    // (например, порт 99999), не сохраняется — иначе отправка никогда бы не состоялась, а
+    // автоустановка вечно ждала бы первого ответа сервера парка.
+    let parsed = parse_server_url(url).ok_or_else(|| {
+        "Мониторинг парка: некорректный адрес сервера парка (server_url): проверьте хост и порт (1–65535)".to_string()
+    })?;
+    if parsed.host_str().is_none_or(str::is_empty)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || url.contains(['?', '#', ' '])
+    {
         return Err("Мониторинг парка: адрес сервера парка — только схема, хост, порт и путь, без логина и параметров".into());
     }
     if !is_valid_point_id(cfg.point_id.trim()) {
         return Err("Мониторинг парка: некорректный идентификатор точки (point_id): латиница, цифры, «-», «_», «.», до 64 символов".into());
     }
-    if cfg.token.trim().chars().count() < MIN_TOKEN_LEN {
+    let token = cfg.token.trim();
+    if token.chars().count() < MIN_TOKEN_LEN {
         return Err(format!(
             "Мониторинг парка: токен точки (token) не задан или короче {MIN_TOKEN_LEN} символов"
         ));
     }
+    // Токен уходит в заголовке Authorization: недопустимый там символ (перевод строки,
+    // управляющий символ, не ASCII) сделал бы каждый запрос невозможным.
+    if !token.is_ascii()
+        || reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).is_err()
+    {
+        return Err("Мониторинг парка: токен точки (token) содержит недопустимые символы — допустимы только видимые символы ASCII (латиница, цифры, знаки)".into());
+    }
+    let full = format!("{url}{HEARTBEAT_PATH}");
+    if parse_server_url(&full).is_none() {
+        return Err("Мониторинг парка: некорректный адрес сервера парка (server_url)".into());
+    }
     Ok(Some(FleetTarget {
-        url: format!("{url}{HEARTBEAT_PATH}"),
+        url: full,
         point_id: cfg.point_id.trim().to_string(),
-        token: cfg.token.trim().to_string(),
+        token: token.to_string(),
         interval: Duration::from_secs(
             cfg.interval_secs
                 .clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS),
@@ -268,10 +290,26 @@ pub fn display_server(url: &str) -> String {
     format!("{scheme}://{host}")
 }
 
+/// Разбор адреса сервера парка тем же разборщиком, что у HTTP-клиента (только http/https).
+fn parse_server_url(url: &str) -> Option<reqwest::Url> {
+    reqwest::Url::parse(url.trim())
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+}
+
 /// Сервер, на который уходит токен: схема, хост и порт без учёта регистра, порт по
-/// умолчанию опускается. Путь не учитывается.
+/// умолчанию опускается. Путь не учитывается. Сравнивается разобранный адрес (как его
+/// понимает HTTP-клиент); неразбираемый адрес — строка целиком в нижнем регистре.
 pub fn server_origin(url: &str) -> String {
     let url = url.trim();
+    if let Some(u) = parse_server_url(url) {
+        if let Some(host) = u.host_str() {
+            return match u.port() {
+                Some(port) => format!("{}://{host}:{port}", u.scheme()),
+                None => format!("{}://{host}", u.scheme()),
+            };
+        }
+    }
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_ascii_lowercase();
     };
@@ -466,6 +504,9 @@ pub struct Timing {
     pub request_timeout: Duration,
     pub connect_timeout: Duration,
     pub backoff_initial: Duration,
+    /// Наименьший промежуток между отправками одной точки на один сервер
+    /// ([`MIN_SEND_GAP`]; в тестах — короче).
+    pub min_send_gap: Duration,
 }
 
 impl Timing {
@@ -481,6 +522,7 @@ impl Timing {
             request_timeout: Duration::from_secs(10),
             connect_timeout: Duration::from_secs(5),
             backoff_initial: Duration::from_secs(15),
+            min_send_gap: MIN_SEND_GAP,
         }
     }
 }
@@ -513,49 +555,74 @@ pub const RECONFIGURE_DELAY: Duration = Duration::from_secs(3);
 /// отклоняет сообщения чаще раза в 5 с (ответ 429), здесь — с запасом в 1 с.
 pub const MIN_SEND_GAP: Duration = Duration::from_secs(6);
 
-/// Когда последний раз отправлялся «пульс» (рабочий или проверка связи) по серверу и
-/// точке. Ключ — [`server_origin`] и идентификатор точки, без токена.
-fn send_log() -> &'static Mutex<std::collections::HashMap<String, std::time::Instant>> {
-    static LOG: std::sync::OnceLock<Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+/// Общий «шлюз» отправок: для каждой пары (сервер, точка) — момент, раньше которого
+/// следующую отправку начинать нельзя. Через него проходят все отправки — рабочий
+/// «пульс» любой (в том числе только что перезапущенной) отправки и проверка связи, —
+/// поэтому две проверки подряд, проверка перед плановым «пульсом» или «Проверить связь»
+/// и сразу «Сохранить» не получают 429. Ключ — [`server_origin`] и идентификатор точки,
+/// без токена.
+fn send_gate() -> &'static Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static GATE: std::sync::OnceLock<Mutex<std::collections::HashMap<String, std::time::Instant>>> =
         std::sync::OnceLock::new();
-    LOG.get_or_init(Mutex::default)
+    GATE.get_or_init(Mutex::default)
 }
 
 fn send_key(url: &str, point_id: &str) -> String {
     format!("{}|{}", server_origin(url), point_id.trim())
 }
 
-/// Отметить отправку «пульса» сейчас.
-fn note_sent(url: &str, point_id: &str) {
-    let mut log = match send_log().lock() {
-        Ok(g) => g,
-        Err(e) => e.into_inner(),
-    };
-    // Записей немного (одна точка на кассу); на случай частой смены настроек — предел.
-    if log.len() >= 64 {
-        log.retain(|_, t| t.elapsed() < MIN_SEND_GAP);
+fn with_gate<T>(
+    f: impl FnOnce(&mut std::collections::HashMap<String, std::time::Instant>) -> T,
+) -> T {
+    match send_gate().lock() {
+        Ok(mut g) => f(&mut g),
+        Err(e) => f(&mut e.into_inner()),
     }
-    log.insert(send_key(url, point_id), std::time::Instant::now());
 }
 
-/// Сколько прошло с последней отправки по серверу и точке (`None` — не отправлялось).
-fn since_last_send(url: &str, point_id: &str) -> Option<Duration> {
-    let log = match send_log().lock() {
-        Ok(g) => g,
-        Err(e) => e.into_inner(),
-    };
-    log.get(&send_key(url, point_id)).map(|t| t.elapsed())
+/// Занять очередь на отправку по серверу и точке: возвращает момент, когда можно
+/// отправлять (не раньше `gap` после прошлой отправки или прошлого занятого момента).
+/// Если ждать пришлось бы дольше `max_wait`, очередь не занимается — `Err` с временем
+/// ожидания.
+fn reserve_send(
+    url: &str,
+    point_id: &str,
+    gap: Duration,
+    max_wait: Option<Duration>,
+) -> Result<tokio::time::Instant, Duration> {
+    let now = std::time::Instant::now();
+    let key = send_key(url, point_id);
+    with_gate(|gate| {
+        let at = gate.get(&key).copied().filter(|t| *t > now).unwrap_or(now);
+        let wait = at.saturating_duration_since(now);
+        if max_wait.is_some_and(|m| wait > m) {
+            return Err(wait);
+        }
+        // Записей немного (одна точка на кассу); на случай частой смены настроек — предел.
+        if gate.len() >= 64 {
+            gate.retain(|_, t| *t > now);
+        }
+        gate.insert(key, at + gap);
+        Ok(tokio::time::Instant::from_std(at))
+    })
 }
 
-/// Пауза до первой отправки после изменения настроек: не меньше [`RECONFIGURE_DELAY`] и
-/// не раньше [`MIN_SEND_GAP`] после прошлой отправки той же точки на тот же сервер
-/// (например, «Проверить связь» и сразу «Сохранить» — иначе сервер ответил бы 429).
-pub fn reconfigure_delay(since_last: Option<Duration>) -> Duration {
-    let gap = since_last.map_or(Duration::ZERO, |e| MIN_SEND_GAP.saturating_sub(e));
-    gap.max(RECONFIGURE_DELAY)
+/// Обмен завершён (или прерван): сервер мог принять сообщение в любой момент до этого,
+/// следующая отправка — не раньше чем через `gap` от этого момента.
+fn note_sent(url: &str, point_id: &str, gap: Duration) {
+    let next = std::time::Instant::now() + gap;
+    let key = send_key(url, point_id);
+    with_gate(|gate| {
+        let entry = gate.entry(key).or_insert(next);
+        if *entry < next {
+            *entry = next;
+        }
+    });
 }
 
-/// Как [`spawn`], но первая отправка — через [`reconfigure_delay`].
+/// Как [`spawn`], но первая отправка — через [`RECONFIGURE_DELAY`] (и не раньше
+/// [`MIN_SEND_GAP`] после прошлой отправки той же точки на тот же сервер — см. шлюз
+/// отправок).
 pub fn spawn_reconfigured(
     cfg: &FleetConfig,
     source: Arc<dyn FleetSource>,
@@ -563,7 +630,7 @@ pub fn spawn_reconfigured(
     shutdown_rx: watch::Receiver<bool>,
 ) -> Arc<FleetAgent> {
     let timing = Timing {
-        initial_delay: reconfigure_delay(since_last_send(&cfg.server_url, &cfg.point_id)),
+        initial_delay: RECONFIGURE_DELAY,
         ..Timing::production(cfg.point_id.trim())
     };
     spawn_with(
@@ -665,18 +732,25 @@ async fn run(
             _ = stop_rx.changed() => break,
             _ = tokio::time::sleep(delay) => {}
         }
+        // Общий шлюз отправок: не раньше MIN_SEND_GAP после прошлой отправки этой точки на
+        // этот сервер (в том числе проверки связи из веб-интерфейса). Ожидание ограничено:
+        // проверка связи не ставит себя в очередь дальше одного промежутка.
+        if let Ok(at) = reserve_send(&target.url, &target.point_id, timing.min_send_gap, None) {
+            if !wait_until(at, &mut shutdown_rx, &mut stop_rx).await {
+                break;
+            }
+        }
         let now = Utc::now();
         let devices = source.fleet_devices();
         let hb = build_heartbeat(&target, &devices, now);
         agent.update(|s| s.last_attempt_at = Some(now));
-        note_sent(&target.url, &target.point_id);
         let result = tokio::select! {
             r = send_once(&client, &target, hb) => Some(r),
             _ = shutdown_rx.changed() => None,
             _ = stop_rx.changed() => None,
         };
         // Сервер мог принять сообщение в любой момент до конца обмена (или его прерывания).
-        note_sent(&target.url, &target.point_id);
+        note_sent(&target.url, &target.point_id, timing.min_send_gap);
         let Some(result) = result else {
             break;
         };
@@ -684,10 +758,9 @@ async fn run(
             // Настройки изменились, пока шёл запрос: окно прежнего сервера не применяется.
             break;
         }
-        match result {
-            Ok(resp) => {
+        match result.map(check_response) {
+            Ok(Ok(window)) => {
                 failures = 0;
-                let window = resp.update_window.filter(|w| w.validate().is_ok());
                 if target.respect_update_window {
                     if let Some(sink) = &window_sink {
                         sink(window.clone());
@@ -701,6 +774,36 @@ async fn run(
                 });
                 delay = target.interval;
             }
+            Ok(Err(ResponseProblem::InvalidWindow { window, error })) => {
+                // «Пульс» принят, но окно некорректно: автоустановка запрещается в любое
+                // время (безопасный отказ), а не разрешается без ограничений.
+                failures = 0;
+                if target.respect_update_window {
+                    if let Some(sink) = &window_sink {
+                        sink(Some(window));
+                    }
+                }
+                tracing::warn!(error = %error, "Сервер парка прислал некорректное окно обновлений — автоустановка запрещена");
+                agent.update(|s| {
+                    s.last_success_at = Some(Utc::now());
+                    s.last_error = Some(error);
+                    s.consecutive_failures = 0;
+                    s.update_window = Some(INVALID_WINDOW_LABEL.into());
+                });
+                delay = target.interval;
+            }
+            Ok(Err(ResponseProblem::NotAccepted)) => {
+                // Сервер «пульс» не принял — это не успех: действующее окно (или ожидание
+                // первого ответа) остаётся, автоустановка не освобождается.
+                let e = ResponseProblem::NotAccepted.message();
+                failures = failures.saturating_add(1);
+                delay = backoff(timing.backoff_initial, failures, target.interval);
+                tracing::debug!(failures, "Сервер парка не принял «пульс» точки");
+                agent.update(|s| {
+                    s.last_error = Some(e);
+                    s.consecutive_failures = failures;
+                });
+            }
             Err(e) => {
                 failures = failures.saturating_add(1);
                 delay = backoff(timing.backoff_initial, failures, target.interval);
@@ -712,6 +815,32 @@ async fn run(
                     s.consecutive_failures = failures;
                 });
             }
+        }
+    }
+}
+
+/// Подождать до `at`; `false` — отправку остановили или сервер завершает работу.
+async fn wait_until(
+    at: tokio::time::Instant,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    loop {
+        if *stop_rx.borrow() || *shutdown_rx.borrow() {
+            return false;
+        }
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() {
+                    return false;
+                }
+            }
+            changed = stop_rx.changed() => {
+                if changed.is_err() {
+                    return false;
+                }
+            }
+            _ = tokio::time::sleep_until(at) => return true,
         }
     }
 }
@@ -781,10 +910,34 @@ async fn test_once_with(
         Ok(c) => c,
         Err(e) => return fail(e),
     };
-    let hb = build_heartbeat(&target, &source.fleet_devices(), Utc::now());
-    note_sent(&target.url, &target.point_id);
-    let result = tokio::time::timeout(deadline, send_once(&client, &target, hb)).await;
-    note_sent(&target.url, &target.point_id);
+    // Общий шлюз отправок: не раньше промежутка после прошлой отправки этой точки
+    // (рабочий «пульс» или предыдущая проверка). Ждать — не дольше одного промежутка (и
+    // в пределах общего срока проверки), иначе — просьба подождать.
+    let max_wait = timing
+        .min_send_gap
+        .min(deadline.saturating_sub(timing.request_timeout));
+    let at = match reserve_send(
+        &target.url,
+        &target.point_id,
+        timing.min_send_gap,
+        Some(max_wait),
+    ) {
+        Ok(at) => at,
+        Err(wait) => {
+            let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+            return fail(format!(
+                "Сервер парка принимает «пульс» точки не чаще раза в {} с — подождите {secs} с и повторите проверку",
+                timing.min_send_gap.as_secs().max(1)
+            ));
+        }
+    };
+    let result = tokio::time::timeout(deadline, async {
+        tokio::time::sleep_until(at).await;
+        let hb = build_heartbeat(&target, &source.fleet_devices(), Utc::now());
+        send_once(&client, &target, hb).await
+    })
+    .await;
+    note_sent(&target.url, &target.point_id, timing.min_send_gap);
     match result {
         Ok(Ok(resp)) => match check_test_response(resp) {
             Ok(window) => FleetTestResult {
@@ -801,22 +954,52 @@ async fn test_once_with(
     }
 }
 
-/// Ответ на проверку связи: «пульс» должен быть принят, окно обновлений (если есть) —
-/// корректным. Ошибка — текст для веб-интерфейса.
-fn check_test_response(resp: HeartbeatResponse) -> Result<Option<UpdateWindow>, String> {
+/// Что не так с ответом сервера парка (код 200).
+#[derive(Debug)]
+enum ResponseProblem {
+    /// `accepted: false` — «пульс» не принят.
+    NotAccepted,
+    /// «Пульс» принят, но окно обновлений некорректно.
+    InvalidWindow { window: UpdateWindow, error: String },
+}
+
+impl ResponseProblem {
+    fn message(&self) -> String {
+        match self {
+            Self::NotAccepted => "Сервер парка ответил, но не принял «пульс» точки".into(),
+            Self::InvalidWindow { error, .. } => error.clone(),
+        }
+    }
+}
+
+/// Состояние окна в интерфейсе, когда сервер парка прислал некорректное окно.
+pub const INVALID_WINDOW_LABEL: &str =
+    "некорректное окно от сервера парка — автоустановка запрещена";
+
+/// Проверка ответа сервера парка — одна для рабочего «пульса» и проверки связи: «пульс»
+/// должен быть принят, окно обновлений (если есть) — корректным.
+fn check_response(resp: HeartbeatResponse) -> Result<Option<UpdateWindow>, ResponseProblem> {
     if !resp.accepted {
-        return Err("Сервер парка ответил, но не принял «пульс» точки".into());
+        return Err(ResponseProblem::NotAccepted);
     }
     match resp.update_window {
         Some(w) => match w.validate() {
             Ok(()) => Ok(Some(w)),
-            Err(e) => Err(format!(
-                "Сервер парка прислал некорректное окно обновлений: {}",
-                sanitize_free_text(&e, 120)
-            )),
+            Err(e) => Err(ResponseProblem::InvalidWindow {
+                error: format!(
+                    "Сервер парка прислал некорректное окно обновлений: {}",
+                    sanitize_free_text(&e, 120)
+                ),
+                window: w,
+            }),
         },
         None => Ok(None),
     }
+}
+
+/// Ответ на проверку связи ([`check_response`]); ошибка — текст для веб-интерфейса.
+fn check_test_response(resp: HeartbeatResponse) -> Result<Option<UpdateWindow>, String> {
+    check_response(resp).map_err(|p| p.message())
 }
 
 /// Одна отправка. Ошибка — текст без адреса и без токена.
@@ -979,6 +1162,65 @@ mod tests {
         );
     }
 
+    /// Ревью: `https://fleet.example.ru:99999` проходил ручную проверку и сохранялся, но
+    /// HTTP-клиент такой адрес не принимает — отправка не состоялась бы никогда, а
+    /// автоустановка вечно ждала бы первого ответа. Так же с токеном, недопустимым в
+    /// заголовке Authorization.
+    #[test]
+    fn address_and_token_are_checked_as_the_http_client_sees_them() {
+        for url in [
+            "https://fleet.example.ru:99999",
+            "https://fleet.example.ru:65536/base",
+            "https://fleet.example.ru:port",
+            "https://",
+            "https://:443",
+            "https://[::1",
+        ] {
+            let err = validate(&cfg(url)).err().unwrap_or_default();
+            assert!(
+                err.contains("server_url") || err.contains("адрес"),
+                "{url}: {err}"
+            );
+            assert!(!err.contains(TOKEN));
+        }
+        for token in [
+            "fleet-token-0123456789abcdef\nX-Evil: 1",
+            "fleet-token-0123456789abcdef\u{7f}",
+            "токен-точки-0123456789abcdef",
+            "fleet-token\u{0}0123456789abcdef",
+        ] {
+            let err = validate(&FleetConfig {
+                token: token.into(),
+                ..cfg("https://fleet.example.ru")
+            })
+            .err()
+            .unwrap_or_default();
+            assert!(err.contains("недопустимые символы"), "{token:?}: {err}");
+            assert!(!err.contains(token));
+        }
+        assert!(matches!(
+            validate(&cfg("https://fleet.example.ru:65535")),
+            Ok(Some(_))
+        ));
+        // Сравнение серверов — по разобранному адресу.
+        assert_eq!(
+            server_origin("HTTPS://Fleet.Example.RU:443/x"),
+            "https://fleet.example.ru"
+        );
+        assert_eq!(
+            server_origin("https://fleet.example.ru:8443/x"),
+            "https://fleet.example.ru:8443"
+        );
+        assert_eq!(
+            server_origin("http://fleet.example.ru:80"),
+            "http://fleet.example.ru"
+        );
+        assert_ne!(
+            server_origin("https://fleet.example.ru:8443"),
+            server_origin("https://fleet.example.ru:9443")
+        );
+    }
+
     #[test]
     fn interval_is_clamped() -> Result<(), String> {
         let t = validate(&FleetConfig {
@@ -1116,6 +1358,7 @@ mod tests {
             request_timeout: Duration::from_millis(300),
             connect_timeout: Duration::from_millis(200),
             backoff_initial: Duration::from_millis(20),
+            min_send_gap: Duration::ZERO,
         }
     }
 
@@ -1399,52 +1642,201 @@ mod tests {
         Ok(())
     }
 
-    /// Ревью: «Проверить связь» и сразу «Сохранить» — первый «пульс» новой отправки через
-    /// 3 с, а сервер парка отклоняет сообщения чаще раза в 5 с (429).
+    /// Шлюз отправок: очередь по серверу и точке (путь адреса не важен), не чаще
+    /// промежутка, ожидание ограничивается по запросу.
     #[test]
-    fn first_heartbeat_after_reconfigure_respects_server_min_gap() {
-        assert_eq!(reconfigure_delay(None), RECONFIGURE_DELAY);
-        assert_eq!(reconfigure_delay(Some(Duration::ZERO)), MIN_SEND_GAP);
-        assert_eq!(
-            reconfigure_delay(Some(Duration::from_secs(1))),
-            Duration::from_secs(5)
-        );
-        assert_eq!(
-            reconfigure_delay(Some(Duration::from_secs(4))),
-            RECONFIGURE_DELAY
-        );
-        assert_eq!(
-            reconfigure_delay(Some(Duration::from_secs(600))),
-            RECONFIGURE_DELAY
-        );
+    fn send_gate_spaces_sends_per_server_and_point() -> TestResult {
         assert!(MIN_SEND_GAP > Duration::from_secs(5));
-        // Отметка отправки — по серверу и точке, путь адреса не важен.
-        let url = "https://gap-test.example.ru:7443";
-        assert_eq!(since_last_send(url, "gap-1"), None);
-        note_sent(&format!("{url}{HEARTBEAT_PATH}"), "gap-1");
-        let since = since_last_send(url, " gap-1 ");
-        assert!(
-            since.is_some_and(|d| d < Duration::from_secs(1)),
-            "{since:?}"
-        );
-        assert!(reconfigure_delay(since) > Duration::from_secs(5));
-        assert_eq!(since_last_send(url, "gap-2"), None);
-        assert_eq!(since_last_send("https://other.example.ru", "gap-1"), None);
+        let gap = Duration::from_secs(10);
+        let url = "https://gate-test.example.ru:7443";
+        let first = reserve_send(&format!("{url}{HEARTBEAT_PATH}"), "gate-1", gap, None)
+            .map_err(|w| format!("{w:?}"))?;
+        assert!(first <= tokio::time::Instant::now());
+        // Следующая отправка той же точки — не раньше чем через промежуток.
+        let second = reserve_send(url, " gate-1 ", gap, Some(gap)).map_err(|w| format!("{w:?}"))?;
+        assert!(second >= first + gap, "{first:?} {second:?}");
+        // Ждать пришлось бы дольше разрешённого — очередь не занимается.
+        let wait = reserve_send(url, "gate-1", gap, Some(gap)).err();
+        assert!(wait.is_some_and(|w| w > gap), "{wait:?}");
+        let third = reserve_send(url, "gate-1", gap, None).map_err(|w| format!("{w:?}"))?;
+        assert!(third >= second + gap);
+        // Другая точка и другой сервер — своя очередь.
+        for (u, p) in [(url, "gate-2"), ("https://other-gate.example.ru", "gate-1")] {
+            let at = reserve_send(u, p, gap, Some(Duration::ZERO)).map_err(|w| format!("{w:?}"))?;
+            assert!(at <= tokio::time::Instant::now());
+        }
+        // Конец обмена сдвигает очередь: следующая — не раньше промежутка от него.
+        note_sent(url, "gate-3", gap);
+        assert!(reserve_send(url, "gate-3", gap, Some(Duration::from_secs(5))).is_err());
+        Ok(())
     }
 
-    /// Проверка связи тоже отмечает отправку: следующий «пульс» новой отправки — не раньше
-    /// чем через [`MIN_SEND_GAP`].
+    /// Ревью: защита от 429 была только для «проверка → сохранение». Две проверки подряд
+    /// теперь тоже разнесены не меньше чем на промежуток.
     #[tokio::test]
-    async fn test_once_delays_next_reconfigured_heartbeat() -> TestResult {
-        let (addr, _) =
+    async fn two_quick_tests_are_spaced_by_gap() -> TestResult {
+        let (addr, seen) =
             fake_fleet_server(r#"{"accepted":true,"server_time":"2026-12-27T12:00:00Z"}"#).await?;
         let c = cfg(&format!("http://{addr}"));
         let source = CountingSource(AtomicUsize::new(0));
-        assert_eq!(since_last_send(&c.server_url, &c.point_id), None);
-        let r = test_once_with(&c, &source, fast(), Duration::from_secs(2)).await;
+        let timing = Timing {
+            min_send_gap: Duration::from_millis(500),
+            ..fast()
+        };
+        let started = std::time::Instant::now();
+        let a = test_once_with(&c, &source, timing, Duration::from_secs(2)).await;
+        assert!(a.ok, "{a:?}");
+        let b = test_once_with(&c, &source, timing, Duration::from_secs(2)).await;
+        assert!(b.ok, "{b:?}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(480),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(seen.lock().map(|v| v.len()).unwrap_or_default(), 2);
+        // Ждать пришлось бы дольше срока проверки — просьба подождать, без отправки.
+        let long = Timing {
+            min_send_gap: Duration::from_secs(5),
+            ..fast()
+        };
+        let first = test_once_with(&c, &source, long, Duration::from_secs(2)).await;
+        assert!(first.ok, "{first:?}");
+        let again = test_once_with(&c, &source, long, Duration::from_secs(2)).await;
+        assert!(!again.ok);
+        let err = again.error.unwrap_or_default();
+        assert!(err.contains("подождите") && err.contains(" с"), "{err}");
+        assert_eq!(seen.lock().map(|v| v.len()).unwrap_or_default(), 3);
+        Ok(())
+    }
+
+    /// Ревью: проверка связи прямо перед плановым «пульсом» — «пульс» получал 429. Теперь
+    /// рабочая отправка ждёт промежутка после проверки.
+    #[tokio::test]
+    async fn heartbeat_right_after_test_waits_gap() -> TestResult {
+        let (addr, seen) =
+            fake_fleet_server(r#"{"accepted":true,"server_time":"2026-12-27T12:00:00Z"}"#).await?;
+        let c = cfg(&format!("http://{addr}"));
+        let timing = Timing {
+            initial_delay: Duration::from_millis(50),
+            min_send_gap: Duration::from_millis(700),
+            ..fast()
+        };
+        let started = std::time::Instant::now();
+        let r = test_once_with(
+            &c,
+            &CountingSource(AtomicUsize::new(0)),
+            timing,
+            Duration::from_secs(2),
+        )
+        .await;
         assert!(r.ok, "{r:?}");
-        let delay = reconfigure_delay(since_last_send(&c.server_url, &c.point_id));
-        assert!(delay > Duration::from_secs(5), "{delay:?}");
+        let (_tx, rx) = watch::channel(false);
+        let agent = spawn_with(
+            &c,
+            validate(&c),
+            Some(timing),
+            Arc::new(CountingSource(AtomicUsize::new(0))),
+            None,
+            rx,
+        );
+        tokio::time::sleep(Duration::from_millis(450).saturating_sub(started.elapsed())).await;
+        assert_eq!(
+            seen.lock().map(|v| v.len()).unwrap_or_default(),
+            1,
+            "«пульс» раньше промежутка после проверки"
+        );
+        tokio::time::sleep(Duration::from_millis(1300).saturating_sub(started.elapsed())).await;
+        assert_eq!(seen.lock().map(|v| v.len()).unwrap_or_default(), 2);
+        assert!(agent.status().last_success_at.is_some());
+        agent.stop();
+        Ok(())
+    }
+
+    /// Ревью: рабочий «пульс» считал ответ 200 с `accepted: false` успехом и снимал
+    /// ограничение автоустановки (окна в таком ответе нет). Теперь это ошибка, окно не
+    /// передаётся — действует прежнее ограничение.
+    #[tokio::test]
+    async fn not_accepted_heartbeat_keeps_previous_window_policy() -> TestResult {
+        let (addr, _) =
+            fake_fleet_server(r#"{"accepted":false,"server_time":"2026-12-27T12:00:00Z"}"#).await?;
+        let c = cfg(&format!("http://{addr}"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_w = Arc::clone(&calls);
+        let sink: WindowSink = Arc::new(move |_| {
+            calls_w.fetch_add(1, Ordering::SeqCst);
+        });
+        let (_tx, rx) = watch::channel(false);
+        let agent = spawn_with(
+            &c,
+            validate(&c),
+            Some(fast()),
+            Arc::new(CountingSource(AtomicUsize::new(0))),
+            Some(sink),
+            rx,
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let st = agent.status();
+        agent.stop();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "окно передано при accepted: false"
+        );
+        assert!(st.last_success_at.is_none(), "{st:?}");
+        assert!(st.consecutive_failures >= 1, "{st:?}");
+        assert!(
+            st.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("не принял")),
+            "{st:?}"
+        );
+        Ok(())
+    }
+
+    /// Ревью: некорректное окно в ответе превращалось в «без ограничений». Теперь
+    /// автоустановка запрещена в любое время (docs/FLEET.md: безопасный отказ).
+    #[tokio::test]
+    async fn invalid_window_blocks_auto_install() -> TestResult {
+        let (addr, _) = fake_fleet_server(
+            r#"{"accepted":true,"server_time":"2026-12-27T12:00:00Z","update_window":{"start":"25:00","end":"05:00"}}"#,
+        )
+        .await?;
+        let c = cfg(&format!("http://{addr}"));
+        let updater = crate::updater::AutoUpdater::new(Default::default());
+        let generation = updater
+            .begin_fleet_window(crate::updater::FleetWindowStart::AwaitFirst)
+            .await;
+        let u = Arc::clone(&updater);
+        let sink: WindowSink = Arc::new(move |w| {
+            u.set_fleet_update_window(generation, w);
+        });
+        let (_tx, rx) = watch::channel(false);
+        let agent = spawn_with(
+            &c,
+            validate(&c),
+            Some(fast()),
+            Arc::new(CountingSource(AtomicUsize::new(0))),
+            Some(sink),
+            rx,
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let st = agent.status();
+        agent.stop();
+        assert_eq!(
+            st.update_window.as_deref(),
+            Some(INVALID_WINDOW_LABEL),
+            "{st:?}"
+        );
+        assert!(
+            st.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("некорректное окно")),
+            "{st:?}"
+        );
+        for hours in 0..24 {
+            let at = Utc::now() + chrono::Duration::hours(hours);
+            assert!(!updater.update_window_allows(at), "{at}");
+        }
         Ok(())
     }
 
