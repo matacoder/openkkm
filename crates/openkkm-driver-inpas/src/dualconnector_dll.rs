@@ -1075,6 +1075,26 @@ mod tests {
     }
 
     #[test]
+    fn offline_settlement_preserves_receipt_without_command_result() -> Result<()> {
+        let mut req = SmartSaleMessage::new();
+        req.set_str(tags::OPERATION_CODE, ops::SETTLEMENT);
+        let slip = "ВЫПОЛНЕНА УСПЕШНО В OFFLINE\nСВЕРКА ИТОГОВ ЗАКОНЧЕНА";
+        let resp = BridgeResponse {
+            ok: true,
+            fields: BTreeMap::from([
+                ("25".into(), ops::SETTLEMENT.into()),
+                ("39".into(), "1".into()),
+                ("15".into(), "ER3".into()),
+                ("90".into(), slip.into()),
+            ]),
+            ..exchange_error(0)
+        };
+        let out = DualConnectorDllClient::parse_bridge_response(&req, resp, true)?;
+        assert_eq!(out.get_str(tags::RECEIPT_DATA_90).as_deref(), Some(slip));
+        Ok(())
+    }
+
+    #[test]
     fn clear_declines_and_cancellations_return_the_packet() -> Result<()> {
         for (code, status, host, cr) in [
             (0, "16", "51", ""),

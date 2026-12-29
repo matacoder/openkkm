@@ -1,6 +1,8 @@
 //! Легковесный сервер приёма анонимной телеметрии и ошибок OpenKKM (для деплоя в Dokploy на openkkm.ru).
 
 mod diag;
+#[path = "../../pan.rs"]
+mod pan;
 mod security;
 
 use axum::extract::{ConnectInfo, Query, Request, State};
@@ -23,7 +25,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 const MAX_FILE: u64 = 10 * 1024 * 1024;
 const ARCHIVES: usize = 5;
-const MAX_BODY: usize = 16 * 1024;
+const MAX_BODY: usize = 64 * 1024;
 
 const MAX_RECENT_EVENTS: usize = 500;
 const RELEASE_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -75,6 +77,13 @@ struct IncomingEvent {
     os: String,
     arch: String,
     event_type: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    verbose: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diagnostic_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw_detail: Option<String>,
+
     #[serde(default)]
     device_kind: Option<String>,
     #[serde(default)]
@@ -134,6 +143,19 @@ impl IncomingEvent {
                 .filter(|c| !c.is_control())
                 .take(limit)
                 .collect();
+        }
+        if self.verbose {
+            if let Some(label) = &mut self.diagnostic_label {
+                label.retain(|c| !c.is_control());
+                *label = pan::mask_pan_only(label.trim()).chars().take(120).collect();
+            }
+            if let Some(detail) = &mut self.raw_detail {
+                detail.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+                *detail = pan::mask_pan_only(detail).chars().take(16_000).collect();
+            }
+        } else {
+            self.diagnostic_label = None;
+            self.raw_detail = None;
         }
         clean(&mut self.instance_id, 128);
         clean(&mut self.app_version, 64);
@@ -1089,11 +1111,21 @@ async function load(){
   for(const e of d.recent){
     const tr = document.createElement('tr');
     const cls = (e.event_type === 'error' || e.event_type === 'init_error' || e.event_type === 'diag_snapshot') ? 'err' : 'ok';
-    [e.timestamp, e.event_type, 'v' + e.app_version + ' (' + e.os + ')', e.device_kind, e.command, e.sanitized_message].forEach((value,i) => {
+    [e.timestamp, e.event_type, 'v' + e.app_version + ' (' + e.os + ')' + (e.diagnostic_label ? ' · ' + e.diagnostic_label : ''), e.device_kind, e.command, e.sanitized_message].forEach((value,i) => {
       const td = document.createElement('td');
       td.textContent = value || '—';
       if (i === 1) td.className = cls;
       if (i === 5 && e.diag && typeof e.diag === 'object') td.appendChild(diagDetails(e.diag));
+      if (i === 5 && e.raw_detail) {
+        const details = document.createElement('details');
+        const summary = document.createElement('summary');
+        summary.textContent = 'Подробная диагностика';
+        const pre = document.createElement('pre');
+        pre.style.cssText = 'white-space:pre-wrap;margin:6px 0 0;font-size:12px';
+        pre.textContent = e.raw_detail;
+        details.append(summary, pre);
+        td.appendChild(details);
+      }
       tr.appendChild(td);
     });
     tb.appendChild(tr);
@@ -1521,6 +1553,7 @@ mod tests {
     #[test]
     fn dashboard_renders_diag_as_text_only() {
         assert!(!DASHBOARD_JS.contains("innerHTML"));
+        assert!(DASHBOARD_JS.contains("pre.textContent = e.raw_detail"));
         assert!(!DASHBOARD_JS.contains("insertAdjacentHTML"));
         assert!(DASHBOARD_JS.contains("pre.textContent = JSON.stringify(diag, diagVersion, 2)"));
         assert!(DASHBOARD_JS.contains("value.join('.')"));
@@ -1686,6 +1719,30 @@ mod tests {
         assert!(authorize(&st, &h).is_ok());
     }
 
+    #[test]
+    fn verbose_fields_require_consent() -> serde_json::Result<()> {
+        for verbose in [false, true] {
+            let mut ev = sample()?;
+            ev.verbose = verbose;
+            ev.diagnostic_label = Some("Тверь\r".into());
+            ev.raw_detail = Some("Слип\r\n\t4276 1111 2222 3333".into());
+            assert!(ev.sanitize());
+            assert_eq!(ev.diagnostic_label.as_deref(), verbose.then_some("Тверь"));
+            assert_eq!(
+                ev.raw_detail.as_deref(),
+                verbose.then_some("Слип\n\t****3333")
+            );
+            assert!(!alert_text(&ev).unwrap_or_default().contains("Слип"));
+            if !verbose {
+                let json = serde_json::to_value(ev)?;
+                for key in ["verbose", "diagnostic_label", "raw_detail"] {
+                    assert!(json.get(key).is_none());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn sample() -> serde_json::Result<IncomingEvent> {
         serde_json::from_value(
             json!({"instance_id":"one","app_version":"1","os":"win","arch":"x64","event_type":"error"}),
@@ -1760,6 +1817,9 @@ mod tests {
             error_category: Some("transport".to_string()),
             error_code: None,
             sanitized_message: Some("test error".to_string()),
+            verbose: false,
+            diagnostic_label: None,
+            raw_detail: None,
             latency_ms: Some(120),
             diag: None,
             timestamp: Utc::now(),

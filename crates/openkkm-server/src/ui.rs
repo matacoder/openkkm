@@ -441,8 +441,8 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 
       <label class="toggle-row">
         <div>
-          <h4>Анонимная отправка ошибок оборудования</h4>
-          <p>Передаются только обезличенные коды ошибок. ИНН, карты, ФИО, суммы и товары вырезаются до отправки.</p>
+          <h4>Телеметрия оборудования</h4>
+          <p>По умолчанию ошибки обезличены. Проверьте режим расширенной диагностики в настройках.</p>
         </div>
         <span class="switch"><input type="checkbox" id="wiz-telemetry" /><span class="slider"></span></span>
       </label>
@@ -831,11 +831,25 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 
         <label class="toggle-row">
           <div>
-            <h4>Анонимная отправка ошибок (Opt-Out)</h4>
+            <h4>Телеметрия</h4>
             <p id="sys-telemetry-desc">Обезличенные коды ошибок на openkkm.ru (без ИНН, карт, ФИО и чеков)</p>
           </div>
           <span class="switch"><input type="checkbox" id="sys-telemetry" onchange="toggleTelemetry(this.checked)" /><span class="slider"></span></span>
         </label>
+        <div class="item-card" style="margin-top:10px">
+          <label class="toggle-row">
+            <strong>Расширенная диагностика (только для своих касс)</strong>
+            <span class="switch"><input type="checkbox" id="sys-telemetry-verbose" onchange="saveDiagnostics()" /><span class="slider"></span></span>
+          </label>
+          <p class="callout">Передаёт на сервер телеметрии полные ответы ККТ/терминалов, слипы, логи ошибок и хвост DualConnector.log (включая реквизиты чеков; номера банковских карт PAN маскируются). Включайте только на собственных кассах для удалённой отладки.</p>
+          <div class="field">
+            <label for="sys-telemetry-label">Метка кассы</label>
+            <input id="sys-telemetry-label" type="text" maxlength="120" placeholder="Например: Тверь — Центральный рынок" />
+          </div>
+          <p>Если метка пуста, передаётся имя компьютера. Разовый снимок включает состояние устройств и последние записи журналов.</p>
+          <button class="btn sm" id="sys-telemetry-save" onclick="saveDiagnostics()">Сохранить метку</button>
+          <button class="btn sm" id="sys-telemetry-now" disabled onclick="sendDiagnostics(this)">Отправить полный снимок сейчас</button>
+        </div>
 
         <div class="item-card" style="margin-top:10px;">
           <div class="item-row">
@@ -1774,6 +1788,8 @@ async function finishWizard() {
 }
 
 let lastDevicesSig = "";
+let devicesRefreshId = 0;
+let lastAppliedRefreshId = 0;
 let devicesPollId = null;
 
 function startDevicesAutoPoll() {
@@ -1791,6 +1807,7 @@ function startDevicesAutoPoll() {
 
 /* ==================== MAIN SETTINGS ==================== */
 async function refreshAll(quiet = false) {
+  const refreshId = ++devicesRefreshId;
   let data, alData;
   try {
     [data, alData] = await Promise.all([apiJson("/api/devices", {cache:"no-store"}), apiJson("/api/alerts", {cache:"no-store"})]);
@@ -1798,6 +1815,9 @@ async function refreshAll(quiet = false) {
     if (!quiet) showFailure(e);
     return;
   }
+  // Запоздалый ответ фонового опроса не должен возвращать старый статус после команды.
+  if (refreshId < lastAppliedRefreshId) return;
+  lastAppliedRefreshId = refreshId;
   const sig = JSON.stringify({ c: data.configs || [], s: data.snapshots || [], a: alData.alerts || [] });
   if (quiet && sig === lastDevicesSig) return;
   lastDevicesSig = sig;
@@ -2175,7 +2195,6 @@ async function removeDevice(num) {
 async function closeShiftAndSettle(num) {
   if (!confirm("Закрыть кассовую смену (Z-отчёт) и выполнить сверку итогов на банковском терминале?")) return;
   await quickCmd("CloseShiftWithSettlement", num);
-  refreshAll();
 }
 async function quickCmd(cmd, num) {
   const resEl = document.getElementById("dev-res-" + num);
@@ -2199,7 +2218,6 @@ async function quickCmd(cmd, num) {
     const targetEl = document.getElementById("dev-res-" + num);
     if (targetEl) targetEl.innerHTML = html;
     toast(`${cmd} · ${commandState(data).label}`);
-    refreshAll(true);
   } catch (e) {
     const errHtml = `<div class="cmd-card err"><div class="cmd-card-head"><div class="cmd-card-title">${esc(cmd)} <span class="badge err">Ошибка</span></div><button class="btn sm" onclick="clearDeviceCardResult(${num})">Скрыть</button></div><div class="alert-bar error" style="margin:0;">${esc(e.message)}</div></div>`;
     deviceCardResults[num] = errHtml;
@@ -2207,6 +2225,7 @@ async function quickCmd(cmd, num) {
     if (targetEl) targetEl.innerHTML = errHtml;
     showFailure(e);
   }
+  await refreshAll();
 }
 async function discoverNow() {
   const btn = document.getElementById("btn-discover");
@@ -2642,8 +2661,11 @@ async function loadSystemPanel() {
       }
     }
     document.getElementById("sys-telemetry").checked = !!telD.enabled;
+    document.getElementById("sys-telemetry-verbose").checked = !!telD.verbose_diagnostics;
+    document.getElementById("sys-telemetry-label").value = telD.diagnostic_label || "";
+    document.getElementById("sys-telemetry-now").disabled = !telD.enabled;
     document.getElementById("sys-telemetry-desc").textContent = telD.enabled
-      ? `Включена (отправка обезличенных ошибок на ${telD.endpoint})`
+      ? `Включена (${telD.verbose_diagnostics ? "расширенная диагностика" : "обезличенные ошибки"} на ${telD.endpoint})`
       : "Отключена пользователем";
     renderUpdateStatus(updD);
   } catch (e) { showFailure(e); }
@@ -2736,7 +2758,30 @@ async function toggleSystemOption(key, enabled, label) {
   await loadSystemPanel();
 }
 function toggleAutostart(enabled) { return toggleSystemOption("autostart", enabled, "Автозапуск"); }
-function toggleTelemetry(enabled) { return toggleSystemOption("telemetry", enabled, "Анонимная диагностика"); }
+function toggleTelemetry(enabled) { return toggleSystemOption("telemetry", enabled, "Телеметрия"); }
+async function saveDiagnostics() {
+  const [enabled, verbose, label, save] = ["sys-telemetry","sys-telemetry-verbose","sys-telemetry-label","sys-telemetry-save"].map(id => document.getElementById(id));
+  const controls = [enabled, verbose, label, save];
+  controls.forEach(el => el.disabled = true);
+  try {
+    await apiJson("/api/telemetry", {method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({enabled:enabled.checked, verbose_diagnostics:verbose.checked, diagnostic_label:label.value.trim()})});
+    toast("Настройки диагностики сохранены");
+  } catch (e) { showFailure(e); }
+  finally {
+    await loadSystemPanel();
+    controls.forEach(el => el.disabled = false);
+  }
+}
+async function sendDiagnostics(btn) {
+  if (!confirm("Отправить на сервер телеметрии метку кассы или имя компьютера, состояние устройств и журналы с реквизитами чеков?")) return;
+  btn.disabled = true;
+  try {
+    await apiJson("/api/telemetry/diag-now", {method:"POST"});
+    toast("Диагностический снимок отправлен");
+  } catch (e) { showFailure(e); }
+  finally { btn.disabled = false; }
+}
 async function checkUpdates() {
   const btn = document.getElementById("btn-check-update");
   if (btn) { btn.disabled = true; btn.textContent = "Проверяем…"; }

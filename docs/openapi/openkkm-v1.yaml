@@ -682,7 +682,7 @@ paths:
       x-internal: true
       tags: [webui]
       operationId: telemetryGet
-      summary: Состояние отправки обезличенных ошибок
+      summary: Состояние телеметрии, адрес, идентификатор установки, режим диагностики и метка кассы
       responses:
         '200':
           $ref: '#/components/responses/InternalJson'
@@ -690,7 +690,7 @@ paths:
       x-internal: true
       tags: [webui]
       operationId: telemetrySet
-      summary: Включить или выключить отправку обезличенных ошибок
+      summary: Настроить телеметрию и расширенную диагностику
       requestBody:
         required: true
         content:
@@ -701,9 +701,24 @@ paths:
               properties:
                 enabled:
                   type: boolean
+                verbose_diagnostics:
+                  type: boolean
+                diagnostic_label:
+                  type: string
       responses:
         '200':
           $ref: '#/components/responses/InternalOk'
+  /api/telemetry/diag-now:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: telemetryDiagNow
+      summary: Отправить полный диагностический снимок кассы однократно
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalOk'
+        '400':
+          description: Телеметрия отключена или снимок не удалось поставить в очередь
   /api/fleet:
     get:
       x-internal: true

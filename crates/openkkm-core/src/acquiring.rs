@@ -63,7 +63,9 @@ pub fn classify_financial_codes(
 ///   пустой ответ) — `Ambiguous`: спецификация не определяет результат команды (67) как
 ///   признак успешной сверки, поэтому такой ответ успех не подтверждает.
 ///
-/// Пустые значения считаются отсутствующими.
+/// При пустой смене или офлайн-сверке код хоста `ER3` (без учёта регистра) допустим
+/// только при статусе 1 или 17. Ненулевой результат команды при таком статусе означает
+/// противоречие. Пустые значения считаются отсутствующими.
 pub fn classify_settlement_codes(
     status: Option<&str>,
     host: Option<&str>,
@@ -73,7 +75,8 @@ pub fn classify_settlement_codes(
         v.map(str::trim).filter(|v| !v.is_empty())
     }
     let status = norm(status).map(|s| matches!(s, "1" | "17"));
-    let host = norm(host).map(host_code_is_ok);
+    let host = norm(host)
+        .map(|h| host_code_is_ok(h) || (status == Some(true) && h.eq_ignore_ascii_case("ER3")));
     let signals = [status, host, norm(cmd_res).map(|c| c == "0")];
     let confirmed = status == Some(true) || host == Some(true);
     match (
@@ -100,6 +103,7 @@ mod tests {
             (Some("16"), Some("51"), None, Declined),
             (Some("53"), Some(""), None, Declined),
             (Some("34"), None, None, Declined),
+            (Some("1"), Some("ER3"), None, Ambiguous),
             (Some("1"), Some("51"), None, Ambiguous),
             (Some("16"), Some("00"), None, Ambiguous),
             (Some("1"), Some("00"), Some("16"), Ambiguous),
@@ -119,6 +123,12 @@ mod tests {
     fn settlement_codes_contradiction_decline_and_success() {
         use FinancialOutcome::*;
         for (st, host, cr, expected) in [
+            (Some("1"), Some("ER3"), None, Approved),
+            (Some("1"), Some("er3"), Some("0"), Approved),
+            (Some("17"), Some("ER3"), None, Approved),
+            (Some("1"), Some("ER3"), Some("16"), Ambiguous),
+            (Some("16"), Some("ER3"), None, Declined),
+            (None, Some("ER3"), None, Declined),
             (Some("16"), Some("51"), Some("0"), Ambiguous),
             (Some("1"), Some("00"), Some("16"), Ambiguous),
             (Some("1"), Some("51"), None, Ambiguous),

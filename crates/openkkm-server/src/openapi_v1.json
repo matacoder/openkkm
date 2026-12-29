@@ -3878,7 +3878,7 @@
             "$ref": "#/components/responses/InternalJson"
           }
         },
-        "summary": "Состояние отправки обезличенных ошибок",
+        "summary": "Состояние телеметрии, адрес, идентификатор установки, режим диагностики и метка кассы",
         "tags": [
           "webui"
         ],
@@ -3891,7 +3891,13 @@
             "application/json": {
               "schema": {
                 "properties": {
+                  "diagnostic_label": {
+                    "type": "string"
+                  },
                   "enabled": {
+                    "type": "boolean"
+                  },
+                  "verbose_diagnostics": {
                     "type": "boolean"
                   }
                 },
@@ -3909,7 +3915,25 @@
             "$ref": "#/components/responses/InternalOk"
           }
         },
-        "summary": "Включить или выключить отправку обезличенных ошибок",
+        "summary": "Настроить телеметрию и расширенную диагностику",
+        "tags": [
+          "webui"
+        ],
+        "x-internal": true
+      }
+    },
+    "/api/telemetry/diag-now": {
+      "post": {
+        "operationId": "telemetryDiagNow",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/InternalOk"
+          },
+          "400": {
+            "description": "Телеметрия отключена или снимок не удалось поставить в очередь"
+          }
+        },
+        "summary": "Отправить полный диагностический снимок кассы однократно",
         "tags": [
           "webui"
         ],

@@ -500,6 +500,26 @@ async fn authorize(
             );
         }
         RequestGuard::BadOrigin => {
+            let telemetry = state.manager.telemetry();
+            if telemetry.is_verbose() {
+                let origin = request
+                    .headers()
+                    .get("origin")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("—");
+                telemetry.record_verbose_command(
+                    "Other",
+                    "Other",
+                    0,
+                    "BadOrigin",
+                    format!(
+                        "Отклонён Origin={} path={} method={}",
+                        origin,
+                        request.uri().path(),
+                        request.method()
+                    ),
+                );
+            }
             state.manager.audit().log_system(
                 "WARN",
                 "Запрос отклонён: источник (Origin) не входит в список разрешённых",
@@ -647,6 +667,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/permit-regim/init-lm", post(init_lm_chz_handler))
         .route("/api/security", get(get_security).post(set_security))
         .route("/api/tls/install-cert", post(install_tls_cert))
+        .route("/api/telemetry/diag-now", post(diag_now))
         .route("/api/telemetry", get(get_telemetry).post(set_telemetry))
         .route("/api/fleet", get(get_fleet).post(set_fleet))
         .route("/api/fleet/test", post(test_fleet))
@@ -1351,12 +1372,32 @@ struct TelemetryToggleBody {
     enabled: bool,
 }
 
+#[derive(serde::Deserialize)]
+struct TelemetrySettings {
+    enabled: bool,
+    verbose_diagnostics: Option<bool>,
+    diagnostic_label: Option<String>,
+}
+
+async fn diag_now(State(state): State<AppState>) -> Response {
+    match state.manager.send_full_diagnostic_snapshot().await {
+        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
 async fn get_telemetry(State(state): State<AppState>) -> impl IntoResponse {
     let tel = state.manager.telemetry();
     Json(json!({
         "enabled": tel.is_enabled(),
         "endpoint": tel.endpoint(),
         "instance_id": tel.instance_id(),
+        "verbose_diagnostics": tel.is_verbose(),
+        "diagnostic_label": tel.diagnostic_label(),
     }))
 }
 
@@ -1425,9 +1466,17 @@ async fn test_fleet(State(state): State<AppState>, body: axum::body::Bytes) -> R
 
 async fn set_telemetry(
     State(state): State<AppState>,
-    Json(body): Json<TelemetryToggleBody>,
+    Json(body): Json<TelemetrySettings>,
 ) -> Response {
-    match state.manager.set_telemetry_enabled(body.enabled).await {
+    match state
+        .manager
+        .set_telemetry_settings(
+            body.enabled,
+            body.verbose_diagnostics,
+            body.diagnostic_label,
+        )
+        .await
+    {
         Ok(()) => Json(json!({ "ok": true, "enabled": body.enabled })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

@@ -1381,7 +1381,7 @@ impl DeviceManager {
             history.max(config.server.min_dedup_retention),
         )?);
         let permit_client = PermitRegimClient::new(config.permit_regim.clone());
-        let telemetry = TelemetryReporter::start(&config.telemetry);
+        let telemetry = TelemetryReporter::new(&config.telemetry);
         let audit = Arc::new(AuditLogger::open(&config.server.data_dir));
         let (events_tx, _) = broadcast::channel(128);
         let auto_id_dedup_window = Duration::from_secs(config.server.auto_id_dedup_window_secs);
@@ -1440,6 +1440,7 @@ impl DeviceManager {
                 );
             }
         }
+        mgr.telemetry.attach_manager(Arc::downgrade(&mgr));
         Ok(mgr)
     }
 
@@ -2219,6 +2220,9 @@ impl DeviceManager {
     {
         let mut app_cfg = self.config.write().await;
         let candidate = self.patch_and_save(&app_cfg, patch)?;
+        if app_cfg.telemetry.enabled != candidate.telemetry.enabled {
+            self.telemetry.set_enabled(candidate.telemetry.enabled);
+        }
         *app_cfg = candidate.clone();
         // Сохранённые настройки автообновления сразу действуют в работающем экземпляре:
         // иначе мастер или другая страница сохранили бы `enabled`, а автообновление
@@ -2440,13 +2444,90 @@ impl DeviceManager {
     }
 
     pub async fn set_telemetry_enabled(&self, enabled: bool) -> Result<()> {
-        let instance_id = self.telemetry.instance_id().to_string();
-        self.save_config_with(|cfg| {
-            cfg.telemetry.enabled = enabled;
-            cfg.telemetry.instance_id = Some(instance_id.clone());
-        })
-        .await?;
+        self.set_telemetry_settings(enabled, None, None).await
+    }
+
+    pub async fn set_telemetry_settings(
+        &self,
+        enabled: bool,
+        verbose_diagnostics: Option<bool>,
+        diagnostic_label: Option<String>,
+    ) -> Result<()> {
+        let mut cfg = self.config.write().await;
+        let next = self.patch_and_save(&cfg, |app| {
+            let tel = &mut app.telemetry;
+            tel.enabled = enabled;
+            tel.instance_id = Some(self.telemetry.instance_id().to_owned());
+            if let Some(value) = verbose_diagnostics {
+                tel.verbose_diagnostics = value;
+            }
+            if let Some(label) = &diagnostic_label {
+                tel.diagnostic_label = label.trim().to_owned();
+            }
+        })?;
+        *cfg = next;
+        if !enabled {
+            self.telemetry.set_enabled(false);
+        }
+        if !cfg.telemetry.verbose_diagnostics {
+            self.telemetry.set_verbose(false);
+        }
+        self.telemetry
+            .set_diagnostic_label(cfg.telemetry.diagnostic_label.clone());
+        self.telemetry
+            .set_verbose(cfg.telemetry.verbose_diagnostics);
         self.telemetry.set_enabled(enabled);
+        Ok(())
+    }
+
+    pub(crate) fn device_diagnostics(&self, full: bool) -> String {
+        self.snapshots()
+            .into_iter()
+            .map(|d| {
+                let mut line = format!("№{} {} — {:?}", d.num_device, d.name, d.health);
+                if full {
+                    line.push_str(&format!(
+                        ", всего {}, ошибок {}, последняя ошибка — {}",
+                        d.total_commands,
+                        d.failed_commands,
+                        d.last_error.as_deref().unwrap_or("—")
+                    ));
+                }
+                line
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub async fn send_full_diagnostic_snapshot(&self) -> Result<()> {
+        if !self.telemetry.is_enabled() || self.telemetry.endpoint().is_empty() {
+            return Err(OpenKkmError::InvalidRequest(
+                "Сначала включите телеметрию и задайте адрес сервера".into(),
+            ));
+        }
+        let mut detail = format!(
+            "Касса {}\nOpenKKM {}\nУстройства\n{}",
+            self.telemetry.effective_label().unwrap_or_default(),
+            env!("CARGO_PKG_VERSION"),
+            self.device_diagnostics(true)
+        );
+        let audit = self.audit.clone();
+        let detail = tokio::task::spawn_blocking(move || {
+            if let Some(log) = crate::telemetry::read_recent_dualconnector_log(4096) {
+                detail.push_str("\nDualConnector.log\n");
+                detail.push_str(&log);
+            }
+            detail.push_str("\nЖурнал операций\n");
+            detail.push_str(&audit.read_snapshot(None, "", 40).lines.join("\n"));
+            detail
+        })
+        .await
+        .map_err(|e| OpenKkmError::Internal(e.to_string()))?;
+        if !self.telemetry.record_full_diag(detail) {
+            return Err(OpenKkmError::Internal(
+                "Не удалось поставить снимок в очередь телеметрии".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -2672,7 +2753,7 @@ impl DeviceManager {
             cfg.telemetry.instance_id = Some(instance_id.clone());
         })
         .await?;
-        self.telemetry.set_enabled(telemetry_enabled);
+
         Ok(())
     }
 
@@ -4067,7 +4148,9 @@ impl DeviceManager {
             req.id_command.clone().unwrap_or_default(),
             req.num_device,
         );
-        match tokio::time::timeout(
+        let started = std::time::Instant::now();
+        let payment = (req.amount, req.cash, req.electronic_payment);
+        let response = match tokio::time::timeout(
             self.execute_deadline(),
             self.execute_command_inner(req, auto_id),
         )
@@ -4082,7 +4165,56 @@ impl DeviceManager {
                 );
                 still_running_response(cmd, id, num)
             }
+        };
+        if self.telemetry.is_enabled()
+            && self.telemetry.is_verbose()
+            && !(matches!(response.command.as_str(), "GetRezult" | "List")
+                && matches!(response.status, ExecuteStatus::Ok | ExecuteStatus::Run))
+        {
+            let latency = started.elapsed().as_millis() as u64;
+            let (kind, name) = self
+                .actors
+                .get(&response.num_device)
+                .map(|h| (format!("{:?}", h.config.kind), h.config.name.clone()))
+                .unwrap_or_else(|| ("Other".into(), "Сервер".into()));
+            let summary = format!(
+                "{} — {:?} {}",
+                response.command, response.status, response.error
+            );
+            let money =
+                |v: Option<f64>| v.map_or_else(|| "—".to_owned(), |sum| format!("{sum:.2}"));
+            let mut detail = format!(
+                "Устройство №{} {name} ({kind})\nДлительность {latency} мс\nСумма {}, наличные {}, электронные {}\n{}",
+                response.num_device, money(payment.0), money(payment.1), money(payment.2),
+                serde_json::to_string_pretty(&response).unwrap_or_default()
+            );
+            if matches!(kind.as_str(), "InpasSmartSale" | "Acquiring")
+                && (response.is_indeterminate()
+                    || !matches!(
+                        response.status,
+                        ExecuteStatus::Ok | ExecuteStatus::Run | ExecuteStatus::AlreadyDone
+                    ))
+            {
+                let telemetry = self.telemetry.clone();
+                let command = response.command.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Some(log) = crate::telemetry::read_recent_dualconnector_log(4096) {
+                        detail.push_str("\nDualConnector.log\n");
+                        detail.push_str(&log);
+                    }
+                    telemetry.record_verbose_command(&kind, &command, latency, &summary, detail);
+                });
+            } else {
+                self.telemetry.record_verbose_command(
+                    &kind,
+                    &response.command,
+                    latency,
+                    &summary,
+                    detail,
+                );
+            }
         }
+        response
     }
 
     /// Предельное время ответа `execute_command`.
@@ -9261,6 +9393,7 @@ mod late_result_tests {
         cfg.server.data_dir.clear();
         cfg.server.auto_start = true;
         cfg.telemetry.enabled = false;
+        cfg.telemetry.endpoint.clear();
         cfg.devices.clear();
         cfg.save(&cfg_path)?;
         let mgr = DeviceManager::new(cfg, Some(cfg_path.clone()))?;
@@ -9269,11 +9402,15 @@ mod late_result_tests {
         crate::autostart::change_autostart_in_config(fake.as_ref(), &cfg_path, false)?;
         assert!(!AppConfig::load_or_default(&cfg_path)?.server.auto_start);
 
+        mgr.set_telemetry_settings(false, Some(true), Some("Тверь".into()))
+            .await?;
         mgr.set_telemetry_enabled(true).await?;
         mgr.mark_onboarding_completed().await?;
         let saved = AppConfig::load_or_default(&cfg_path)?;
         let _ = std::fs::remove_dir_all(&dir);
         assert!(saved.telemetry.enabled, "изменение телеметрии не сохранено");
+        assert!(saved.telemetry.verbose_diagnostics);
+        assert_eq!(saved.telemetry.diagnostic_label, "Тверь");
         assert!(saved.server.onboarding_completed);
         assert!(
             !saved.server.auto_start,
