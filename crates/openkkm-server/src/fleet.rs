@@ -15,8 +15,8 @@ use openkkm_core::config::{DeviceKind, FleetConfig};
 use openkkm_core::driver::{DeviceHealth, DeviceStatusSnapshot};
 use openkkm_fleet::auth::{serial_pseudonym, MIN_TOKEN_LEN};
 use openkkm_fleet::protocol::{
-    clip, is_valid_point_id, DeviceLink, FleetDevice, FleetHeartbeat, HeartbeatResponse,
-    HEARTBEAT_PATH, MAX_DEVICES, MAX_HEARTBEAT_BYTES, SCHEMA_VERSION,
+    clip, is_valid_point_id, DeviceLink, FleetDevice, FleetHeartbeat, HEARTBEAT_PATH, MAX_DEVICES,
+    MAX_HEARTBEAT_BYTES, SCHEMA_VERSION,
 };
 use openkkm_fleet::window::UpdateWindow;
 use serde::{Deserialize, Serialize};
@@ -555,14 +555,18 @@ pub const RECONFIGURE_DELAY: Duration = Duration::from_secs(3);
 /// отклоняет сообщения чаще раза в 5 с (ответ 429), здесь — с запасом в 1 с.
 pub const MIN_SEND_GAP: Duration = Duration::from_secs(6);
 
-/// Общий «шлюз» отправок: для каждой пары (сервер, точка) — момент, раньше которого
-/// следующую отправку начинать нельзя. Через него проходят все отправки — рабочий
-/// «пульс» любой (в том числе только что перезапущенной) отправки и проверка связи, —
-/// поэтому две проверки подряд, проверка перед плановым «пульсом» или «Проверить связь»
-/// и сразу «Сохранить» не получают 429. Ключ — [`server_origin`] и идентификатор точки,
-/// без токена.
-fn send_gate() -> &'static Mutex<std::collections::HashMap<String, std::time::Instant>> {
-    static GATE: std::sync::OnceLock<Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+/// Общий «шлюз» отправок: для каждой пары (сервер, точка) — замок обмена и момент конца
+/// прошлого обмена. Через него проходят все отправки — рабочий «пульс» любой (в том числе
+/// только что перезапущенной) отправки и проверка связи. Обмены одной точки с одним
+/// сервером идут строго по очереди: следующий начинается, только когда прошлый завершён,
+/// и не раньше промежутка после его фактического конца (сервер мог принять сообщение в
+/// любой момент до него), поэтому параллельные проверки, проверка перед плановым «пульсом»
+/// или «Проверить связь» и сразу «Сохранить» не получают 429. Ключ — [`server_origin`] и
+/// идентификатор точки, без токена.
+type SendSlot = Arc<tokio::sync::Mutex<Option<std::time::Instant>>>;
+
+fn send_gate() -> &'static Mutex<std::collections::HashMap<String, SendSlot>> {
+    static GATE: std::sync::OnceLock<Mutex<std::collections::HashMap<String, SendSlot>>> =
         std::sync::OnceLock::new();
     GATE.get_or_init(Mutex::default)
 }
@@ -571,53 +575,30 @@ fn send_key(url: &str, point_id: &str) -> String {
     format!("{}|{}", server_origin(url), point_id.trim())
 }
 
-fn with_gate<T>(
-    f: impl FnOnce(&mut std::collections::HashMap<String, std::time::Instant>) -> T,
-) -> T {
-    match send_gate().lock() {
-        Ok(mut g) => f(&mut g),
-        Err(e) => f(&mut e.into_inner()),
+/// Очередь обменов по серверу и точке.
+fn send_slot(url: &str, point_id: &str, gap: Duration) -> SendSlot {
+    let key = send_key(url, point_id);
+    let mut gate = match send_gate().lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    // Записей немного (одна точка на кассу); на случай частой смены настроек — предел:
+    // убираются свободные очереди, промежуток которых уже прошёл.
+    if gate.len() >= 64 && !gate.contains_key(&key) {
+        gate.retain(|_, slot| {
+            Arc::strong_count(slot) > 1
+                || slot
+                    .try_lock()
+                    .map(|last| last.is_some_and(|t| t.elapsed() < gap))
+                    .unwrap_or(true)
+        });
     }
+    Arc::clone(gate.entry(key).or_default())
 }
 
-/// Занять очередь на отправку по серверу и точке: возвращает момент, когда можно
-/// отправлять (не раньше `gap` после прошлой отправки или прошлого занятого момента).
-/// Если ждать пришлось бы дольше `max_wait`, очередь не занимается — `Err` с временем
-/// ожидания.
-fn reserve_send(
-    url: &str,
-    point_id: &str,
-    gap: Duration,
-    max_wait: Option<Duration>,
-) -> Result<tokio::time::Instant, Duration> {
-    let now = std::time::Instant::now();
-    let key = send_key(url, point_id);
-    with_gate(|gate| {
-        let at = gate.get(&key).copied().filter(|t| *t > now).unwrap_or(now);
-        let wait = at.saturating_duration_since(now);
-        if max_wait.is_some_and(|m| wait > m) {
-            return Err(wait);
-        }
-        // Записей немного (одна точка на кассу); на случай частой смены настроек — предел.
-        if gate.len() >= 64 {
-            gate.retain(|_, t| *t > now);
-        }
-        gate.insert(key, at + gap);
-        Ok(tokio::time::Instant::from_std(at))
-    })
-}
-
-/// Обмен завершён (или прерван): сервер мог принять сообщение в любой момент до этого,
-/// следующая отправка — не раньше чем через `gap` от этого момента.
-fn note_sent(url: &str, point_id: &str, gap: Duration) {
-    let next = std::time::Instant::now() + gap;
-    let key = send_key(url, point_id);
-    with_gate(|gate| {
-        let entry = gate.entry(key).or_insert(next);
-        if *entry < next {
-            *entry = next;
-        }
-    });
+/// Сколько ещё ждать после обмена, завершившегося в `last`.
+fn gap_wait(last: Option<std::time::Instant>, gap: Duration) -> Duration {
+    last.map_or(Duration::ZERO, |t| gap.saturating_sub(t.elapsed()))
 }
 
 /// Как [`spawn`], но первая отправка — через [`RECONFIGURE_DELAY`] (и не раньше
@@ -732,13 +713,18 @@ async fn run(
             _ = stop_rx.changed() => break,
             _ = tokio::time::sleep(delay) => {}
         }
-        // Общий шлюз отправок: не раньше MIN_SEND_GAP после прошлой отправки этой точки на
-        // этот сервер (в том числе проверки связи из веб-интерфейса). Ожидание ограничено:
-        // проверка связи не ставит себя в очередь дальше одного промежутка.
-        if let Ok(at) = reserve_send(&target.url, &target.point_id, timing.min_send_gap, None) {
-            if !wait_until(at, &mut shutdown_rx, &mut stop_rx).await {
-                break;
-            }
+        // Общий шлюз отправок: обмены этой точки с этим сервером (в том числе проверки
+        // связи из веб-интерфейса) идут по очереди, не раньше MIN_SEND_GAP после конца
+        // прошлого. Ожидание очереди и промежутка прерывается остановкой.
+        let slot = send_slot(&target.url, &target.point_id, timing.min_send_gap);
+        let mut last_sent = tokio::select! {
+            g = slot.lock_owned() => g,
+            _ = shutdown_rx.changed() => break,
+            _ = stop_rx.changed() => break,
+        };
+        let at = tokio::time::Instant::now() + gap_wait(*last_sent, timing.min_send_gap);
+        if !wait_until(at, &mut shutdown_rx, &mut stop_rx).await {
+            break;
         }
         let now = Utc::now();
         let devices = source.fleet_devices();
@@ -750,7 +736,8 @@ async fn run(
             _ = stop_rx.changed() => None,
         };
         // Сервер мог принять сообщение в любой момент до конца обмена (или его прерывания).
-        note_sent(&target.url, &target.point_id, timing.min_send_gap);
+        *last_sent = Some(std::time::Instant::now());
+        drop(last_sent);
         let Some(result) = result else {
             break;
         };
@@ -910,34 +897,37 @@ async fn test_once_with(
         Ok(c) => c,
         Err(e) => return fail(e),
     };
-    // Общий шлюз отправок: не раньше промежутка после прошлой отправки этой точки
-    // (рабочий «пульс» или предыдущая проверка). Ждать — не дольше одного промежутка (и
-    // в пределах общего срока проверки), иначе — просьба подождать.
-    let max_wait = timing
-        .min_send_gap
-        .min(deadline.saturating_sub(timing.request_timeout));
-    let at = match reserve_send(
-        &target.url,
-        &target.point_id,
-        timing.min_send_gap,
-        Some(max_wait),
-    ) {
-        Ok(at) => at,
-        Err(wait) => {
-            let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
-            return fail(format!(
-                "Сервер парка принимает «пульс» точки не чаще раза в {} с — подождите {secs} с и повторите проверку",
-                timing.min_send_gap.as_secs().max(1)
-            ));
-        }
+    // Общий шлюз отправок: обмены этой точки с сервером идут по очереди, не раньше
+    // промежутка после конца прошлого (рабочий «пульс» или другая проверка). Всё ожидание —
+    // в пределах общего срока проверки (с запасом на сам запрос), иначе — просьба подождать.
+    let ends = tokio::time::Instant::from_std(started) + deadline;
+    let wait_error = |wait: Duration| {
+        let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+        format!(
+            "Сервер парка принимает «пульс» точки не чаще раза в {} с — подождите {secs} с и повторите проверку",
+            timing.min_send_gap.as_secs().max(1)
+        )
     };
-    let result = tokio::time::timeout(deadline, async {
-        tokio::time::sleep_until(at).await;
+    let slot = send_slot(&target.url, &target.point_id, timing.min_send_gap);
+    let Ok(mut last_sent) = tokio::time::timeout_at(ends, slot.lock_owned()).await else {
+        return fail(wait_error(timing.min_send_gap));
+    };
+    let wait = gap_wait(*last_sent, timing.min_send_gap);
+    let max_wait = timing.min_send_gap.min(
+        ends.saturating_duration_since(tokio::time::Instant::now())
+            .saturating_sub(timing.request_timeout),
+    );
+    if wait > max_wait {
+        return fail(wait_error(wait));
+    }
+    let result = tokio::time::timeout_at(ends, async {
+        tokio::time::sleep(wait).await;
         let hb = build_heartbeat(&target, &source.fleet_devices(), Utc::now());
         send_once(&client, &target, hb).await
     })
     .await;
-    note_sent(&target.url, &target.point_id, timing.min_send_gap);
+    *last_sent = Some(std::time::Instant::now());
+    drop(last_sent);
     match result {
         Ok(Ok(resp)) => match check_test_response(resp) {
             Ok(window) => FleetTestResult {
@@ -978,12 +968,16 @@ pub const INVALID_WINDOW_LABEL: &str =
 
 /// Проверка ответа сервера парка — одна для рабочего «пульса» и проверки связи: «пульс»
 /// должен быть принят, окно обновлений (если есть) — корректным.
-fn check_response(resp: HeartbeatResponse) -> Result<Option<UpdateWindow>, ResponseProblem> {
+fn check_response(resp: FleetResponse) -> Result<Option<UpdateWindow>, ResponseProblem> {
     if !resp.accepted {
         return Err(ResponseProblem::NotAccepted);
     }
     match resp.update_window {
-        Some(w) => match w.validate() {
+        Err(error) => Err(ResponseProblem::InvalidWindow {
+            error,
+            window: unparsed_window(),
+        }),
+        Ok(Some(w)) => match w.validate() {
             Ok(()) => Ok(Some(w)),
             Err(e) => Err(ResponseProblem::InvalidWindow {
                 error: format!(
@@ -993,12 +987,12 @@ fn check_response(resp: HeartbeatResponse) -> Result<Option<UpdateWindow>, Respo
                 window: w,
             }),
         },
-        None => Ok(None),
+        Ok(None) => Ok(None),
     }
 }
 
 /// Ответ на проверку связи ([`check_response`]); ошибка — текст для веб-интерфейса.
-fn check_test_response(resp: HeartbeatResponse) -> Result<Option<UpdateWindow>, String> {
+fn check_test_response(resp: FleetResponse) -> Result<Option<UpdateWindow>, String> {
     check_response(resp).map_err(|p| p.message())
 }
 
@@ -1007,7 +1001,7 @@ async fn send_once(
     client: &reqwest::Client,
     target: &FleetTarget,
     hb: FleetHeartbeat,
-) -> Result<HeartbeatResponse, String> {
+) -> Result<FleetResponse, String> {
     let body = encode(hb)?;
     let mut resp = client
         .post(&target.url)
@@ -1035,8 +1029,55 @@ async fn send_once(
         }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice::<HeartbeatResponse>(&bytes)
-        .map_err(|_| "Неразборчивый ответ сервера парка".to_string())
+    parse_response(&bytes)
+}
+
+/// Ответ сервера парка: `accepted` и окно обновлений разбираются отдельно, чтобы
+/// неразборчивое окно в принятом «пульсе» запрещало автоустановку, а не оставляло прежнее
+/// разрешение (как неудачный «пульс»).
+#[derive(Debug)]
+struct FleetResponse {
+    accepted: bool,
+    /// `Err` — окно есть, но не разобрано (текст для интерфейса).
+    update_window: Result<Option<UpdateWindow>, String>,
+}
+
+/// Поля ответа по [`openkkm_fleet::protocol::HeartbeatResponse`]; окно — пока без разбора.
+#[derive(Deserialize)]
+struct RawResponse {
+    accepted: bool,
+    #[serde(rename = "server_time")]
+    _server_time: DateTime<Utc>,
+    #[serde(default)]
+    update_window: Option<serde_json::Value>,
+}
+
+/// Разбор ответа: не JSON или без `accepted` — неудачный «пульс» (`Err`).
+fn parse_response(bytes: &[u8]) -> Result<FleetResponse, String> {
+    let raw = serde_json::from_slice::<RawResponse>(bytes)
+        .map_err(|_| "Неразборчивый ответ сервера парка".to_string())?;
+    let update_window = match raw.update_window {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value::<UpdateWindow>(v).map(Some).map_err(|_| {
+            "Сервер парка прислал некорректное окно обновлений: окно не разобрано (нужны start и end в формате ЧЧ:ММ)"
+                .to_string()
+        }),
+    };
+    Ok(FleetResponse {
+        accepted: raw.accepted,
+        update_window,
+    })
+}
+
+/// Окно-заменитель для неразобранного окна: заведомо не проходит проверку
+/// ([`UpdateWindow::validate`]), поэтому получатель запрещает автоустановку.
+fn unparsed_window() -> UpdateWindow {
+    UpdateWindow {
+        days: Vec::new(),
+        start: String::new(),
+        end: String::new(),
+        utc_offset_minutes: openkkm_fleet::window::MSK_OFFSET_MINUTES,
+    }
 }
 
 fn describe_error(e: &reqwest::Error) -> String {
@@ -1435,46 +1476,80 @@ mod tests {
     async fn fake_fleet_server(
         response: &'static str,
     ) -> Result<(std::net::SocketAddr, Arc<Mutex<Vec<String>>>), std::io::Error> {
+        let s = fake_fleet_server_with(vec![response], Duration::ZERO).await?;
+        Ok((s.addr, s.seen))
+    }
+
+    struct FakeServer {
+        addr: std::net::SocketAddr,
+        /// Запросы целиком.
+        seen: Arc<Mutex<Vec<String>>>,
+        /// Для каждого обмена: когда запрос получен и когда отправлен ответ.
+        times: Arc<Mutex<Vec<(std::time::Instant, std::time::Instant)>>>,
+    }
+
+    /// Сервер с ответами по очереди (последний повторяется) и задержкой ответа; каждое
+    /// соединение обслуживается отдельно, поэтому параллельные запросы видны как есть.
+    async fn fake_fleet_server_with(
+        responses: Vec<&'static str>,
+        delay: Duration,
+    ) -> Result<FakeServer, std::io::Error> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let seen_w = Arc::clone(&seen);
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let (seen_w, times_w) = (Arc::clone(&seen), Arc::clone(&times));
+        let count = Arc::new(AtomicUsize::new(0));
         tokio::spawn(async move {
             while let Ok((mut s, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 64 * 1024];
-                let mut total = 0;
-                // Читаем до конца тела (по Content-Length).
-                while let Ok(n) = s.read(&mut buf[total..]).await {
-                    if n == 0 {
-                        break;
-                    }
-                    total += n;
-                    let text = String::from_utf8_lossy(&buf[..total]).to_string();
-                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
-                        let len = head
-                            .lines()
-                            .find_map(|l| {
-                                l.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
-                            })
-                            .unwrap_or(0);
-                        if body.len() >= len {
-                            if let Ok(mut v) = seen_w.lock() {
-                                v.push(text.clone());
-                            }
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                let response = responses
+                    .get(n)
+                    .or(responses.last())
+                    .copied()
+                    .unwrap_or_default();
+                let (seen_w, times_w) = (Arc::clone(&seen_w), Arc::clone(&times_w));
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let mut total = 0;
+                    // Читаем до конца тела (по Content-Length).
+                    while let Ok(n) = s.read(&mut buf[total..]).await {
+                        if n == 0 {
                             break;
                         }
+                        total += n;
+                        let text = String::from_utf8_lossy(&buf[..total]).to_string();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let len = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= len {
+                                if let Ok(mut v) = seen_w.lock() {
+                                    v.push(text.clone());
+                                }
+                                break;
+                            }
+                        }
                     }
-                }
-                let reply = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
-                    response.len()
-                );
-                let _ = s.write_all(reply.as_bytes()).await;
+                    let received = std::time::Instant::now();
+                    tokio::time::sleep(delay).await;
+                    if let Ok(mut v) = times_w.lock() {
+                        v.push((received, std::time::Instant::now()));
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
+                        response.len()
+                    );
+                    let _ = s.write_all(reply.as_bytes()).await;
+                });
             }
         });
-        Ok((addr, seen))
+        Ok(FakeServer { addr, seen, times })
     }
 
     #[tokio::test]
@@ -1642,32 +1717,30 @@ mod tests {
         Ok(())
     }
 
-    /// Шлюз отправок: очередь по серверу и точке (путь адреса не важен), не чаще
-    /// промежутка, ожидание ограничивается по запросу.
-    #[test]
-    fn send_gate_spaces_sends_per_server_and_point() -> TestResult {
+    /// Шлюз отправок: одна очередь на сервер и точку (путь адреса не важен); пока обмен
+    /// идёт, следующий ждёт, а после — не раньше промежутка от конца обмена.
+    #[tokio::test]
+    async fn send_gate_queues_per_server_and_point() -> TestResult {
         assert!(MIN_SEND_GAP > Duration::from_secs(5));
         let gap = Duration::from_secs(10);
         let url = "https://gate-test.example.ru:7443";
-        let first = reserve_send(&format!("{url}{HEARTBEAT_PATH}"), "gate-1", gap, None)
-            .map_err(|w| format!("{w:?}"))?;
-        assert!(first <= tokio::time::Instant::now());
-        // Следующая отправка той же точки — не раньше чем через промежуток.
-        let second = reserve_send(url, " gate-1 ", gap, Some(gap)).map_err(|w| format!("{w:?}"))?;
-        assert!(second >= first + gap, "{first:?} {second:?}");
-        // Ждать пришлось бы дольше разрешённого — очередь не занимается.
-        let wait = reserve_send(url, "gate-1", gap, Some(gap)).err();
-        assert!(wait.is_some_and(|w| w > gap), "{wait:?}");
-        let third = reserve_send(url, "gate-1", gap, None).map_err(|w| format!("{w:?}"))?;
-        assert!(third >= second + gap);
+        let a = send_slot(&format!("{url}{HEARTBEAT_PATH}"), "gate-1", gap);
+        let b = send_slot(url, " gate-1 ", gap);
+        assert!(Arc::ptr_eq(&a, &b));
         // Другая точка и другой сервер — своя очередь.
         for (u, p) in [(url, "gate-2"), ("https://other-gate.example.ru", "gate-1")] {
-            let at = reserve_send(u, p, gap, Some(Duration::ZERO)).map_err(|w| format!("{w:?}"))?;
-            assert!(at <= tokio::time::Instant::now());
+            assert!(!Arc::ptr_eq(&a, &send_slot(u, p, gap)));
         }
-        // Конец обмена сдвигает очередь: следующая — не раньше промежутка от него.
-        note_sent(url, "gate-3", gap);
-        assert!(reserve_send(url, "gate-3", gap, Some(Duration::from_secs(5))).is_err());
+        let mut first = Arc::clone(&a).lock_owned().await;
+        assert_eq!(gap_wait(*first, gap), Duration::ZERO);
+        assert!(
+            b.try_lock().is_err(),
+            "второй обмен начался до конца первого"
+        );
+        *first = Some(std::time::Instant::now());
+        drop(first);
+        let second = b.lock().await;
+        assert!(gap_wait(*second, gap) > Duration::from_secs(9));
         Ok(())
     }
 
@@ -1695,6 +1768,11 @@ mod tests {
         );
         assert_eq!(seen.lock().map(|v| v.len()).unwrap_or_default(), 2);
         // Ждать пришлось бы дольше срока проверки — просьба подождать, без отправки.
+        // (Своя точка: промежуток считается от конца прошлого обмена этой точки.)
+        let c = FleetConfig {
+            point_id: "msk-002".into(),
+            ..c
+        };
         let long = Timing {
             min_send_gap: Duration::from_secs(5),
             ..fast()
@@ -1837,6 +1915,134 @@ mod tests {
             let at = Utc::now() + chrono::Duration::hours(hours);
             assert!(!updater.update_window_allows(at), "{at}");
         }
+        Ok(())
+    }
+
+    /// Ревью: окно без `end` ломало разбор всего ответа — «пульс» считался неудачным, и
+    /// оставалось прежнее разрешение без ограничений. Теперь принятый «пульс» с
+    /// неразборчивым окном запрещает автоустановку.
+    #[tokio::test]
+    async fn unparsable_window_replaces_previous_permission() -> TestResult {
+        let (addr, _) = fake_fleet_server(
+            r#"{"accepted":true,"server_time":"2026-12-27T12:00:00Z","update_window":{"start":"02:00"}}"#,
+        )
+        .await?;
+        let c = cfg(&format!("http://{addr}"));
+        let updater = crate::updater::AutoUpdater::new(Default::default());
+        let generation = updater
+            .begin_fleet_window(crate::updater::FleetWindowStart::AwaitFirst)
+            .await;
+        // Прошлый ответ сервера окна не задавал — автоустановка без ограничений.
+        updater.set_fleet_update_window(generation, None);
+        assert!(updater.update_window_allows(Utc::now()));
+        let u = Arc::clone(&updater);
+        let sink: WindowSink = Arc::new(move |w| {
+            u.set_fleet_update_window(generation, w);
+        });
+        let (_tx, rx) = watch::channel(false);
+        let agent = spawn_with(
+            &c,
+            validate(&c),
+            Some(fast()),
+            Arc::new(CountingSource(AtomicUsize::new(0))),
+            Some(sink),
+            rx,
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let st = agent.status();
+        agent.stop();
+        assert_eq!(
+            st.update_window.as_deref(),
+            Some(INVALID_WINDOW_LABEL),
+            "{st:?}"
+        );
+        assert!(
+            st.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("некорректное окно")),
+            "{st:?}"
+        );
+        for hours in 0..24 {
+            let at = Utc::now() + chrono::Duration::hours(hours);
+            assert!(!updater.update_window_allows(at), "{at}");
+        }
+        Ok(())
+    }
+
+    /// Разбор ответа: неразборчивое окно в принятом «пульсе» — запрет автоустановки, а
+    /// не JSON или ответ без `accepted` — неудачный «пульс» (прежнее окно остаётся).
+    #[test]
+    fn response_window_is_parsed_separately() -> TestResult {
+        for bad in [
+            &b"not json"[..],
+            br#"{"server_time":"2026-12-27T12:00:00Z","update_window":{"start":"02:00","end":"05:00"}}"#,
+        ] {
+            assert!(parse_response(bad).is_err());
+        }
+        let none = parse_response(
+            br#"{"accepted":true,"server_time":"2026-12-27T12:00:00Z","update_window":null}"#,
+        )?;
+        assert!(matches!(check_response(none), Ok(None)));
+        for window in [
+            r#"{"start":"02:00"}"#,
+            r#""02:00-05:00""#,
+            r#"{"start":2,"end":5}"#,
+        ] {
+            let body = format!(
+                r#"{{"accepted":true,"server_time":"2026-12-27T12:00:00Z","update_window":{window}}}"#
+            );
+            match check_response(parse_response(body.as_bytes())?) {
+                Err(ResponseProblem::InvalidWindow { window: w, error }) => {
+                    assert!(w.validate().is_err(), "{window}");
+                    assert!(error.contains("некорректное окно"), "{error}");
+                }
+                other => return Err(format!("{window}: {other:?}").into()),
+            }
+        }
+        // Не принятый «пульс» с неразборчивым окном — по-прежнему «не принят».
+        let rejected = parse_response(
+            br#"{"accepted":false,"server_time":"2026-12-27T12:00:00Z","update_window":{"start":"02:00"}}"#,
+        )?;
+        assert!(matches!(
+            check_response(rejected),
+            Err(ResponseProblem::NotAccepted)
+        ));
+        Ok(())
+    }
+
+    /// Ревью: параллельные проверки занимали очередь заранее (0 с и 6 с), и вторая
+    /// уходила раньше промежутка после фактического конца первой — 429. Теперь обмены
+    /// идут по очереди, и промежуток отсчитывается от конца прошлого обмена.
+    #[tokio::test]
+    async fn parallel_tests_wait_gap_after_previous_exchange() -> TestResult {
+        let s = fake_fleet_server_with(
+            vec![r#"{"accepted":true,"server_time":"2026-12-27T12:00:00Z"}"#],
+            Duration::from_millis(300),
+        )
+        .await?;
+        let c = cfg(&format!("http://{}", s.addr));
+        let source = CountingSource(AtomicUsize::new(0));
+        let gap = Duration::from_millis(600);
+        let timing = Timing {
+            request_timeout: Duration::from_secs(2),
+            min_send_gap: gap,
+            ..fast()
+        };
+        let (a, b) = tokio::join!(
+            test_once_with(&c, &source, timing, Duration::from_secs(5)),
+            test_once_with(&c, &source, timing, Duration::from_secs(5)),
+        );
+        assert!(a.ok && b.ok, "{a:?} {b:?}");
+        let mut times = s.times.lock().map(|v| v.clone()).unwrap_or_default();
+        times.sort();
+        let [(_, first_replied), (second_received, _)] = times[..] else {
+            return Err(format!("{times:?}").into());
+        };
+        assert!(
+            second_received >= first_replied + gap - Duration::from_millis(5),
+            "второй обмен через {:?} после ответа на первый",
+            second_received.saturating_duration_since(first_replied)
+        );
         Ok(())
     }
 
