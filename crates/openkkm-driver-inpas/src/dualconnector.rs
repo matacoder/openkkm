@@ -9,6 +9,9 @@
 
 use crate::protocol::SmartSaleMessage;
 use encoding_rs::WINDOWS_1251;
+// Расшифровка кодов DualConnector (таблица ошибок DualConnector SDK) и порядок действий
+// кассира — общие для HTTP-шлюза и `DualConnector.dll`.
+use openkkm_core::acquiring_actions::{self as actions, dualconnector_error_desc};
 use openkkm_core::{OpenKkmError, Result};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
@@ -209,23 +212,6 @@ fn decode_xml_bytes(raw: &[u8]) -> String {
     decoded.into_owned()
 }
 
-/// Human-readable DualConnector error description (official DualConnector SDK error table).
-fn dualconnector_error_desc(code: &str) -> &'static str {
-    match code.trim() {
-        "1" => "истёк тайм-аут операции (TIMEOUT)",
-        "2" => "ошибка создания LOG-файла (LOG_ERROR)",
-        "3" => "общая системная ошибка DualConnector (SYSTEM_ERROR)",
-        "4" => "ошибка данных запроса (REQUEST_ERROR)",
-        "6" => "не найден файл конфигурации connector.xml (CONFIG_NOT_FOUND)",
-        "7" => "ошибка формата файла конфигурации (CONFIG_ERROR_FORMAT)",
-        "9" => "ошибка в параметрах терминала (CONFIG_ERROR_DEVICES)",
-        "10" => "ошибка настройки COM-порта в DualConnector (CONFIG_ERROR_DUBLCOMPORTS)",
-        "13" => "ошибка установки связи DualConnector с терминалом (ERROR_CONNECT)",
-        "15" => "операция отменена (CANCEL_OPERATION)",
-        _ => "ошибка службы DualConnector",
-    }
-}
-
 /// Коды `errorcode` DualConnector, при которых операция гарантированно не начиналась
 /// (ошибка конфигурации/данных запроса или отмена до авторизации).
 fn is_definite_dualconnector_error(code: &str) -> bool {
@@ -246,7 +232,8 @@ pub(crate) fn escalate_for_financial(op_code: &str, err: OpenKkmError) -> OpenKk
         OpenKkmError::AcquiringDevice { code, message }
             if !is_definite_dualconnector_error(&code) =>
         {
-            OpenKkmError::Indeterminate(format!("{message}; {tail}"))
+            // Порядок действий остаётся в конце текста: его переносит в `Message` ответа.
+            OpenKkmError::Indeterminate(actions::insert_before_actions(&message, tail))
         }
         OpenKkmError::Protocol { message, .. } => {
             OpenKkmError::Indeterminate(format!("{message}; {tail}"))
@@ -578,10 +565,12 @@ pub fn parse_xml_response(raw_bytes: &[u8]) -> Result<SmartSaleMessage> {
             });
         }
         let desc = dualconnector_error_desc(&code);
-        return Err(OpenKkmError::AcquiringDevice {
-            message: format!("INPAS DualConnector вернул ошибку (errorcode={code}): {desc}"),
-            code,
-        });
+        let text = format!("INPAS DualConnector вернул ошибку (errorcode={code}): {desc}");
+        let message = match actions::dualconnector_actions(&code) {
+            Some(steps) => actions::append_actions(&text, steps),
+            None => text,
+        };
+        return Err(OpenKkmError::AcquiringDevice { message, code });
     }
 
     if msg.fields.is_empty() {
@@ -1274,6 +1263,50 @@ mod tests {
             .unwrap_or_default();
         assert!(err.contains("errorcode=13"), "got: {err}");
         assert!(err.contains("ERROR_CONNECT"), "got: {err}");
+        assert!(
+            err.contains("(ERROR_CONNECT). Что сделать: 1) проверьте питание"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn error_connect_in_payment_puts_reconcile_before_steps() {
+        let err = parse_xml_response(b"<response><errorcode>13</errorcode></response>").err();
+        assert!(err.is_some());
+        let Some(err) = err else {
+            return;
+        };
+        let escalated = escalate_for_financial(crate::protocol::ops::SALE, err);
+        let text = match &escalated {
+            OpenKkmError::Indeterminate(t) => t.clone(),
+            other => format!("не Indeterminate: {other}"),
+        };
+        assert!(
+            text.starts_with(
+                "INPAS DualConnector вернул ошибку (errorcode=13): нет связи DualConnector с \
+                 терминалом (ERROR_CONNECT); исход операции неизвестен, не повторяйте её до \
+                 сверки с терминалом. Что сделать: 1) "
+            ),
+            "{text}"
+        );
+        let resp =
+            openkkm_core::CommandResponse::from_error("PayByPaymentCard", "id", 1, &escalated);
+        assert!(resp.indeterminate);
+        assert!(resp
+            .message
+            .starts_with(openkkm_core::api::INDETERMINATE_HINT));
+        assert!(
+            resp.message.contains("Что сделать: 1) "),
+            "{}",
+            resp.message
+        );
+
+        // Код данных запроса: шагов нет, ошибка определённая.
+        let err = parse_xml_response(b"<response><errorcode>4</errorcode></response>")
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(!err.contains("Что сделать"), "{err}");
     }
 
     #[test]

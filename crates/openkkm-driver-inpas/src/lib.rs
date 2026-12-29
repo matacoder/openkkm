@@ -426,7 +426,41 @@ impl InpasDriver {
         self.reconcile_required.as_deref()
     }
 
+    /// Нет ответа терминала по SA-протоколу (тайм-аут, обрыв связи, нет ACK): перезагрузить
+    /// терминал командой нельзя, поэтому к ошибке добавляется порядок действий кассира.
+    fn is_sa_no_answer(err: &OpenKkmError) -> bool {
+        match err {
+            OpenKkmError::Timeout { .. } | OpenKkmError::Transport { .. } => true,
+            OpenKkmError::Indeterminate(text) => {
+                text.contains("ожидания ACK")
+                    || text.contains("нет подтверждённого ответа")
+                    || text.contains("истекло время ожидания подтверждения")
+            }
+            _ => false,
+        }
+    }
+
     async fn exchange(
+        &mut self,
+        msg: &SmartSaleMessage,
+        cmd_timeout: Duration,
+    ) -> Result<SmartSaleMessage> {
+        let direct = matches!(self.backend, InpasBackend::DirectSa(_));
+        match self.exchange_backend(msg, cmd_timeout).await {
+            Err(e) if direct && Self::is_sa_no_answer(&e) => {
+                use openkkm_core::acquiring_actions::{
+                    actions, attach_actions, FailureClass, TerminalFamily,
+                };
+                Err(attach_actions(
+                    e,
+                    actions(TerminalFamily::SmartSaleDirect, FailureClass::NoLink),
+                ))
+            }
+            other => other,
+        }
+    }
+
+    async fn exchange_backend(
         &mut self,
         msg: &SmartSaleMessage,
         cmd_timeout: Duration,
@@ -1220,6 +1254,33 @@ mod tests {
             scale: None,
             atol_online: None,
         }
+    }
+
+    /// Терминал по SA-протоколу принял кадр, но не ответил: в ошибке — порядок действий.
+    #[tokio::test]
+    async fn sa_no_answer_error_carries_cashier_steps() {
+        let mock = MockTransport::with_responder("inpas-silent", move |written| {
+            if written.len() == 1 && written[0] == protocol::ACK {
+                return vec![];
+            }
+            vec![MockAction::Bytes(vec![protocol::ACK])]
+        });
+        let mut drv = InpasDriver::new(test_inpas_cfg("95039854"), Box::new(mock));
+        let mut msg = SmartSaleMessage::new();
+        msg.set_str(tags::OPERATION_CODE, ops::TEST_LINK);
+        let err = drv
+            .exchange(&msg, Duration::from_secs(5))
+            .await
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.starts_with("Тайм-аут операции"), "{err}");
+        assert!(
+            err.contains("Что сделать: 1) проверьте питание и кабель терминала"),
+            "{err}"
+        );
+        assert!(err.contains("COM-порт или IP-адрес"), "{err}");
+        assert!(!err.contains("DC Control"), "{err}");
     }
 
     /// Timeout = u64::MAX не должен приводить к панике (переполнение Instant + Duration).

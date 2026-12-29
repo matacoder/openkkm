@@ -1,4 +1,5 @@
 pub mod acquiring;
+pub mod acquiring_actions;
 pub mod api;
 pub mod config;
 pub mod digital_ruble;

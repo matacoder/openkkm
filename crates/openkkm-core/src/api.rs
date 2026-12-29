@@ -629,6 +629,13 @@ impl CommandResponse {
             }
             _ => {}
         }
+        // Порядок действий кассира из текста ошибки (сбой связи с терминалом) — в `Message`.
+        // Для неизвестного исхода его уже дописал `mark_indeterminate` после пояснения о сверке.
+        if resp.message.is_empty() {
+            if let Some(steps) = crate::acquiring_actions::actions_in_text(&resp.error) {
+                resp.message = steps.to_string();
+            }
+        }
         resp
     }
 
@@ -647,7 +654,13 @@ impl CommandResponse {
         self.requires_reconciliation = true;
         self.error_kind = Some(ERROR_KIND_INDETERMINATE.into());
         self.error = reason.into();
-        self.message = INDETERMINATE_HINT.into();
+        // Пояснение о сверке всегда первое; порядок действий при сбое связи — после него.
+        self.message = match crate::acquiring_actions::actions_in_text(&self.error) {
+            Some(steps) => {
+                format!("{INDETERMINATE_HINT}. {steps}; затем выполните сверку итогов")
+            }
+            None => INDETERMINATE_HINT.into(),
+        };
     }
 
     /// Ответ, требующий сверки, без повтора операции.
