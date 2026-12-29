@@ -705,7 +705,7 @@ mod tests {
         let resp = openkkm_core::CommandResponse::from_error("RegisterCheck", "1", 0, &err);
         assert!(
             resp.error
-                .contains("есть неотправленные уведомления о реализации маркированных товаров"),
+                .contains("есть неотправленные уведомления (LIBFPTR_ERROR_HAS_NOT_SEND_NOTICES)"),
             "{}",
             resp.error
         );
