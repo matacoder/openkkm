@@ -1213,6 +1213,39 @@
           "EgaisError"
         ]
       },
+      "FleetSettingsUpdate": {
+        "description": "Изменение раздела `[fleet]` (мониторинг парка касс). Отсутствующее поле не меняется; пустой `token` — действующий токен сохраняется.",
+        "properties": {
+          "allow_insecure_http": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "interval_secs": {
+            "maximum": 3600,
+            "minimum": 60,
+            "type": "integer"
+          },
+          "point_id": {
+            "type": "string"
+          },
+          "respect_update_window": {
+            "type": "boolean"
+          },
+          "send_serial_number": {
+            "type": "boolean"
+          },
+          "server_url": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string",
+            "writeOnly": true
+          }
+        },
+        "type": "object"
+      },
       "GetDataCheckRequest": {
         "allOf": [
           {
@@ -3522,6 +3555,59 @@
           }
         },
         "summary": "Состояние мониторинга парка касс (FLT-01), без токена точки",
+        "tags": [
+          "webui"
+        ],
+        "x-internal": true
+      },
+      "post": {
+        "description": "Отсутствующее поле не меняется. Пустой `token` — действующий токен сохраняется (в ответы он не попадает). `server_url`, равный показанному адресу (схема и хост), — действующий адрес сохраняется. Неверные настройки включённого мониторинга — 400.",
+        "operationId": "fleetSet",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FleetSettingsUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/InternalOk"
+          },
+          "400": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        },
+        "summary": "Сохранить настройки мониторинга парка и применить без перезапуска",
+        "tags": [
+          "webui"
+        ],
+        "x-internal": true
+      }
+    },
+    "/api/fleet/test": {
+      "post": {
+        "description": "Тело необязательно: несохранённые значения формы в формате `POST /api/fleet`. Ничего не сохраняет, окно обновлений из ответа автообновлению не передаёт.",
+        "operationId": "fleetTest",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FleetSettingsUpdate"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/InternalJson"
+          }
+        },
+        "summary": "Проверить связь с сервером парка — один «пульс» сейчас (не дольше 20 с)",
         "tags": [
           "webui"
         ],

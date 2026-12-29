@@ -713,6 +713,44 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/InternalJson'
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: fleetSet
+      summary: Сохранить настройки мониторинга парка и применить без перезапуска
+      description: >-
+        Отсутствующее поле не меняется. Пустой `token` — действующий токен сохраняется
+        (в ответы он не попадает). `server_url`, равный показанному адресу (схема и хост),
+        — действующий адрес сохраняется. Неверные настройки включённого мониторинга — 400.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FleetSettingsUpdate'
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalOk'
+        '400':
+          $ref: '#/components/responses/InternalError'
+  /api/fleet/test:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: fleetTest
+      summary: Проверить связь с сервером парка — один «пульс» сейчас (не дольше 20 с)
+      description: >-
+        Тело необязательно: несохранённые значения формы в формате `POST /api/fleet`.
+        Ничего не сохраняет, окно обновлений из ответа автообновлению не передаёт.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FleetSettingsUpdate'
+      responses:
+        '200':
+          $ref: '#/components/responses/InternalJson'
   /api/autostart:
     get:
       x-internal: true
@@ -2617,3 +2655,29 @@ components:
           type: boolean
         error:
           type: string
+
+    FleetSettingsUpdate:
+      type: object
+      description: >-
+        Изменение раздела `[fleet]` (мониторинг парка касс). Отсутствующее поле не меняется;
+        пустой `token` — действующий токен сохраняется.
+      properties:
+        enabled:
+          type: boolean
+        server_url:
+          type: string
+        point_id:
+          type: string
+        token:
+          type: string
+          writeOnly: true
+        interval_secs:
+          type: integer
+          minimum: 60
+          maximum: 3600
+        send_serial_number:
+          type: boolean
+        respect_update_window:
+          type: boolean
+        allow_insecure_http:
+          type: boolean
