@@ -22,8 +22,8 @@
 ## Как выпускается релиз
 
 ```sh
-git tag v0.8.2
-git push origin v0.8.2
+git tag v0.8.3
+git push origin v0.8.3
 ```
 
 Тег вида `vX.Y.Z` запускает `release.yml`:
@@ -46,8 +46,8 @@ git push origin v0.8.2
 |---|---|
 | `openkkm-server-windows-x86_64.exe` | сервер для Windows x86_64 |
 | `openkkm-server-linux-x86_64` | сервер для Linux x86_64 (glibc ≥ 2.28) |
-| `openkkm-fleet-server-windows-x86_64.exe` | сервер мониторинга парка для Windows x86_64 (с v0.8.2, см. [`FLEET.md`](FLEET.md)) |
-| `openkkm-fleet-server-linux-x86_64` | сервер мониторинга парка для Linux x86_64 (glibc ≥ 2.28, с v0.8.2) |
+| `openkkm-fleet-server-windows-x86_64.exe` | сервер мониторинга парка для Windows x86_64 (с v0.8.1, см. [`FLEET.md`](FLEET.md)) |
+| `openkkm-fleet-server-linux-x86_64` | сервер мониторинга парка для Linux x86_64 (glibc ≥ 2.28, с v0.8.1) |
 | `openkkm-linux-x86_64-packaging.tar.gz` | `install.sh`, юнит systemd, правила udev (см. [`LINUX.md`](LINUX.md)) |
 | `openkkm_<версия>_amd64.deb` | пакет для Debian, Ubuntu, Astra Linux (см. «Установка пакетом» в [`LINUX.md`](LINUX.md)) |
 | `openkkm-<версия>-1.x86_64.rpm` | пакет для RHEL, AlmaLinux, Rocky Linux, РЕД ОС, ALT |
@@ -65,8 +65,8 @@ git push origin v0.8.2
 2c91…7d3e  openkkm-fleet-server-windows-x86_64.exe
 6e05…a418  openkkm-fleet-server-linux-x86_64
 51c0…e7f2  openkkm-linux-x86_64-packaging.tar.gz
-9d4e…1b70  openkkm_0.8.2_amd64.deb
-a6f3…5c28  openkkm-0.8.2-1.x86_64.rpm
+9d4e…1b70  openkkm_0.8.3_amd64.deb
+a6f3…5c28  openkkm-0.8.3-1.x86_64.rpm
 ```
 
 Проверка вручную: `sha256sum -c SHA256SUMS.txt --ignore-missing`.
