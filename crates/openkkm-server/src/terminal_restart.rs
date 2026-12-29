@@ -403,7 +403,8 @@ function Invoke-Bounded([string]$file, [string[]]$argList, [int]$waitMs) {
     $p = Start-Process -FilePath $file -ArgumentList $argList -WindowStyle Hidden -PassThru
     $null = $p.Handle
     if (-not $p.WaitForExit($waitMs)) {
-        try { $p.Kill(); $null = $p.WaitForExit(@KILL_GRACE_MS@) } catch {}
+        try { $p.Kill() } catch {}
+        if (-not $p.WaitForExit(@KILL_GRACE_MS@)) { $p.WaitForExit() }
         return $null
     }
     return $p.ExitCode
@@ -796,7 +797,16 @@ mod win {
             "Слишком длинная команда для запуска от имени администратора".to_string()
         })?;
         let verb = to_wide("runas");
-        let file = to_wide("powershell.exe");
+        // Полный путь из System32: поиск по имени мог бы запустить подложенный
+        // `powershell.exe` с правами администратора.
+        let file: Vec<u16> = {
+            use std::os::windows::ffi::OsStrExt;
+            crate::diagnostics::system32_exe(r"WindowsPowerShell\v1.0\powershell.exe")
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
         let params = to_wide(&params);
         // SAFETY: структура заполняется нулями (допустимое значение для всех полей), строки
         // живут до конца вызова; дескриптор процесса закрывается ниже.
@@ -1123,12 +1133,27 @@ async fn run(
                 .map(|(c, g)| (c.num_device, *g)),
         );
     }
+    // Перезапуск USB обрывает связь со всеми устройствами на этом COM-порту: они тоже
+    // приостанавливаются (или перезапуск отклоняется, если на них идёт операция).
+    if let Some(usb) = &plan.usb {
+        let shares_port = |c: &DeviceConfig| {
+            serial_port(c).and_then(normalize_com_port).as_deref() == Some(usb.port.as_str())
+        };
+        for (c, g) in &slots {
+            if c.num_device != num
+                && shares_port(c)
+                && !targets.iter().any(|(n, _)| *n == c.num_device)
+            {
+                targets.push((c.num_device, *g));
+            }
+        }
+    }
     let others: Vec<u32> = targets.iter().skip(1).map(|(n, _)| *n).collect();
     if let Err(other) = reservation.extend(&others) {
         return RestartReport::refused(
             R::Busy,
             format!(
-                "Идёт перезапуск связи с терминалом №{other}, работающим через DualConnector — дождитесь его завершения"
+                "Идёт перезапуск связи с устройством №{other}, которое затрагивает этот перезапуск — дождитесь его завершения"
             ),
             Vec::new(),
         );
@@ -1137,7 +1162,7 @@ async fn run(
     for (n, g) in &targets {
         let other_busy = || {
             format!(
-                "Через DualConnector идёт операция на терминале №{n} — дождитесь её завершения. Перезапуск связи не выполнялся"
+                "Идёт операция на устройстве №{n}, которое затрагивает перезапуск (общая служба DualConnector или тот же COM-порт) — дождитесь её завершения. Перезапуск связи не выполнялся"
             )
         };
         if *n != num && mgr.device_has_operation(*n) {
@@ -1487,8 +1512,11 @@ mod tests {
         assert!(body.contains("Start-Process -FilePath $file"));
         assert!(body.contains("-PassThru"));
         assert!(body.contains("$p.WaitForExit($waitMs)"));
+        // После неудачного Kill сценарий не завершается, пока дочерний процесс жив: иначе
+        // пауза терминалов снялась бы при работающем sc.exe/pnputil.exe.
+        assert!(body.contains("try { $p.Kill() } catch {}"));
         assert!(body.contains(&format!(
-            "$p.Kill(); $null = $p.WaitForExit({})",
+            "if (-not $p.WaitForExit({})) {{ $p.WaitForExit() }}",
             KILL_GRACE_SECS * 1000
         )));
         // Вызовы: две команды службе и pnputil, все через Invoke-Bounded со своим сроком.
@@ -1513,11 +1541,16 @@ mod tests {
             "cmd.exe",
             "cmd /c",
             "-wait",
-            "waitforexit()",
             "wait-process",
         ] {
             assert!(!lower.contains(forbidden), "{forbidden}");
         }
+        // Ожидание без срока — единственное и только когда Kill не завершил процесс.
+        assert_eq!(lower.matches("waitforexit()").count(), 1);
+        assert!(lower.contains(&format!(
+            "if (-not $p.waitforexit({})) {{ $p.waitforexit() }}",
+            KILL_GRACE_SECS * 1000
+        )));
         for exe in ["sc.exe", "pnputil.exe"] {
             assert_eq!(lower.matches(exe).count(), 1, "{exe}");
             assert!(
@@ -2328,6 +2361,53 @@ mod tests {
             );
         }
         assert!(!snapshot(&direct.events).iter().any(|e| e == "reset"));
+        mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    /// Ревью: перезапуск USB обрывает связь со всеми устройствами на этом COM-порту —
+    /// они приостанавливаются вместе с терминалом; устройства на других портах работают.
+    #[tokio::test]
+    async fn usb_restart_suspends_every_device_on_the_same_port() -> R {
+        let mgr = manager()?;
+        let own = add_device(&mgr, 7, serial("COM5"), Duration::ZERO)?;
+        let same_port = add_device(&mgr, 8, serial(r"\\.\com5"), Duration::ZERO)?;
+        let other_port = add_device(&mgr, 9, serial("COM9"), Duration::ZERO)?;
+        for d in [&own, &same_port, &other_port] {
+            wait_init(&d.events).await;
+        }
+        let host = fake_with(&own.events, None, Ok(ALL_OK), Duration::from_millis(400));
+        let run_mgr = Arc::clone(&mgr);
+        let run_host = Arc::clone(&host);
+        let restart = tokio::spawn(async move { restart_with_host(run_mgr, 7, run_host).await });
+        wait_for(&own.events, "elevated").await;
+        let r = exec(&mgr, 8).await?;
+        assert!(r.error.contains("перезапуск связи"), "{}", r.error);
+        assert_eq!(exec(&mgr, 9).await?.status, ExecuteStatus::Ok);
+        let report = restart.await?;
+        assert!(host.script().contains("/restart-device"), "{report:?}");
+        assert_eq!(exec(&mgr, 8).await?.status, ExecuteStatus::Ok);
+        assert!(!snapshot(&other_port.events).iter().any(|e| e == "reset"));
+        mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    /// Операция на устройстве с тем же COM-портом — перезапуск USB отклоняется.
+    #[tokio::test]
+    async fn usb_restart_refused_while_device_on_same_port_is_busy() -> R {
+        let mgr = manager()?;
+        let own = add_device(&mgr, 7, serial("COM5"), Duration::ZERO)?;
+        let same_port = add_device(&mgr, 8, serial("COM5"), Duration::ZERO)?;
+        for d in [&own, &same_port] {
+            wait_init(&d.events).await;
+        }
+        same_port.busy.store(true, Ordering::SeqCst);
+        let host = fake(&own.events, None);
+        let report = restart_with_host(Arc::clone(&mgr), 7, host.clone()).await;
+        assert!(!report.ok);
+        assert!(report.message.contains("№8"), "{report:?}");
+        assert!(host.script().is_empty(), "сценарий не должен запускаться");
+        same_port.busy.store(false, Ordering::SeqCst);
         mgr.shutdown_all().await;
         Ok(())
     }

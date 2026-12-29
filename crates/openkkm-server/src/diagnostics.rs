@@ -207,10 +207,14 @@ pub(crate) fn system32_exe(name: &str) -> std::path::PathBuf {
     std::path::Path::new(&root).join("System32").join(name)
 }
 
-/// Выполнить дочерний процесс не дольше `limit` и собрать его вывод. Если процесс не
-/// завершился вовремя, он принудительно завершается (`kill`) и возвращается ошибка:
-/// ожидающий поток никогда не зависает (отмена `spawn_blocking` процесс не завершает,
-/// поэтому срок соблюдается здесь).
+/// Запас после срока `output_within`: ожидание завершения после `kill` и чтение вывода.
+#[cfg_attr(not(windows), allow(dead_code))]
+const OUTPUT_GRACE: Duration = Duration::from_secs(2);
+
+/// Выполнить дочерний процесс не дольше `limit` (плюс [`OUTPUT_GRACE`]) и собрать его
+/// вывод. Если процесс не завершился вовремя, он принудительно завершается (`kill`) и
+/// возвращается ошибка: ожидающий поток никогда не зависает (отмена `spawn_blocking`
+/// процесс не завершает, поэтому срок соблюдается здесь).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn output_within(
     cmd: &mut std::process::Command,
@@ -218,14 +222,16 @@ pub(crate) fn output_within(
 ) -> Result<std::process::Output, String> {
     use std::io::Read;
     use std::process::Stdio;
-    fn reader<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+    fn reader<R: Read + Send + 'static>(pipe: Option<R>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             if let Some(mut p) = pipe {
                 let _ = p.read_to_end(&mut buf);
             }
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     }
     let mut child = cmd
         .stdin(Stdio::null())
@@ -235,16 +241,23 @@ pub(crate) fn output_within(
         .map_err(|e| format!("Не удалось запустить процесс: {e}"))?;
     let out = reader(child.stdout.take());
     let err = reader(child.stderr.take());
-    let started = std::time::Instant::now();
+    let deadline = std::time::Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < limit => {
+            Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Ok(None) | Err(_) => {
                 let _ = child.kill();
-                let _ = child.wait();
+                // Ожидание после kill тоже ограничено: зависший процесс не держит поток.
+                let grace = std::time::Instant::now() + OUTPUT_GRACE;
+                while std::time::Instant::now() < grace {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 // Потоки чтения не ожидаются: канал мог унаследовать порождённый процесс.
                 return Err(format!(
                     "Процесс не завершился за {} с и был остановлен",
@@ -253,10 +266,23 @@ pub(crate) fn output_within(
             }
         }
     };
+    // Чтение вывода ограничено тем же сроком (с небольшим запасом): канал мог унаследовать
+    // порождённый процесс, который ещё жив, — тогда чтение до EOF не закончится.
+    let read_until = deadline.max(std::time::Instant::now()) + OUTPUT_GRACE;
+    let collect = |rx: &std::sync::mpsc::Receiver<Vec<u8>>| {
+        rx.recv_timeout(read_until.saturating_duration_since(std::time::Instant::now()))
+            .ok()
+    };
+    let (Some(stdout), Some(stderr)) = (collect(&out), collect(&err)) else {
+        return Err(format!(
+            "Вывод процесса не получен за {} с",
+            limit.as_secs_f32().ceil()
+        ));
+    };
     Ok(std::process::Output {
         status,
-        stdout: out.join().unwrap_or_default(),
-        stderr: err.join().unwrap_or_default(),
+        stdout,
+        stderr,
     })
 }
 

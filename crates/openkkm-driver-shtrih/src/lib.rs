@@ -386,6 +386,22 @@ impl ShtrihDriver {
     /// Если режим не получен или не определяет состояние смены, `session_state` = 0
     /// («неизвестно»): прежнее значение не сохраняется.
     async fn refresh_short_status(&mut self, timeout: Duration) -> Result<()> {
+        self.read_short_status(timeout).await?;
+        // Also query device type name (`0xFC`) best-effort
+        if let Ok(dt) = self.run_cmd(&[0xFC], Duration::from_secs(2)).await {
+            if dt.len() > 7 {
+                let name = decode_cp1251(&dt[7..]);
+                if !name.is_empty() {
+                    self.model_name = name;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Только короткий запрос состояния (`0x10`), без дополнительных запросов: им
+    /// проверяется связь после перезагрузки, где лишний запрос мог бы исказить итог.
+    async fn read_short_status(&mut self, timeout: Duration) -> Result<()> {
         // Пока состояние не подтверждено ответом ККТ, оно неизвестно.
         self.cached_info.session_state = 0;
         let mut cmd = Vec::with_capacity(5);
@@ -406,16 +422,6 @@ impl ShtrihDriver {
             self.cached_info.paper_over = (flags_lo & 0x02) == 0 && (flags_lo & 0x80) == 0;
         }
         self.cached_info.fn_is_fiscal = true;
-
-        // Also query device type name (`0xFC`) best-effort
-        if let Ok(dt) = self.run_cmd(&[0xFC], Duration::from_secs(2)).await {
-            if dt.len() > 7 {
-                let name = decode_cp1251(&dt[7..]);
-                if !name.is_empty() {
-                    self.model_name = name;
-                }
-            }
-        }
         Ok(())
     }
 
@@ -484,7 +490,7 @@ impl ShtrihDriver {
             let probe = waiter
                 .bounded(limit, async {
                     self.transport.ensure_connected(1).await?;
-                    self.refresh_short_status(limit).await
+                    self.read_short_status(limit).await
                 })
                 .await;
             if probe.is_err() {
@@ -2571,10 +2577,27 @@ mod tests {
     /// Сбой связи (нет ответа на ENQ), затем нормальное состояние — «перезагружена».
     #[tokio::test(start_paused = true)]
     async fn restart_link_failure_then_answer_is_confirmed() -> Result<()> {
-        let (mut drv, _log) = rebooting_kkt(0x02, 3);
+        let (mut drv, log) = rebooting_kkt(0x02, 3);
         let resp = drv.execute(&restart_request(Some(60))).await?;
         assert_eq!(resp.status, ExecuteStatus::Ok, "{resp:?}");
         assert!(resp.message.contains("снова на связи"), "{}", resp.message);
+        // Ревью: проверки после перезагрузки — только `0x10`, без запроса модели `0xFC`
+        // (его зависание засчитывалось бы как перерыв связи).
+        let log = log.lock().map(|g| g.clone()).unwrap_or_default();
+        let at = log
+            .iter()
+            .position(|(_, w)| w == &REBOOT_FRAME)
+            .ok_or_else(|| OpenKkmError::Internal("нет кадра перезагрузки".into()))?;
+        let after: Vec<&Vec<u8>> = log[at + 1..]
+            .iter()
+            .map(|(_, w)| w)
+            .filter(|w| w.first() == Some(&protocol::STX))
+            .collect();
+        assert!(!after.is_empty());
+        assert!(
+            after.iter().all(|w| w.get(2) == Some(&CMD_SHORT_STATUS)),
+            "{after:02X?}"
+        );
         Ok(())
     }
 
