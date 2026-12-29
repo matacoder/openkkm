@@ -228,7 +228,7 @@
   </div>
 
   <h2>Ближайшие релизы и бэклог</h2>
-  <p class="sub">Текущий стабильный релиз: <strong>v0.6.0</strong> — полное соответствие приказам ФНС ЕД-7-20/236@ и 1050@, каскад ЦРПТ (CDN → ТС ПИоТ → ЛМ ЧЗ <code>localhost:5995</code>), чеки коррекции ФФД 1.2, АТОЛ ДТО 10, Штрих-М, INPAS SmartSale, Сбербанк <code>pilot_nt</code>, СБП QR, весы, сканеры и SSE.</p>
+  <p class="sub">Текущий стабильный релиз: <strong>v0.9.0</strong> — расшифровка ошибок маркировки АТОЛ, история и уведомления сервера парка, настройка мониторинга парка в веб-интерфейсе кассы. До этого: порядок действий в ошибках терминалов и перезапуск связи (v0.8.3), диагностический снимок (v0.8.2), сервер парка (v0.8.1), цифровой рубль, АТОЛ Онлайн и мониторинг парка (v0.8.0).</p>
 
   <div class="milestone">
     <div class="ms-head">
@@ -255,7 +255,7 @@
     <table>
       <thead><tr><th style="width:90px">ID</th><th>Задача</th><th style="width:170px">Источник</th></tr></thead>
       <tbody>
-        <tr><td><code>OPS-01</code></td><td><b>GitHub Actions CI/CD</b>: проверки <code>clippy</code>/<code>test</code> на Windows и Ubuntu, сборка Linux под glibc 2.28, релиз по тегу <code>v*</code> с <code>SHA256SUMS.txt</code> и подписью. <b>Сделано в v0.7.0.</b></td><td>Инфраструктура</td></tr>
+        <tr><td><code>OPS-01</code></td><td><b>GitHub Actions CI/CD</b>: проверки <code>clippy</code>/<code>test</code> на Windows и Ubuntu, сборка Linux под glibc 2.28, релиз по тегу <code>v*</code> с <code>SHA256SUMS.txt</code> и подписью. <b>Сделано в v0.7.0</b>, работает на каждом PR и релизе.</td><td>Инфраструктура</td></tr>
         <tr><td><code>SEC-01</code></td><td><b>Защита локального API</b>: Origin/CORS (пустой список — только этот компьютер), проверка Host, CSRF-токен веб-панели, расширение браузера принимает команды только от разрешённых страниц. <b>Сделано в v0.7.0.</b></td><td>Ревью безопасности</td></tr>
         <tr><td><code>SEC-02</code></td><td>Нативные библиотеки ККТ и пинпада — только из системных каталогов; локальный HTTPS-сертификат ограничен localhost, срок 2 года. <b>Сделано в v0.7.0.</b></td><td>Ревью безопасности</td></tr>
         <tr><td><code>SEC-03</code></td><td><b>Автообновление с обязательной проверкой</b> SHA-256 и подписью Ed25519. <b>Частично в v0.7.0</b>: ожидается ключ подписи.</td><td>Ревью безопасности</td></tr>
@@ -266,7 +266,8 @@
         <tr><td><code>OPS-02</code></td><td><b>Подпись кода Windows (Authenticode / Trusted Signing)</b> — запуск на новых ПК без предупреждения SmartScreen.</td><td>UX установки</td></tr>
         <tr><td><code>HW-01</code></td><td><b>Штрих-М / POScenter ФФД 1.2</b>: полная проверка кодов маркировки через ФН-М (<code>0xFF 0x67</code>–<code>0x69</code>, теги <code>1260</code>/<code>1265</code>/<code>2107</code>) и проверка на реальной кассе.</td><td>Протокол Штрих-М</td></tr>
         <tr><td><code>HW-02</code></td><td>Полевая проверка драйвера <b>Сбербанк <code>pilot_nt</code></b> на реальном пинпаде (оплата, возврат, сверка, СБП).</td><td>UPOS / pilot_nt</td></tr>
-        <tr><td><code>HW-03</code></td><td><b>АТОЛ ДТО 10</b>: прямая интеграция с ТС ПИоТ, объёмно-сортовой учёт и расширенная диагностика ошибок ИС МП.</td><td>integration.atol.ru</td></tr>
+        <tr><td><code>UX-02</code></td><td>Порядок действий в ошибках терминалов INPAS и Сбербанка, кнопка «Перезапустить связь с терминалом», перезагрузка ККТ АТОЛ и Штрих-М командой <code>RestartKKT</code>. <span class="badge ok">Сделано в v0.8.3</span></td><td>Обращения точек</td></tr>
+        <tr><td><code>HW-03</code></td><td><b>АТОЛ ДТО 10</b>: прямая интеграция с ТС ПИоТ, объёмно-сортовой учёт и расширенная диагностика ошибок ИС МП. <span class="badge ok">Частично в v0.9.0</span>: расшифровка ошибок маркировки и тега 2106, тесты ОСУ и возврата КМ.</td><td>integration.atol.ru</td></tr>
       </tbody>
     </table>
   </div>
@@ -297,7 +298,7 @@
       <tbody>
         <tr><td><code>API-01</code></td><td>Заморозка OpenAPI 3.1 контракта <code>v1</code> + контрактные тесты обратной совместимости <code>/Execute</code>. <span class="badge ok">Сделано в v0.7.1</span></td><td>Архитектура</td></tr>
         <tr><td><code>LNX-01</code></td><td>Готовые пакеты для <b>Linux POS</b> (<code>.deb</code>, <code>.rpm</code>, <code>systemd</code>, <code>udev</code>-правила без <code>root</code>). <span class="badge ok">Сделано в v0.7.1</span></td><td>Linux POS</td></tr>
-        <tr><td><code>FLT-01</code></td><td>Опциональный <b>мониторинг парка касс</b> для сетей 10–500 точек (ОФД, ресурс ФН, версии прошивок и централизованные окна обновлений). <span class="badge ok">Первый этап — v0.8.0</span></td><td>Сетевой ритейл</td></tr>
+        <tr><td><code>FLT-01</code></td><td>Опциональный <b>мониторинг парка касс</b> для сетей 10–500 точек (ОФД, ресурс ФН, версии прошивок и централизованные окна обновлений). <span class="badge ok">Первый этап — v0.8.0</span> <span class="badge ok">История, уведомления и настройка в веб-интерфейсе кассы — v0.9.0</span></td><td>Сетевой ритейл</td></tr>
       </tbody>
     </table>
   </div>
