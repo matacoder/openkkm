@@ -307,14 +307,22 @@ fn planned_marking_status(type_check: i32, measured: bool) -> u8 {
 }
 
 /// Позиция без AcceptOnBad не регистрируется, если результат проверки КМ (тег 2106) по
-/// таблице 111 приказа ФНС России № ЕД-7-20/662@ отрицателен («[М-]») или значение вне
-/// таблицы: из такого значения никакого вывода о результате проверки не следует.
-/// «[М]» (проверка не выполнена или нет ответа ОИСМ) продажу не блокирует.
+/// таблице 111 приказа ФНС России № ЕД-7-20/662@ отрицателен («[М-]»). «[М]» (проверка
+/// не выполнена или нет ответа ОИСМ) продажу не блокирует. Для значения вне таблицы
+/// вывода о результате нет; оно блокирует продажу, только если по битам таблицы 110
+/// проверка выполнена с отрицательным результатом (как до введения таблицы 111).
 fn marking_result_is_bad(result_2106: u8) -> bool {
-    matches!(
-        marking_check::check_outcome(result_2106),
-        CheckOutcome::Negative | CheckOutcome::Unknown
-    )
+    match marking_check::check_outcome(result_2106) {
+        CheckOutcome::Negative => true,
+        CheckOutcome::Unknown => {
+            let fn_checked = result_2106 & 0x01 != 0;
+            let fn_ok = result_2106 & 0x02 != 0;
+            let oism_checked = result_2106 & 0x04 != 0;
+            let oism_ok = result_2106 & 0x08 != 0;
+            (fn_checked && !fn_ok) || (oism_checked && !oism_ok)
+        }
+        CheckOutcome::Positive | CheckOutcome::NotChecked => false,
+    }
 }
 
 impl ShtrihDriver {
@@ -2018,11 +2026,11 @@ mod tests {
     }
 
     /// Таблица 111: положительная проверка в ФН без ответа ОИСМ (3) — «[М]», продажа идёт;
-    /// значение вне таблицы (12) — без вывода о результате, позиция без AcceptOnBad
-    /// не регистрируется.
+    /// значения вне таблицы: 12 (ОИСМ ответил положительно) проходит, 13 (ФН — отрицательно)
+    /// без AcceptOnBad не регистрируется.
     #[tokio::test]
     async fn marking_result_follows_table_111() {
-        for (raw, registered) in [(0x03u8, true), (0x0C, false)] {
+        for (raw, registered) in [(0x03u8, true), (0x0C, true), (0x0D, false)] {
             let (mut drv, log) = driver_with(Box::new(move |p| {
                 p.starts_with(&CMD_ACCEPT_MARKING)
                     .then(|| vec![0xFF, 0x69, 0x00, raw])
@@ -2110,9 +2118,12 @@ mod tests {
         for bad in [0x01, 0x05, 0x07, 0x11] {
             assert!(marking_result_is_bad(bad), "0x{bad:02X}");
         }
-        // Значения вне таблицы — без вывода о результате, позиция не проходит без AcceptOnBad.
-        for unknown in [0x02, 0x04, 0x08, 0x0C, 0x0D, 0x1F, 0x20, 0xFF] {
-            assert!(marking_result_is_bad(unknown), "0x{unknown:02X}");
+        // Значения вне таблицы: блокируют только при отрицательной проверке по битам.
+        for unknown_bad in [0x04, 0x0D] {
+            assert!(marking_result_is_bad(unknown_bad), "0x{unknown_bad:02X}");
+        }
+        for unknown_pass in [0x02, 0x08, 0x0C, 0x1F, 0x20, 0xFF] {
+            assert!(!marking_result_is_bad(unknown_pass), "0x{unknown_pass:02X}");
         }
     }
 
