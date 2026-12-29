@@ -725,3 +725,69 @@ async fn fleet_status_never_returns_token() -> Result<(), Box<dyn std::error::Er
     }
     Ok(())
 }
+
+fn restart_link(headers: &[(&str, &str)]) -> Request<Body> {
+    let mut b = Request::builder()
+        .method("POST")
+        .uri("/api/devices/999/restart-link");
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    b.body(Body::empty()).unwrap_or_else(|_| unreachable!())
+}
+
+/// Перезапуск связи с терминалом (UAC, службы, USB) защищён как остальные изменяющие
+/// запросы администратора. Устройства №999 нет — до повышения прав дело не доходит.
+#[tokio::test]
+async fn terminal_restart_link_requires_admin_protection() {
+    let (app, mgr) = app_with(|_| {});
+    let token = csrf_token();
+    for origin in ["https://evil.example", "http://localhost.evil.example"] {
+        let r = send(
+            &app,
+            restart_link(&[("Origin", origin), (CSRF_HEADER, token)]),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{origin}");
+    }
+    let r = send(&app, restart_link(&[("Origin", "http://localhost:5893")])).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let r = send(
+        &app,
+        restart_link(&[("Origin", "http://localhost:5893"), (CSRF_HEADER, token)]),
+    )
+    .await;
+    // Windows: устройства нет; другие ОС: перезапуск недоступен.
+    let expected = if cfg!(windows) {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    assert_eq!(r.status(), expected);
+    let body = axum::body::to_bytes(r.into_body(), 64 * 1024)
+        .await
+        .unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().is_some_and(|e| !e.is_empty()), "{v}");
+    if !cfg!(windows) {
+        assert!(v["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("только в Windows")));
+    }
+    mgr.shutdown_all().await;
+
+    let (app, mgr) = app_with(|c| {
+        c.server.auth_user = "admin".into();
+        c.server.auth_password = "secret".into();
+    });
+    let r = send(&app, restart_link(&[])).await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let r = send(
+        &app,
+        restart_link(&[("Authorization", "Basic YWRtaW46d3Jvbmc=")]),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    mgr.shutdown_all().await;
+}

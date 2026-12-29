@@ -3285,6 +3285,88 @@
         "x-internal": true
       }
     },
+    "/api/devices/{num}/restart-link": {
+      "post": {
+        "description": "Только Windows. Если на терминале идёт операция, ответ 409, ничего не перезапускается.\nИначе OpenKKM закрывает своё соединение с терминалом. Затем один запрос UAC:\nперезапуск службы «Dual Connector Service» (если терминал подключён через\nDualConnector на этом компьютере) и USB-устройства COM-порта терминала\n(`pnputil /restart-device`, Windows 10 2004 и новее; компьютер не перезагружается).\nВстроенные (не USB) порты не перезапускаются. После этого OpenKKM переподключается\nи проверяет связь (`DeviceTest`). Признак обязательной сверки итогов сохраняется.\nЕсли связь не восстановлена, в `message` приходит порядок действий вручную.\nИз браузера запрос принимается только со страницы самого сервера с заголовком\nX-OpenKKM-CSRF, по Basic Auth, если задан пароль.",
+        "operationId": "restartTerminalLink",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "num",
+            "required": true,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "link_ok": {
+                      "type": "boolean"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "steps": {
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "ok": {
+                            "type": "boolean"
+                          },
+                          "result": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "result",
+                          "ok"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "steps",
+                    "link_ok",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Перезапуск выполнен (`ok` и `link_ok` — итог), шаги в `steps`"
+          },
+          "400": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "404": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "409": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        },
+        "summary": "Перезапустить связь с банковским терминалом (Windows)",
+        "tags": [
+          "webui"
+        ],
+        "x-internal": true
+      }
+    },
     "/api/diag/archive": {
       "get": {
         "description": "Сведения о системе, конфигурация без секретов, состояние устройств и драйверов, сводка журнала команд без содержимого чеков, обезличенные журналы. Размер не больше 10 МБ. Из браузера — только со страницы самого сервера (Sec-Fetch-Site: same-origin) с заголовком X-OpenKKM-CSRF; программы без Origin — по Basic Auth, если задан пароль.",

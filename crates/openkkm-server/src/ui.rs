@@ -950,6 +950,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             <li><strong>Прямое подключение по Ethernet (LAN).</strong> Если терминал принимает команды по сети, укажите его IP-адрес и порт, например <code>192.168.1.50:5555</code>. Возьмите фактические значения из настроек терминала.</li>
           </ul>
           <p><strong>Проверка связи.</strong> Дождитесь сообщения «Ожидание команды от ККМ» и нажмите «Проверить связь» в карточке терминала. Если не хватает компонентов, проверьте <a href="https://www.inpas.ru/software/dopolnitelnoe-po/" target="_blank" rel="noopener">дополнительное ПО INPAS</a>.</p>
+          <p><strong>Перезапуск связи с терминалом (Windows).</strong> Если терминал перестал отвечать, нажмите в его карточке «Перезапустить связь с терминалом». Во время оплаты OpenKKM откажет и ничего не перезапустит. OpenKKM закроет своё соединение с терминалом и одним запросом прав администратора (окно UAC — нажмите «Да») перезапустит службу «Dual Connector Service» (если терминал работает через DualConnector на этом компьютере) и USB-устройство COM-порта терминала. Компьютер не перезагружается, встроенные порты не трогаются, признак обязательной сверки сохраняется. Затем OpenKKM проверит связь и покажет результат каждого шага, а если связь не восстановилась — порядок действий вручную.</p>
           <p><strong>Оплата по СБП.</strong> Если банк подключил СБП, выберите этот способ в кассовой программе. Покупатель сканирует QR-код. Дождитесь подтверждения оплаты на кассе. При потере связи сначала проверьте результат операции у банка, чтобы не списать деньги дважды.</p>
           <p><strong>Сверка итогов.</strong> В конце дня завершите все оплаты. В карточке кассы нажмите «Закрыть смену + сверка». Эта команда также закрывает кассовую смену. Проверьте отдельно отчёт кассы и результат сверки терминала. При расхождении сохраните оба отчёта для администратора.</p>
         </details>
@@ -1747,6 +1748,7 @@ async function refreshAll(quiet = false) {
 
   currentDevices = data.configs || [];
   const snaps = data.snapshots || [];
+  restartLinkSupported = data.restart_link_supported === true;
 
   // Auto-banner when any device reports a port lock ("Порт занят" / "Отказано в доступе")
   const hasPortConflict = snaps.some(s => {
@@ -1800,11 +1802,97 @@ async function refreshAll(quiet = false) {
           ${isScale ? `<button class="btn sm ok" onclick="quickCmd('GetWeight', ${cfg.num_device})">Взвесить (GetWeight)</button>` : ""}
           ${isScanner ? `<button class="btn sm ok" onclick="quickCmd('ReadBarcode', ${cfg.num_device})">Считать ШК</button>` : ""}
           ${!isScale && !isScanner ? `<button class="btn sm" onclick="quickCmd('${isFiscal ? "GetDataKKT" : "DeviceTest"}', ${cfg.num_device})">${isFiscal ? "Состояние" : "Проверить связь"}</button>` : ""}
+          ${canRestartLink(cfg) ? `<button class="btn sm" id="btn-restart-link-${cfg.num_device}" onclick="restartTerminalLink(${cfg.num_device})"${linkRestartState[cfg.num_device] && linkRestartState[cfg.num_device].running ? " disabled" : ""}>Перезапустить связь с терминалом</button>` : ""}
           <button class="btn sm danger" onclick="removeDevice(${cfg.num_device})">Удалить</button>
         </div>
         <div id="dev-res-${cfg.num_device}">${cardRes}</div>
+        <div id="dev-link-${cfg.num_device}"></div>
       </div>`;
   }).join("");
+  currentDevices.forEach(cfg => renderLinkRestart(cfg.num_device));
+}
+
+// Перезапуск связи с банковским терминалом (Windows): служба DualConnector и USB-порт.
+let restartLinkSupported = false;
+const linkRestartState = {};
+function canRestartLink(cfg) {
+  return restartLinkSupported && cfg.enabled !== false && (cfg.kind === "InpasSmartSale" || cfg.kind === "SberbankPilot");
+}
+function renderLinkRestart(num) {
+  const el = document.getElementById("dev-link-" + num);
+  if (!el) return;
+  el.textContent = "";
+  const st = linkRestartState[num];
+  if (!st) return;
+  const card = document.createElement("div");
+  card.className = "cmd-card" + (st.running ? "" : (st.ok ? " ok" : " err"));
+  const head = document.createElement("div");
+  head.className = "cmd-card-head";
+  const title = document.createElement("div");
+  title.className = "cmd-card-title";
+  if (st.running) {
+    const sp = document.createElement("span");
+    sp.className = "spinner";
+    title.appendChild(sp);
+  }
+  title.appendChild(document.createTextNode(st.running ? "Перезапуск связи с терминалом…" : (st.ok ? "Связь с терминалом восстановлена" : "Перезапуск связи: требуется внимание")));
+  head.appendChild(title);
+  if (!st.running) {
+    const hide = document.createElement("button");
+    hide.className = "btn sm";
+    hide.textContent = "Скрыть";
+    hide.onclick = () => { delete linkRestartState[num]; renderLinkRestart(num); };
+    head.appendChild(hide);
+  }
+  card.appendChild(head);
+  if (st.running) {
+    const hint = document.createElement("div");
+    hint.className = "meta";
+    hint.textContent = "Если Windows покажет окно UAC («Разрешить этому приложению вносить изменения»), нажмите «Да». Не отключайте терминал до завершения.";
+    card.appendChild(hint);
+  }
+  if (Array.isArray(st.steps) && st.steps.length) {
+    const list = document.createElement("ul");
+    list.style.margin = "6px 0";
+    list.style.paddingLeft = "18px";
+    for (const step of st.steps) {
+      const li = document.createElement("li");
+      li.textContent = String(step.name || "") + " — " + (step.ok ? "успешно" : "ошибка") + (step.result ? ": " + String(step.result) : "");
+      if (!step.ok) li.style.color = "var(--err)";
+      list.appendChild(li);
+    }
+    card.appendChild(list);
+  }
+  if (st.message) {
+    const msg = document.createElement("div");
+    msg.className = "meta";
+    msg.style.whiteSpace = "pre-line";
+    msg.textContent = String(st.message);
+    card.appendChild(msg);
+  }
+  el.appendChild(card);
+}
+async function restartTerminalLink(num) {
+  if (linkRestartState[num] && linkRestartState[num].running) return;
+  if (!confirm("Перезапустить связь с терминалом №" + num + "?\n\nOpenKKM закроет соединение с терминалом, перезапустит службу DualConnector и USB-порт терминала (нужны права администратора), затем проверит связь. Не запускайте во время оплаты.")) return;
+  linkRestartState[num] = { running: true };
+  const btn = document.getElementById("btn-restart-link-" + num);
+  if (btn) btn.disabled = true;
+  renderLinkRestart(num);
+  try {
+    const r = await apiFetch("/api/devices/" + encodeURIComponent(num) + "/restart-link", { method: "POST" });
+    const data = await r.json();
+    linkRestartState[num] = { running: false, ok: data.ok === true, steps: data.steps || [], message: data.message || "" };
+    toast(data.ok ? "Связь с терминалом восстановлена" : "Связь с терминалом не восстановлена");
+  } catch (e) {
+    linkRestartState[num] = { running: false, ok: false, steps: [], message: e.message };
+    showFailure(e);
+  } finally {
+    const b = document.getElementById("btn-restart-link-" + num);
+    if (b) b.disabled = false;
+    renderLinkRestart(num);
+    refreshAll(true);
+  }
 }
 
 const deviceCardResults = {};

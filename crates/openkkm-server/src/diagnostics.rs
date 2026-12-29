@@ -176,7 +176,7 @@ fn list_running_processes() -> Vec<RunningProcessInfo> {
 }
 
 #[cfg(windows)]
-fn list_running_windows_services() -> Vec<WindowsServiceInfo> {
+pub(crate) fn list_running_windows_services() -> Vec<WindowsServiceInfo> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -192,7 +192,7 @@ fn list_running_windows_services() -> Vec<WindowsServiceInfo> {
 }
 
 #[cfg(not(windows))]
-fn list_running_windows_services() -> Vec<WindowsServiceInfo> {
+pub(crate) fn list_running_windows_services() -> Vec<WindowsServiceInfo> {
     Vec::new()
 }
 

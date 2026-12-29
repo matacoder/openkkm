@@ -296,6 +296,18 @@ impl Drop for DeviceBusyGuard {
     }
 }
 
+/// Слот занят перезапуском связи с терминалом (освобождается при удалении).
+pub(crate) struct LinkRestartGuard {
+    map: Arc<DashMap<u32, ()>>,
+    num: u32,
+}
+
+impl Drop for LinkRestartGuard {
+    fn drop(&mut self) {
+        self.map.remove(&self.num);
+    }
+}
+
 /// Данные банковской операции из ответа терминала для `RezultProcessing`.
 fn processing_from_response(command: &str, r: &CommandResponse) -> ProcessingResult {
     ProcessingResult {
@@ -878,6 +890,12 @@ enum ActorMsg {
     },
     /// Force-close stale connection and re-run `driver.init()`, returning the real result.
     Reconnect(oneshot::Sender<Result<()>>),
+    /// Перезапуск связи с терминалом: закрыть соединение и не открывать его, пока не придёт
+    /// [`ActorMsg::Resume`] (команды в это время отклоняются). Отказ, если на устройстве
+    /// идёт операция.
+    Suspend(oneshot::Sender<Result<()>>),
+    /// Завершение перезапуска связи: снять приостановку и переподключиться (как `Reconnect`).
+    Resume(oneshot::Sender<Result<()>>),
     /// Поздний результат операции с точным ключом (см.
     /// [`DeviceDriver::take_late_result`]); прочие поздние результаты остаются у актора.
     TakeLateResult {
@@ -1230,6 +1248,8 @@ pub struct DeviceManager {
     active_commands: Arc<std::sync::atomic::AtomicUsize>,
     /// Слот → число команд, переданных актору и ещё не завершённых.
     busy_devices: Arc<DashMap<u32, usize>>,
+    /// Слоты, на которых сейчас выполняется перезапуск связи с терминалом.
+    link_restarts: Arc<DashMap<u32, ()>>,
     /// Настройки безопасности сохранены через Web UI в этом сеансе: пара логин/пароль
     /// конфигурации (в том числе пустая) действует вместо стартовой.
     security_updated: std::sync::atomic::AtomicBool,
@@ -1311,6 +1331,7 @@ impl DeviceManager {
             permit_save_lock: tokio::sync::Mutex::new(()),
             active_commands: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             busy_devices: Arc::new(DashMap::new()),
+            link_restarts: Arc::new(DashMap::new()),
             security_updated: std::sync::atomic::AtomicBool::new(false),
             started_at: Utc::now(),
             takeover_token: std::sync::OnceLock::new(),
@@ -1412,7 +1433,7 @@ impl DeviceManager {
         self.spawn_actor_with_driver(cfg, driver)
     }
 
-    fn spawn_actor_with_driver(
+    pub(crate) fn spawn_actor_with_driver(
         &self,
         cfg: DeviceConfig,
         mut driver: Box<dyn DeviceDriver>,
@@ -1463,6 +1484,13 @@ impl DeviceManager {
             let mut late_stash: Vec<CommandResponse> = Vec::new();
             // В хранилище есть поздние результаты, ждущие записи «исход неизвестен» в журнал.
             let mut late_pending = false;
+            // Идёт перезапуск связи с терминалом: соединение закрыто и не открывается.
+            let mut suspended = false;
+            let suspended_error = move || {
+                OpenKkmError::DeviceInactive(format!(
+                    "Идёт перезапуск связи с терминалом №{num} — повторите команду через минуту"
+                ))
+            };
             let mut in_flight_tick = tokio::time::interval(IN_FLIGHT_POLL);
             in_flight_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -1568,6 +1596,9 @@ impl DeviceManager {
                     break;
                 };
                 match msg {
+                    ActorMsg::Validate { reply, .. } if suspended => {
+                        let _ = reply.send(Err(suspended_error()));
+                    }
                     ActorMsg::Validate { request, reply } => {
                         let _ = reply.send(driver.prepare_check(&request).await);
                     }
@@ -1641,7 +1672,37 @@ impl DeviceManager {
                         let _ = done.send(());
                         break;
                     }
-                    ActorMsg::Reconnect(reply) => {
+                    ActorMsg::Reconnect(reply) if suspended => {
+                        let _ = reply.send(Err(suspended_error()));
+                    }
+                    ActorMsg::Suspend(reply) => {
+                        if driver.operation_in_flight() {
+                            busy_flag.store(true, Ordering::SeqCst);
+                            let _ = reply.send(Err(OpenKkmError::DeviceInactive(format!(
+                                "На устройстве №{num} идёт операция — перезапуск связи отменён"
+                            ))));
+                            continue;
+                        }
+                        driver.reset_connection().await;
+                        suspended = true;
+                        if enabled {
+                            health = DeviceHealth::Offline;
+                        }
+                        let _ = status_tx.send(DeviceStatusSnapshot {
+                            num_device: num,
+                            id_device: driver.config().id_device.clone(),
+                            name: driver.config().name.clone(),
+                            health,
+                            last_error: Some("Идёт перезапуск связи с терминалом".to_string()),
+                            last_ok_at,
+                            total_commands,
+                            failed_commands,
+                            unit_info: driver.list_item(false),
+                        });
+                        let _ = reply.send(Ok(()));
+                    }
+                    ActorMsg::Reconnect(reply) | ActorMsg::Resume(reply) => {
+                        suspended = false;
                         closed.store(false, Ordering::Release);
                         if !enabled {
                             let _ = reply.send(Err(OpenKkmError::DeviceInactive(format!(
@@ -1699,6 +1760,9 @@ impl DeviceManager {
                                 driver.reset_connection().await;
                             }
                             health = DeviceHealth::Disabled;
+                        } else if suspended {
+                            // Соединение откроет завершение перезапуска связи.
+                            health = DeviceHealth::Offline;
                         } else {
                             let init_res = driver.init().await;
                             busy_flag.store(driver.operation_in_flight(), Ordering::SeqCst);
@@ -1726,6 +1790,9 @@ impl DeviceManager {
                             unit_info: driver.list_item(enabled && health == DeviceHealth::Online),
                         });
                         let _ = reply.send(());
+                    }
+                    ActorMsg::Execute { reply, .. } if suspended => {
+                        let _ = reply.send(Err(suspended_error()));
                     }
                     ActorMsg::Execute { request, reply } => {
                         if !enabled {
@@ -2823,6 +2890,71 @@ impl DeviceManager {
             }
         }
         (ok_count, total)
+    }
+
+    /// Настройки устройства из работающего слота.
+    pub(crate) fn device_config(&self, num: u32) -> Option<DeviceConfig> {
+        self.actors.get(&num).map(|h| h.config.clone())
+    }
+
+    /// На устройстве идёт операция: команда передана актору и не завершена или драйвер
+    /// ведёт фоновую операцию (например, оплату на PIN-pad после тайм-аута).
+    pub(crate) fn device_has_operation(&self, num: u32) -> bool {
+        self.busy_devices.get(&num).is_some_and(|n| *n > 0) || self.slot_in_flight(num)
+    }
+
+    /// Занять слот для перезапуска связи; `None` — перезапуск уже выполняется.
+    pub(crate) fn begin_link_restart(&self, num: u32) -> Option<LinkRestartGuard> {
+        match self.link_restarts.entry(num) {
+            dashmap::mapref::entry::Entry::Occupied(_) => None,
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                v.insert(());
+                Some(LinkRestartGuard {
+                    map: Arc::clone(&self.link_restarts),
+                    num,
+                })
+            }
+        }
+    }
+
+    async fn link_msg(
+        &self,
+        num: u32,
+        make: fn(oneshot::Sender<Result<()>>) -> ActorMsg,
+        limit: Duration,
+    ) -> Result<()> {
+        let tx =
+            self.actors.get(&num).map(|h| h.tx.clone()).ok_or_else(|| {
+                OpenKkmError::DeviceNotFound(format!("Устройство №{num} не найдено"))
+            })?;
+        let (rtx, rrx) = oneshot::channel();
+        let answer = tokio::time::timeout(limit, async {
+            tx.send(make(rtx)).await.ok()?;
+            rrx.await.ok()
+        })
+        .await;
+        match answer {
+            Ok(Some(res)) => res,
+            Ok(None) => Err(OpenKkmError::DeviceInactive(format!(
+                "Устройство №{num} не ответило"
+            ))),
+            Err(_) => Err(OpenKkmError::DeviceInactive(format!(
+                "Устройство №{num} не ответило вовремя"
+            ))),
+        }
+    }
+
+    /// Закрыть соединение с устройством до [`Self::resume_device_link`]: COM-порт и
+    /// библиотека терминала освобождаются, команды отклоняются.
+    pub(crate) async fn suspend_device_link(&self, num: u32) -> Result<()> {
+        self.link_msg(num, ActorMsg::Suspend, Duration::from_secs(20))
+            .await
+    }
+
+    /// Снять приостановку и переподключиться к устройству.
+    pub(crate) async fn resume_device_link(&self, num: u32) -> Result<()> {
+        self.link_msg(num, ActorMsg::Resume, Duration::from_secs(90))
+            .await
     }
 
     async fn confirm_dc(url: &str) -> Result<Option<String>> {

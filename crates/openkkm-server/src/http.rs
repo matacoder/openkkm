@@ -614,6 +614,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/Execute/async", post(execute_handler))
         .route("/api/devices", get(list_devices).post(upsert_device))
         .route("/api/devices/{num}", delete(delete_device))
+        .route(
+            "/api/devices/{num}/restart-link",
+            post(restart_terminal_link),
+        )
         .route("/api/discover", post(discover_now))
         .route("/api/diagnostics", get(get_diagnostics))
         .route("/api/diagnostics/fix", post(fix_diagnostics))
@@ -1157,7 +1161,12 @@ async fn list_devices(State(state): State<AppState>) -> Response {
     let mut cfg = state.manager.config_snapshot().await;
     mask_device_secrets(&mut cfg.devices);
     let snaps = state.manager.snapshots();
-    Json(json!({ "configs": cfg.devices, "snapshots": snaps })).into_response()
+    Json(json!({
+        "configs": cfg.devices,
+        "snapshots": snaps,
+        "restart_link_supported": cfg!(windows),
+    }))
+    .into_response()
 }
 
 async fn upsert_device(
@@ -1195,6 +1204,24 @@ async fn delete_device(State(state): State<AppState>, Path(num): Path<u32>) -> R
         )
             .into_response(),
     }
+}
+
+/// Перезапуск связи с банковским терминалом (служба DualConnector и USB-устройство порта).
+async fn restart_terminal_link(State(state): State<AppState>, Path(num): Path<u32>) -> Response {
+    use crate::terminal_restart::RestartRefusal;
+    let report =
+        crate::terminal_restart::restart_terminal_link(Arc::clone(&state.manager), num).await;
+    let status = match report.refusal {
+        None => StatusCode::OK,
+        Some(RestartRefusal::Unsupported | RestartRefusal::NotTerminal) => StatusCode::BAD_REQUEST,
+        Some(RestartRefusal::NotFound) => StatusCode::NOT_FOUND,
+        Some(RestartRefusal::Busy) => StatusCode::CONFLICT,
+    };
+    let mut body = serde_json::to_value(&report).unwrap_or_else(|_| json!({ "ok": false }));
+    if report.refusal.is_some() {
+        body["error"] = json!(report.message);
+    }
+    (status, Json(body)).into_response()
 }
 
 async fn discover_now(State(state): State<AppState>) -> Response {
