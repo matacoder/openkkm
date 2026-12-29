@@ -1200,6 +1200,25 @@ mod tests {
             ),
             (Some("exchange".into()), Some(-5))
         );
+        // Расшифровка кода и порядок действий кассира не мешают разбору.
+        let steps = openkkm_core::acquiring_actions::dualconnector_actions("13").unwrap_or("");
+        assert!(!steps.is_empty());
+        assert_eq!(
+            stage_and_code_from_text(&format!(
+                "Ошибка протокола (INPAS-DC-DLL): INPAS: обмен, код 13 — нет связи DualConnector \
+                 с терминалом (ERROR_CONNECT). Что сделать: {steps}"
+            )),
+            (Some("exchange".into()), Some(13))
+        );
+        assert_eq!(
+            stage_and_code_from_text(&format!(
+                "Исход операции неизвестен, проверьте состояние устройства: INPAS: результат \
+                 операции 1 неизвестен. Не повторяйте операцию до сверки с терминалом \
+                 (stage=exchange, ex=13, st=-, host=-, cr=-). Причина: нет связи DualConnector \
+                 с терминалом (ERROR_CONNECT). Что сделать: {steps}"
+            )),
+            (Some("exchange".into()), Some(13))
+        );
         assert_eq!(
             stage_and_code_from_text("Сбой моста INPAS (stage=worker_timeout)"),
             (Some("worker_timeout".into()), None)

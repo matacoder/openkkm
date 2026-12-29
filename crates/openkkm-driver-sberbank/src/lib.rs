@@ -820,6 +820,16 @@ fn simple_outcome(code: i32, ok_msg: &str, err_msg: String) -> PilotCallOutcome 
     }
 }
 
+/// Текст «PIN-pad не отвечает» с порядком действий кассира: перезагрузить PIN-pad командой
+/// нельзя, коды ошибок связи UPOS здесь не расшифровываются — шаги общие.
+fn pinpad_no_link(text: String) -> String {
+    use openkkm_core::acquiring_actions::{actions, append_actions, FailureClass, TerminalFamily};
+    append_actions(
+        &text,
+        actions(TerminalFamily::SberbankUpos, FailureClass::NoLink),
+    )
+}
+
 fn run_op(lib: &PilotLibrary, op: &PilotOp) -> Result<PilotCallOutcome> {
     match op {
         PilotOp::TestPinpad => {
@@ -827,7 +837,7 @@ fn run_op(lib: &PilotLibrary, op: &PilotOp) -> Result<PilotCallOutcome> {
             Ok(simple_outcome(
                 code,
                 "PIN-pad Сбербанка на связи",
-                format!("PIN-pad не отвечает (код {code})"),
+                pinpad_no_link(format!("PIN-pad не отвечает (код {code})")),
             ))
         }
         PilotOp::Auth {
@@ -1337,10 +1347,10 @@ impl DeviceDriver for SberbankDriver {
         if out.exit_code != 0 {
             return Err(OpenKkmError::Transport {
                 endpoint: "pilot_nt".to_string(),
-                message: format!(
+                message: pinpad_no_link(format!(
                     "PIN-pad Сбербанка не отвечает (TestPinpad код {})",
                     out.exit_code
-                ),
+                )),
             });
         }
         Ok(())
@@ -2064,6 +2074,32 @@ mod tests {
         )?;
         assert_eq!(test.status, ExecuteStatus::Error);
         Ok(())
+    }
+
+    #[test]
+    fn pinpad_no_link_has_steps_without_card_data() {
+        let text = pinpad_no_link("PIN-pad не отвечает (код 3)".into());
+        assert!(
+            text.starts_with(
+                "PIN-pad не отвечает (код 3). Что сделать: 1) проверьте питание и кабель PIN-pad"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("перезагрузите PIN-pad"), "{text}");
+        let resp = CommandResponse::from_error(
+            "DeviceTest",
+            "id",
+            1,
+            &OpenKkmError::Transport {
+                endpoint: "pilot_nt".into(),
+                message: text,
+            },
+        );
+        assert!(
+            resp.message.starts_with("Что сделать: 1) "),
+            "{}",
+            resp.message
+        );
     }
 
     /// Автопоиск pilot_nt — только абсолютные пути из штатных каталогов установки.

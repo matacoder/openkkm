@@ -15,6 +15,7 @@
 //!   can never freeze or crash `openkkm-server.exe`.
 
 use crate::protocol::{ops, tags, validate_reply, SmartSaleMessage};
+use openkkm_core::acquiring_actions as actions;
 use openkkm_core::{OpenKkmError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -511,8 +512,16 @@ impl DualConnectorDllClient {
                 "exchange" => "обмен",
                 _ => "мост",
             };
+            // Код `InitResources`/`Exchange` — по таблице ошибок DualConnector SDK.
+            let decoded = matches!(resp.stage.as_str(), "init" | "exchange")
+                .then(|| {
+                    let code = resp.code.to_string();
+                    actions::dualconnector_error_known(&code)
+                        .map(|desc| (desc, actions::dualconnector_actions(&code)))
+                })
+                .flatten();
             if is_financial && !before {
-                Self::uncertain_diag(
+                let err = Self::uncertain_diag(
                     &op,
                     if resp.stage == "exchange" {
                         "exchange"
@@ -523,11 +532,30 @@ impl DualConnectorDllClient {
                     field("39"),
                     field("15"),
                     field("67"),
-                )
+                );
+                // Пояснение о сверке остаётся первым; расшифровка и порядок действий — после.
+                match (decoded, err) {
+                    (Some((desc, steps)), OpenKkmError::Indeterminate(text)) => {
+                        let text = format!("{text} Причина: {desc}");
+                        OpenKkmError::Indeterminate(match steps {
+                            Some(steps) => actions::append_actions(&text, steps),
+                            None => text,
+                        })
+                    }
+                    (_, err) => err,
+                }
             } else {
+                let text = format!("INPAS: {stage}, код {}", resp.code);
+                let message = match decoded {
+                    Some((desc, Some(steps))) => {
+                        actions::append_actions(&format!("{text} — {desc}"), steps)
+                    }
+                    Some((desc, None)) => format!("{text} — {desc}"),
+                    None => text,
+                };
                 OpenKkmError::Protocol {
                     protocol: "INPAS-DC-DLL".into(),
-                    message: format!("INPAS: {stage}, код {}", resp.code),
+                    message,
                 }
             }
         };
@@ -1113,6 +1141,117 @@ mod tests {
         assert!(
             matches!(res, Err(OpenKkmError::Indeterminate(s)) if s.contains("stage=exchange, ex=-12, st=-, host=-, cr=-"))
         );
+    }
+
+    fn exchange_error(code: i32) -> BridgeResponse {
+        BridgeResponse {
+            ok: false,
+            code,
+            stage: "exchange".to_string(),
+            bad_image_format: false,
+            fields: BTreeMap::new(),
+            ps: None,
+            clr: None,
+            ptr: None,
+        }
+    }
+
+    #[test]
+    fn error_connect_is_decoded_with_steps_for_service_operation() {
+        let mut req = SmartSaleMessage::new();
+        req.set_str(tags::OPERATION_CODE, ops::TEST_LINK);
+        let err = DualConnectorDllClient::parse_bridge_response(&req, exchange_error(13), false)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.starts_with(
+                "Ошибка протокола (INPAS-DC-DLL): INPAS: обмен, код 13 — нет связи \
+                 DualConnector с терминалом (ERROR_CONNECT). Что сделать: 1) проверьте питание"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("5) перезагрузите терминал"), "{err}");
+        // Ответ /Execute: расшифровка — в Error, порядок действий — в Message.
+        let resp = openkkm_core::CommandResponse::from_error(
+            "DeviceTest",
+            "id",
+            1,
+            &OpenKkmError::Protocol {
+                protocol: "INPAS-DC-DLL".into(),
+                message: err
+                    .trim_start_matches("Ошибка протокола (INPAS-DC-DLL): ")
+                    .into(),
+            },
+        );
+        assert!(
+            resp.message.starts_with("Что сделать: 1) "),
+            "{}",
+            resp.message
+        );
+        assert!(!resp.indeterminate);
+        // Неизвестный код — без расшифровки и без шагов, как раньше.
+        let err = DualConnectorDllClient::parse_bridge_response(&req, exchange_error(-12), false)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.ends_with("INPAS: обмен, код -12"), "{err}");
+        // Код конфигурации — шаги по DC Control.
+        let err = DualConnectorDllClient::parse_bridge_response(&req, exchange_error(10), false)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains("(CONFIG_ERROR_DUBLCOMPORTS). Что сделать: 1) откройте DC Control"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn error_connect_in_payment_keeps_reconcile_text_first() -> Result<()> {
+        let mut req = SmartSaleMessage::new();
+        req.set_str(tags::OPERATION_CODE, ops::SALE);
+        req.set_str(tags::AMOUNT, "5000");
+        let err =
+            DualConnectorDllClient::parse_bridge_response(&req, exchange_error(13), true).err();
+        let Some(OpenKkmError::Indeterminate(text)) = err else {
+            return Err(OpenKkmError::Internal(format!(
+                "ожидался Indeterminate: {err:?}"
+            )));
+        };
+        assert!(
+            text.starts_with(
+                "INPAS: результат операции 1 неизвестен. Не повторяйте операцию до сверки с \
+                 терминалом (stage=exchange, ex=13, st=-, host=-, cr=-). Причина: нет связи \
+                 DualConnector с терминалом (ERROR_CONNECT). Что сделать: 1) "
+            ),
+            "{text}"
+        );
+        let resp = openkkm_core::CommandResponse::from_error(
+            "PayByPaymentCard",
+            "id",
+            1,
+            &OpenKkmError::Indeterminate(text),
+        );
+        assert!(resp.indeterminate && resp.requires_reconciliation);
+        assert_eq!(resp.status, openkkm_core::ExecuteStatus::Run);
+        assert!(
+            resp.message
+                .starts_with(openkkm_core::api::INDETERMINATE_HINT),
+            "{}",
+            resp.message
+        );
+        assert!(
+            resp.message.contains(". Что сделать: 1) "),
+            "{}",
+            resp.message
+        );
+        assert!(
+            resp.message.ends_with("; затем выполните сверку итогов"),
+            "{}",
+            resp.message
+        );
+        Ok(())
     }
 
     #[test]

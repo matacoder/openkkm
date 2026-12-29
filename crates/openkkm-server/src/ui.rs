@@ -1077,6 +1077,12 @@ function toast(msg) {
 function esc(s) {
   return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
 }
+// Ошибка с порядком действий («… Что сделать: 1) …; 2) …»): каждый шаг — с новой строки.
+function escSteps(s) {
+  const t = esc(s), mark = "Что сделать:", i = t.indexOf(mark);
+  if (i < 0) return t;
+  return t.slice(0, i) + "<br><b>" + mark + "</b>" + t.slice(i + mark.length).replace(/;?\s+(?=\d\) )/g, "<br>");
+}
 (() => {
   const search = document.getElementById("help-search");
   const status = document.getElementById("help-status");
@@ -1556,7 +1562,7 @@ function commandState(data) {
 function commandNotice(data) {
   const warning = data?.Warning ? `<div role="alert" class="alert-bar error"><b>Внимание!</b> ${esc(data.Warning)}</div>` : "";
   if (data?.Indeterminate) {
-    const reason = data.Error ? `<br><small>${esc(data.Error)}</small>` : "";
+    const reason = data.Error ? `<br><small>${escSteps(data.Error)}</small>` : "";
     return warning + `<div role="alert" class="callout"><b>Исход операции неизвестен — требуется сверка.</b> Чек или оплата могли пройти. Не повторяйте операцию с новым IdCommand: запросите GetRezult по IdCommand <code>${esc(data.IdCommand)}</code> и сверьте последний документ на ККТ и операции терминала.${reason}</div>`;
   }
   const reconcile = data?.RequiresReconciliation ? `<div role="alert" class="callout"><b>Требуется сверка</b> с ККТ/терминалом перед повтором операции.</div>` : "";
@@ -1569,7 +1575,7 @@ function buildDeviceResultHtml(isFiscal, cmd, data, terminal) {
   if (pending || unknown) return {ok:false, html:commandNotice(data)};
   if (!ok) {
     const errText = (data && data.Error) ? data.Error : "Устройство не ответило или вернуло ошибку.";
-    return { ok: false, html: commandNotice(data) + `<div class="alert-bar error" style="margin:0;"><b>Не удалось проверить</b>${esc(errText)}</div>` };
+    return { ok: false, html: commandNotice(data) + `<div class="alert-bar error" style="margin:0;"><b>Не удалось проверить</b>${escSteps(errText)}</div>` };
   }
   const info = data.Info || {};
   const rows = [];
@@ -1785,7 +1791,7 @@ async function refreshAll(quiet = false) {
           </div>
           <span class="badge ${hCls}" style="flex:none;">${esc(health)}</span>
         </div>
-        <div class="meta">Тип: <code>${esc(cfg.kind)}</code> · Транспорт: <code title="${esc(trFull)}">${esc(trShort)}</code>${snap && snap.last_error ? ` · <span style="color:var(--err)">${esc(snap.last_error)}</span>` : ""}</div>
+        <div class="meta">Тип: <code>${esc(cfg.kind)}</code> · Транспорт: <code title="${esc(trFull)}">${esc(trShort)}</code>${snap && snap.last_error ? ` · <span style="color:var(--err)">${escSteps(snap.last_error)}</span>` : ""}</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
           ${isFiscal ? `<button class="btn sm ok" onclick="quickCmd('XReport', ${cfg.num_device})">X-отчёт</button>` : ""}
           ${isFiscal ? `<button class="btn sm" onclick="quickCmd('OfdReport', ${cfg.num_device})">Статус ОФД</button>` : ""}
@@ -1854,7 +1860,7 @@ function renderParsedCommandResult(cmd, data, ms, closeOnClick) {
 
   let bodyHtml = commandNotice(data);
   if (!ok && !pending && !unknown && data && (data.Error || data.Message)) {
-    bodyHtml += `<div class="alert-bar error" style="margin:0;">${esc(data.Error || data.Message)}</div>`;
+    bodyHtml += `<div class="alert-bar error" style="margin:0;">${escSteps(data.Error || data.Message)}</div>`;
   }
 
   const info = data && data.Info;
