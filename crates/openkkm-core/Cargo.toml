@@ -19,6 +19,8 @@ toml.workspace = true
 
 [dev-dependencies]
 uuid.workspace = true
+# Виртуальное время в тестах графика ожидания связи после перезагрузки ККТ.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

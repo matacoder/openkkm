@@ -7,7 +7,7 @@
 openapi: 3.1.0
 info:
   title: OpenKKM HTTP API
-  version: 1.0.2
+  version: 1.0.3
   summary: Локальный кассовый сервер OpenKKM — контракт v1
   description: |-
     Контракт v1 локального HTTP API OpenKKM.
@@ -1052,9 +1052,12 @@ components:
         * `InvalidRequest` — запрос отклонён до выполнения, операция не начиналась: некорректный
           JSON, неверный тип поля, неизвестное имя команды (`Status = 2`), `GetRezult` без
           `IdCommand` (`Status = 3`), недопустимый `IdCommand` или параметры команды;
-        * `ReconciliationRequired` — терминал не начнёт новую операцию до сверки итогов.
+        * `ReconciliationRequired` — терминал не начнёт новую операцию до сверки итогов;
+        * `NotConfirmed` — команда отправлена, устройство на связи, но её действие подтвердить
+          не удалось (`RestartKKT`: перерыва связи после команды не было). Не ошибка ККТ и не
+          неизвестный исход: смена и документы не затронуты.
         Список может расширяться в v1: неизвестное значение обрабатывайте как ошибку без особых признаков.
-      enum: [Indeterminate, IdCommandConflict, DeviceBusy, InvalidRequest, ReconciliationRequired]
+      enum: [Indeterminate, IdCommandConflict, DeviceBusy, InvalidRequest, ReconciliationRequired, NotConfirmed]
       x-extensible-enum: true
     IdCommand:
       type: [string, integer]
