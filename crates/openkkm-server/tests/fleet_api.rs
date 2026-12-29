@@ -657,3 +657,101 @@ async fn save_right_after_test_waits_server_min_gap() -> TestResult {
     h.finish().await;
     Ok(())
 }
+
+/// Ревью: при повреждённом `openkkm.toml` (незакрытая кавычка в строке токена) ошибка
+/// разбора с фрагментом файла — то есть с токеном — возвращалась в ответе `POST /api/fleet`.
+#[tokio::test]
+async fn broken_config_error_does_not_leak_token() -> TestResult {
+    let h = Harness::new()?;
+    let (status, _, _) = h
+        .ui(
+            "POST",
+            "/api/fleet",
+            Some(settings("https://fleet.example.ru", "msk-001", TOKEN)),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    // Кавычка после токена потеряна (например, правка файла вручную).
+    let text = h.config_text();
+    let broken = text.replace(&format!("\"{TOKEN}\""), &format!("\"{TOKEN}"));
+    assert_ne!(text, broken, "строка токена не найдена");
+    std::fs::write(&h.config_path, &broken)?;
+    let (status, v, body) = h
+        .ui("POST", "/api/fleet", Some(json!({"interval_secs": 120})))
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(v["ok"], false);
+    let err = v["error"].as_str().unwrap_or_default();
+    assert!(err.contains("строка "), "{err}");
+    assert!(!body.contains(TOKEN), "{body}");
+    assert!(!body.contains("SECRET-FLEET"), "{body}");
+    // Повреждённый файл не перезаписан, а ни журналы, ни аудит токена не содержат.
+    assert_eq!(h.config_text(), broken);
+    let (_, _, body) = h
+        .ui("POST", "/api/fleet/test", Some(json!({"token": ""})))
+        .await?;
+    assert!(!body.contains(TOKEN), "{body}");
+    assert!(!h.data_text().contains(TOKEN));
+    h.finish().await;
+    Ok(())
+}
+
+/// Ревью: адрес с портом 99999 сохранялся (ручная проверка его пропускала), включалось
+/// ожидание первого ответа, но HTTP-клиент такой адрес не принимает — автоустановка
+/// оставалась заблокированной навсегда. Так же с токеном, недопустимым в заголовке.
+#[tokio::test]
+async fn unsendable_address_or_token_is_not_saved() -> TestResult {
+    let h = Harness::new()?;
+    let before = h.config_text();
+    for (body, needle) in [
+        (
+            settings("https://fleet.example.ru:99999", "msk-001", TOKEN),
+            "server_url",
+        ),
+        (
+            settings(
+                "https://fleet.example.ru",
+                "msk-001",
+                "SECRET-FLEET-TOKEN-0123456789\u{1}abcdef",
+            ),
+            "недопустимые символы",
+        ),
+    ] {
+        let (status, v, text) = h.ui("POST", "/api/fleet", Some(body.clone())).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(
+            v["error"].as_str().is_some_and(|e| e.contains(needle)),
+            "{v}"
+        );
+        assert!(!text.contains("SECRET-FLEET"), "{text}");
+        let (_, v, _) = h.ui("POST", "/api/fleet/test", Some(body)).await?;
+        assert_eq!(v["ok"], false, "{v}");
+    }
+    assert_eq!(h.config_text(), before);
+    assert!(!h.mgr.config_snapshot().await.fleet.enabled);
+    assert!(h.updater.update_window_allows(chrono::Utc::now()));
+    h.finish().await;
+    Ok(())
+}
+
+/// Ревью: две проверки связи подряд получали 429. Теперь вторая ждёт промежутка после
+/// первой (сервер видит не чаще раза в 6 с).
+#[tokio::test]
+async fn two_quick_tests_do_not_hit_rate_limit() -> TestResult {
+    let h = Harness::new()?;
+    let (addr, seen) = fake_fleet_server().await?;
+    let form = settings(&format!("http://{addr}"), "msk-twice", TOKEN);
+    let started = std::time::Instant::now();
+    let (_, a, _) = h.ui("POST", "/api/fleet/test", Some(form.clone())).await?;
+    assert_eq!(a["ok"], true, "{a}");
+    let (_, b, _) = h.ui("POST", "/api/fleet/test", Some(form)).await?;
+    assert_eq!(b["ok"], true, "{b}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(5900),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(requests_from(&seen, "msk-twice"), 2);
+    h.finish().await;
+    Ok(())
+}

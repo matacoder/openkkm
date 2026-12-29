@@ -1112,6 +1112,21 @@ enum WindowPolicy {
     /// Мониторинг включён, ответа сервера парка ещё не было.
     AwaitingFleet,
     Window(openkkm_fleet::window::UpdateWindow),
+    /// Сервер парка прислал некорректное окно: автоустановка запрещена в любое время
+    /// (безопасный отказ).
+    Invalid,
+}
+
+impl WindowPolicy {
+    /// Ограничение по окну из ответа сервера парка: нет окна — без ограничений,
+    /// некорректное окно — запрет.
+    fn from_fleet(window: Option<openkkm_fleet::window::UpdateWindow>) -> Self {
+        match window {
+            None => Self::Unrestricted,
+            Some(w) if w.validate().is_ok() => Self::Window(w),
+            Some(_) => Self::Invalid,
+        }
+    }
 }
 
 /// Окно автоустановки и поколение отправки «пульса», которой разрешено его менять.
@@ -1261,14 +1276,14 @@ impl AutoUpdater {
             if w.generation != generation {
                 return false;
             }
-            w.policy = window.map_or(WindowPolicy::Unrestricted, WindowPolicy::Window);
+            w.policy = WindowPolicy::from_fleet(window);
             true
         })
     }
 
     /// Задать окно автоустановки от сервера парка (`None` — сервер ограничений не задал).
     pub fn set_update_window(&self, window: Option<openkkm_fleet::window::UpdateWindow>) {
-        self.set_window_policy(window.map_or(WindowPolicy::Unrestricted, WindowPolicy::Window));
+        self.set_window_policy(WindowPolicy::from_fleet(window));
     }
 
     /// Снять ограничение окном сервера парка (мониторинг выключен или окно не соблюдается):
@@ -1298,7 +1313,7 @@ impl AutoUpdater {
     pub fn update_window_allows(&self, now: DateTime<Utc>) -> bool {
         match self.window_policy() {
             WindowPolicy::Unrestricted => true,
-            WindowPolicy::AwaitingFleet => false,
+            WindowPolicy::AwaitingFleet | WindowPolicy::Invalid => false,
             WindowPolicy::Window(w) => w.allows(now),
         }
     }
@@ -1307,6 +1322,7 @@ impl AutoUpdater {
         match self.window_policy() {
             WindowPolicy::Unrestricted => None,
             WindowPolicy::AwaitingFleet => Some("ожидается от сервера парка".into()),
+            WindowPolicy::Invalid => Some(crate::fleet::INVALID_WINDOW_LABEL.into()),
             WindowPolicy::Window(w) => Some(w.describe()),
         }
     }
@@ -2082,6 +2098,35 @@ mod tests {
         assert!(!updater.set_fleet_update_window(new, None));
         assert!(updater.set_fleet_update_window(kept, None));
         assert!(updater.update_window_allows(Utc::now()));
+        Ok(())
+    }
+
+    /// Ревью: некорректное окно от сервера парка превращалось в «без ограничений».
+    /// Теперь автоустановка запрещена в любое время (безопасный отказ).
+    #[tokio::test]
+    async fn invalid_fleet_window_blocks_auto_install_at_any_time() -> TestResult {
+        let updater = AutoUpdater::new(auto_cfg());
+        let generation = updater
+            .begin_fleet_window(FleetWindowStart::AwaitFirst)
+            .await;
+        let invalid = openkkm_fleet::window::UpdateWindow {
+            days: vec![],
+            start: "25:00".into(),
+            end: "05:00".into(),
+            utc_offset_minutes: openkkm_fleet::window::MSK_OFFSET_MINUTES,
+        };
+        assert!(updater.set_fleet_update_window(generation, Some(invalid.clone())));
+        for hours in 0..24 {
+            let at = Utc::now() + chrono::Duration::hours(hours);
+            assert!(!updater.update_window_allows(at), "{at}");
+        }
+        assert_eq!(updater.update_window(), None);
+        assert_eq!(
+            updater.status().await.update_window.as_deref(),
+            Some(crate::fleet::INVALID_WINDOW_LABEL)
+        );
+        updater.set_update_window(Some(invalid));
+        assert!(!updater.update_window_allows(Utc::now()));
         Ok(())
     }
 

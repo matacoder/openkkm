@@ -769,6 +769,37 @@ impl std::fmt::Debug for AtolOnlineSettings {
     }
 }
 
+/// Текст ошибки разбора конфигурации без фрагмента файла: в строке может быть токен
+/// (например, `[fleet] token`), а ошибка попадает в журнал и в ответы веб-интерфейса.
+/// Только место (строка, столбец) и описание, в котором значения в кавычках заменены на
+/// `"…"`. Начинается с места или с «: ».
+pub fn toml_error_text(text: &str, e: &toml::de::Error) -> String {
+    let mut message = String::new();
+    let mut quote: Option<char> = None;
+    for ch in e.message().chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => {
+                message.push_str("\"…\"");
+                quote = Some(ch);
+            }
+            None if ch == '\n' || ch == '\r' => message.push(' '),
+            None => message.push(ch),
+        }
+    }
+    let place = e
+        .span()
+        .and_then(|s| text.get(..s.start))
+        .map(|before| {
+            let line = before.matches('\n').count() + 1;
+            let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+            format!(" (строка {line}, столбец {col})")
+        })
+        .unwrap_or_default();
+    format!("{place}: {}", message.trim())
+}
+
 impl AppConfig {
     pub fn load_or_default(path: &Path) -> crate::Result<Self> {
         if !path.exists() {
@@ -793,7 +824,11 @@ impl AppConfig {
             )));
         }
         toml::from_str(&raw).map_err(|e| {
-            crate::OpenKkmError::Storage(format!("Ошибка парсинга конфига {}: {e}", path.display()))
+            crate::OpenKkmError::Storage(format!(
+                "Ошибка парсинга конфига {}{}",
+                path.display(),
+                toml_error_text(&raw, &e)
+            ))
         })
     }
 
@@ -1760,6 +1795,41 @@ fn fleet_is_disabled_by_default() -> Result<(), toml::de::Error> {
     assert!(on.fleet.enabled && on.fleet.send_serial_number && on.fleet.respect_update_window);
     assert_eq!(on.fleet.interval_secs, 120);
     assert_eq!(on.fleet.point_id, "msk-001");
+    Ok(())
+}
+
+/// Ревью: при незакрытой кавычке в строке токена ошибка разбора содержала фрагмент файла
+/// с токеном и уходила в журнал и в ответ `POST /api/fleet`.
+#[test]
+fn config_parse_error_does_not_contain_source_text() -> Result<(), Box<dyn std::error::Error>> {
+    const SECRET: &str = "fleet-secret-token-0123456789";
+    let dir = std::env::temp_dir().join(format!(
+        "openkkm-parse-error-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("openkkm.toml");
+    for body in [
+        format!("[fleet]\nenabled = true\ntoken = \"{SECRET}\npoint_id = \"msk-001\"\n"),
+        format!("[fleet]\ntoken = '{SECRET}\n"),
+        format!("[server]\nport = \"{SECRET}\"\n"),
+        format!("[fleet]\nenabled = \"{SECRET}\"\n"),
+    ] {
+        std::fs::write(&path, &body)?;
+        let err = match AppConfig::load_or_default(&path) {
+            Ok(_) => return Err(format!("файл разобран: {body}").into()),
+            Err(e) => e.to_string(),
+        };
+        assert!(!err.contains(SECRET), "{err}");
+        assert!(!err.contains("fleet-secret"), "{err}");
+        assert!(err.contains("строка "), "{err}");
+        assert!(!err.contains('\n'), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 
