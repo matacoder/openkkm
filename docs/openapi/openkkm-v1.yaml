@@ -301,6 +301,63 @@ paths:
           $ref: '#/components/responses/InternalOk'
         '500':
           $ref: '#/components/responses/InternalError'
+  /api/devices/{num}/restart-link:
+    post:
+      x-internal: true
+      tags: [webui]
+      operationId: restartTerminalLink
+      summary: Перезапустить связь с банковским терминалом (Windows)
+      description: |-
+        Только Windows. Если на терминале идёт операция, ответ 409, ничего не перезапускается.
+        Иначе OpenKKM закрывает своё соединение с терминалом. Затем один запрос UAC:
+        перезапуск службы «Dual Connector Service» (если терминал подключён через
+        DualConnector на этом компьютере) и USB-устройства COM-порта терминала
+        (`pnputil /restart-device`, Windows 10 2004 и новее; компьютер не перезагружается).
+        Встроенные (не USB) порты не перезапускаются. После этого OpenKKM переподключается
+        и проверяет связь (`DeviceTest`). Признак обязательной сверки итогов сохраняется.
+        Если связь не восстановлена, в `message` приходит порядок действий вручную.
+        Из браузера запрос принимается только со страницы самого сервера с заголовком
+        X-OpenKKM-CSRF, по Basic Auth, если задан пароль.
+      parameters:
+        - name: num
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 0
+      responses:
+        '200':
+          description: Перезапуск выполнен (`ok` и `link_ok` — итог), шаги в `steps`
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, steps, link_ok, message]
+                properties:
+                  ok:
+                    type: boolean
+                  link_ok:
+                    type: boolean
+                  message:
+                    type: string
+                  steps:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, result, ok]
+                      properties:
+                        name:
+                          type: string
+                        result:
+                          type: string
+                        ok:
+                          type: boolean
+        '400':
+          $ref: '#/components/responses/InternalError'
+        '404':
+          $ref: '#/components/responses/InternalError'
+        '409':
+          $ref: '#/components/responses/InternalError'
   /api/discover:
     post:
       x-internal: true

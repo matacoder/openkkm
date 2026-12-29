@@ -15,6 +15,7 @@ pub mod port_conflict;
 pub mod service;
 pub mod swagger;
 pub mod telemetry;
+pub mod terminal_restart;
 pub mod tls;
 pub mod tray;
 pub mod ui;

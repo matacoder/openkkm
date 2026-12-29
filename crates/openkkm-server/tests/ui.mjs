@@ -189,3 +189,51 @@ test("Диагностический архив скачивается с CSRF-�
   assert.match(failures[0],/CSRF/);
   assert.equal(btn.disabled,false);
 });
+
+test("Перезапуск связи с терминалом: кнопка блокируется, шаги выводятся как текст",async()=>{
+  const ctx=vm.createContext({});
+  vm.runInContext(section("let restartLinkSupported","const deviceCardResults"),ctx);
+  // Кнопка только у терминалов и только когда сервер в Windows.
+  assert.equal(ctx.canRestartLink({kind:"InpasSmartSale"}),false);
+  vm.runInContext("restartLinkSupported=true",ctx);
+  assert.equal(ctx.canRestartLink({kind:"InpasSmartSale"}),true);
+  assert.equal(ctx.canRestartLink({kind:"InpasSmartSale",enabled:false}),false);
+  assert.equal(ctx.canRestartLink({kind:"Atol5"}),false);
+  const make=tag=>{
+    const el={tag,children:[],style:{},className:"",_text:"",
+      appendChild(c){this.children.push(c);return c;},
+      set textContent(v){this._text=String(v);this.children=[];},
+      get textContent(){return this._text+this.children.map(c=>c.textContent).join("");},
+      set innerHTML(_){throw new Error("innerHTML запрещён");}};
+    return el;
+  };
+  const box=make("div"), btn={disabled:false};
+  ctx.document={
+    getElementById:id=>id==="dev-link-7"?box:(id==="btn-restart-link-7"?btn:null),
+    createElement:make,
+    createTextNode:t=>({textContent:String(t)})
+  };
+  ctx.confirm=()=>true;
+  const toasts=[]; ctx.toast=m=>toasts.push(m); ctx.showFailure=()=>{}; ctx.refreshAll=()=>{};
+  let release;
+  ctx.apiFetch=async(url,opts)=>{
+    assert.equal(url,"/api/devices/7/restart-link");
+    assert.equal(opts.method,"POST");
+    assert.equal(btn.disabled,true);
+    assert.match(box.textContent,/Перезапуск связи с терминалом…/);
+    await new Promise(r=>{release=r;});
+    return {json:async()=>({ok:false,link_ok:false,message:"1. Отключите кабель <img src=x>",
+      steps:[{name:"Перезапуск USB-устройства COM5",ok:false,result:"<b>код 5</b>"}]})};
+  };
+  const run=ctx.restartTerminalLink(7);
+  await new Promise(r=>setImmediate(r));
+  // Повторное нажатие во время перезапуска игнорируется.
+  await ctx.restartTerminalLink(7);
+  release();
+  await run;
+  assert.equal(btn.disabled,false);
+  const text=box.textContent;
+  assert.ok(text.includes("<b>код 5</b>") && text.includes("<img src=x>"));
+  assert.ok(text.includes("Перезапуск USB-устройства COM5 — ошибка"));
+  assert.deepEqual(toasts,["Связь с терминалом не восстановлена"]);
+});
