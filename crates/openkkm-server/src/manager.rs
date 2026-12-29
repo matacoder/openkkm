@@ -3194,6 +3194,47 @@ impl DeviceManager {
         res
     }
 
+    /// Выполнить команду только чтения (проверку связи после перезапуска) именно на
+    /// экземпляре актора `generation`: если слот заменён, команда не отправляется (ошибка),
+    /// и отчёт не подтвердит связь с другим устройством. Ответ — не позже `limit`.
+    pub(crate) async fn execute_on_generation(
+        &self,
+        num: u32,
+        generation: u64,
+        req: CommandRequest,
+        limit: Duration,
+    ) -> Result<CommandResponse> {
+        if !is_read_only_command(&req.command) {
+            return Err(OpenKkmError::InvalidRequest(format!(
+                "Команда {} не может выполняться в обход журнала команд",
+                req.command
+            )));
+        }
+        let tx = self.actor_tx(num, generation)?;
+        let _busy = DeviceBusyGuard::new(&self.busy_devices, num);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let answer = tokio::time::timeout(limit, async {
+            tx.send(ActorMsg::Execute {
+                request: Box::new(req),
+                reply: reply_tx,
+            })
+            .await
+            .ok()?;
+            reply_rx.await.ok()
+        })
+        .await;
+        match answer {
+            Ok(Some(res)) => res,
+            Ok(None) => Err(OpenKkmError::DeviceInactive(format!(
+                "Устройство №{num} не ответило"
+            ))),
+            Err(_) => Err(OpenKkmError::DeviceInactive(format!(
+                "Устройство №{num} не ответило за {} с",
+                limit.as_secs()
+            ))),
+        }
+    }
+
     async fn confirm_dc(url: &str) -> Result<Option<String>> {
         use openkkm_driver_inpas::{
             dualconnector::DualConnectorHttpClient,

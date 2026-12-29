@@ -11,6 +11,7 @@ use openkkm_core::config::{DeviceKind, TransportConfig};
 use openkkm_core::driver::DeviceHealth;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::time::Duration;
 use sysinfo::{ProcessesToUpdate, System};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,11 +181,10 @@ pub(crate) fn list_running_windows_services() -> Vec<WindowsServiceInfo> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let Ok(out) = std::process::Command::new("sc")
-        .args(["query", "type=", "service", "state=", "all"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
+    let mut cmd = std::process::Command::new(system32_exe("sc.exe"));
+    cmd.args(["query", "type=", "service", "state=", "all"])
+        .creation_flags(CREATE_NO_WINDOW);
+    let Ok(out) = output_within(&mut cmd, SC_QUERY_LIMIT) else {
         return Vec::new();
     };
     let text = decode_windows_console(&out.stdout);
@@ -194,6 +194,70 @@ pub(crate) fn list_running_windows_services() -> Vec<WindowsServiceInfo> {
 #[cfg(not(windows))]
 pub(crate) fn list_running_windows_services() -> Vec<WindowsServiceInfo> {
     Vec::new()
+}
+
+/// Предел ожидания `sc query` (без прав администратора).
+#[cfg(windows)]
+const SC_QUERY_LIMIT: Duration = Duration::from_secs(15);
+
+/// Полный путь к программе из `%SystemRoot%\System32` (не зависит от `PATH`).
+#[cfg(windows)]
+pub(crate) fn system32_exe(name: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    std::path::Path::new(&root).join("System32").join(name)
+}
+
+/// Выполнить дочерний процесс не дольше `limit` и собрать его вывод. Если процесс не
+/// завершился вовремя, он принудительно завершается (`kill`) и возвращается ошибка:
+/// ожидающий поток никогда не зависает (отмена `spawn_blocking` процесс не завершает,
+/// поэтому срок соблюдается здесь).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn output_within(
+    cmd: &mut std::process::Command,
+    limit: Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    fn reader<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Не удалось запустить процесс: {e}"))?;
+    let out = reader(child.stdout.take());
+    let err = reader(child.stderr.take());
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // Потоки чтения не ожидаются: канал мог унаследовать порождённый процесс.
+                return Err(format!(
+                    "Процесс не завершился за {} с и был остановлен",
+                    limit.as_secs_f32().ceil()
+                ));
+            }
+        }
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
+    })
 }
 
 #[cfg(windows)]
@@ -211,7 +275,8 @@ fn parse_sc_query_output(text: &str) -> Vec<WindowsServiceInfo> {
     let mut services = Vec::new();
     let mut cur_name: Option<String> = None;
     let mut cur_display = String::new();
-    let mut cur_running = true;
+    // Без строки состояния служба считается неработающей.
+    let mut cur_running = false;
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -228,14 +293,14 @@ fn parse_sc_query_output(text: &str) -> Vec<WindowsServiceInfo> {
             }
             cur_name = Some(rest.trim().to_string());
             cur_display.clear();
-            cur_running = true;
+            cur_running = false;
         } else if let Some(rest) = line
             .strip_prefix("DISPLAY_NAME:")
             .or_else(|| line.strip_prefix("ОТОБРАЖАЕМОЕ_ИМЯ:"))
         {
             cur_display = rest.trim().to_string();
-        } else if line.contains("STOPPED") || line.contains("ОСТАНОВЛЕНА") {
-            cur_running = false;
+        } else if let Some(running) = sc_state_running(line) {
+            cur_running = running;
         }
     }
     if let Some(prev) = cur_name {
@@ -246,6 +311,29 @@ fn parse_sc_query_output(text: &str) -> Vec<WindowsServiceInfo> {
         });
     }
     services
+}
+
+/// Строка состояния `sc query` (`STATE : 4  RUNNING`, `СОСТОЯНИЕ : 1  STOPPED`): код и имя
+/// состояния выводятся одинаково во всех языках Windows. `Some(true)` — только `RUNNING`
+/// (запуск, остановка и пауза — не «работает»).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn sc_state_running(line: &str) -> Option<bool> {
+    const STATES: [&str; 7] = [
+        "STOPPED",
+        "START_PENDING",
+        "STOP_PENDING",
+        "RUNNING",
+        "CONTINUE_PENDING",
+        "PAUSE_PENDING",
+        "PAUSED",
+    ];
+    let (_, value) = line.split_once(':')?;
+    let mut tokens = value.split_whitespace();
+    let code: u32 = tokens.next()?.parse().ok()?;
+    let state = tokens.next()?;
+    STATES
+        .contains(&state)
+        .then_some(code == 4 && state == "RUNNING")
 }
 
 /// Classify a serial-port open error message (supports Russian and English Windows locales).
@@ -1805,6 +1893,61 @@ DISPLAY_NAME: INPAS Dual Connector Service
         assert!(svcs[0].running);
         assert_eq!(svcs[1].name, "DualConnectorService");
         assert_eq!(svcs[1].display_name, "INPAS Dual Connector Service");
+        assert!(svcs[1].running);
+    }
+
+    #[test]
+    fn stopped_and_pending_services_are_not_running() {
+        let sample = "\
+SERVICE_NAME: DCService
+DISPLAY_NAME: Dual Connector Service RUNNING
+        TYPE               : 10  WIN32_OWN_PROCESS
+        STATE              : 1  STOPPED
+        WIN32_EXIT_CODE    : 0  (0x0)
+
+ИМЯ_СЛУЖБЫ: Pending
+ОТОБРАЖАЕМОЕ_ИМЯ: Запускается
+        СОСТОЯНИЕ         : 2  START_PENDING
+
+SERVICE_NAME: NoState
+DISPLAY_NAME: Без строки состояния
+";
+        let svcs = parse_sc_query_output(sample);
+        assert_eq!(svcs.len(), 3);
+        assert!(svcs.iter().all(|s| !s.running), "{svcs:?}");
+        assert_eq!(sc_state_running("STATE : 4  RUNNING"), Some(true));
+        assert_eq!(sc_state_running("WIN32_EXIT_CODE : 0  (0x0)"), None);
+    }
+
+    /// Дочерний процесс, превысивший срок, завершается принудительно.
+    #[cfg(windows)]
+    #[test]
+    fn child_process_over_limit_is_killed() {
+        use std::os::windows::process::CommandExt;
+        let started = std::time::Instant::now();
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep 30",
+        ])
+        .creation_flags(0x0800_0000);
+        let res = output_within(&mut cmd, Duration::from_millis(700));
+        assert!(
+            res.as_ref().is_err_and(|e| e.contains("остановлен")),
+            "{res:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        let mut quick = std::process::Command::new(system32_exe("cmd.exe"));
+        quick.args(["/C", "echo ok"]).creation_flags(0x0800_0000);
+        let out = output_within(&mut quick, Duration::from_secs(20));
+        assert!(
+            out.is_ok_and(
+                |o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("ok")
+            )
+        );
     }
 
     #[test]
