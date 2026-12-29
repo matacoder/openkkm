@@ -14,7 +14,9 @@ use openkkm_core::config::{AtolDeviceSettings, DeviceConfig};
 use openkkm_core::driver::DeviceDriver;
 use openkkm_core::marking::parse_marking_code;
 use openkkm_core::money;
-use openkkm_core::reboot::{self, RebootSchedule, RebootWaiter, MANUAL_REBOOT_STEPS};
+use openkkm_core::reboot::{
+    self, RebootSchedule, RebootVerdict, RebootWaiter, MANUAL_REBOOT_STEPS,
+};
 use openkkm_core::{OpenKkmError, Result};
 use openkkm_transport::ByteTransport;
 use serde_json::{json, Value};
@@ -1015,13 +1017,13 @@ impl Atol5Driver {
                 )));
             }
             let result = match s.device_reboot() {
-                Ok(()) => Ok(Value::Null),
-                // Связь пропала во время команды: ККТ, скорее всего, уже перезагружается —
-                // исход проверяется ожиданием связи.
+                Ok(()) => Ok(Value::Bool(false)),
+                // Связь пропала во время команды: ККТ, возможно, уже перезагружается, а
+                // возможно, команда до неё не дошла — исход проверяется ожиданием связи.
                 Err(OpenKkmError::FiscalDevice {
                     code: dto10::LIBFPTR_ERROR_NO_CONNECTION,
                     ..
-                }) => Ok(Value::Null),
+                }) => Ok(Value::Bool(true)),
                 Err(e) => Err(e),
             };
             s.close();
@@ -1030,17 +1032,42 @@ impl Atol5Driver {
         .await;
         // Состояние ККТ после перезагрузки (и после неудачной попытки) определяется заново.
         self.connection_changed();
-        sent?;
-        tracing::warn!("АТОЛ: ККТ отправлена на перезагрузку, ожидание связи");
+        // Любая ошибка, кроме «нет связи», — ошибка без ожидания связи.
+        let no_connection_at_call = sent? == Value::Bool(true);
+        tracing::warn!(
+            no_connection_at_call,
+            "АТОЛ: ККТ отправлена на перезагрузку, ожидание связи"
+        );
+        // «Нет связи» в ответ на сам вызов перерывом связи не считается: им может быть и
+        // кратковременный сбой линии, при котором команда до ККТ не дошла. Перезагрузка
+        // подтверждается, только если после вызова хотя бы одна проверка не прошла, а затем
+        // ККТ ответила (см. `openkkm_core::reboot`). ККТ, ответившая и на раннюю проверку, и
+        // на первую попытку по графику, не перезагружалась — она не успела бы загрузиться.
         let mut waiter = RebootWaiter::new(self.reboot_schedule, timeout);
         while waiter.next_attempt().await {
-            let probe = self
+            let answered = self
                 .dispatch_json(&json!({ "type": "getDeviceStatus" }), REBOOT_PROBE_TIMEOUT)
-                .await;
-            if probe.is_ok() {
-                return Ok(reboot::back_message("АТОЛ", waiter.elapsed()));
+                .await
+                .is_ok();
+            if !answered {
+                self.connection_changed();
             }
-            self.connection_changed();
+            match waiter.record(answered) {
+                Some(RebootVerdict::Back) => {
+                    return Ok(reboot::back_message("АТОЛ", waiter.elapsed()));
+                }
+                Some(RebootVerdict::NoGap) => {
+                    tracing::warn!("АТОЛ: после команды перезагрузки перерыва связи не было");
+                    let note = if no_connection_at_call {
+                        " — драйвер ККТ сообщил «нет связи» во время команды перезагрузки, \
+                         поэтому команда, вероятно, до ККТ не дошла"
+                    } else {
+                        ""
+                    };
+                    return Err(reboot::no_gap_error("АТОЛ", waiter.elapsed(), note));
+                }
+                None => {}
+            }
         }
         Err(reboot::not_back_error("АТОЛ", waiter.elapsed()))
     }
@@ -6023,6 +6050,7 @@ mod tests {
 
     /// Короткий график ожидания связи после перезагрузки для тестов.
     const FAST_REBOOT: RebootSchedule = RebootSchedule {
+        early_probe: Some(Duration::from_millis(2)),
         initial_wait: Duration::from_millis(5),
         interval: Duration::from_millis(5),
         attempts: 4,
@@ -6046,12 +6074,25 @@ mod tests {
 
     /// ККТ под ДТО 10 для проверки RestartKKT: `receipt` — тип открытого чека,
     /// `back_after` — с какого по счёту запроса состояния после перезагрузки ККТ отвечает
-    /// (`usize::MAX` — не отвечает). Журнал — все вызовы заглушки.
+    /// (`usize::MAX` — не отвечает; `0` и `1` — отвечает без перерыва). Журнал — все вызовы
+    /// заглушки.
     fn reboot_driver(
         id: &str,
         serial: &'static str,
         receipt: u32,
         back_after: usize,
+    ) -> (Atol5Driver, Arc<std::sync::Mutex<Vec<String>>>) {
+        reboot_driver_with(id, serial, receipt, back_after, None)
+    }
+
+    /// То же, но `libfptr_device_reboot` возвращает ошибку с кодом `reboot_error` — ККТ при
+    /// этом не перезагружается (команда до неё не дошла).
+    fn reboot_driver_with(
+        id: &str,
+        serial: &'static str,
+        receipt: u32,
+        back_after: usize,
+        reboot_error: Option<i32>,
     ) -> (Atol5Driver, Arc<std::sync::Mutex<Vec<String>>>) {
         use std::sync::atomic::AtomicUsize;
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -6065,6 +6106,12 @@ mod tests {
             match kind {
                 FAKE_RECEIPT_TYPE => Ok(json!({"receiptType": receipt})),
                 FAKE_REBOOT => {
+                    if let Some(code) = reboot_error {
+                        return Err(OpenKkmError::FiscalDevice {
+                            code,
+                            message: "Ошибка перезагрузки".into(),
+                        });
+                    }
                     rebooted.store(true, Ordering::SeqCst);
                     Ok(Value::Null)
                 }
@@ -6156,9 +6203,66 @@ mod tests {
         assert_eq!(sent(&log, FAKE_REBOOT), 1, "перезагрузка не повторяется");
         assert_eq!(
             sent(&log, "getDeviceStatus"),
-            FAST_REBOOT.attempts as usize,
-            "попытки связи — по графику"
+            FAST_REBOOT.attempts as usize + 1,
+            "ранняя проверка и попытки связи — по графику"
         );
+    }
+
+    /// ККТ отвечала на каждую проверку без перерыва связи: перезагрузка не подтверждена —
+    /// `NotConfirmed` (не успех и не «ККТ не отвечает»), проверок — две.
+    #[tokio::test]
+    async fn restart_kkt_without_gap_is_not_confirmed() {
+        let (mut drv, log) = reboot_driver("atol-reboot-nogap", "00106700000093-reboot", 0, 1);
+        let res = drv.execute(&restart_request(false)).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::NotConfirmed(m))
+                if m.contains("перерыва связи не было") && !m.contains("нет связи")),
+            "{res:?}"
+        );
+        assert_eq!(sent(&log, FAKE_REBOOT), 1);
+        assert_eq!(sent(&log, "getDeviceStatus"), 2, "ранняя проверка и первая попытка");
+    }
+
+    /// `libfptr_device_reboot` вернул «нет связи», а ККТ затем отвечала без перерыва: «нет
+    /// связи» в ответ на сам вызов перерывом не считается — перезагрузка не подтверждена, в
+    /// тексте — что команда, вероятно, не дошла.
+    #[tokio::test]
+    async fn restart_kkt_no_connection_then_continuous_answers_is_not_confirmed() {
+        let (mut drv, log) = reboot_driver_with(
+            "atol-reboot-nc",
+            "00106700000094-reboot",
+            0,
+            1,
+            Some(dto10::LIBFPTR_ERROR_NO_CONNECTION),
+        );
+        let res = drv.execute(&restart_request(false)).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::NotConfirmed(m))
+                if m.contains("перерыва связи не было") && m.contains("не дошла")),
+            "{res:?}"
+        );
+        assert_eq!(sent(&log, FAKE_REBOOT), 1, "перезагрузка не повторяется");
+        assert_eq!(sent(&log, "getDeviceStatus"), 2);
+    }
+
+    /// Ошибка `libfptr_device_reboot`, кроме «нет связи»: ошибка без ожидания связи.
+    #[tokio::test]
+    async fn restart_kkt_other_error_fails_without_waiting() {
+        let (mut drv, log) = reboot_driver_with(
+            "atol-reboot-err",
+            "00106700000095-reboot",
+            0,
+            1,
+            Some(dto10::LIBFPTR_ERROR_NO_CONNECTION + 1000),
+        );
+        let res = drv.execute(&restart_request(false)).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::FiscalDevice { code, .. })
+                if *code == dto10::LIBFPTR_ERROR_NO_CONNECTION + 1000),
+            "{res:?}"
+        );
+        assert_eq!(sent(&log, FAKE_REBOOT), 1);
+        assert_eq!(sent(&log, "getDeviceStatus"), 0, "ожидания связи нет");
     }
 
     /// Прямой протокол: официальной команды перезагрузки нет — UnsupportedCommand.

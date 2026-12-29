@@ -10,7 +10,9 @@ use openkkm_core::api::{CommandRequest, CommandResponse, KktInfo, RegisterItem, 
 use openkkm_core::config::{DeviceConfig, ShtrihDeviceSettings};
 use openkkm_core::driver::DeviceDriver;
 use openkkm_core::marking::extract_unified_marking_code;
-use openkkm_core::reboot::{self, RebootSchedule, RebootWaiter, MANUAL_REBOOT_STEPS};
+use openkkm_core::reboot::{
+    self, RebootSchedule, RebootVerdict, RebootWaiter, MANUAL_REBOOT_STEPS,
+};
 use openkkm_core::tlv::{encode_tlv_list, tags, TlvField};
 use openkkm_core::{OpenKkmError, Result};
 use openkkm_transport::ByteTransport;
@@ -421,9 +423,11 @@ impl ShtrihDriver {
     ///
     /// Перед командой читается состояние (`0x10`): открыт документ, идёт печать или состояние
     /// не прочитано — перезагрузка не выполняется. Закрытая смена не требуется: перезагрузка
-    /// смену не закрывает. Кадр отправляется без ожидания ответа, порт закрывается, затем
-    /// связь восстанавливается по графику производителя (10 с, далее каждые 5 с) в пределах
-    /// тайм-аута команды. Команда перезагрузки не повторяется.
+    /// смену не закрывает. Кадр отправляется без ожидания ответа, порт закрывается. Сбой
+    /// ENQ/NAK или записи кадра — ошибка без ожидания связи. После записанного кадра — ранняя
+    /// проверка через 3 с и восстановление связи по графику производителя (10 с, далее каждые
+    /// 5 с) в пределах тайм-аута команды; «перезагружена» — только если был перерыв связи
+    /// (см. [`openkkm_core::reboot`]). Команда перезагрузки не повторяется.
     async fn restart_kkt(&mut self, timeout: Duration) -> Result<String> {
         let mut cmd = Vec::with_capacity(5);
         cmd.push(CMD_SHORT_STATUS);
@@ -453,28 +457,42 @@ impl ShtrihDriver {
         // ККТ уходит в перезагрузку: соединение закрывается в любом случае.
         self.transport.disconnect().await;
         self.cached_info.session_state = 0;
+        // Ожидание связи начинается только после полностью записанного кадра. Сбой ENQ/NAK до
+        // кадра или сбой записи самого кадра — ошибка без ожидания: команда до ККТ, скорее
+        // всего, не дошла, и рабочая ККТ ответила бы на опрос, дав ложное «перезагружена».
         if let Err(e) = sent {
-            if !matches!(e, OpenKkmError::Indeterminate(_)) {
-                return Err(OpenKkmError::DeviceInactive(format!(
-                    "Штрих-М: ККТ не приняла команду перезагрузки ({e}) — перезагрузка не \
-                     выполнялась. Проверьте связь с ККТ и повторите. Если ККТ не отвечает — \
-                     {MANUAL_REBOOT_STEPS}"
-                )));
-            }
-            tracing::warn!(error = %e, "Штрих-М: кадр перезагрузки, возможно, не дошёл");
+            let what = if matches!(e, OpenKkmError::Indeterminate(_)) {
+                "кадр команды перезагрузки не записан в порт полностью"
+            } else {
+                "ККТ не приняла команду перезагрузки"
+            };
+            return Err(OpenKkmError::DeviceInactive(format!(
+                "Штрих-М: {what} ({e}) — команда перезагрузки не отправлена, ожидание связи не \
+                 выполнялось. Проверьте кабель USB/COM или сеть и выполните GetDataKKT: если ККТ \
+                 отвечает, повторите RestartKKT; если не отвечает — {MANUAL_REBOOT_STEPS}"
+            )));
         }
         tracing::warn!("Штрих-М: ККТ отправлена на перезагрузку, ожидание связи");
 
         let mut waiter = RebootWaiter::new(self.reboot_schedule, timeout);
         while waiter.next_attempt().await {
-            let back = match self.transport.ensure_connected(1).await {
-                Ok(()) => self.refresh_short_status(REBOOT_PROBE_TIMEOUT).await,
-                Err(e) => Err(e),
+            let answered = match self.transport.ensure_connected(1).await {
+                Ok(()) => self.refresh_short_status(REBOOT_PROBE_TIMEOUT).await.is_ok(),
+                Err(_) => false,
             };
-            if back.is_ok() {
-                return Ok(reboot::back_message("Штрих-М", waiter.elapsed()));
+            if !answered {
+                self.transport.disconnect().await;
             }
-            self.transport.disconnect().await;
+            match waiter.record(answered) {
+                Some(RebootVerdict::Back) => {
+                    return Ok(reboot::back_message("Штрих-М", waiter.elapsed()));
+                }
+                Some(RebootVerdict::NoGap) => {
+                    tracing::warn!("Штрих-М: после команды перезагрузки перерыва связи не было");
+                    return Err(reboot::no_gap_error("Штрих-М", waiter.elapsed(), ""));
+                }
+                None => {}
+            }
         }
         Err(reboot::not_back_error("Штрих-М", waiter.elapsed()))
     }
@@ -2248,10 +2266,29 @@ mod tests {
     /// ККТ, которая после кадра перезагрузки не отвечает ни на что `silent_enq` запросов ENQ
     /// (перезагрузка), затем снова работает. Журнал: (момент виртуального времени, байты).
     fn rebooting_kkt(mode: u8, silent_enq: usize) -> (ShtrihDriver, FrameLog) {
+        rebooting_kkt_with(mode, silent_enq, SendFault::None)
+    }
+
+    /// Сбой отправки команды перезагрузки.
+    #[derive(Clone, Copy, PartialEq)]
+    enum SendFault {
+        None,
+        /// После чтения состояния ККТ не отвечает на ENQ (рукопожатие перед кадром).
+        EnqAfterStatus,
+        /// Запись кадра перезагрузки в порт завершается ошибкой.
+        FrameWrite,
+    }
+
+    fn rebooting_kkt_with(
+        mode: u8,
+        silent_enq: usize,
+        fault: SendFault,
+    ) -> (ShtrihDriver, FrameLog) {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let log = Arc::new(Mutex::new(Vec::new()));
         let lc = Arc::clone(&log);
         let rebooted = AtomicBool::new(false);
+        let status_read = AtomicBool::new(false);
         let silent = AtomicUsize::new(silent_enq);
         let mock = MockTransport::with_responder("shtrih-reboot", move |w| {
             if let Ok(mut g) = lc.lock() {
@@ -2262,6 +2299,9 @@ mod tests {
                 return vec![];
             }
             if w == [protocol::ENQ] {
+                if fault == SendFault::EnqAfterStatus && status_read.load(Ordering::SeqCst) {
+                    return vec![MockAction::Timeout];
+                }
                 let left = silent.load(Ordering::SeqCst);
                 if rebooted.load(Ordering::SeqCst) && left > 0 {
                     silent.store(left - 1, Ordering::SeqCst);
@@ -2272,7 +2312,10 @@ mod tests {
             if w.first() == Some(&protocol::STX) && w.len() >= 4 {
                 let payload = &w[2..w.len() - 1];
                 let resp = match payload {
-                    [CMD_SHORT_STATUS, ..] => short_status(mode, 0x82),
+                    [CMD_SHORT_STATUS, ..] => {
+                        status_read.store(true, Ordering::SeqCst);
+                        short_status(mode, 0x82)
+                    }
                     _ => default_response(payload),
                 };
                 let mut out = vec![protocol::ACK];
@@ -2281,7 +2324,25 @@ mod tests {
             }
             vec![]
         });
+        if fault == SendFault::FrameWrite {
+            mock.fail_write_of(REBOOT_FRAME.to_vec());
+        }
         (ShtrihDriver::new(cfg(), Box::new(mock)), log)
+    }
+
+    /// Моменты проверок связи после кадра перезагрузки: первый ENQ каждой серии.
+    fn probe_times(log: &[(tokio::time::Instant, Vec<u8>)]) -> Vec<Duration> {
+        let Some(at) = log.iter().position(|(_, w)| w == &REBOOT_FRAME) else {
+            return Vec::new();
+        };
+        let t0 = log[at].0;
+        let mut probes: Vec<Duration> = Vec::new();
+        for (t, w) in &log[at + 1..] {
+            if w == &[protocol::ENQ] && probes.last().is_none_or(|p| t0 + *p != *t) {
+                probes.push(*t - t0);
+            }
+        }
+        probes
     }
 
     fn restart_request(timeout: Option<u64>) -> CommandRequest {
@@ -2294,12 +2355,14 @@ mod tests {
     }
 
     /// Кадр перезагрузки — ровно `FE F3 00 00 00 00` с LRC; после кадра ответ не ждётся
-    /// (никаких ENQ сразу после него), связь восстанавливается по графику производителя:
-    /// первая попытка через 10 с, далее каждые 5 с. Смена открыта — перезагрузка выполняется.
+    /// (никаких ENQ сразу после него): ранняя проверка через 3 с, связь восстанавливается по
+    /// графику производителя — первая попытка через 10 с, далее каждые 5 с. Перерыв связи был,
+    /// затем ККТ ответила — «перезагружена». Смена открыта — перезагрузка выполняется.
     #[tokio::test(start_paused = true)]
     async fn restart_sends_reboot_frame_without_waiting_and_reconnects_by_schedule() -> Result<()> {
-        // Две попытки связи (по 3 ENQ каждая) остаются без ответа — ККТ ещё загружается.
-        let (mut drv, log) = rebooting_kkt(0x02, 6);
+        // Ранняя проверка и две попытки связи (по 3 ENQ каждая) остаются без ответа — ККТ ещё
+        // загружается.
+        let (mut drv, log) = rebooting_kkt(0x02, 9);
         let resp = drv.execute(&restart_request(Some(60))).await?;
         assert_eq!(resp.status, ExecuteStatus::Ok, "{resp:?}");
         assert!(resp.message.contains("снова на связи"), "{}", resp.message);
@@ -2325,29 +2388,73 @@ mod tests {
             Some(vec![protocol::ENQ]),
             "перед кадром — ENQ (ожидание команды)"
         );
-        let t0 = log[at].0;
-        // Попытки связи: первый ENQ каждой серии после перезагрузки.
-        let mut probes: Vec<Duration> = Vec::new();
-        for (t, w) in &log[at + 1..] {
-            if w == &[protocol::ENQ] && probes.last().is_none_or(|p| t0 + *p != *t) {
-                probes.push(*t - t0);
-            }
-        }
+        let probes = probe_times(&log);
         assert_eq!(
             probes.first().copied(),
-            Some(Duration::from_secs(10)),
-            "после кадра ответ не ждётся, первая попытка — через 10 с: {probes:?}"
+            Some(Duration::from_secs(3)),
+            "после кадра ответ не ждётся, ранняя проверка — через 3 с: {probes:?}"
         );
         assert_eq!(
-            probes.iter().take(3).copied().collect::<Vec<_>>(),
+            probes,
             vec![
+                Duration::from_secs(3),
                 Duration::from_secs(10),
                 Duration::from_secs(15),
                 Duration::from_secs(20)
             ],
-            "далее каждые 5 с"
+            "первая попытка по графику — через 10 с, далее каждые 5 с"
         );
         Ok(())
+    }
+
+    /// ККТ отвечала на каждую проверку без перерыва связи: перезагрузка не подтверждена —
+    /// ошибка `NotConfirmed`, а не «перезагружена»; ожидание — до первой попытки по графику.
+    #[tokio::test(start_paused = true)]
+    async fn restart_without_gap_is_not_confirmed() {
+        let (mut drv, log) = rebooting_kkt(0x02, 0);
+        let res = drv.execute(&restart_request(Some(60))).await;
+        assert!(
+            matches!(&res, Err(OpenKkmError::NotConfirmed(m))
+                if m.contains("перерыва связи не было") && m.contains("ККТ на связи")
+                    && m.contains("кнопкой питания")),
+            "{res:?}"
+        );
+        let log = log.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(log.iter().filter(|(_, w)| w == &REBOOT_FRAME).count(), 1);
+        assert_eq!(
+            probe_times(&log),
+            vec![Duration::from_secs(3), Duration::from_secs(10)],
+            "ранняя проверка и первая попытка по графику"
+        );
+    }
+
+    /// Сбой отправки команды перезагрузки (ENQ без ответа или ошибка записи кадра): ошибка
+    /// «команда не отправлена» с порядком действий, без ожидания и опроса ККТ.
+    #[tokio::test(start_paused = true)]
+    async fn restart_send_failure_is_error_without_polling() {
+        for fault in [SendFault::EnqAfterStatus, SendFault::FrameWrite] {
+            let (mut drv, log) = rebooting_kkt_with(0x02, 0, fault);
+            let started = tokio::time::Instant::now();
+            let res = drv.execute(&restart_request(Some(60))).await;
+            assert!(
+                matches!(&res, Err(OpenKkmError::DeviceInactive(m))
+                    if m.contains("команда перезагрузки не отправлена")
+                        && m.contains("кнопкой питания")),
+                "{res:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "ожидания связи не было: {:?}",
+                started.elapsed()
+            );
+            let log = log.lock().map(|g| g.clone()).unwrap_or_default();
+            assert!(!log.iter().any(|(_, w)| w == &REBOOT_FRAME), "{log:?}");
+            assert_eq!(
+                log.last().map(|(_, w)| w.clone()),
+                Some(vec![protocol::ENQ]),
+                "после сбоя ККТ не опрашивается: {log:?}"
+            );
+        }
     }
 
     /// Открытый документ (режим 8): кадр перезагрузки не отправляется.

@@ -540,7 +540,7 @@ pub struct CommandResponse {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requires_reconciliation: bool,
     /// Машиночитаемый вид ошибки: `Indeterminate`, `IdCommandConflict`, `DeviceBusy`,
-    /// `InvalidRequest`, `ReconciliationRequired`.
+    /// `InvalidRequest`, `ReconciliationRequired`, `NotConfirmed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_kind: Option<String>,
 }
@@ -556,6 +556,9 @@ pub const ERROR_KIND_INVALID: &str = "InvalidRequest";
 /// Значение `ErrorKind`: новая операция на терминале не начата, пока не сверен исход
 /// предыдущей (код терминала `RECONCILE`).
 pub const ERROR_KIND_RECONCILIATION_REQUIRED: &str = "ReconciliationRequired";
+/// Значение `ErrorKind`: команда отправлена, устройство на связи, но действие команды не
+/// подтверждено (`RestartKKT` без перерыва связи). Не ошибка ККТ и не неизвестный исход.
+pub const ERROR_KIND_NOT_CONFIRMED: &str = "NotConfirmed";
 
 /// Пояснение для кассира: терминал занят или требует сверки, новая операция не начиналась.
 pub const ACQUIRING_RECONCILE_HINT: &str =
@@ -619,6 +622,7 @@ impl CommandResponse {
             E::Indeterminate(_) => resp.mark_indeterminate(err.to_string()),
             E::Conflict(_) => resp.error_kind = Some(ERROR_KIND_CONFLICT.into()),
             E::InvalidRequest(_) => resp.error_kind = Some(ERROR_KIND_INVALID.into()),
+            E::NotConfirmed(_) => resp.error_kind = Some(ERROR_KIND_NOT_CONFIRMED.into()),
             E::AcquiringDevice { code, .. } if code == "BUSY" => {
                 resp.error_kind = Some(ERROR_KIND_BUSY.into());
                 resp.message = ACQUIRING_RECONCILE_HINT.into();

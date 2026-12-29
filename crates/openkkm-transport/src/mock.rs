@@ -29,6 +29,9 @@ pub struct MockState {
     pub rx_queue: VecDeque<MockAction>,
     pub rx_buffer: VecDeque<u8>,
     pub on_write: Option<MockResponder>,
+    /// Запись ровно этих байтов завершается ошибкой транспорта (байты не доходят до
+    /// «устройства», обработчик `on_write` не вызывается).
+    pub fail_write_of: Option<Vec<u8>>,
 }
 
 pub struct MockTransport {
@@ -77,6 +80,13 @@ impl MockTransport {
     pub fn set_disconnect_on_purge(&self, value: bool) {
         if let Ok(mut st) = self.state.lock() {
             st.disconnect_on_purge = value;
+        }
+    }
+
+    /// Запись ровно этих байтов будет завершаться ошибкой транспорта.
+    pub fn fail_write_of(&self, data: Vec<u8>) {
+        if let Ok(mut st) = self.state.lock() {
+            st.fail_write_of = Some(data);
         }
     }
 
@@ -140,6 +150,12 @@ impl ByteTransport for MockTransport {
             return Err(OpenKkmError::Transport {
                 endpoint: self.endpoint(),
                 message: "Mock transport not connected".to_string(),
+            });
+        }
+        if st.fail_write_of.as_deref() == Some(data) {
+            return Err(OpenKkmError::Transport {
+                endpoint: self.endpoint(),
+                message: "Simulated write failure".to_string(),
             });
         }
         st.sent_frames.push(data.to_vec());
