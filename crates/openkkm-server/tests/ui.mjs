@@ -273,6 +273,18 @@ test("Мониторинг парка: состояние, форма без т�
   assert.equal(el("fleet-token").value,"","токен в форму не подставляется");
   assert.match(el("fleet-token").placeholder,/оставьте пустым/);
   assert.equal(el("fleet-respect-window").checked,true);
+  assert.equal(el("fleet-token-hint").classList.set.has("hidden"),true,"адрес не менялся — подсказки нет");
+
+  // Смена сервера: подсказка ввести токен заново; путь на том же сервере — без подсказки.
+  el("fleet-server-url").value="https://other.example.ru";
+  ctx.fleetServerChanged();
+  assert.equal(el("fleet-token-hint").classList.set.has("hidden"),false);
+  assert.match(el("fleet-token").placeholder,/Введите токен заново/);
+  el("fleet-server-url").value="https://FLEET.example.ru/base";
+  ctx.fleetServerChanged();
+  assert.equal(el("fleet-token-hint").classList.set.has("hidden"),true);
+  assert.match(el("fleet-token").placeholder,/оставьте пустым/);
+  el("fleet-server-url").value="https://fleet.example.ru";
 
   // Пустой токен не отправляется (сервер сохраняет действующий), заданный — отправляется.
   let body=ctx.fleetFormBody();
