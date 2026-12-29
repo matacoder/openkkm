@@ -167,7 +167,7 @@ fn text_groups_events_and_limits_length() {
             alert("spb-001", AlertKind::Resolved),
         ],
         3,
-        Some("https://fleet.example.ru"),
+        Some("https://fleet.example.ru/"),
     );
     assert!(text.starts_with("OpenKKM · парк касс: 2 события"), "{text}");
     assert!(text.contains("[ОШИБКА] Магазин msk-001 (msk-001)"));
@@ -186,13 +186,127 @@ fn text_groups_events_and_limits_length() {
 
     let mut long = alert("x", AlertKind::Problem);
     long.message = "Я".repeat(10_000);
-    assert_eq!(
-        format_text(&[long], 0, None).chars().count(),
-        MAX_TEXT_CHARS
-    );
+    let text = format_text(&[long], 0, None);
+    assert!(text.chars().count() <= MAX_TEXT_CHARS);
+    assert!(text.contains(&format!("{}…", "Я".repeat(MAX_EVENT_CHARS - 1))));
     assert_eq!(plural_events(1), "событие");
     assert_eq!(plural_events(11), "событий");
     assert_eq!(plural_events(22), "события");
+}
+
+#[test]
+fn long_text_keeps_trailer_and_whole_events() {
+    // 15 событий по ~600 символов не помещаются в 4000: окончание сохраняется целиком.
+    let many: Vec<Alert> = (0..15)
+        .map(|i| {
+            let mut a = alert(&format!("p-{i}"), AlertKind::Problem);
+            a.message = format!("событие {i}: {}", "ж".repeat(600));
+            a
+        })
+        .collect();
+    let text = format_text(&many, 7, Some("https://fleet.example.ru/"));
+    assert!(text.chars().count() <= MAX_TEXT_CHARS);
+    let shown = (0..15)
+        .filter(|i| text.contains(&format!("(p-{i})\n")))
+        .count();
+    assert!(shown > 0 && shown < 15, "{shown}");
+    let rest = 15 - shown;
+    assert!(
+        text.contains(&format!("…и ещё {rest} {}", plural_events(rest))),
+        "{text}"
+    );
+    assert!(text.contains("пропущено событий — 7"));
+    assert!(text.ends_with("Страница парка: https://fleet.example.ru/"));
+    // Каждое показанное событие — целиком, вместе со ссылкой.
+    for i in 0..shown {
+        assert!(text.contains(&format!(
+            "событие {i}: {}\nhttps://fleet.example.ru/points/p-{i}",
+            "ж".repeat(600)
+        )));
+    }
+}
+
+#[test]
+fn links_are_built_from_parsed_url() -> Result<(), String> {
+    let base = crate::config::parse_public_url("https://fleet.example.ru/kkm")?;
+    assert_eq!(
+        fleet_link(&base).as_deref(),
+        Some("https://fleet.example.ru/kkm/")
+    );
+    assert_eq!(
+        point_link(&base, "msk-001").as_deref(),
+        Some("https://fleet.example.ru/kkm/points/msk-001")
+    );
+    let root = crate::config::parse_public_url("https://fleet.example.ru/")?;
+    assert_eq!(
+        point_link(&root, "a b").as_deref(),
+        Some("https://fleet.example.ru/points/a%20b")
+    );
+    assert_eq!(
+        fleet_link(&root).as_deref(),
+        Some("https://fleet.example.ru/")
+    );
+    Ok(())
+}
+
+#[test]
+fn escalation_is_one_change_without_resolved() {
+    let mut d = Debouncer::new(settings(1, 0));
+    let expiring = [p(
+        "fn_expiring",
+        Some(1),
+        Severity::Error,
+        "ФН истекает через 1 дн.",
+    )];
+    let expired = [p("fn_expired", Some(1), Severity::Error, "срок ФН истёк")];
+    assert_eq!(d.observe("a", "a", &expiring, t(0)).len(), 1);
+    let alerts = d.observe("a", "a", &expired, t(1));
+    assert_eq!(
+        alerts
+            .iter()
+            .map(|a| (a.kind, a.problem.as_str()))
+            .collect::<Vec<_>>(),
+        [(AlertKind::Changed, "fn_expired")]
+    );
+    assert!(alerts
+        .iter()
+        .all(|a| a.message == "Ухудшение: срок ФН истёк"));
+    assert!(d.observe("a", "a", &expired, t(2)).is_empty());
+    assert_eq!(
+        d.notified_set("a")
+            .get("fn_expiring#1")
+            .map(|k| k.problem.as_str()),
+        Some("fn_expired")
+    );
+
+    // Устройство: работает с ошибками → нет связи (min_severity = warn).
+    let mut d = Debouncer::new(DebounceSettings {
+        min_severity: Severity::Warn,
+        ..settings(1, 0)
+    });
+    let degraded = [p(
+        "device_degraded",
+        Some(2),
+        Severity::Warn,
+        "работает с ошибками",
+    )];
+    let offline = [p("device_offline", Some(2), Severity::Error, "нет связи")];
+    d.observe("a", "a", &degraded, t(0));
+    let kinds: Vec<_> = d
+        .observe("a", "a", &offline, t(1))
+        .into_iter()
+        .map(|a| (a.kind, a.message))
+        .collect();
+    assert_eq!(
+        kinds,
+        [(AlertKind::Changed, "Ухудшение: нет связи".to_string())]
+    );
+    let kinds: Vec<_> = d
+        .observe("a", "a", &degraded, t(2))
+        .into_iter()
+        .map(|a| a.kind)
+        .collect();
+    assert_eq!(kinds, [AlertKind::Changed], "улучшение — не «устранено»");
 }
 
 // ---------------------------------------------------------------------------
@@ -472,59 +586,202 @@ async fn secrets_from_env_and_file() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn sender_groups_events_and_respects_rate_limit() -> TestResult {
-    let (base, f) = fake(&[]).await?;
-    let ch = Arc::new(channels(&telegram_cfg(&base))?);
-    let n = Notifier::spawn(
-        Arc::clone(&ch),
-        SenderSettings {
-            group: Duration::from_millis(200),
-            max_per_minute: 1,
-            queue_size: 100,
-        },
-    );
+/// Состояние сервера с точками `p-0`…`p-2` и разделом `[notify]` (каналы — в `extra`).
+fn fleet(extra: &str) -> Result<Arc<FleetState>, String> {
+    let mut text = format!("admin_token_sha256 = \"{}\"\n", "a".repeat(64));
     for i in 0..3 {
-        n.push(Alert {
-            url: None,
-            ..alert(&format!("p-{i}"), AlertKind::Problem)
-        });
+        text.push_str(&format!(
+            "[[points]]\nid = \"p-{i}\"\ntoken_sha256 = \"{}\"\n",
+            "b".repeat(64)
+        ));
     }
-    for _ in 0..100 {
-        if !f.reqs().is_empty() {
-            break;
+    text.push_str(&format!(
+        "[notify]\nallow_insecure_http = true\nretries = 2\npublic_url = \"https://fleet.example.ru/\"\n{extra}"
+    ));
+    Ok(FleetState::new(FleetServerConfig::from_toml(&text)?))
+}
+
+fn fleet_channels(st: &FleetState) -> Result<Arc<Channels>, String> {
+    let n = st.config().notify.as_ref().ok_or("нет [notify]")?;
+    Ok(Arc::new(Channels::build(
+        n,
+        false,
+        Duration::from_millis(10),
+    )?))
+}
+
+fn senders(group_ms: u64, max_per_minute: u32) -> SenderSettings {
+    SenderSettings {
+        group: Duration::from_millis(group_ms),
+        max_per_minute,
+        queue_size: 100,
+    }
+}
+
+async fn wait_for(mut done: impl FnMut() -> bool) -> bool {
+    for _ in 0..250 {
+        if done() {
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    done()
+}
+
+fn texts(f: &Fake) -> Vec<String> {
+    f.reqs()
+        .iter()
+        .map(|r| r.body["text"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn sender_groups_events_and_respects_rate_limit() -> TestResult {
+    let (base, f) = fake(&[]).await?;
+    let st = fleet(&telegram_cfg(&base))?;
+    let tasks = spawn_senders(Arc::clone(&st), fleet_channels(&st)?, senders(200, 1));
+    let mut alerts: Vec<Alert> = (0..3)
+        .map(|i| Alert {
+            url: None,
+            ..alert(&format!("p-{i}"), AlertKind::Problem)
+        })
+        .collect();
+    st.commit_alerts(HashMap::new(), &mut alerts);
+    assert!(wait_for(|| !f.reqs().is_empty()).await);
     let reqs = f.reqs();
     assert_eq!(reqs.len(), 1, "три события — одно сообщение");
-    let text = reqs
-        .first()
-        .and_then(|r| r.body["text"].as_str().map(str::to_string))
-        .unwrap_or_default();
+    let text = texts(&f).concat();
     assert!(text.contains("3 события") && text.contains("p-2"), "{text}");
     assert!(
         text.contains("https://fleet.example.ru/points/p-0"),
         "ссылка на страницу точки: {text}"
     );
+    assert!(
+        wait_for(|| st.outbox_len(CHANNEL_TELEGRAM) == 0).await,
+        "доставленное удаляется из очереди"
+    );
     // Второе сообщение — не раньше чем через минуту (max_per_minute = 1).
-    n.push(alert("p-9", AlertKind::Resolved));
+    st.commit_alerts(HashMap::new(), &mut [alert("p-9", AlertKind::Resolved)]);
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(f.reqs().len(), 1);
+    assert_eq!(st.outbox_len(CHANNEL_TELEGRAM), 1, "событие ждёт в очереди");
+    for t in tasks {
+        t.abort();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_delivery_stays_queued_and_is_retried() -> TestResult {
+    // retries = 2: первый пакет не доставлен ни с одной из трёх попыток.
+    let (base, f) = fake(&[503, 503, 503]).await?;
+    let st = fleet(&telegram_cfg(&base))?;
+    let tasks = spawn_senders(Arc::clone(&st), fleet_channels(&st)?, senders(0, 60));
+    st.commit_alerts(HashMap::new(), &mut [alert("p-0", AlertKind::Problem)]);
+    assert!(wait_for(|| f.reqs().len() >= 4).await, "{}", f.reqs().len());
+    assert!(wait_for(|| st.outbox_len(CHANNEL_TELEGRAM) == 0).await);
+    assert!(texts(&f).iter().all(|t| t.contains("Магазин p-0")));
+    for t in tasks {
+        t.abort();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn undelivered_events_survive_restart() -> TestResult {
+    let dir = std::env::temp_dir().join(format!(
+        "openkkm-fleet-outbox-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("state.json");
+    // Канал недоступен: сервер останавливается, пока событие не доставлено.
+    let (base, f) = fake(&[503; 50]).await?;
+    let st = fleet(&telegram_cfg(&base))?;
+    let tasks = spawn_senders(Arc::clone(&st), fleet_channels(&st)?, senders(0, 60));
+    let mut d = Debouncer::new(settings(1, 0));
+    let results = vec![(
+        "p-0".to_string(),
+        vec![p("offline", None, Severity::Error, "Нет связи")],
+    )];
+    assert_eq!(d.observe_fleet(&st, &results, t(0)).len(), 1);
+    assert!(wait_for(|| !f.reqs().is_empty()).await);
+    crate::server::stop_and_persist(&st, tasks, &path).await?;
+    let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    assert_eq!(raw["outbox"]["telegram"]["events"][0]["point_id"], "p-0");
+
+    // Перезапуск: канал снова работает, недоставленное уходит сразу.
+    let (base, f2) = fake(&[]).await?;
+    let restarted = fleet(&telegram_cfg(&base))?;
+    restarted.load(&path)?;
+    assert_eq!(restarted.outbox_len(CHANNEL_TELEGRAM), 1);
+    let tasks = spawn_senders(
+        Arc::clone(&restarted),
+        fleet_channels(&restarted)?,
+        senders(0, 60),
+    );
+    assert!(wait_for(|| !f2.reqs().is_empty()).await);
+    let text = texts(&f2).concat();
+    assert!(text.contains("[ОШИБКА] p-0\nНет связи"), "{text}");
+    assert!(wait_for(|| restarted.outbox_len(CHANNEL_TELEGRAM) == 0).await);
+    // Отправленное после перезапуска заново не формируется.
+    let mut d = Debouncer::new(settings(1, 0));
+    d.seed(&restarted.notified_snapshot().unwrap_or_default());
+    assert!(d.observe_fleet(&restarted, &results, t(1)).is_empty());
+    for t in tasks {
+        t.abort();
+    }
+    // Канал убран из конфигурации — его очередь отбрасывается.
+    restarted.commit_alerts(HashMap::new(), &mut [alert("p-1", AlertKind::Problem)]);
+    assert_eq!(restarted.outbox_len(CHANNEL_TELEGRAM), 1);
+    restarted.register_outbox(&[CHANNEL_WEBHOOK], 100);
+    assert_eq!(restarted.outbox_len(CHANNEL_TELEGRAM), 0);
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 
 #[test]
-fn queue_overflow_is_counted() -> Result<(), String> {
-    let (tx, _rx) = mpsc::channel(2);
-    let n = Notifier {
-        tx,
-        dropped: Arc::new(AtomicU64::new(0)),
-        public_url: None,
-    };
-    for i in 0..5 {
-        n.push(alert(&format!("p-{i}"), AlertKind::Problem));
-    }
-    assert_eq!(n.dropped.load(Ordering::Acquire), 3);
+fn full_queue_defers_events_instead_of_losing_them() -> Result<(), String> {
+    const T: &str = CHANNEL_TELEGRAM;
+    let st = fleet(&telegram_cfg("http://127.0.0.1:9"))?;
+    let _wakes = st.register_outbox(&[T], 10);
+    let mut d = Debouncer::new(settings(1, 0));
+    let results: Vec<(String, Vec<Problem>)> = (0..15)
+        .map(|i| {
+            (
+                format!("x-{i}"),
+                vec![p("offline", None, Severity::Error, "Нет связи")],
+            )
+        })
+        .collect();
+    assert_eq!(d.observe_fleet(&st, &results, t(0)).len(), 10);
+    assert_eq!(st.outbox_len(T), 10);
+    assert!(
+        d.observe_fleet(&st, &results, t(1)).is_empty(),
+        "очередь заполнена — события откладываются"
+    );
+    let notified = st.notified_snapshot().unwrap_or_default();
+    assert_eq!(
+        notified.values().filter(|s| !s.is_empty()).count(),
+        10,
+        "отложенные не отмечены как сообщённые"
+    );
+    // Доставлено 10 — остальные 5 формируются на следующем пересчёте.
+    let (batch, last, dropped) = st.outbox_peek(T, MAX_BATCH).ok_or("пусто")?;
+    assert_eq!((batch.len(), dropped), (10, 0));
+    st.outbox_ack(T, last, dropped);
+    assert_eq!(d.observe_fleet(&st, &results, t(2)).len(), 5);
+    // Канал неисправен: его очередь не задерживает события (иначе один сломанный канал
+    // остановил бы все), самые старые отбрасываются с учётом в следующем сообщении.
+    st.outbox_failed(T);
+    let healed: Vec<(String, Vec<Problem>)> = results
+        .iter()
+        .map(|(id, _)| (id.clone(), Vec::new()))
+        .collect();
+    assert_eq!(d.observe_fleet(&st, &healed, t(3)).len(), 15);
+    assert_eq!(st.outbox_len(T), 10);
+    let (_, _, dropped) = st.outbox_peek(T, MAX_BATCH).ok_or("пусто")?;
+    assert_eq!(dropped, 10);
     Ok(())
 }

@@ -11,14 +11,16 @@ use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
 
 use crate::auth::{sha256_hex, token_matches};
-use crate::config::{FleetServerConfig, PointConfig};
-use crate::history::{diff, known_set, prune, FleetEvent, KnownSet};
+use crate::config::{parse_public_url, FleetServerConfig, PointConfig};
+use crate::history::{diff, known_set, prune, rekey, FleetEvent, KnownSet};
+use crate::notify::{self, Alert};
 use crate::problems::{detect, Problem, Severity};
 use crate::protocol::{
     clip, is_valid_point_id, FleetHeartbeat, HeartbeatResponse, HEARTBEAT_PATH, MAX_DEVICES,
@@ -54,10 +56,49 @@ struct Store {
     /// Набор проблем на последнем пересчёте (нет записи — точка ещё не пересчитывалась:
     /// первый пересчёт задаёт исходный набор без событий).
     known: HashMap<String, KnownSet>,
-    /// О каких проблемах уже сообщено (подтверждено и поставлено в очередь отправки).
+    /// О каких проблемах уже сообщено: событие доставлено или лежит в очереди каждого
+    /// канала (`outbox`, сохраняется в том же файле и меняется в той же блокировке).
     /// `None` — неизвестно: уведомления выключены или файл состояния записан до появления
     /// этого поля; тогда после перезапуска исходным состоянием служит `known`.
     notified: Option<HashMap<String, KnownSet>>,
+    /// Недоставленные события по каналам уведомлений (`telegram`, `webhook`).
+    outbox: BTreeMap<String, ChannelQueue>,
+    /// Наибольшая длина очереди канала (`queue_size`).
+    outbox_cap: usize,
+    /// Номер следующего события в очередях.
+    next_seq: u64,
+}
+
+/// Очередь недоставленных событий канала.
+#[derive(Debug, Default)]
+struct ChannelQueue {
+    /// (номер, событие) — по порядку постановки.
+    items: VecDeque<(u64, Alert)>,
+    /// Сколько событий отброшено при переполнении (сообщается в следующем сообщении).
+    dropped: u64,
+    /// Последняя попытка отправки не удалась: при переполнении такой очереди отбрасываются
+    /// её самые старые события, а не откладываются новые для всех каналов.
+    failing: bool,
+    wake: Arc<Notify>,
+}
+
+#[derive(Serialize)]
+struct SavedQueueRef<'a> {
+    events: Vec<&'a Alert>,
+    #[serde(skip_serializing_if = "is_zero")]
+    dropped: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+#[derive(Deserialize)]
+struct SavedQueue {
+    #[serde(default)]
+    events: Vec<Alert>,
+    #[serde(default)]
+    dropped: u64,
 }
 
 #[derive(Serialize)]
@@ -68,6 +109,8 @@ struct SavedRef<'a> {
     known: &'a HashMap<String, KnownSet>,
     #[serde(skip_serializing_if = "Option::is_none")]
     notified: Option<&'a HashMap<String, KnownSet>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    outbox: BTreeMap<&'a str, SavedQueueRef<'a>>,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +125,9 @@ struct Saved {
     /// Нет поля — файл записан до его появления (или уведомления были выключены).
     #[serde(default)]
     notified: Option<HashMap<String, KnownSet>>,
+    /// Нет поля — файл записан до его появления или очереди были пусты.
+    #[serde(default)]
+    outbox: HashMap<String, SavedQueue>,
 }
 
 pub struct FleetState {
@@ -89,6 +135,10 @@ pub struct FleetState {
     index: HashMap<String, usize>,
     store: Mutex<Store>,
     dirty: AtomicBool,
+    /// Сохранение целиком (проверка изменений, временный файл, переименование) — по одному.
+    save: Mutex<()>,
+    /// Внешний адрес страницы парка для ссылок в уведомлениях.
+    public_url: Option<reqwest::Url>,
 }
 
 impl FleetState {
@@ -99,11 +149,18 @@ impl FleetState {
             .enumerate()
             .map(|(i, p)| (p.id.clone(), i))
             .collect();
+        let public_url = cfg
+            .notify
+            .as_ref()
+            .and_then(|n| n.public_url.as_deref())
+            .and_then(|u| parse_public_url(u).ok());
         Arc::new(Self {
             cfg,
             index,
             store: Mutex::new(Store::default()),
             dirty: AtomicBool::new(false),
+            save: Mutex::new(()),
+            public_url,
         })
     }
 
@@ -156,6 +213,7 @@ impl FleetState {
                 history: HashMap::new(),
                 known: HashMap::new(),
                 notified: None,
+                outbox: HashMap::new(),
             }
         };
         let now = Utc::now();
@@ -172,15 +230,41 @@ impl FleetState {
                 store.history.insert(id, events);
             }
         }
+        // Ключи пересобираются: в прежних версиях у ступеней одной проблемы (срок ФН
+        // истекает/истёк) ключи были разные.
         for (id, known) in saved.known {
             if self.index.contains_key(&id) {
-                store.known.insert(id, known);
+                store.known.insert(id, rekey(known));
             }
         }
-        store.notified = saved.notified.map(|mut n| {
-            n.retain(|id, _| self.index.contains_key(id));
-            n
+        store.notified = saved.notified.map(|n| {
+            n.into_iter()
+                .filter(|(id, _)| self.index.contains_key(id))
+                .map(|(id, set)| (id, rekey(set)))
+                .collect()
         });
+        // Очереди каналов: длина ограничивается при регистрации каналов (`queue_size`).
+        let Store {
+            outbox, next_seq, ..
+        } = &mut *store;
+        outbox.clear();
+        for (name, q) in saved.outbox {
+            let mut items = VecDeque::new();
+            for a in q.events {
+                if self.index.contains_key(&a.point_id) {
+                    *next_seq = next_seq.saturating_add(1);
+                    items.push_back((*next_seq, a));
+                }
+            }
+            outbox.insert(
+                name,
+                ChannelQueue {
+                    items,
+                    dropped: q.dropped,
+                    ..ChannelQueue::default()
+                },
+            );
+        }
         Ok(store.points.len())
     }
 
@@ -245,17 +329,25 @@ impl FleetState {
         self.lock().notified.clone()
     }
 
-    /// Запомнить, о каких проблемах точек уже сообщено. Файл состояния помечается к записи
-    /// только при изменении состава проблем или их важности (не текста).
-    pub fn record_notified(&self, sets: HashMap<String, KnownSet>) {
+    /// Поставить события в очередь каждого зарегистрированного канала и в той же блокировке
+    /// запомнить, о каких проблемах точек сообщено (`sets`): так в файле состояния отметка
+    /// «сообщено» и недоставленные события всегда согласованы. Ссылки на страницы точек
+    /// добавляются здесь. Файл состояния помечается к записи при новых событиях или при
+    /// изменении состава проблем, их важности или ступени (не текста).
+    pub fn commit_alerts(&self, sets: HashMap<String, KnownSet>, alerts: &mut [Alert]) {
+        if let Some(base) = &self.public_url {
+            for a in alerts.iter_mut() {
+                a.url = notify::point_link(base, &a.point_id);
+            }
+        }
         let same = |a: &KnownSet, b: &KnownSet| {
             a.len() == b.len()
-                && a.iter()
-                    .zip(b)
-                    .all(|((ka, va), (kb, vb))| ka == kb && va.severity == vb.severity)
+                && a.iter().zip(b).all(|((ka, va), (kb, vb))| {
+                    ka == kb && va.severity == vb.severity && va.problem == vb.problem
+                })
         };
         let mut store = self.lock();
-        let changed = store.notified.as_ref().is_none_or(|old| {
+        let mut changed = store.notified.as_ref().is_none_or(|old| {
             old.len() != sets.len()
                 || sets
                     .iter()
@@ -263,17 +355,136 @@ impl FleetState {
         });
         if changed {
             store.notified = Some(sets);
-            drop(store);
+        }
+        if !alerts.is_empty() {
+            let cap = store.outbox_cap.max(1);
+            let Store {
+                outbox, next_seq, ..
+            } = &mut *store;
+            for (name, q) in outbox.iter_mut() {
+                for a in alerts.iter() {
+                    if q.items.len() >= cap {
+                        q.items.pop_front();
+                        if q.dropped == 0 {
+                            tracing::warn!(
+                                channel = name.as_str(),
+                                "Очередь канала уведомлений переполнена, самые старые события отбрасываются"
+                            );
+                        }
+                        q.dropped = q.dropped.saturating_add(1);
+                    }
+                    *next_seq = next_seq.saturating_add(1);
+                    q.items.push_back((*next_seq, a.clone()));
+                }
+                q.wake.notify_one();
+                changed = true;
+            }
+        }
+        drop(store);
+        if changed {
             self.dirty.store(true, Ordering::Release);
         }
     }
 
     /// Уведомления выключены: состояние уведомлений неизвестно (при включении исходным
-    /// состоянием станет текущий набор проблем, без потока сообщений).
+    /// состоянием станет текущий набор проблем, без потока сообщений); недоставленные
+    /// события отбрасываются.
     pub fn forget_notified(&self) {
-        let had = self.lock().notified.take().is_some();
+        let had = {
+            let mut store = self.lock();
+            let had = store.notified.take().is_some() || !store.outbox.is_empty();
+            store.outbox.clear();
+            had
+        };
         if had {
             self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// Зарегистрировать очереди каналов `names` длиной не больше `cap`: очереди из файла
+    /// состояния сохраняются (сверх `cap` отбрасываются самые старые события), очереди
+    /// каналов, которых больше нет в конфигурации, удаляются. Возвращает сигналы о новых
+    /// событиях — по одному на канал, в порядке `names`.
+    pub fn register_outbox(&self, names: &[&str], cap: usize) -> Vec<Arc<Notify>> {
+        let cap = cap.max(1);
+        let mut store = self.lock();
+        store.outbox_cap = cap;
+        let before = store.outbox.len();
+        store.outbox.retain(|k, _| names.contains(&k.as_str()));
+        let mut changed = store.outbox.len() != before;
+        let mut wakes = Vec::with_capacity(names.len());
+        for name in names {
+            let q = store.outbox.entry((*name).to_string()).or_default();
+            while q.items.len() > cap {
+                q.items.pop_front();
+                q.dropped = q.dropped.saturating_add(1);
+                changed = true;
+            }
+            if !q.items.is_empty() {
+                q.wake.notify_one();
+            }
+            wakes.push(Arc::clone(&q.wake));
+        }
+        drop(store);
+        if changed {
+            self.dirty.store(true, Ordering::Release);
+        }
+        wakes
+    }
+
+    /// Сколько ещё событий можно поставить в очереди, не отбрасывая ничего: свободные
+    /// места в самой заполненной очереди исправного канала. Очереди каналов, последняя
+    /// отправка в которые не удалась, не ограничивают (при переполнении в них
+    /// отбрасываются самые старые события) — иначе один сломанный канал остановил бы все.
+    pub fn outbox_room(&self) -> usize {
+        let store = self.lock();
+        store
+            .outbox
+            .values()
+            .filter(|q| !q.failing)
+            .map(|q| store.outbox_cap.max(1).saturating_sub(q.items.len()))
+            .min()
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Число недоставленных событий канала.
+    pub fn outbox_len(&self, channel: &str) -> usize {
+        self.lock().outbox.get(channel).map_or(0, |q| q.items.len())
+    }
+
+    /// Первые `max` недоставленных событий канала (копия: из очереди не удаляются), номер
+    /// последнего из них и число отброшенных при переполнении.
+    pub fn outbox_peek(&self, channel: &str, max: usize) -> Option<(Vec<Alert>, u64, u64)> {
+        let store = self.lock();
+        let q = store.outbox.get(channel)?;
+        let items: Vec<&(u64, Alert)> = q.items.iter().take(max).collect();
+        let last = items.last()?.0;
+        Some((
+            items.into_iter().map(|(_, a)| a.clone()).collect(),
+            last,
+            q.dropped,
+        ))
+    }
+
+    /// События канала до номера `last` включительно доставлены (и сообщено о `dropped`
+    /// отброшенных): удалить их из очереди.
+    pub fn outbox_ack(&self, channel: &str, last: u64, dropped: u64) {
+        let mut store = self.lock();
+        if let Some(q) = store.outbox.get_mut(channel) {
+            while q.items.front().is_some_and(|(seq, _)| *seq <= last) {
+                q.items.pop_front();
+            }
+            q.dropped = q.dropped.saturating_sub(dropped);
+            q.failing = false;
+        }
+        drop(store);
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    /// Отправка в канал не удалась (события остаются в очереди).
+    pub fn outbox_failed(&self, channel: &str) {
+        if let Some(q) = self.lock().outbox.get_mut(channel) {
+            q.failing = true;
         }
     }
 
@@ -336,19 +547,38 @@ impl FleetState {
         out
     }
 
-    /// Сохранить состояние, если оно менялось (временный файл + переименование).
+    /// Сохранить состояние, если оно менялось (временный файл + переименование). Вызовы из
+    /// разных задач (периодическое сохранение, сохранение при остановке) выполняются по
+    /// одному: общий временный файл не пишется одновременно.
     pub fn persist_if_dirty(&self, path: &Path) -> Result<bool, String> {
+        // Отравленный мьютекс: защищает только порядок записи, продолжаем.
+        let _save = self.save.lock().unwrap_or_else(|e| e.into_inner());
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return Ok(false);
         }
         let text = {
             let store = self.lock();
+            let outbox = store
+                .outbox
+                .iter()
+                .filter(|(_, q)| !q.items.is_empty() || q.dropped > 0)
+                .map(|(name, q)| {
+                    (
+                        name.as_str(),
+                        SavedQueueRef {
+                            events: q.items.iter().map(|(_, a)| a).collect(),
+                            dropped: q.dropped,
+                        },
+                    )
+                })
+                .collect();
             serde_json::to_string(&SavedRef {
                 format: STATE_FORMAT,
                 points: &store.points,
                 history: &store.history,
                 known: &store.known,
                 notified: store.notified.as_ref(),
+                outbox,
             })
             .map_err(|e| e.to_string())
         };
@@ -375,6 +605,24 @@ impl FleetState {
             .map(|(id, q)| (id.clone(), q.iter().rev().take(n).cloned().collect()))
             .collect()
     }
+}
+
+/// Остановка сервера: фоновые задачи (пересчёт, отправка уведомлений, периодическое
+/// сохранение) прерываются, и их завершение дожидается, затем состояние сохраняется
+/// последний раз. Начатое сохранение не прерывается (в нём нет точек ожидания), а
+/// прерванная отправка оставляет пакет в очереди канала — он уйдёт после запуска.
+pub async fn stop_and_persist(
+    st: &FleetState,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    path: &Path,
+) -> Result<bool, String> {
+    for t in &tasks {
+        t.abort();
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    st.persist_if_dirty(path)
 }
 
 pub fn router(state: Arc<FleetState>) -> Router {
@@ -1517,6 +1765,71 @@ token_sha256 = "{}"
         assert!(d
             .observe_fleet(&legacy, &legacy.evaluate(at), at)
             .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_persist_calls_are_serialized() -> TestResult {
+        let dir = temp_dir("concurrent")?;
+        let path = dir.join("state.json");
+        let st = state()?;
+        st.evaluate(Utc::now());
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let st = Arc::clone(&st);
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let mut errors = Vec::new();
+                    for _ in 0..40 {
+                        st.dirty.store(true, Ordering::Release);
+                        if let Err(e) = st.persist_if_dirty(&path) {
+                            errors.push(e);
+                        }
+                    }
+                    errors
+                })
+            })
+            .collect();
+        for w in workers {
+            let errors = w
+                .join()
+                .map_err(|_| "поток сохранения завершился аварийно")?;
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        assert_eq!(raw["format"], STATE_FORMAT);
+        assert!(!path.with_extension("tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_background_saves_before_final_save() -> TestResult {
+        let dir = temp_dir("shutdown")?;
+        let path = dir.join("state.json");
+        let st = state()?;
+        st.evaluate(Utc::now());
+        let tasks: Vec<_> = (0..4)
+            .map(|_| {
+                let st = Arc::clone(&st);
+                let path = path.clone();
+                tokio::spawn(async move {
+                    loop {
+                        st.dirty.store(true, Ordering::Release);
+                        if let Err(e) = st.persist_if_dirty(&path) {
+                            tracing::warn!("{e}");
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        st.dirty.store(true, Ordering::Release);
+        stop_and_persist(&st, tasks, &path).await?;
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        assert_eq!(raw["format"], STATE_FORMAT);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

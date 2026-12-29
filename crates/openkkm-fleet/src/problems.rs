@@ -25,13 +25,64 @@ impl Severity {
 
 impl Problem {
     /// Ключ проблемы для истории и уведомлений: код и номер устройства (текст сообщения
-    /// может меняться от цикла к циклу, например длительность «нет связи»).
+    /// может меняться от цикла к циклу, например длительность «нет связи»). У ступеней
+    /// одной проблемы ([`ESCALATIONS`]) ключ общий.
     pub fn key(&self) -> String {
         problem_key(self.kind, self.num_device)
     }
 }
 
+/// Ступени одной проблемы: (исходная, более тяжёлая). Переход между ними — изменение той же
+/// проблемы («ухудшение»/«улучшение»), а не устранение одной и появление другой.
+pub const ESCALATIONS: &[(&str, &str)] = &[
+    ("fn_expiring", "fn_expired"),
+    ("device_degraded", "device_offline"),
+];
+
+/// Код, по которому строится ключ проблемы: для ступеней из [`ESCALATIONS`] — исходная.
+pub fn problem_family(kind: &str) -> &str {
+    ESCALATIONS
+        .iter()
+        .find(|(_, worse)| *worse == kind)
+        .map_or(kind, |(base, _)| base)
+}
+
+/// Переход `from` → `to` — ухудшение (`Some(true)`), улучшение (`Some(false)`) или
+/// не переход между ступенями одной проблемы (`None`).
+pub fn escalation(from: &str, to: &str) -> Option<bool> {
+    ESCALATIONS.iter().find_map(|(base, worse)| {
+        if from == *base && to == *worse {
+            Some(true)
+        } else if from == *worse && to == *base {
+            Some(false)
+        } else {
+            None
+        }
+    })
+}
+
+/// Текст об изменении той же проблемы: другая ступень ([`ESCALATIONS`]) или другая важность.
+pub fn changed_text(
+    from_kind: &str,
+    from: Severity,
+    to_kind: &str,
+    to: Severity,
+    message: &str,
+) -> String {
+    match escalation(from_kind, to_kind) {
+        Some(true) => format!("Ухудшение: {message}"),
+        Some(false) => format!("Улучшение: {message}"),
+        None if from == to => format!("Изменение: {message}"),
+        None => format!(
+            "Важность изменилась ({} → {}): {message}",
+            from.label(),
+            to.label()
+        ),
+    }
+}
+
 pub fn problem_key(kind: &str, num_device: Option<u32>) -> String {
+    let kind = problem_family(kind);
     match num_device {
         Some(n) => format!("{kind}#{n}"),
         None => kind.to_string(),
@@ -379,6 +430,25 @@ mod tests {
         term.paper_out = true;
         let p = detect(Some((&hb(vec![off, disabled, term]), now())), &th, now());
         assert_eq!(kinds(&p), ["device_offline", "paper"]);
+    }
+
+    #[test]
+    fn escalation_steps_share_key() {
+        assert_eq!(problem_key("fn_expired", Some(1)), "fn_expiring#1");
+        assert_eq!(problem_key("fn_expiring", Some(1)), "fn_expiring#1");
+        assert_eq!(problem_key("device_offline", Some(2)), "device_degraded#2");
+        assert_eq!(problem_key("paper", Some(2)), "paper#2");
+        assert_eq!(escalation("fn_expiring", "fn_expired"), Some(true));
+        assert_eq!(escalation("device_offline", "device_degraded"), Some(false));
+        assert_eq!(escalation("paper", "fn_expired"), None);
+        let t = changed_text(
+            "fn_expiring",
+            Severity::Error,
+            "fn_expired",
+            Severity::Error,
+            "ФН истёк",
+        );
+        assert_eq!(t, "Ухудшение: ФН истёк");
     }
 
     #[test]

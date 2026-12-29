@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::config::HistoryConfig;
-use crate::problems::{resolved_text, Problem, Severity};
+use crate::problems::{changed_text, problem_key, resolved_text, Problem, Severity};
 
 /// Вид события.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +94,14 @@ pub fn known_set(problems: &[Problem]) -> KnownSet {
         .collect()
 }
 
+/// Пересобрать ключи набора по коду и номеру устройства (файл состояния прежней версии:
+/// ступени одной проблемы тогда имели разные ключи).
+pub fn rekey(set: KnownSet) -> KnownSet {
+    set.into_values()
+        .map(|k| (problem_key(&k.problem, k.num_device), k))
+        .collect()
+}
+
 /// Сравнить прежний и текущий наборы проблем точки. Возвращает события и новый известный
 /// набор (у неизменившихся проблем сохраняется прежний текст, чтобы не переписывать файл
 /// состояния каждый цикл из-за меняющейся длительности «нет связи»).
@@ -136,12 +144,15 @@ pub fn diff(
                 events.push(event(kind, &cur, cur.message.clone()));
                 next.insert(key, cur);
             }
-            Some(old) if old.severity != cur.severity => {
-                let text = format!(
-                    "Важность изменилась ({} → {}): {}",
-                    old.severity.label(),
-                    cur.severity.label(),
-                    cur.message
+            // Другая ступень той же проблемы (срок ФН истекает → истёк) или другая
+            // важность — одно событие «изменение», без «устранено».
+            Some(old) if old.severity != cur.severity || old.problem != cur.problem => {
+                let text = changed_text(
+                    &old.problem,
+                    old.severity,
+                    &cur.problem,
+                    cur.severity,
+                    &cur.message,
                 );
                 events.push(event(EventKind::Changed, &cur, text));
                 next.insert(key, cur);
@@ -228,6 +239,70 @@ mod tests {
         let (events, same) = diff("msk-001", &next, again, now);
         assert!(events.is_empty());
         assert_eq!(same, next);
+    }
+
+    #[test]
+    fn escalation_is_one_change_not_resolved() {
+        let now = Utc::now();
+        let prev = known_set(&[
+            p(
+                "fn_expiring",
+                Some(1),
+                Severity::Error,
+                "ФН истекает через 1 дн.",
+            ),
+            p(
+                "device_degraded",
+                Some(2),
+                Severity::Warn,
+                "работает с ошибками",
+            ),
+        ]);
+        let cur = known_set(&[
+            p("fn_expired", Some(1), Severity::Error, "срок ФН истёк"),
+            p(
+                "device_offline",
+                Some(2),
+                Severity::Error,
+                "нет связи с устройством",
+            ),
+        ]);
+        let (events, next) = diff("a", &prev, cur, now);
+        let mut seen: Vec<_> = events
+            .iter()
+            .map(|e| (e.kind, e.problem.as_str()))
+            .collect();
+        seen.sort_unstable_by_key(|(_, p)| *p);
+        assert_eq!(
+            seen,
+            [
+                (EventKind::Changed, "device_offline"),
+                (EventKind::Changed, "fn_expired"),
+            ]
+        );
+        assert!(events.iter().all(|e| e.message.starts_with("Ухудшение: ")));
+        // И обратно — «улучшение», тоже без «устранено».
+        let back = known_set(&[p("device_degraded", Some(2), Severity::Warn, "с ошибками")]);
+        let (events, _) = diff("a", &next, back, now);
+        let kinds: Vec<_> = events
+            .iter()
+            .map(|e| (e.kind, e.problem.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (EventKind::Resolved, "fn_expired"),
+                (EventKind::Changed, "device_degraded"),
+            ]
+        );
+        assert!(events.iter().any(|e| e.message.starts_with("Улучшение: ")));
+        // Ключи файла прежней версии пересобираются.
+        let old: KnownSet = [(
+            "fn_expired#1".to_string(),
+            KnownProblem::from_problem(&p("fn_expired", Some(1), Severity::Error, "истёк")),
+        )]
+        .into();
+        assert!(rekey(old).contains_key("fn_expiring#1"));
     }
 
     #[test]

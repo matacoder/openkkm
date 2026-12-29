@@ -3,14 +3,15 @@
 use clap::{Parser, Subcommand};
 use std::io::BufRead;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use openkkm_fleet::auth::{generate_token, sha256_hex, MIN_TOKEN_LEN};
 use openkkm_fleet::config::FleetServerConfig;
 use openkkm_fleet::notify::{
-    run_evaluator, Channels, DebounceSettings, Debouncer, Notifier, SenderSettings, Watch,
+    run_evaluator, spawn_senders, Channels, DebounceSettings, Debouncer, SenderSettings,
 };
-use openkkm_fleet::server::{router, FleetState};
+use openkkm_fleet::server::{router, stop_and_persist, FleetState};
 
 #[derive(Parser)]
 #[command(
@@ -157,17 +158,15 @@ async fn serve(config_path: &std::path::Path) -> Result<(), String> {
     let state_file = cfg.state_file.clone();
     let bind = cfg.bind.clone();
     let interval = Duration::from_secs(cfg.history.evaluate_interval_secs);
-    let watch = match &cfg.notify {
+    let notify = match &cfg.notify {
         None => None,
-        Some(n) => {
-            let channels = std::sync::Arc::new(Channels::from_config(n)?);
-            Some(Watch {
-                debouncer: Debouncer::new(DebounceSettings::from_config(n)),
-                notifier: Notifier::spawn(channels, SenderSettings::from_config(n)),
-            })
-        }
+        Some(n) => Some((
+            Arc::new(Channels::from_config(n)?),
+            Debouncer::new(DebounceSettings::from_config(n)),
+            SenderSettings::from_config(n),
+        )),
     };
-    let notify_on = watch.is_some();
+    let notify_on = notify.is_some();
     let st = FleetState::new(cfg);
     let loaded = st.load(&state_file)?;
     tracing::info!(
@@ -176,26 +175,37 @@ async fn serve(config_path: &std::path::Path) -> Result<(), String> {
         notify = notify_on,
         "Конфигурация сервера парка загружена"
     );
-    tokio::spawn(run_evaluator(std::sync::Arc::clone(&st), interval, watch));
-    let saver = std::sync::Arc::clone(&st);
+    let mut tasks = Vec::new();
+    let debouncer = notify.map(|(channels, debouncer, senders)| {
+        // Очереди каналов восстановлены из файла состояния: недоставленное уйдёт сразу.
+        tasks.extend(spawn_senders(Arc::clone(&st), channels, senders));
+        debouncer
+    });
+    tasks.push(tokio::spawn(run_evaluator(
+        Arc::clone(&st),
+        interval,
+        debouncer,
+    )));
+    let saver = Arc::clone(&st);
     let saver_file = state_file.clone();
-    tokio::spawn(async move {
+    tasks.push(tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
             if let Err(e) = saver.persist_if_dirty(&saver_file) {
                 tracing::warn!("{e}");
             }
         }
-    });
+    }));
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .map_err(|e| format!("не удалось занять адрес {bind}: {e}"))?;
     tracing::info!("Сервер парка OpenKKM слушает http://{bind}");
-    let app = router(std::sync::Arc::clone(&st));
-    axum::serve(listener, app)
+    let app = router(Arc::clone(&st));
+    let served = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
-        .map_err(|e| format!("ошибка HTTP-сервера: {e}"))?;
-    st.persist_if_dirty(&state_file)?;
-    Ok(())
+        .map_err(|e| format!("ошибка HTTP-сервера: {e}"));
+    // Сначала остановить фоновые задачи, затем — последнее сохранение.
+    stop_and_persist(&st, tasks, &state_file).await?;
+    served
 }
