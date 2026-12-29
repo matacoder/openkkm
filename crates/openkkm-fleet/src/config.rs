@@ -301,6 +301,29 @@ pub fn check_url(name: &str, url: &str, allow_http: bool) -> Result<String, Stri
     Ok(url.trim().to_string())
 }
 
+/// Внешний адрес страницы парка (`public_url`): `http://` или `https://`, с узлом, без
+/// логина и пароля, параметров (`?…`) и фрагмента (`#…`) — адрес попадает в тексты
+/// сообщений, и секреты в нём недопустимы. Ссылки из него строятся через [`reqwest::Url`].
+pub fn parse_public_url(url: &str) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(url.trim())
+        .map_err(|_| "public_url: некорректный адрес".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("public_url: нужен адрес http:// или https://".into());
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err("public_url: в адресе нет имени сервера".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "public_url: логин и пароль в адресе недопустимы (адрес попадает в сообщения)".into(),
+        );
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("public_url: адрес без параметров (?…) и фрагмента (#…)".into());
+    }
+    Ok(parsed)
+}
+
 impl NotifyConfig {
     pub fn validate(&self) -> Result<(), String> {
         let ctx = |e: String| format!("[notify] {e}");
@@ -328,11 +351,7 @@ impl NotifyConfig {
             return Err(ctx("retries: не больше 10".into()));
         }
         if let Some(u) = &self.public_url {
-            let parsed = reqwest::Url::parse(u.trim())
-                .map_err(|_| ctx("public_url: некорректный адрес".into()))?;
-            if !matches!(parsed.scheme(), "http" | "https") {
-                return Err(ctx("public_url: нужен адрес http:// или https://".into()));
-            }
+            parse_public_url(u).map_err(ctx)?;
         }
         if let Some(t) = &self.telegram {
             t.token_source().validate(true).map_err(ctx)?;
@@ -694,6 +713,31 @@ secret_env = "HOOK_SECRET"
             "https://h.example.ru/alerts"
         );
         Ok(())
+    }
+
+    #[test]
+    fn public_url_without_credentials_query_and_fragment() {
+        let cfg = |u: &str| {
+            FleetServerConfig::from_toml(&text(&format!(
+                "[notify]\npublic_url = \"{u}\"\n[notify.webhook]\nurl = \"https://h.example.ru\"\n"
+            )))
+        };
+        assert!(cfg("https://fleet.example.ru/").is_ok());
+        assert!(cfg("http://10.0.0.5:8080/fleet").is_ok());
+        for (bad, why) in [
+            ("https://admin:password@fleet.example.ru", "логин и пароль"),
+            ("https://admin@fleet.example.ru", "логин и пароль"),
+            ("https://fleet.example.ru/?token=secret", "параметров"),
+            ("https://fleet.example.ru/#x", "фрагмента"),
+            ("ftp://fleet.example.ru", "http://"),
+        ] {
+            let err = cfg(bad).err().unwrap_or_default();
+            assert!(err.contains(why), "{bad}: {err}");
+            assert!(
+                !err.contains("password") && !err.contains("secret"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

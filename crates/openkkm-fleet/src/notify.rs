@@ -3,24 +3,28 @@
 //! * пересчёт проблем идёт в отдельной задаче ([`run_evaluator`]), приём «пульса» её не ждёт;
 //! * защита от «мигания» ([`Debouncer`]): проблема и её устранение должны держаться
 //!   `confirm_cycles` пересчётов подряд и не меньше `confirm_secs`;
-//! * события копятся в ограниченной очереди ([`Notifier`]), за `group_secs` собираются
-//!   в одно сообщение, сообщений — не больше `max_per_minute` ([`RateLimiter`]);
+//! * подтверждённые события в той же блокировке, что и отметка «о чём сообщено», кладутся в
+//!   очередь каждого канала (она хранится в файле состояния), поэтому событие не теряется
+//!   ни при остановке сервера, ни при сбое отправки: из очереди канала оно удаляется только
+//!   после успешной доставки в этот канал ([`spawn_senders`]);
+//! * за `group_secs` события собираются в одно сообщение, сообщений — не больше
+//!   `max_per_minute` в минуту на канал ([`RateLimiter`]);
 //! * отправка — с тайм-аутами, без перенаправлений, с повторами и растущей паузой;
 //! * токен бота и секрет webhook в журналы и тексты ошибок не попадают.
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::config::{check_url, NotifyConfig, SecretString};
+use crate::config::{check_url, parse_public_url, NotifyConfig, SecretString};
 use crate::history::{known_set, KnownProblem, KnownSet};
-use crate::problems::{resolved_text, Problem, Severity};
+use crate::problems::{changed_text, resolved_text, Problem, Severity};
 use crate::server::FleetState;
 
 /// Наибольшее число событий в одном сообщении (остальные — в следующем).
@@ -29,39 +33,73 @@ pub const MAX_BATCH: usize = 200;
 pub const MAX_LINES: usize = 20;
 /// Предел длины текста (у Telegram — 4096 символов).
 pub const MAX_TEXT_CHARS: usize = 4000;
+/// Описание одного события в тексте сообщения обрезается до этой длины.
+pub const MAX_EVENT_CHARS: usize = 1000;
 /// Ответ сервера читается не больше этого объёма.
 const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 /// Пауза перед повтором: от `backoff` вдвое, но не больше этого.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Наибольшая пауза по `retry_after`/`Retry-After`.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
+/// Пауза перед новой попыткой отправить пакет, когда все повторы не удались: от `backoff`
+/// вдвое, но не больше этого.
+const MAX_FAILURE_PAUSE: Duration = Duration::from_secs(300);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// Канал Telegram (имя очереди в файле состояния).
+pub const CHANNEL_TELEGRAM: &str = "telegram";
+/// Канал webhook (имя очереди в файле состояния).
+pub const CHANNEL_WEBHOOK: &str = "webhook";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertKind {
     /// Появилась проблема.
     Problem,
-    /// Изменилась важность.
+    /// Изменилась важность или ступень проблемы (срок ФН истекает → истёк).
     Changed,
     /// Устранена.
     Resolved,
 }
 
 /// Событие для уведомления.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alert {
     pub at: DateTime<Utc>,
     pub point_id: String,
     pub point_name: String,
     pub kind: AlertKind,
     pub problem: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub num_device: Option<u32>,
     pub severity: Severity,
     pub message: String,
     /// Страница точки (если задан `public_url`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+}
+
+/// Ссылка на страницу сервера парка: путь `segments` от `public_url` (адрес собирается через
+/// [`reqwest::Url`], сегменты кодируются).
+pub fn page_link(base: &reqwest::Url, segments: &[&str]) -> Option<String> {
+    let mut u = base.clone();
+    {
+        let mut path = u.path_segments_mut().ok()?;
+        path.pop_if_empty();
+        path.extend(segments);
+    }
+    u.set_query(None);
+    u.set_fragment(None);
+    Some(u.to_string())
+}
+
+/// Страница парка (`<public_url>/`).
+pub fn fleet_link(base: &reqwest::Url) -> Option<String> {
+    page_link(base, &[""])
+}
+
+/// Страница точки (`<public_url>/points/<id>`).
+pub fn point_link(base: &reqwest::Url, point_id: &str) -> Option<String> {
+    page_link(base, &["points", point_id])
 }
 
 // ---------------------------------------------------------------------------
@@ -86,15 +124,21 @@ impl DebounceSettings {
     }
 }
 
+/// Состояние проблемы: важность и ступень (код проблемы, см. [`crate::problems::ESCALATIONS`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Obs {
+    severity: Severity,
+    kind: String,
+}
+
 #[derive(Debug, Clone)]
 struct Track {
-    /// Наблюдаемая важность (не ниже порога) или `None` — проблемы нет/ниже порога.
-    observed: Option<Severity>,
+    /// Наблюдаемое состояние (не ниже порога) или `None` — проблемы нет/ниже порога.
+    observed: Option<Obs>,
     since: DateTime<Utc>,
     cycles: u32,
-    /// О какой важности уже сообщено.
-    notified: Option<Severity>,
-    problem: String,
+    /// О каком состоянии уже сообщено.
+    notified: Option<Obs>,
     num_device: Option<u32>,
     message: String,
 }
@@ -123,13 +167,13 @@ impl Debouncer {
                 tracks
                     .iter()
                     .filter_map(|(key, t)| {
-                        t.notified.map(|severity| {
+                        t.notified.as_ref().map(|n| {
                             (
                                 key.clone(),
                                 KnownProblem {
-                                    problem: t.problem.clone(),
+                                    problem: n.kind.clone(),
                                     num_device: t.num_device,
-                                    severity,
+                                    severity: n.severity,
                                     message: t.message.clone(),
                                 },
                             )
@@ -141,7 +185,8 @@ impl Debouncer {
     }
 
     /// Первый пересчёт после запуска и исходное состояние уведомлений. Для точки берётся
-    /// сохранённое «о чём сообщено»; если его нет (файл состояния старого формата,
+    /// сохранённое «о чём сообщено» (доставлено или лежит в очереди каналов, которая тоже
+    /// восстановлена из файла состояния); если его нет (файл состояния старого формата,
     /// уведомления были выключены, новая точка) — сохранённый набор проблем, иначе
     /// текущий: уже известные проблемы повторно не отправляются. Проблемы, которые к
     /// остановке ещё не были подтверждены, подтверждаются заново и отправляются.
@@ -164,21 +209,33 @@ impl Debouncer {
         first
     }
 
-    /// Учесть результаты пересчёта всех точек; вернуть подтверждённые изменения и
-    /// запомнить в состоянии сервера, о чём сообщено.
+    /// Учесть результаты пересчёта всех точек; подтверждённые изменения поставить в
+    /// очереди каналов и в той же блокировке запомнить, о чём сообщено. Событий — не больше,
+    /// чем свободно мест в очередях исправных каналов: остальные не отмечаются и
+    /// формируются заново на следующих пересчётах. Возвращает поставленные в очередь события.
     pub fn observe_fleet(
         &mut self,
         st: &FleetState,
         results: &[(String, Vec<Problem>)],
         now: DateTime<Utc>,
     ) -> Vec<Alert> {
+        let mut budget = st.outbox_room();
+        let mut deferred = 0usize;
         let mut alerts = Vec::new();
         let mut sets = HashMap::with_capacity(results.len());
         for (id, problems) in results {
-            alerts.extend(self.observe(id, &st.point_name(id), problems, now));
+            let (a, d) = self.observe_limited(id, &st.point_name(id), problems, now, &mut budget);
+            alerts.extend(a);
+            deferred = deferred.saturating_add(d);
             sets.insert(id.clone(), self.notified_set(id));
         }
-        st.record_notified(sets);
+        if deferred > 0 {
+            tracing::warn!(
+                deferred,
+                "Очередь уведомлений заполнена: события будут отправлены после освобождения очереди"
+            );
+        }
+        st.commit_alerts(sets, &mut alerts);
         alerts
     }
 
@@ -192,14 +249,17 @@ impl Debouncer {
                 if k.severity < self.s.min_severity {
                     continue;
                 }
+                let obs = Obs {
+                    severity: k.severity,
+                    kind: k.problem.clone(),
+                };
                 tracks.insert(
                     key.clone(),
                     Track {
-                        observed: Some(k.severity),
+                        observed: Some(obs.clone()),
                         since: long_ago,
                         cycles: self.s.confirm_cycles,
-                        notified: Some(k.severity),
-                        problem: k.problem.clone(),
+                        notified: Some(obs),
                         num_device: k.num_device,
                         message: k.message.clone(),
                     },
@@ -208,7 +268,8 @@ impl Debouncer {
         }
     }
 
-    /// Учесть текущие проблемы точки; вернуть подтверждённые изменения для отправки.
+    /// Учесть текущие проблемы точки; вернуть подтверждённые изменения (без ограничения
+    /// очереди — для проверок).
     pub fn observe(
         &mut self,
         point_id: &str,
@@ -216,6 +277,22 @@ impl Debouncer {
         problems: &[Problem],
         now: DateTime<Utc>,
     ) -> Vec<Alert> {
+        let mut unlimited = usize::MAX;
+        self.observe_limited(point_id, point_name, problems, now, &mut unlimited)
+            .0
+    }
+
+    /// Учесть текущие проблемы точки; не больше `budget` событий (остальные подтверждённые
+    /// изменения не отмечаются как сообщённые и формируются на следующем пересчёте).
+    /// Возвращает события и число отложенных.
+    fn observe_limited(
+        &mut self,
+        point_id: &str,
+        point_name: &str,
+        problems: &[Problem],
+        now: DateTime<Utc>,
+        budget: &mut usize,
+    ) -> (Vec<Alert>, usize) {
         let cur: HashMap<String, &Problem> = problems.iter().map(|p| (p.key(), p)).collect();
         let tracks = self.tracks.entry(point_id.to_string()).or_default();
         for (key, p) in &cur {
@@ -224,16 +301,21 @@ impl Debouncer {
                 since: now,
                 cycles: 0,
                 notified: None,
-                problem: p.kind.to_string(),
                 num_device: p.num_device,
                 message: p.message.clone(),
             });
         }
         let s = &self.s;
         let mut alerts = Vec::new();
+        let mut deferred = 0usize;
         tracks.retain(|key, t| {
             let present = cur.get(key);
-            let obs = present.map(|p| p.severity).filter(|v| *v >= s.min_severity);
+            let obs = present
+                .filter(|p| p.severity >= s.min_severity)
+                .map(|p| Obs {
+                    severity: p.severity,
+                    kind: p.kind.to_string(),
+                });
             if let Some(p) = present {
                 t.message = p.message.clone();
             }
@@ -246,53 +328,69 @@ impl Debouncer {
             }
             let stable = t.cycles >= s.confirm_cycles && now - t.since >= s.confirm_delay;
             if stable && t.observed != t.notified {
-                let (kind, severity, message) = match (t.notified, t.observed) {
-                    (None, Some(v)) => (AlertKind::Problem, v, t.message.clone()),
+                if *budget == 0 {
+                    deferred = deferred.saturating_add(1);
+                    return true;
+                }
+                let (kind, problem, severity, message) = match (&t.notified, &t.observed) {
+                    (None, Some(v)) => (
+                        AlertKind::Problem,
+                        v.kind.clone(),
+                        v.severity,
+                        t.message.clone(),
+                    ),
                     (Some(old), None) => match present {
-                        Some(p) => (
+                        Some(p) if p.kind == old.kind => (
                             AlertKind::Changed,
+                            p.kind.to_string(),
                             p.severity,
                             format!(
                                 "Важность снижена ({} → {}): {}",
-                                old.label(),
+                                old.severity.label(),
                                 p.severity.label(),
                                 p.message
                             ),
                         ),
+                        Some(p) => (
+                            AlertKind::Changed,
+                            p.kind.to_string(),
+                            p.severity,
+                            changed_text(&old.kind, old.severity, p.kind, p.severity, &p.message),
+                        ),
                         None => (
                             AlertKind::Resolved,
-                            old,
-                            resolved_text(&t.problem, &t.message),
+                            old.kind.clone(),
+                            old.severity,
+                            resolved_text(&old.kind, &t.message),
                         ),
                     },
+                    // Другая важность или другая ступень той же проблемы — одно сообщение
+                    // об изменении, без «устранено».
                     (Some(old), Some(v)) => (
                         AlertKind::Changed,
-                        v,
-                        format!(
-                            "Важность изменилась ({} → {}): {}",
-                            old.label(),
-                            v.label(),
-                            t.message
-                        ),
+                        v.kind.clone(),
+                        v.severity,
+                        changed_text(&old.kind, old.severity, &v.kind, v.severity, &t.message),
                     ),
-                    (None, None) => (AlertKind::Resolved, s.min_severity, String::new()),
+                    (None, None) => return false,
                 };
+                *budget = budget.saturating_sub(1);
                 alerts.push(Alert {
                     at: now,
                     point_id: point_id.to_string(),
                     point_name: point_name.to_string(),
                     kind,
-                    problem: t.problem.clone(),
+                    problem,
                     num_device: t.num_device,
                     severity,
                     message,
                     url: None,
                 });
-                t.notified = t.observed;
+                t.notified = t.observed.clone();
             }
             t.observed.is_some() || t.notified.is_some()
         });
-        alerts
+        (alerts, deferred)
     }
 }
 
@@ -378,32 +476,58 @@ fn clip_chars(s: &str, max: usize) -> String {
     out
 }
 
-/// Текст сообщения (Telegram — обычный текст без разметки).
-pub fn format_text(alerts: &[Alert], dropped: u64, public_url: Option<&str>) -> String {
-    let mut out = format!(
+/// Текст сообщения (Telegram — обычный текст без разметки). `fleet_link` — ссылка на
+/// страницу парка. Окончание («…и ещё N», переполнение очереди, ссылка) всегда помещается:
+/// под него оставляется место, а события добавляются только целиком.
+pub fn format_text(alerts: &[Alert], dropped: u64, fleet_link: Option<&str>) -> String {
+    let header = format!(
         "OpenKKM · парк касс: {} {}",
         alerts.len(),
         plural_events(alerts.len())
     );
-    for a in alerts.iter().take(MAX_LINES) {
-        out.push_str(&format!("\n\n{} {}\n{}", tag(a), who(a), a.message));
-        if let Some(u) = &a.url {
-            out.push('\n');
-            out.push_str(u);
+    let trailer = |rest: usize| {
+        let mut t = String::new();
+        if rest > 0 {
+            t.push_str(&format!("\n\n…и ещё {rest} {}", plural_events(rest)));
         }
+        if dropped > 0 {
+            t.push_str(&format!(
+                "\n\nОчередь уведомлений была переполнена: пропущено событий — {dropped}"
+            ));
+        }
+        if let Some(link) = fleet_link {
+            t.push_str(&format!("\n\nСтраница парка: {link}"));
+        }
+        t
+    };
+    let mut body = String::new();
+    let mut used = header.chars().count();
+    let mut shown = 0usize;
+    for a in alerts.iter().take(MAX_LINES) {
+        let mut block = format!(
+            "\n\n{} {}\n{}",
+            tag(a),
+            who(a),
+            clip_chars(&a.message, MAX_EVENT_CHARS)
+        );
+        if let Some(u) = &a.url {
+            block.push('\n');
+            block.push_str(u);
+        }
+        let len = block.chars().count();
+        let rest = alerts.len().saturating_sub(shown + 1);
+        if used + len + trailer(rest).chars().count() > MAX_TEXT_CHARS {
+            break;
+        }
+        body.push_str(&block);
+        used += len;
+        shown += 1;
     }
-    if alerts.len() > MAX_LINES {
-        let rest = alerts.len() - MAX_LINES;
-        out.push_str(&format!("\n\n…и ещё {rest} {}", plural_events(rest)));
-    }
-    if dropped > 0 {
-        out.push_str(&format!(
-            "\n\nОчередь уведомлений была переполнена: пропущено событий — {dropped}"
-        ));
-    }
-    if let Some(base) = public_url {
-        out.push_str(&format!("\n\nСтраница парка: {base}/"));
-    }
+    let out = format!(
+        "{header}{body}{}",
+        trailer(alerts.len().saturating_sub(shown))
+    );
+    // Только если сами заголовок и окончание длиннее предела.
     clip_chars(&out, MAX_TEXT_CHARS)
 }
 
@@ -433,7 +557,7 @@ pub struct Channels {
     webhook: Option<Webhook>,
     retries: u32,
     backoff: Duration,
-    public_url: Option<String>,
+    public_url: Option<reqwest::Url>,
 }
 
 /// Заменить секреты в тексте на `***`.
@@ -552,12 +676,27 @@ impl Channels {
             public_url: cfg
                 .public_url
                 .as_deref()
-                .map(|u| u.trim().trim_end_matches('/').to_string()),
+                .map(parse_public_url)
+                .transpose()
+                .map_err(ctx)?,
         })
     }
 
-    pub fn public_url(&self) -> Option<&str> {
-        self.public_url.as_deref()
+    /// Ссылка на страницу парка (если задан `public_url`).
+    pub fn fleet_link(&self) -> Option<String> {
+        self.public_url.as_ref().and_then(fleet_link)
+    }
+
+    /// Настроенные каналы (имена очередей).
+    pub fn names(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.telegram.is_some() {
+            out.push(CHANNEL_TELEGRAM);
+        }
+        if self.webhook.is_some() {
+            out.push(CHANNEL_WEBHOOK);
+        }
+        out
     }
 
     fn secrets(&self) -> Vec<&str> {
@@ -674,29 +813,35 @@ impl Channels {
         .await
     }
 
-    /// Отправить текст (и полезную нагрузку для webhook) во все каналы.
-    async fn send_all(
+    /// Отправить текст (и полезную нагрузку для webhook) в один канал.
+    async fn send_one(
         &self,
+        channel: &str,
         text: &str,
         payload: &serde_json::Value,
-    ) -> Vec<(&'static str, Result<(), String>)> {
-        let mut out = Vec::new();
-        if let Some(t) = &self.telegram {
-            out.push(("Telegram", self.send_telegram(t, text).await));
+    ) -> Result<(), String> {
+        match channel {
+            CHANNEL_TELEGRAM => match &self.telegram {
+                Some(t) => self.send_telegram(t, text).await,
+                None => Err("канал Telegram не настроен".into()),
+            },
+            CHANNEL_WEBHOOK => match &self.webhook {
+                Some(w) => self.send_webhook(w, payload).await,
+                None => Err("канал webhook не настроен".into()),
+            },
+            other => Err(format!("неизвестный канал «{other}»")),
         }
-        if let Some(w) = &self.webhook {
-            out.push(("webhook", self.send_webhook(w, payload).await));
-        }
-        out
     }
 
-    /// Отправить пакет событий; ошибки записываются в журнал (без секретов).
-    pub async fn send_alerts(
+    /// Отправить пакет событий в канал; ошибки записываются в журнал (без секретов).
+    pub async fn send_to(
         &self,
+        channel: &str,
         alerts: &[Alert],
         dropped: u64,
-    ) -> Vec<(&'static str, Result<(), String>)> {
-        let text = format_text(alerts, dropped, self.public_url());
+    ) -> Result<(), String> {
+        let link = self.fleet_link();
+        let text = format_text(alerts, dropped, link.as_deref());
         let payload = json!({
             "source": "openkkm-fleet-server",
             "sent_at": Utc::now(),
@@ -704,18 +849,25 @@ impl Channels {
             "dropped": dropped,
             "events": alerts,
         });
-        let results = self.send_all(&text, &payload).await;
-        for (name, r) in &results {
-            match r {
-                Ok(()) => tracing::info!(
-                    channel = name,
-                    events = alerts.len(),
-                    "Уведомление отправлено"
-                ),
-                Err(e) => tracing::warn!(channel = name, "Уведомление не отправлено: {e}"),
-            }
+        let r = self.send_one(channel, &text, &payload).await;
+        match &r {
+            Ok(()) => tracing::info!(channel, events = alerts.len(), "Уведомление отправлено"),
+            Err(e) => tracing::warn!(channel, "Уведомление не отправлено: {e}"),
         }
-        results
+        r
+    }
+
+    /// Отправить пакет событий во все каналы.
+    pub async fn send_alerts(
+        &self,
+        alerts: &[Alert],
+        dropped: u64,
+    ) -> Vec<(&'static str, Result<(), String>)> {
+        let mut out = Vec::new();
+        for name in self.names() {
+            out.push((name, self.send_to(name, alerts, dropped).await));
+        }
+        out
     }
 
     /// Проверочное сообщение (`openkkm-fleet-server test-notify`).
@@ -724,8 +876,8 @@ impl Channels {
             "OpenKKM · парк касс: проверка уведомлений ({} UTC). Если вы видите это сообщение, уведомления сервера парка настроены.",
             Utc::now().format("%d.%m.%Y %H:%M")
         );
-        if let Some(u) = self.public_url() {
-            text.push_str(&format!("\nСтраница парка: {u}/"));
+        if let Some(u) = self.fleet_link() {
+            text.push_str(&format!("\nСтраница парка: {u}"));
         }
         let payload = json!({
             "source": "openkkm-fleet-server",
@@ -735,12 +887,21 @@ impl Channels {
             "dropped": 0,
             "events": [],
         });
-        self.send_all(&text, &payload).await
+        let mut out = Vec::new();
+        for name in self.names() {
+            let label = if name == CHANNEL_TELEGRAM {
+                "Telegram"
+            } else {
+                name
+            };
+            out.push((label, self.send_one(name, &text, &payload).await));
+        }
+        out
     }
 }
 
 // ---------------------------------------------------------------------------
-// Очередь и задача отправки
+// Очереди каналов и задачи отправки
 
 #[derive(Debug, Clone)]
 pub struct SenderSettings {
@@ -759,87 +920,82 @@ impl SenderSettings {
     }
 }
 
-/// Постановка событий в ограниченную очередь отправки (никогда не ждёт).
-#[derive(Debug, Clone)]
-pub struct Notifier {
-    tx: mpsc::Sender<Alert>,
-    dropped: Arc<AtomicU64>,
-    public_url: Option<String>,
-}
-
-impl Notifier {
-    /// Запустить задачу отправки.
-    pub fn spawn(channels: Arc<Channels>, s: SenderSettings) -> Self {
-        let (tx, rx) = mpsc::channel(s.queue_size.max(1));
-        let dropped = Arc::new(AtomicU64::new(0));
-        let public_url = channels.public_url().map(str::to_string);
-        tokio::spawn(run_sender(rx, channels, s, Arc::clone(&dropped)));
-        Self {
-            tx,
-            dropped,
-            public_url,
-        }
-    }
-
-    pub fn push(&self, mut alert: Alert) {
-        if let Some(base) = &self.public_url {
-            alert.url = Some(format!("{base}/points/{}", alert.point_id));
-        }
-        match self.tx.try_send(alert) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                if self.dropped.fetch_add(1, Ordering::AcqRel) == 0 {
-                    tracing::warn!("Очередь уведомлений переполнена, новые события отбрасываются");
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {}
-        }
-    }
-}
-
-async fn run_sender(
-    mut rx: mpsc::Receiver<Alert>,
+/// Зарегистрировать очереди настроенных каналов в состоянии сервера (очереди из файла
+/// состояния сохраняются, лишние отбрасываются) и запустить по задаче отправки на канал.
+pub fn spawn_senders(
+    st: Arc<FleetState>,
     channels: Arc<Channels>,
     s: SenderSettings,
-    dropped: Arc<AtomicU64>,
+) -> Vec<JoinHandle<()>> {
+    let names = channels.names();
+    let wakes = st.register_outbox(&names, s.queue_size);
+    names
+        .into_iter()
+        .zip(wakes)
+        .map(|(name, wake)| {
+            tokio::spawn(run_channel(
+                Arc::clone(&st),
+                Arc::clone(&channels),
+                name,
+                wake,
+                s.clone(),
+            ))
+        })
+        .collect()
+}
+
+/// Отправка очереди одного канала: пакет удаляется из очереди только после успешной
+/// доставки; при неудаче (все повторы исчерпаны, ответ 4xx) пакет остаётся первым в
+/// очереди и отправляется снова после растущей паузы.
+async fn run_channel(
+    st: Arc<FleetState>,
+    channels: Arc<Channels>,
+    channel: &'static str,
+    wake: Arc<Notify>,
+    s: SenderSettings,
 ) {
     let mut limiter = RateLimiter::new(s.max_per_minute);
-    while let Some(first) = rx.recv().await {
-        let mut batch = vec![first];
-        let deadline = Instant::now() + s.group;
-        while batch.len() < MAX_BATCH {
-            match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Some(a)) => batch.push(a),
-                Ok(None) | Err(_) => break,
+    let base_pause = channels.backoff.max(Duration::from_millis(1));
+    let mut pause = base_pause;
+    loop {
+        if st.outbox_len(channel) == 0 {
+            while st.outbox_len(channel) == 0 {
+                wake.notified().await;
             }
+            // Первое событие после затишья: ждём остальные, чтобы отправить одним сообщением.
+            tokio::time::sleep(s.group).await;
         }
         if let Some(wait) = limiter.delay(Instant::now()) {
             tokio::time::sleep(wait).await;
         }
         // Пока ждали — пришли ещё события: они уходят тем же сообщением.
-        while batch.len() < MAX_BATCH {
-            match rx.try_recv() {
-                Ok(a) => batch.push(a),
-                Err(_) => break,
+        let Some((batch, last, dropped)) = st.outbox_peek(channel, MAX_BATCH) else {
+            continue;
+        };
+        limiter.record(Instant::now());
+        match channels.send_to(channel, &batch, dropped).await {
+            Ok(()) => {
+                st.outbox_ack(channel, last, dropped);
+                pause = base_pause;
+            }
+            Err(_) => {
+                st.outbox_failed(channel);
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(MAX_FAILURE_PAUSE);
             }
         }
-        limiter.record(Instant::now());
-        let lost = dropped.swap(0, Ordering::AcqRel);
-        channels.send_alerts(&batch, lost).await;
     }
-}
-
-/// Уведомления, подключённые к пересчёту проблем.
-pub struct Watch {
-    pub debouncer: Debouncer,
-    pub notifier: Notifier,
 }
 
 /// Периодический пересчёт проблем всех точек: история (и «нет связи» без входящих
 /// «пульсов»), затем уведомления. Первый пересчёт — сразу после запуска.
-pub async fn run_evaluator(st: Arc<FleetState>, interval: Duration, mut watch: Option<Watch>) {
-    let first = match watch.as_mut() {
-        Some(w) => w.debouncer.start(&st, Utc::now()),
+pub async fn run_evaluator(
+    st: Arc<FleetState>,
+    interval: Duration,
+    mut debouncer: Option<Debouncer>,
+) {
+    let first = match debouncer.as_mut() {
+        Some(d) => d.start(&st, Utc::now()),
         None => {
             st.forget_notified();
             st.evaluate(Utc::now())
@@ -850,10 +1006,8 @@ pub async fn run_evaluator(st: Arc<FleetState>, interval: Duration, mut watch: O
     tick.tick().await;
     let mut results = first;
     loop {
-        if let Some(w) = watch.as_mut() {
-            for a in w.debouncer.observe_fleet(&st, &results, Utc::now()) {
-                w.notifier.push(a);
-            }
+        if let Some(d) = debouncer.as_mut() {
+            d.observe_fleet(&st, &results, Utc::now());
         }
         tick.tick().await;
         results = st.evaluate(Utc::now());
