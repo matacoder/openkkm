@@ -115,6 +115,14 @@ pub fn is_known_command(command: &str) -> bool {
     KNOWN_COMMANDS.contains(&command)
 }
 
+fn should_trace_command(command: &str, status: ExecuteStatus) -> bool {
+    !matches!(
+        (command, status),
+        ("GetRezult" | "List", ExecuteStatus::Ok | ExecuteStatus::Run)
+            | ("GetRezult", ExecuteStatus::NotFound)
+    )
+}
+
 /// Ответ «запрос выполняется, исход пока неизвестен»: внешний тайм-аут ожидания ответа
 /// сработал раньше, чем завершилась команда. Status=1 с IdCommand — клиент опрашивает GetRezult
 /// и не повторяет операцию вслепую.
@@ -4168,8 +4176,7 @@ impl DeviceManager {
         };
         if self.telemetry.is_enabled()
             && self.telemetry.is_verbose()
-            && !(matches!(response.command.as_str(), "GetRezult" | "List")
-                && matches!(response.status, ExecuteStatus::Ok | ExecuteStatus::Run))
+            && should_trace_command(&response.command, response.status)
         {
             let latency = started.elapsed().as_millis() as u64;
             let (kind, name) = self
@@ -6289,6 +6296,19 @@ mod late_result_tests {
     use super::*;
     use std::collections::VecDeque;
     use std::sync::Mutex;
+
+    #[test]
+    fn polling_trace_keeps_errors() {
+        for status in [
+            ExecuteStatus::Ok,
+            ExecuteStatus::Run,
+            ExecuteStatus::NotFound,
+        ] {
+            assert!(!should_trace_command("GetRezult", status));
+        }
+        assert!(should_trace_command("GetRezult", ExecuteStatus::Error));
+        assert!(should_trace_command("List", ExecuteStatus::NotFound));
+    }
 
     // Поздний результат облачной кассы для чека с оплатой картой: сведения об оплате
     // сохраняются, отказ в регистрации после одобренной оплаты требует сверки.

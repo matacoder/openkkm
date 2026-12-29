@@ -1095,6 +1095,16 @@ mod tests {
     }
 
     #[test]
+    fn pax_sbp_cancellation_preserves_response_text() -> Result<()> {
+        let (req, mut resp) = sale_reply(0, "0", "ER3", "");
+        let text = "ПРЕРВАНА ПОЛЬЗОВАТЕЛЕМ";
+        resp.fields.insert("19".into(), text.into());
+        let out = DualConnectorDllClient::parse_bridge_response(&req, resp, true)?;
+        assert_eq!(out.get_str(tags::TEXT_RESPONSE).as_deref(), Some(text));
+        Ok(())
+    }
+
+    #[test]
     fn clear_declines_and_cancellations_return_the_packet() -> Result<()> {
         for (code, status, host, cr) in [
             (0, "16", "51", ""),
@@ -1118,6 +1128,7 @@ mod tests {
             (0, "16", "00", "", "st=16, host=00, cr=-"),
             (-1, "53", "r00", "53", "st=53, host=r00, cr=53"),
             (0, "1", "00", "16", "st=1, host=00, cr=16"),
+            (0, "0", "ER3", "", "st=0, host=ER3, cr=-"),
             (0, "0", "", "", "st=0, host=-, cr=-"),
             (0, "", "00", "", "st=-, host=00, cr=-"),
             (-1, "1", "00", "0", "st=1, host=00, cr=0"),

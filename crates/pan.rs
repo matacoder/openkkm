@@ -17,12 +17,12 @@ pub fn mask_pan_only(raw: &str) -> String {
         let mut digits = end - start;
         let mut last = 0;
         loop {
-            if (16..=19).contains(&digits) {
+            if (13..=19).contains(&digits) {
                 last = end;
             }
             // Не присоединяем к карте код ошибки вроде ER3 или соседний RRN.
             if (end == i
-                && (digits >= 16 || (digits < 4 && raw[..start].ends_with(char::is_alphabetic))))
+                && (digits >= 13 || (digits < 4 && raw[..start].ends_with(char::is_alphabetic))))
                 || digits >= 19
                 || !matches!(bytes.get(end), Some(b' ' | b'-'))
             {
@@ -39,7 +39,7 @@ pub fn mask_pan_only(raw: &str) -> String {
             let next_group = matches!(bytes.get(end), Some(b' ' | b'-'))
                 && bytes.get(end + 1).is_some_and(u8::is_ascii_digit);
             if end == next
-                || end - next >= 16
+                || end - next >= 13
                 || (last != 0 && amount)
                 || (digits >= 10 && next == i + 1 && next_group)
             {

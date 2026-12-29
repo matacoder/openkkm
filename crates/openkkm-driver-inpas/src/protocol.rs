@@ -141,13 +141,13 @@ pub use openkkm_core::acquiring::{host_code_is_ok, FinancialOutcome};
 
 /// Единая классификация ответа на финансовую операцию для всех вариантов подключения
 /// (SA-протокол, DualConnector HTTP, DualConnector.dll). Правила — в
-/// [`openkkm_core::acquiring::classify_financial_codes`]: по ним же восстанавливаются
-/// записи журнала команд прежних версий.
+/// [`openkkm_core::acquiring::classify_financial_codes_with_text`].
 pub fn classify_financial_reply(reply: &SmartSaleMessage) -> FinancialOutcome {
-    openkkm_core::acquiring::classify_financial_codes(
+    openkkm_core::acquiring::classify_financial_codes_with_text(
         reply.get_str(tags::STATUS).as_deref(),
         reply.get_str(tags::RESPONSE_CODE_HOST).as_deref(),
         reply.get_str(tags::COMMAND_RESULT).as_deref(),
+        reply.get_str(tags::TEXT_RESPONSE).as_deref(),
     )
 }
 

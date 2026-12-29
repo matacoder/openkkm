@@ -11,6 +11,7 @@ pub enum FinancialOutcome {
     Approved,
     /// Статус (39) = 16/34/53 (отказ, нет связи с хостом, прервано), код хоста отсутствует
     /// или является кодом отказа — согласованный отказ, деньги не списаны.
+    /// Также сюда относится явная отмена пользователем при статусе 0 и коде ER3.
     Declined,
     /// Нет статуса, неизвестный статус или противоречие статуса и кода хоста
     /// (например, 39 = 1 и 15 = 51, или 39 = 16 и 15 = 00): исход неизвестен.
@@ -49,6 +50,42 @@ pub fn classify_financial_codes(
         }
         _ => FinancialOutcome::Ambiguous,
     }
+}
+
+/// Уточняет неоднозначный ответ PAX по тексту терминала (тег 19) при отмене оплаты СБП.
+pub fn classify_financial_codes_with_text(
+    status: Option<&str>,
+    host: Option<&str>,
+    cmd_res: Option<&str>,
+    text_response: Option<&str>,
+) -> FinancialOutcome {
+    let outcome = classify_financial_codes(status, host, cmd_res);
+    if outcome != FinancialOutcome::Ambiguous
+        || status.map(str::trim) != Some("0")
+        || !host.is_some_and(|h| h.trim().eq_ignore_ascii_case("ER3"))
+    {
+        return outcome;
+    }
+    let text = text_response.unwrap_or_default().trim().to_lowercase();
+    if ["одобр", "успеш", "approved"]
+        .iter()
+        .any(|s| text.contains(s))
+    {
+        return outcome;
+    }
+    if [
+        "прервана пользователем",
+        "операция прервана",
+        "отменена пользователем",
+        "cancelled by user",
+        "canceled by user",
+    ]
+    .iter()
+    .any(|s| text.contains(s))
+    {
+        return FinancialOutcome::Declined;
+    }
+    outcome
 }
 
 /// Исход сверки итогов (Settlement) по статусу (тег 39), коду хоста (тег 15) и результату
@@ -117,6 +154,47 @@ mod tests {
                 "{st:?}/{host:?}/{cr:?}"
             );
         }
+    }
+
+    #[test]
+    fn pax_sbp_cancellation_requires_consistent_evidence() {
+        use FinancialOutcome::*;
+        let cancel = Some("ПРЕРВАНА ПОЛЬЗОВАТЕЛЕМ");
+        for (host, text, expected) in [
+            (Some("ER3"), cancel, Declined),
+            (Some("er3"), Some("ОПЕРАЦИЯ ПРЕРВАНА"), Declined),
+            (Some(" ER3 "), Some("Отменена пользователем"), Declined),
+            (Some("ER3"), Some("Cancelled by user"), Declined),
+            (Some("ER3"), Some("Canceled by user"), Declined),
+            (Some("ER3"), None, Ambiguous),
+            (Some("ER3"), Some(" "), Ambiguous),
+            (Some("ER3"), Some("ОШИБКА СВЯЗИ"), Ambiguous),
+            (Some("ER3"), Some("ТАЙМАУТ"), Ambiguous),
+            (None, cancel, Ambiguous),
+            (Some("00"), cancel, Ambiguous),
+            (Some("51"), cancel, Ambiguous),
+            (
+                Some("ER3"),
+                Some("ОДОБРЕНО / ПРЕРВАНА ПОЛЬЗОВАТЕЛЕМ"),
+                Ambiguous,
+            ),
+            (Some("ER3"), Some("Успешно / операция прервана"), Ambiguous),
+            (Some("ER3"), Some("Approved / canceled by user"), Ambiguous),
+        ] {
+            assert_eq!(
+                classify_financial_codes_with_text(Some("0"), host, None, text),
+                expected,
+                "{host:?}/{text:?}"
+            );
+        }
+        assert_eq!(
+            classify_financial_codes(Some("0"), Some("ER3"), None),
+            Ambiguous
+        );
+        assert_eq!(
+            classify_financial_codes_with_text(Some("1"), Some("ER3"), None, cancel),
+            Ambiguous
+        );
     }
 
     #[test]

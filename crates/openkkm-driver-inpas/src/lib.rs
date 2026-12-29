@@ -223,7 +223,7 @@ impl InpasDriver {
         let mut run = String::new();
         let flush = |out: &mut String, run: &mut String| {
             let digits = run.bytes().filter(u8::is_ascii_digit).count();
-            if digits >= 12 {
+            if digits >= 13 {
                 out.push_str("****");
                 out.extend(run.chars().filter(char::is_ascii_digit).skip(digits - 4));
                 out.push_str(
@@ -1593,6 +1593,34 @@ mod tests {
     }
 
     #[test]
+    fn pax_sbp_cancellation_returns_terminal_error() -> Result<()> {
+        let driver = InpasDriver::new(
+            test_inpas_cfg("123"),
+            Box::new(MockTransport::new("отмена СБП")),
+        );
+        let request = CommandRequest {
+            command: "PayByPaymentCard".into(),
+            ..Default::default()
+        };
+        let mut req = SmartSaleMessage::new();
+        req.set_str(tags::OPERATION_CODE, ops::SALE);
+        let mut reply = req.clone();
+        reply.set_str(tags::STATUS, "0");
+        reply.set_str(tags::RESPONSE_CODE_HOST, "ER3");
+        reply.set_str(tags::TEXT_RESPONSE, "ПРЕРВАНА ПОЛЬЗОВАТЕЛЕМ");
+        let out = dualconnector_dll::DualConnectorDllClient::parse_exchange_reply_for_test(
+            &req, 0, &reply,
+        )?;
+        let resp = driver.map_response(&request, &out);
+        assert_eq!(resp.status, ExecuteStatus::Error);
+        assert!(!resp.is_indeterminate());
+        assert!(resp
+            .error
+            .starts_with("INPAS отказ (код ER3/0): ПРЕРВАНА ПОЛЬЗОВАТЕЛЕМ"));
+        Ok(())
+    }
+
+    #[test]
     fn offline_settlement_returns_clean_slip() {
         let driver = InpasDriver::new(
             test_inpas_cfg("123"),
@@ -1678,6 +1706,10 @@ mod tests {
         assert!(!serde_json::to_string(&resp)
             .unwrap_or_default()
             .contains("4276111122223333"));
+        assert_eq!(
+            InpasDriver::sanitize_receipt_slip("RRN ССЫЛКА: 636384025553"),
+            "RRN ССЫЛКА: 636384025553"
+        );
         assert_eq!(
             InpasDriver::sanitize_receipt_slip("PAN 4276-1111 2222 3333"),
             "PAN ****3333"

@@ -906,6 +906,20 @@ mod tests {
 
     #[test]
     fn diagnostics_mask_only_pan() {
+        assert_eq!(
+            mask_pan_only("RRN ССЫЛКА: 636384025553\nКарта 4276 1111 2222 3333"),
+            "RRN ССЫЛКА: 636384025553\nКарта ****3333"
+        );
+        for len in 13..=19 {
+            let pan = &"4276111122223333444"[..len];
+            for sep in ["", " ", "-"] {
+                let formatted = format!("4276{sep}1111{sep}2222{sep}{}", &pan[12..]);
+                assert_eq!(
+                    mask_pan_only(&formatted),
+                    format!("****{}", &pan[len - 4..])
+                );
+            }
+        }
         let text = "RRN 123456789012 TID 12345678 ER3 СВЕРКА ИТОГОВ ИНН 1234567890 сумма 123.45";
         assert_eq!(
             mask_pan_only(&format!("{text} карта 4276 1111 2222 3333")),
