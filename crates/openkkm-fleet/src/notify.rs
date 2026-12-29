@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::config::{check_url, NotifyConfig, SecretString};
-use crate::history::{known_set, KnownSet};
+use crate::history::{known_set, KnownProblem, KnownSet};
 use crate::problems::{resolved_text, Problem, Severity};
 use crate::server::FleetState;
 
@@ -113,6 +113,73 @@ impl Debouncer {
             s,
             tracks: HashMap::new(),
         }
+    }
+
+    /// О каких проблемах точки уже сообщено (для файла состояния).
+    pub fn notified_set(&self, point_id: &str) -> KnownSet {
+        self.tracks
+            .get(point_id)
+            .map(|tracks| {
+                tracks
+                    .iter()
+                    .filter_map(|(key, t)| {
+                        t.notified.map(|severity| {
+                            (
+                                key.clone(),
+                                KnownProblem {
+                                    problem: t.problem.clone(),
+                                    num_device: t.num_device,
+                                    severity,
+                                    message: t.message.clone(),
+                                },
+                            )
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Первый пересчёт после запуска и исходное состояние уведомлений. Для точки берётся
+    /// сохранённое «о чём сообщено»; если его нет (файл состояния старого формата,
+    /// уведомления были выключены, новая точка) — сохранённый набор проблем, иначе
+    /// текущий: уже известные проблемы повторно не отправляются. Проблемы, которые к
+    /// остановке ещё не были подтверждены, подтверждаются заново и отправляются.
+    pub fn start(&mut self, st: &FleetState, now: DateTime<Utc>) -> Vec<(String, Vec<Problem>)> {
+        let notified = st.notified_snapshot();
+        let mut known = st.known_snapshot();
+        let first = st.evaluate(now);
+        let seed: HashMap<String, KnownSet> = first
+            .iter()
+            .map(|(id, problems)| {
+                let set = notified
+                    .as_ref()
+                    .and_then(|n| n.get(id).cloned())
+                    .or_else(|| known.remove(id))
+                    .unwrap_or_else(|| known_set(problems));
+                (id.clone(), set)
+            })
+            .collect();
+        self.seed(&seed);
+        first
+    }
+
+    /// Учесть результаты пересчёта всех точек; вернуть подтверждённые изменения и
+    /// запомнить в состоянии сервера, о чём сообщено.
+    pub fn observe_fleet(
+        &mut self,
+        st: &FleetState,
+        results: &[(String, Vec<Problem>)],
+        now: DateTime<Utc>,
+    ) -> Vec<Alert> {
+        let mut alerts = Vec::new();
+        let mut sets = HashMap::with_capacity(results.len());
+        for (id, problems) in results {
+            alerts.extend(self.observe(id, &st.point_name(id), problems, now));
+            sets.insert(id.clone(), self.notified_set(id));
+        }
+        st.record_notified(sets);
+        alerts
     }
 
     /// Исходное состояние: эти проблемы считаются уже отправленными (после перезапуска
@@ -448,7 +515,8 @@ impl Channels {
                 .map_err(ctx)?;
                 Some(Telegram {
                     endpoint: SecretString::new(format!(
-                        "{base}/bot{}/sendMessage",
+                        "{}/bot{}/sendMessage",
+                        base.trim_end_matches('/'),
                         token.expose()
                     )),
                     token,
@@ -770,29 +838,21 @@ pub struct Watch {
 /// Периодический пересчёт проблем всех точек: история (и «нет связи» без входящих
 /// «пульсов»), затем уведомления. Первый пересчёт — сразу после запуска.
 pub async fn run_evaluator(st: Arc<FleetState>, interval: Duration, mut watch: Option<Watch>) {
-    // Исходное состояние уведомлений: сохранённый набор проблем; для точек без него
-    // (старый файл состояния, новая точка) — текущий набор, без отправки.
-    let persisted = st.known_snapshot();
-    let first = st.evaluate(Utc::now());
-    if let Some(w) = watch.as_mut() {
-        let mut seed = persisted.clone();
-        for (id, problems) in &first {
-            seed.entry(id.clone())
-                .or_insert_with(|| known_set(problems));
+    let first = match watch.as_mut() {
+        Some(w) => w.debouncer.start(&st, Utc::now()),
+        None => {
+            st.forget_notified();
+            st.evaluate(Utc::now())
         }
-        w.debouncer.seed(&seed);
-    }
+    };
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await;
     let mut results = first;
     loop {
         if let Some(w) = watch.as_mut() {
-            let now = Utc::now();
-            for (id, problems) in &results {
-                for a in w.debouncer.observe(id, &st.point_name(id), problems, now) {
-                    w.notifier.push(a);
-                }
+            for a in w.debouncer.observe_fleet(&st, &results, Utc::now()) {
+                w.notifier.push(a);
             }
         }
         tick.tick().await;

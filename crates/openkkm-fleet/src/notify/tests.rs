@@ -415,6 +415,28 @@ async fn webhook_posts_json_with_bearer() -> TestResult {
 }
 
 #[tokio::test]
+async fn webhook_url_is_used_exactly_as_given() -> TestResult {
+    // Перенаправления не выполняются, поэтому «/alerts/» и «/alerts» — разные адреса.
+    let (base, f) = fake(&[]).await?;
+    let ch = channels(&format!("[notify.webhook]\nurl = \"{base}/alerts/\"\n"))?;
+    let r = ch.send_test().await;
+    assert!(r.iter().all(|(_, r)| r.is_ok()), "{r:?}");
+    let (base2, f2) = fake(&[]).await?;
+    channels(&format!("[notify.webhook]\nurl = \"{base2}/alerts\"\n"))?
+        .send_test()
+        .await;
+    assert_eq!(
+        f.reqs().first().map(|r| r.path.clone()).as_deref(),
+        Some("/alerts/")
+    );
+    assert_eq!(
+        f2.reqs().first().map(|r| r.path.clone()).as_deref(),
+        Some("/alerts")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn secrets_from_env_and_file() -> TestResult {
     let dir = std::env::temp_dir().join(format!("openkkm-fleet-notify-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;

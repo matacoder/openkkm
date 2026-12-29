@@ -275,7 +275,9 @@ impl WebhookConfig {
 }
 
 /// Проверить адрес отправки: `https://` (или `http://` при `allow_insecure_http`), без
-/// логина, пароля, параметров и фрагмента. Возвращает адрес без завершающего `/`.
+/// логина, пароля и фрагмента. Возвращает адрес ровно как указан (без пробелов по краям):
+/// завершающий `/` значим (перенаправления не выполняются), убирается только там, где из
+/// адреса составляются другие.
 pub fn check_url(name: &str, url: &str, allow_http: bool) -> Result<String, String> {
     let parsed =
         reqwest::Url::parse(url.trim()).map_err(|_| format!("{name}: некорректный адрес"))?;
@@ -296,7 +298,7 @@ pub fn check_url(name: &str, url: &str, allow_http: bool) -> Result<String, Stri
     {
         return Err(format!("{name}: адрес без логина, пароля и фрагмента (#…)"));
     }
-    Ok(url.trim().trim_end_matches('/').to_string())
+    Ok(url.trim().to_string())
 }
 
 impl NotifyConfig {
@@ -420,10 +422,37 @@ fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Текст ошибки разбора без фрагмента файла: в строке может быть токен бота или секрет
+/// webhook, а ошибка попадает в журнал. Только место (строка, столбец) и описание, из
+/// которого убраны значения в кавычках.
+fn parse_error(text: &str, e: &toml::de::Error) -> String {
+    let mut message = String::new();
+    let mut quoted = false;
+    for ch in e.message().chars() {
+        if ch == '"' {
+            if !quoted {
+                message.push_str("\"…\"");
+            }
+            quoted = !quoted;
+        } else if !quoted && ch != '\n' && ch != '\r' {
+            message.push(ch);
+        }
+    }
+    let place = e
+        .span()
+        .and_then(|s| text.get(..s.start))
+        .map(|before| {
+            let line = before.matches('\n').count() + 1;
+            let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+            format!(" (строка {line}, столбец {col})")
+        })
+        .unwrap_or_default();
+    format!("ошибка разбора конфигурации{place}: {}", message.trim())
+}
+
 impl FleetServerConfig {
     pub fn from_toml(text: &str) -> Result<Self, String> {
-        let cfg: Self =
-            toml::from_str(text).map_err(|e| format!("ошибка разбора конфигурации: {e}"))?;
+        let cfg: Self = toml::from_str(text).map_err(|e| parse_error(text, &e))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -618,6 +647,53 @@ secret_env = "HOOK_SECRET"
             "[notify]\nallow_insecure_http = true\n[notify.telegram]\nbot_token = \"1:a\"\nchat_id = \"1\"\napi_base_url = \"http://relay.local:8080\""
         ))
         .is_ok());
+    }
+
+    #[test]
+    fn parse_error_does_not_leak_secrets() {
+        let secret = "123456:SECRET-token-value";
+        for bad in [
+            // Незакрытая кавычка в токене бота.
+            text(&format!(
+                "[notify.telegram]\nbot_token = \"{secret}\nchat_id = \"1\"\n"
+            )),
+            // Незакрытая кавычка в секрете webhook.
+            text(&format!(
+                "[notify.webhook]\nurl = \"https://h.example.ru\"\nsecret = \"{secret}\n"
+            )),
+            // Лишняя кавычка после значения.
+            text(&format!(
+                "[notify.webhook]\nurl = \"https://h.example.ru\"\nsecret = \"{secret}\"\"\n"
+            )),
+            // Секрет в поле другого типа: значение не повторяется в описании ошибки.
+            text(&format!(
+                "[notify]\nconfirm_cycles = \"{secret}\"\n[notify.webhook]\nurl = \"https://h.example.ru\"\n"
+            )),
+        ] {
+            let err = FleetServerConfig::from_toml(&bad).err().unwrap_or_default();
+            assert!(err.starts_with("ошибка разбора конфигурации"), "{err}");
+            assert!(!err.contains("SECRET"), "секрет в тексте ошибки: {err}");
+            assert!(!err.contains("123456"), "{err}");
+            assert!(err.contains("строка ") && err.contains("столбец "), "{err}");
+            assert!(!err.contains('\n'), "без фрагмента файла: {err}");
+        }
+        let err = FleetServerConfig::from_toml(&text("[notify]\nconfirm_cycles = \"x\""))
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("строка 3"), "{err}");
+    }
+
+    #[test]
+    fn check_url_keeps_url_as_given() -> Result<(), String> {
+        assert_eq!(
+            check_url("u", " https://h.example.ru/alerts/ ", false)?,
+            "https://h.example.ru/alerts/"
+        );
+        assert_eq!(
+            check_url("u", "https://h.example.ru/alerts", false)?,
+            "https://h.example.ru/alerts"
+        );
+        Ok(())
     }
 
     #[test]

@@ -54,6 +54,10 @@ struct Store {
     /// Набор проблем на последнем пересчёте (нет записи — точка ещё не пересчитывалась:
     /// первый пересчёт задаёт исходный набор без событий).
     known: HashMap<String, KnownSet>,
+    /// О каких проблемах уже сообщено (подтверждено и поставлено в очередь отправки).
+    /// `None` — неизвестно: уведомления выключены или файл состояния записан до появления
+    /// этого поля; тогда после перезапуска исходным состоянием служит `known`.
+    notified: Option<HashMap<String, KnownSet>>,
 }
 
 #[derive(Serialize)]
@@ -62,6 +66,8 @@ struct SavedRef<'a> {
     points: &'a HashMap<String, PointState>,
     history: &'a HashMap<String, VecDeque<FleetEvent>>,
     known: &'a HashMap<String, KnownSet>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notified: Option<&'a HashMap<String, KnownSet>>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +79,9 @@ struct Saved {
     history: HashMap<String, VecDeque<FleetEvent>>,
     #[serde(default)]
     known: HashMap<String, KnownSet>,
+    /// Нет поля — файл записан до его появления (или уведомления были выключены).
+    #[serde(default)]
+    notified: Option<HashMap<String, KnownSet>>,
 }
 
 pub struct FleetState {
@@ -146,6 +155,7 @@ impl FleetState {
                 points: serde_json::from_value(raw).map_err(broken)?,
                 history: HashMap::new(),
                 known: HashMap::new(),
+                notified: None,
             }
         };
         let now = Utc::now();
@@ -167,6 +177,10 @@ impl FleetState {
                 store.known.insert(id, known);
             }
         }
+        store.notified = saved.notified.map(|mut n| {
+            n.retain(|id, _| self.index.contains_key(id));
+            n
+        });
         Ok(store.points.len())
     }
 
@@ -182,6 +196,7 @@ impl FleetState {
                 points,
                 history,
                 known,
+                ..
             } = &mut *guard;
             for p in &self.cfg.points {
                 let problems = detect(
@@ -225,6 +240,43 @@ impl FleetState {
         self.lock().known.clone()
     }
 
+    /// Сохранённое состояние уведомлений: о чём уже сообщено (`None` — неизвестно).
+    pub fn notified_snapshot(&self) -> Option<HashMap<String, KnownSet>> {
+        self.lock().notified.clone()
+    }
+
+    /// Запомнить, о каких проблемах точек уже сообщено. Файл состояния помечается к записи
+    /// только при изменении состава проблем или их важности (не текста).
+    pub fn record_notified(&self, sets: HashMap<String, KnownSet>) {
+        let same = |a: &KnownSet, b: &KnownSet| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|((ka, va), (kb, vb))| ka == kb && va.severity == vb.severity)
+        };
+        let mut store = self.lock();
+        let changed = store.notified.as_ref().is_none_or(|old| {
+            old.len() != sets.len()
+                || sets
+                    .iter()
+                    .any(|(id, s)| old.get(id).is_none_or(|o| !same(o, s)))
+        });
+        if changed {
+            store.notified = Some(sets);
+            drop(store);
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// Уведомления выключены: состояние уведомлений неизвестно (при включении исходным
+    /// состоянием станет текущий набор проблем, без потока сообщений).
+    pub fn forget_notified(&self) {
+        let had = self.lock().notified.take().is_some();
+        if had {
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
     /// История точки, новые события первыми; `None` — точки нет в конфигурации.
     pub fn point_history(&self, id: &str) -> Option<Vec<FleetEvent>> {
         self.point(id)?;
@@ -239,22 +291,49 @@ impl FleetState {
     }
 
     /// Последние события парка (новые первыми), строго позже `since`.
+    ///
+    /// История каждой точки упорядочена по времени, поэтому очереди сливаются с конца
+    /// через кучу: под блокировкой копируется не больше `limit` событий.
     pub fn recent_events(&self, since: Option<DateTime<Utc>>, limit: usize) -> Vec<FleetEvent> {
-        let store = self.lock();
-        let mut all: Vec<FleetEvent> = Vec::new();
-        for q in store.history.values() {
-            all.extend(
-                q.iter()
-                    .rev()
-                    .take_while(|e| since.is_none_or(|s| e.at > s))
-                    .take(limit)
-                    .cloned(),
-            );
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        if limit == 0 {
+            return Vec::new();
         }
-        drop(store);
-        all.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.point_id.cmp(&b.point_id)));
-        all.truncate(limit);
-        all
+        let store = self.lock();
+        let fresh = |e: &FleetEvent| since.is_none_or(|s| e.at > s);
+        let queues: Vec<(&str, &VecDeque<FleetEvent>)> = store
+            .history
+            .iter()
+            .map(|(id, q)| (id.as_str(), q))
+            .collect();
+        // Голова очереди: (время, точка — по возрастанию при равном времени, очередь, позиция).
+        let mut heap = BinaryHeap::with_capacity(queues.len());
+        for (qi, (id, q)) in queues.iter().enumerate() {
+            if let Some(pos) = q.len().checked_sub(1) {
+                if let Some(e) = q.get(pos).filter(|e| fresh(e)) {
+                    heap.push((e.at, Reverse(*id), qi, pos));
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(limit.min(MAX_EVENTS_RESPONSE));
+        while out.len() < limit {
+            let Some((_, Reverse(id), qi, pos)) = heap.pop() else {
+                break;
+            };
+            let Some((_, q)) = queues.get(qi) else {
+                break;
+            };
+            if let Some(e) = q.get(pos) {
+                out.push(e.clone());
+            }
+            if let Some(prev) = pos.checked_sub(1) {
+                if let Some(e) = q.get(prev).filter(|e| fresh(e)) {
+                    heap.push((e.at, Reverse(id), qi, prev));
+                }
+            }
+        }
+        out
     }
 
     /// Сохранить состояние, если оно менялось (временный файл + переименование).
@@ -269,6 +348,7 @@ impl FleetState {
                 points: &store.points,
                 history: &store.history,
                 known: &store.known,
+                notified: store.notified.as_ref(),
             })
             .map_err(|e| e.to_string())
         };
@@ -1338,6 +1418,151 @@ token_sha256 = "{}"
         std::fs::write(&path, json!({ "format": 99 }).to_string())?;
         assert!(state()?.load(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn unsent_notifications_survive_restart() -> TestResult {
+        use crate::notify::{AlertKind, DebounceSettings, Debouncer};
+        let debouncer = || {
+            Debouncer::new(DebounceSettings {
+                min_severity: Severity::Error,
+                confirm_cycles: 2,
+                confirm_delay: Duration::zero(),
+            })
+        };
+        let dir = temp_dir("notified")?;
+        let path = dir.join("state.json");
+        let t0 = Utc::now() - Duration::hours(1);
+        let st = state()?;
+        st.lock().points.insert(
+            "msk-001".into(),
+            PointState {
+                received_at: t0,
+                heartbeat: hb("msk-001", vec![device()]),
+            },
+        );
+        let mut d = debouncer();
+        let first = d.start(&st, t0);
+        assert!(d.observe_fleet(&st, &first, t0).is_empty());
+        // «Нет связи» замечено один раз (нужно два цикла), и сервер остановлен.
+        let at = t0 + Duration::minutes(31);
+        assert!(d.observe_fleet(&st, &st.evaluate(at), at).is_empty());
+        assert!(st.persist_if_dirty(&path)?);
+
+        // После перезапуска проблема подтверждается заново и уведомление приходит.
+        let restarted = state()?;
+        restarted.load(&path)?;
+        let mut d = debouncer();
+        let at = t0 + Duration::minutes(32);
+        let first = d.start(&restarted, at);
+        assert!(d.observe_fleet(&restarted, &first, at).is_empty());
+        let at = t0 + Duration::minutes(33);
+        let alerts = d.observe_fleet(&restarted, &restarted.evaluate(at), at);
+        assert_eq!(
+            alerts
+                .iter()
+                .map(|a| (a.point_id.as_str(), a.kind, a.problem.as_str()))
+                .collect::<Vec<_>>(),
+            [("msk-001", AlertKind::Problem, "offline")]
+        );
+        restarted.persist_if_dirty(&path)?;
+
+        // Уже отправленное после следующего перезапуска повторно не приходит.
+        let again = state()?;
+        again.load(&path)?;
+        let mut d = debouncer();
+        let at = t0 + Duration::minutes(34);
+        let first = d.start(&again, at);
+        assert!(d.observe_fleet(&again, &first, at).is_empty());
+        for i in 35..38 {
+            let at = t0 + Duration::minutes(i);
+            assert!(d.observe_fleet(&again, &again.evaluate(at), at).is_empty());
+        }
+        // …а его устранение приходит.
+        again.lock().points.insert(
+            "msk-001".into(),
+            PointState {
+                received_at: t0 + Duration::minutes(38),
+                heartbeat: hb("msk-001", vec![device()]),
+            },
+        );
+        let mut kinds = Vec::new();
+        for i in 38..40 {
+            let at = t0 + Duration::minutes(i);
+            kinds.extend(
+                d.observe_fleet(&again, &again.evaluate(at), at)
+                    .into_iter()
+                    .map(|a| a.kind),
+            );
+        }
+        assert_eq!(kinds, [AlertKind::Resolved]);
+
+        // Файл без поля «notified» (записан до исправления): исходное состояние — набор
+        // проблем, без повторной отправки.
+        let mut raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        assert!(raw.get("notified").is_some());
+        if let Some(o) = raw.as_object_mut() {
+            o.remove("notified");
+        }
+        std::fs::write(&path, raw.to_string())?;
+        let legacy = state()?;
+        legacy.load(&path)?;
+        assert!(legacy.notified_snapshot().is_none());
+        let mut d = debouncer();
+        let at = t0 + Duration::minutes(34);
+        let first = d.start(&legacy, at);
+        assert!(d.observe_fleet(&legacy, &first, at).is_empty());
+        let at = t0 + Duration::minutes(35);
+        assert!(d
+            .observe_fleet(&legacy, &legacy.evaluate(at), at)
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn recent_events_merge_points_in_time_order() -> TestResult {
+        let st = state()?;
+        let t0 = Utc::now();
+        let ev = |point: &str, min: i64| FleetEvent {
+            at: t0 + Duration::minutes(min),
+            point_id: point.into(),
+            kind: EventKind::Problem,
+            problem: "paper".into(),
+            num_device: None,
+            severity: Severity::Warn,
+            message: format!("{point}@{min}"),
+        };
+        {
+            let mut s = st.lock();
+            s.history.insert(
+                "msk-001".into(),
+                [1, 4, 5, 9].iter().map(|m| ev("msk-001", *m)).collect(),
+            );
+            s.history.insert(
+                "spb-001".into(),
+                [2, 3, 5, 7, 8].iter().map(|m| ev("spb-001", *m)).collect(),
+            );
+            s.history.insert("empty".into(), VecDeque::new());
+        }
+        let msgs = |v: Vec<FleetEvent>| v.into_iter().map(|e| e.message).collect::<Vec<_>>();
+        assert_eq!(
+            msgs(st.recent_events(None, 5)),
+            [
+                "msk-001@9",
+                "spb-001@8",
+                "spb-001@7",
+                "msk-001@5",
+                "spb-001@5"
+            ]
+        );
+        assert_eq!(msgs(st.recent_events(None, 100)).len(), 9);
+        assert_eq!(
+            msgs(st.recent_events(Some(t0 + Duration::minutes(5)), 100)),
+            ["msk-001@9", "spb-001@8", "spb-001@7"]
+        );
+        assert!(st.recent_events(None, 0).is_empty());
         Ok(())
     }
 
