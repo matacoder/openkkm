@@ -6,10 +6,14 @@
 //! COM-порта терминала (`pnputil /restart-device`, Windows 10 2004 и новее; ключ `/reboot`
 //! не передаётся никогда), затем переподключиться и проверить связь (`DeviceTest`).
 //!
-//! Служба DualConnector общая: на время её перезапуска приостанавливаются все терминалы,
-//! работающие через неё на этом компьютере (если на любом из них идёт операция — отказ).
-//! Набор устройств на это время не меняется. Сценарий администратора передаётся через
-//! `-EncodedCommand` и ничего не пишет на диск: результат шагов — код завершения процесса.
+//! Служба DualConnector общая: на время её перезапуска приостанавливаются все терминалы
+//! с подключением через DualConnector (библиотека или HTTP-шлюз с любым адресом — см.
+//! [`uses_dualconnector_backend`]); если на любом из них идёт операция — отказ. Набор
+//! устройств не меняется до конца итоговой проверки связи. Сценарий администратора
+//! передаётся через `-EncodedCommand` и ничего не пишет на диск: результат шагов — код
+//! завершения процесса. Каждая внешняя программа в сценарии (`sc.exe`, `pnputil.exe`)
+//! ждётся ограниченное время и при превышении завершается; пока процесс администратора
+//! жив, приостановка терминалов не снимается (см. [`ELEVATED_SAFETY_CAP`]).
 //!
 //! Перезапуск не меняет денежное состояние: признак обязательной сверки у драйвера
 //! сохраняется. Встроенные (не USB) порты не перезапускаются.
@@ -100,17 +104,27 @@ pub(crate) struct RestartPlan {
     pub usb: Option<UsbTarget>,
 }
 
+/// Установленная служба DualConnector и её состояние.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServiceState {
+    pub name: String,
+    /// Служба в состоянии «Работает» (не остановлена, не запускается и не на паузе).
+    pub running: bool,
+}
+
 /// Окружение перезапуска (подменяется в тестах; повышение прав в тестах не выполняется).
 pub(crate) trait RestartHost: Send + Sync {
     /// `Err` с текстом — перезапуск на этой системе недоступен.
     fn supported(&self) -> Result<(), String>;
-    /// Имя установленной службы DualConnector (ищется по отображаемому имени).
-    fn dualconnector_service(&self) -> Option<String>;
+    /// Установленная служба DualConnector (ищется по отображаемому имени) и её состояние.
+    fn dualconnector_service(&self) -> Option<ServiceState>;
     /// Устройства класса «Порты».
     fn port_devices(&self) -> Result<Vec<PortDevice>, String>;
-    /// Выполнить сценарий с правами администратора (один запрос UAC), дождаться завершения
-    /// процесса не дольше `wait` и вернуть код завершения (флаги [`flag`]).
-    fn run_elevated(&self, script: &str, wait: Duration) -> Result<u32, String>;
+    /// Выполнить сценарий с правами администратора (один запрос UAC) и вернуть код
+    /// завершения процесса (флаги [`flag`]). Возвращает управление только после
+    /// завершения процесса администратора (или если он не был запущен): пока процесс жив,
+    /// вызывающий не снимает приостановку терминалов.
+    fn run_elevated(&self, script: &str) -> Result<u32, String>;
 }
 
 /// Отображаемое имя службы DualConnector в Windows.
@@ -230,7 +244,8 @@ pub(crate) fn is_local_url(url: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Терминал работает через службу DualConnector этого компьютера.
+/// Терминал работает через службу DualConnector этого компьютера (её перезапуск нужен
+/// для восстановления связи с ним).
 pub(crate) fn uses_local_dualconnector(cfg: &DeviceConfig) -> bool {
     cfg.kind == DeviceKind::InpasSmartSale
         && match &cfg.transport {
@@ -238,6 +253,21 @@ pub(crate) fn uses_local_dualconnector(cfg: &DeviceConfig) -> bool {
             TransportConfig::DualConnectorDll { .. } => true,
             _ => false,
         }
+}
+
+/// Терминал подключён через DualConnector (библиотека или HTTP-шлюз с любым адресом).
+///
+/// На время перезапуска службы приостанавливаются все такие терминалы, а не только с
+/// адресом `localhost`: шлюз этого же компьютера может быть указан по IP-адресу в сети
+/// или DNS-имени, и надёжно отличить «свой» адрес от чужого нельзя. Лишняя приостановка
+/// терминала с удалённым шлюзом безопасна (команды отклоняются, оплата не начинается),
+/// а пропущенная могла бы оборвать оплату. Терминалы без DualConnector не трогаются.
+pub(crate) fn uses_dualconnector_backend(cfg: &DeviceConfig) -> bool {
+    cfg.kind == DeviceKind::InpasSmartSale
+        && matches!(
+            cfg.transport,
+            TransportConfig::Http { .. } | TransportConfig::DualConnectorDll { .. }
+        )
 }
 
 fn serial_port(cfg: &DeviceConfig) -> Option<&str> {
@@ -254,44 +284,69 @@ fn q(s: &str) -> String {
 
 // ---- Сроки сценария администратора ----
 //
-// Терминалы остаются приостановленными, пока процесс администратора не завершится или
-// пока не истечёт [`elevated_wait_limit`]: к этому моменту сценарий доказуемо завершён
-// или отказался работать.
+// Терминалы остаются приостановленными, пока процесс администратора жив (дескриптор
+// процесса не сигнализирует завершение). Сценарий доказуемо завершается за
+// [`elevated_wait_limit`] от запроса UAC:
 //
 // * Окно UAC нужно подтвердить за [`UAC_CONFIRM_WINDOW`]: в сценарий передаётся срок
 //   (секунды UTC от 1970 г.), и сценарий, запущенный позже срока, ничего не делает
 //   (флаг [`flag::ABORTED_LATE`]).
-// * Каждый шаг ждёт ограниченное время ([`SERVICE_STOP_WAIT_SECS`],
-//   [`USB_RESTART_WAIT_SECS`], [`USB_SETTLE_SECS`], [`SERVICE_START_WAIT_SECS`]); их сумма
-//   меньше [`SCRIPT_MAX_RUNTIME_SECS`] — предела работы сценария после проверки срока.
-//   USB-устройство не перезапускается, если до предела не осталось времени на этот шаг и
-//   запуск службы; запуск остановленной службы выполняется всегда (не меньше
-//   [`SERVICE_START_MIN_WAIT_SECS`]).
+// * Каждая внешняя программа (`sc.exe`, `pnputil.exe`) запускается отдельным процессом и
+//   ждётся не дольше своего срока ([`SC_CALL_WAIT_SECS`], [`USB_RESTART_WAIT_SECS`]); при
+//   превышении процесс завершается (`Kill`, затем ожидание не дольше [`KILL_GRACE_SECS`]).
+//   Ожидание состояния службы ограничено ([`SERVICE_STOP_WAIT_SECS`],
+//   [`SERVICE_START_WAIT_SECS`]). Сумма сроков меньше [`SCRIPT_MAX_RUNTIME_SECS`] —
+//   предела работы сценария после проверки срока. USB-устройство не перезапускается,
+//   если до предела не осталось времени на этот шаг и запуск службы; запуск остановленной
+//   службы выполняется всегда (не меньше [`SERVICE_START_MIN_WAIT_SECS`]).
 // * [`ELEVATED_EXIT_MARGIN`] — запас на запуск/завершение PowerShell.
+//
+// Если процесс всё же не завершился за [`ELEVATED_SAFETY_CAP`] (сбой Windows), отчёт
+// возвращается с ошибкой, а терминалы остаются приостановленными до завершения процесса:
+// снимать приостановку, пока процесс администратора может перезапускать службу или
+// устройство, опаснее для оплат, чем подождать.
 
 /// Время на подтверждение окна UAC.
 pub(crate) const UAC_CONFIRM_WINDOW: Duration = Duration::from_secs(120);
 /// Предел работы сценария администратора после проверки срока, с.
 pub(crate) const SCRIPT_MAX_RUNTIME_SECS: u64 = 90;
+/// Ожидание завершения одного вызова `sc.exe` (отправка команды службе), с.
+pub(crate) const SC_CALL_WAIT_SECS: u64 = 5;
+/// Ожидание завершения внешней программы после принудительного завершения, с.
+pub(crate) const KILL_GRACE_SECS: u64 = 2;
 /// Ожидание остановки службы DualConnector, с.
-pub(crate) const SERVICE_STOP_WAIT_SECS: u64 = 25;
+pub(crate) const SERVICE_STOP_WAIT_SECS: u64 = 20;
 /// Ожидание завершения `pnputil /restart-device`, с.
 pub(crate) const USB_RESTART_WAIT_SECS: u64 = 30;
 /// Пауза после перезапуска USB-устройства (Windows заново создаёт COM-порт), с.
 pub(crate) const USB_SETTLE_SECS: u64 = 3;
 /// Ожидание запуска службы DualConnector, с.
-pub(crate) const SERVICE_START_WAIT_SECS: u64 = 25;
+pub(crate) const SERVICE_START_WAIT_SECS: u64 = 20;
 /// Наименьшее ожидание запуска службы, даже если предел сценария почти исчерпан, с.
 pub(crate) const SERVICE_START_MIN_WAIT_SECS: u64 = 5;
 /// Запас на запуск и завершение процесса PowerShell.
 pub(crate) const ELEVATED_EXIT_MARGIN: Duration = Duration::from_secs(15);
+/// Предельное ожидание процесса администратора, после которого отчёт возвращается с
+/// ошибкой (терминалы при этом остаются приостановленными до завершения процесса).
+pub(crate) const ELEVATED_SAFETY_CAP: Duration = Duration::from_secs(600);
 
-/// Сколько всего ждать завершения процесса администратора (от запроса UAC).
-pub(crate) fn elevated_wait_limit() -> Duration {
-    UAC_CONFIRM_WINDOW
-        + Duration::from_secs(SCRIPT_MAX_RUNTIME_SECS + SERVICE_START_MIN_WAIT_SECS)
-        + ELEVATED_EXIT_MARGIN
+/// Сколько длится процесс администратора в худшем случае (от запроса UAC).
+pub(crate) const fn elevated_wait_limit() -> Duration {
+    Duration::from_secs(
+        UAC_CONFIRM_WINDOW.as_secs()
+            + SCRIPT_MAX_RUNTIME_SECS
+            + SC_CALL_WAIT_SECS
+            + KILL_GRACE_SECS
+            + SERVICE_START_MIN_WAIT_SECS
+            + ELEVATED_EXIT_MARGIN.as_secs(),
+    )
 }
+
+// Сроки проверяются при сборке: худший случай всех шагов укладывается в предел сценария,
+// а предельное ожидание процесса — с двойным запасом над худшим случаем.
+const _: () =
+    assert!(service_stop_budget_secs() + usb_step_budget_secs(true) <= SCRIPT_MAX_RUNTIME_SECS);
+const _: () = assert!(ELEVATED_SAFETY_CAP.as_secs() >= 2 * elevated_wait_limit().as_secs());
 
 /// Флаги кода завершения сценария администратора: результат каждого шага передаётся
 /// кодом завершения процесса, без файлов.
@@ -344,6 +399,15 @@ $hard = $now + @SCRIPT_MAX@
 function Get-Left { $hard - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
 $sys32 = Join-Path $env:SystemRoot 'System32'
 $sc = Join-Path $sys32 'sc.exe'
+function Invoke-Bounded([string]$file, [string[]]$argList, [int]$waitMs) {
+    $p = Start-Process -FilePath $file -ArgumentList $argList -WindowStyle Hidden -PassThru
+    $null = $p.Handle
+    if (-not $p.WaitForExit($waitMs)) {
+        try { $p.Kill(); $null = $p.WaitForExit(@KILL_GRACE_MS@) } catch {}
+        return $null
+    }
+    return $p.ExitCode
+}
 "#;
 
 const SCRIPT_SERVICE_STOP: &str = r#"$svcName = @SERVICE@
@@ -351,7 +415,7 @@ $svc = $null
 try {
     $svc = Get-Service -Name $svcName
     if ($svc.Status -ne 'Stopped') {
-        & $sc stop $svcName | Out-Null
+        $null = Invoke-Bounded $sc @('stop', $svcName) @SC_WAIT_MS@
         $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(@STOP_WAIT@))
     }
     $flags = $flags -bor @SERVICE_STOPPED@
@@ -359,17 +423,14 @@ try {
 "#;
 
 const SCRIPT_USB: &str = r#"$devId = @DEVICE@
+$pnputil = Join-Path $sys32 'pnputil.exe'
 try {
     if ((Get-Left) -lt @USB_BUDGET@) { $flags = $flags -bor @USB_SKIPPED@ }
     else {
-        $p = Start-Process -FilePath (Join-Path $sys32 'pnputil.exe') -ArgumentList @('/restart-device', $devId) -WindowStyle Hidden -PassThru
-        $null = $p.Handle
-        if (-not $p.WaitForExit(@USB_WAIT_MS@)) {
-            try { $p.Kill() } catch {}
-            $flags = $flags -bor @USB_TIMEOUT@
-        }
-        elseif ($p.ExitCode -eq 0) { $flags = $flags -bor @USB_RESTARTED@ }
-        elseif ($p.ExitCode -eq 3010) { $flags = $flags -bor @USB_NEEDS_REBOOT@ }
+        $code = Invoke-Bounded $pnputil @('/restart-device', $devId) @USB_WAIT_MS@
+        if ($null -eq $code) { $flags = $flags -bor @USB_TIMEOUT@ }
+        elseif ($code -eq 0) { $flags = $flags -bor @USB_RESTARTED@ }
+        elseif ($code -eq 3010) { $flags = $flags -bor @USB_NEEDS_REBOOT@ }
         else { $flags = $flags -bor @USB_FAILED@ }
         Start-Sleep -Seconds @USB_SETTLE@
     }
@@ -380,13 +441,41 @@ const SCRIPT_SERVICE_START: &str = r#"try {
     if ($null -eq $svc) { $svc = Get-Service -Name $svcName }
     $svc.Refresh()
     if ($svc.Status -ne 'Running') {
-        & $sc start $svcName | Out-Null
+        $null = Invoke-Bounded $sc @('start', $svcName) @SC_WAIT_MS@
         $wait = [Math]::Max(@START_MIN@, [Math]::Min(@START_WAIT@, (Get-Left)))
         $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds($wait))
     }
     $flags = $flags -bor @SERVICE_STARTED@
 } catch { $flags = $flags -bor @SERVICE_START_FAILED@ }
 "#;
+
+/// Худшая длительность шагов, с: вызов внешней программы — срок ожидания и ожидание
+/// после принудительного завершения.
+const fn bounded_call_secs(wait: u64) -> u64 {
+    wait + KILL_GRACE_SECS
+}
+
+/// Остановка службы: `sc stop` и ожидание состояния «Остановлена».
+const fn service_stop_budget_secs() -> u64 {
+    bounded_call_secs(SC_CALL_WAIT_SECS) + SERVICE_STOP_WAIT_SECS
+}
+
+/// Запуск службы: `sc start` и ожидание состояния «Работает».
+const fn service_start_budget_secs() -> u64 {
+    bounded_call_secs(SC_CALL_WAIT_SECS) + SERVICE_START_WAIT_SECS
+}
+
+/// Сколько должно оставаться до предела сценария, чтобы перезапустить USB-устройство
+/// (и затем успеть запустить службу).
+const fn usb_step_budget_secs(with_service: bool) -> u64 {
+    bounded_call_secs(USB_RESTART_WAIT_SECS)
+        + USB_SETTLE_SECS
+        + if with_service {
+            service_start_budget_secs()
+        } else {
+            0
+        }
+}
 
 fn fill(template: &str, values: &[(&str, String)]) -> String {
     values.iter().fold(template.to_string(), |s, (k, v)| {
@@ -407,8 +496,10 @@ pub(crate) fn build_restart_script(plan: &RestartPlan, deadline: u64) -> Result<
             ("DEADLINE", deadline.to_string()),
             ("ABORTED_LATE", flag::ABORTED_LATE.to_string()),
             ("SCRIPT_MAX", SCRIPT_MAX_RUNTIME_SECS.to_string()),
+            ("KILL_GRACE_MS", (KILL_GRACE_SECS * 1000).to_string()),
         ],
     );
+    let sc_wait_ms = (SC_CALL_WAIT_SECS * 1000).to_string();
     // Остановка службы и USB — в общем блоке; запуск службы выполняется всегда отдельно,
     // чтобы непредвиденная ошибка не оставила службу остановленной.
     s.push_str("try {\n");
@@ -417,6 +508,7 @@ pub(crate) fn build_restart_script(plan: &RestartPlan, deadline: u64) -> Result<
             SCRIPT_SERVICE_STOP,
             &[
                 ("SERVICE", q(svc)),
+                ("SC_WAIT_MS", sc_wait_ms.clone()),
                 ("STOP_WAIT", SERVICE_STOP_WAIT_SECS.to_string()),
                 ("SERVICE_STOPPED", flag::SERVICE_STOPPED.to_string()),
                 ("SERVICE_STOP_FAILED", flag::SERVICE_STOP_FAILED.to_string()),
@@ -424,13 +516,7 @@ pub(crate) fn build_restart_script(plan: &RestartPlan, deadline: u64) -> Result<
         ));
     }
     if let Some(usb) = &plan.usb {
-        let budget = USB_RESTART_WAIT_SECS
-            + USB_SETTLE_SECS
-            + if plan.service.is_some() {
-                SERVICE_START_WAIT_SECS
-            } else {
-                0
-            };
+        let budget = usb_step_budget_secs(plan.service.is_some());
         s.push_str(&fill(
             SCRIPT_USB,
             &[
@@ -454,6 +540,7 @@ pub(crate) fn build_restart_script(plan: &RestartPlan, deadline: u64) -> Result<
         s.push_str(&fill(
             SCRIPT_SERVICE_START,
             &[
+                ("SC_WAIT_MS", sc_wait_ms),
                 ("START_MIN", SERVICE_START_MIN_WAIT_SECS.to_string()),
                 ("START_WAIT", SERVICE_START_WAIT_SECS.to_string()),
                 ("SERVICE_STARTED", flag::SERVICE_STARTED.to_string()),
@@ -617,13 +704,17 @@ impl RestartHost for SystemRestartHost {
         }
     }
 
-    fn dualconnector_service(&self) -> Option<String> {
+    fn dualconnector_service(&self) -> Option<ServiceState> {
+        // `sc query … state= all` перечисляет и остановленные службы: состояние берётся
+        // у найденной службы.
         let services = crate::diagnostics::list_running_windows_services();
-        find_dualconnector_service(
+        let name = find_dualconnector_service(
             services
                 .iter()
                 .map(|s| (s.name.as_str(), s.display_name.as_str())),
-        )
+        )?;
+        let running = services.iter().any(|s| s.name == name && s.running);
+        Some(ServiceState { name, running })
     }
 
     fn port_devices(&self) -> Result<Vec<PortDevice>, String> {
@@ -637,18 +728,22 @@ impl RestartHost for SystemRestartHost {
         }
     }
 
-    fn run_elevated(&self, script: &str, wait: Duration) -> Result<u32, String> {
+    fn run_elevated(&self, script: &str) -> Result<u32, String> {
         #[cfg(windows)]
         {
-            win::run_elevated(script, wait)
+            win::run_elevated(script)
         }
         #[cfg(not(windows))]
         {
-            let _ = (script, wait);
+            let _ = script;
             Err("Запуск от имени администратора доступен только в Windows".into())
         }
     }
 }
+
+/// Предел ожидания списка устройств «Порты» (PowerShell без прав администратора).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const PORT_DEVICES_LIMIT: Duration = Duration::from_secs(20);
 
 #[cfg(windows)]
 mod win {
@@ -659,10 +754,12 @@ mod win {
 
     pub(super) fn port_devices() -> Result<Vec<PortDevice>, String> {
         let encoded = crate::diagnostics::encode_powershell_command(PORT_DEVICES_SCRIPT);
-        let out = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
+        let mut cmd = std::process::Command::new(crate::diagnostics::system32_exe(
+            r"WindowsPowerShell\v1.0\powershell.exe",
+        ));
+        cmd.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+            .creation_flags(CREATE_NO_WINDOW);
+        let out = crate::diagnostics::output_within(&mut cmd, PORT_DEVICES_LIMIT)
             .map_err(|e| format!("Не удалось получить список устройств: {e}"))?;
         if !out.status.success() {
             return Err(format!(
@@ -678,20 +775,23 @@ mod win {
     }
 
     /// Запуск `powershell.exe` с правами администратора (`ShellExecuteExW("runas")`) и
-    /// ожидание его завершения не дольше `wait` от начала запроса. Возвращает код
+    /// ожидание его завершения по дескриптору процесса (без срока: каждый шаг сценария
+    /// ограничен по времени, а снимать приостановку терминалов, пока процесс жив, нельзя;
+    /// предельное ожидание — у вызывающего, см. [`ELEVATED_SAFETY_CAP`]). Возвращает код
     /// завершения процесса. Сценарий передаётся только через `-EncodedCommand`: ни
     /// сценарий, ни отчёт на диск не пишутся.
     #[allow(unsafe_code)]
-    pub(super) fn run_elevated(script: &str, wait: Duration) -> Result<u32, String> {
+    pub(super) fn run_elevated(script: &str) -> Result<u32, String> {
         use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED};
-        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, WaitForSingleObject, INFINITE,
+        };
         use windows_sys::Win32::UI::Shell::{
             ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
         const WAIT_OBJECT_0: u32 = 0;
 
-        let started = std::time::Instant::now();
         let params = crate::diagnostics::elevated_powershell_params(script).ok_or_else(|| {
             "Слишком длинная команда для запуска от имени администратора".to_string()
         })?;
@@ -726,10 +826,8 @@ mod win {
                     .to_string(),
             );
         }
-        let left = wait.saturating_sub(started.elapsed());
-        let ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX - 1);
         // SAFETY: `process` — действующий дескриптор из ShellExecuteExW.
-        let waited = unsafe { WaitForSingleObject(process, ms) };
+        let waited = unsafe { WaitForSingleObject(process, INFINITE) };
         let mut code: u32 = 0;
         let got = waited == WAIT_OBJECT_0
             // SAFETY: дескриптор действителен, `code` — место для результата.
@@ -739,10 +837,10 @@ mod win {
         if got {
             Ok(code)
         } else {
-            Err(format!(
-                "Сценарий администратора не завершился за {} с — результат перезапуска неизвестен",
-                wait.as_secs()
-            ))
+            Err(
+                "Не удалось дождаться процесса администратора — результат перезапуска неизвестен"
+                    .to_string(),
+            )
         }
     }
 }
@@ -766,16 +864,19 @@ pub(crate) async fn restart_with_host(
     num: u32,
     host: Arc<dyn RestartHost>,
 ) -> RestartReport {
-    restart_with_host_within(mgr, num, host, elevated_wait_limit()).await
+    restart_with_host_within(mgr, num, host, ELEVATED_SAFETY_CAP).await
 }
 
+/// Как [`restart_with_host`]; `safety_cap` — предельное ожидание процесса администратора,
+/// после которого отчёт возвращается с ошибкой, а приостановка остаётся до завершения
+/// процесса.
 pub(crate) async fn restart_with_host_within(
     mgr: Arc<DeviceManager>,
     num: u32,
     host: Arc<dyn RestartHost>,
-    elevated_wait: Duration,
+    safety_cap: Duration,
 ) -> RestartReport {
-    let task = tokio::spawn(run(Arc::clone(&mgr), num, host, elevated_wait));
+    let task = tokio::spawn(run(Arc::clone(&mgr), num, host, safety_cap));
     let report = match task.await {
         Ok(r) => r,
         Err(e) => RestartReport {
@@ -828,11 +929,60 @@ fn epoch_secs_after(after: Duration) -> u64 {
         .unwrap_or_default()
 }
 
+/// Всё, что удерживается на время перезапуска: занятые слоты (изменение устройств
+/// отклоняется), набор устройств (чтение `lifecycle`) и приостановки терминалов (первая —
+/// терминал перезапуска).
+struct Held {
+    reservation: crate::manager::LinkRestartGuard,
+    device_set: tokio::sync::OwnedRwLockReadGuard<()>,
+    suspensions: Vec<crate::manager::LinkSuspension>,
+}
+
+/// Снять приостановки: сначала терминал перезапуска, затем остальные терминалы службы.
+/// Возвращает результат для своего терминала и шаги ошибок остальных (только включённых).
+async fn resume_all(
+    mgr: &DeviceManager,
+    suspensions: Vec<crate::manager::LinkSuspension>,
+    slots: &[(DeviceConfig, u64)],
+) -> (openkkm_core::Result<()>, Vec<RestartStep>) {
+    let mut suspensions = suspensions.into_iter();
+    let mut own = Err(openkkm_core::OpenKkmError::Internal(
+        "Приостановка терминала не найдена".into(),
+    ));
+    if let Some(s) = suspensions.next() {
+        own = mgr.resume_device_link(s).await;
+    }
+    let mut steps = Vec::new();
+    for s in suspensions {
+        let other = s.num();
+        let enabled = slots
+            .iter()
+            .any(|(c, _)| c.num_device == other && c.enabled);
+        if let Err(e) = mgr.resume_device_link(s).await {
+            if enabled {
+                steps.push(RestartStep::new(
+                    format!("Переподключение терминала №{other}"),
+                    false,
+                    e.to_string(),
+                ));
+            }
+        }
+    }
+    (own, steps)
+}
+
+fn terminals_list(nums: &[u32]) -> String {
+    nums.iter()
+        .map(|n| format!("№{n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 async fn run(
     mgr: Arc<DeviceManager>,
     num: u32,
     host: Arc<dyn RestartHost>,
-    elevated_wait: Duration,
+    safety_cap: Duration,
 ) -> RestartReport {
     use RestartRefusal as R;
     if let Err(msg) = host.supported() {
@@ -884,7 +1034,7 @@ async fn run(
     if dualconnector {
         let h = Arc::clone(&host);
         match blocking(move || Ok(h.dualconnector_service())).await {
-            Ok(Some(name)) => plan.service = Some(name),
+            Ok(Some(svc)) => plan.service = Some(svc.name),
             Ok(None) | Err(_) => steps.push(RestartStep::new(
                 "Служба DualConnector",
                 false,
@@ -940,9 +1090,9 @@ async fn run(
         };
     }
 
-    // Набор устройств не меняется до конца перезапуска: замена и удаление устройств
-    // отклоняются (см. `DeviceManager::lock_devices`), приостановки адресуют конкретные
-    // экземпляры акторов.
+    // Набор устройств не меняется до конца перезапуска, включая итоговую проверку связи:
+    // замена и удаление устройств отклоняются (см. `DeviceManager::lock_devices`),
+    // приостановки и проверка связи адресуют конкретные экземпляры акторов.
     let Some(device_set) = mgr.hold_device_set().await else {
         return RestartReport::refused(
             R::Busy,
@@ -961,14 +1111,15 @@ async fn run(
             Vec::new(),
         );
     }
-    // Служба DualConnector общая: на время её перезапуска приостанавливаются все терминалы,
-    // работающие через неё на этом компьютере.
+    // Служба DualConnector общая: на время её перезапуска приостанавливаются все терминалы
+    // с подключением через DualConnector, с любым адресом шлюза (см.
+    // `uses_dualconnector_backend`).
     let mut targets = vec![(num, generation)];
     if plan.service.is_some() {
         targets.extend(
             slots
                 .iter()
-                .filter(|(c, _)| c.num_device != num && uses_local_dualconnector(c))
+                .filter(|(c, _)| c.num_device != num && uses_dualconnector_backend(c))
                 .map(|(c, g)| (c.num_device, *g)),
         );
     }
@@ -977,7 +1128,7 @@ async fn run(
         return RestartReport::refused(
             R::Busy,
             format!(
-                "Идёт перезапуск связи с терминалом №{other}, работающим через ту же службу DualConnector — дождитесь его завершения"
+                "Идёт перезапуск связи с терминалом №{other}, работающим через DualConnector — дождитесь его завершения"
             ),
             Vec::new(),
         );
@@ -986,7 +1137,7 @@ async fn run(
     for (n, g) in &targets {
         let other_busy = || {
             format!(
-                "Через службу DualConnector идёт операция на терминале №{n} — дождитесь её завершения. Перезапуск связи не выполнялся"
+                "Через DualConnector идёт операция на терминале №{n} — дождитесь её завершения. Перезапуск связи не выполнялся"
             )
         };
         if *n != num && mgr.device_has_operation(*n) {
@@ -1019,7 +1170,7 @@ async fn run(
                         other_busy()
                     } else {
                         format!(
-                            "Терминал №{n}, работающий через ту же службу DualConnector, не освободил связь: {text}. Перезапуск связи не выполнялся"
+                            "Терминал №{n}, работающий через DualConnector, не освободил связь: {text}. Перезапуск связи не выполнялся"
                         )
                     },
                     Vec::new(),
@@ -1034,85 +1185,128 @@ async fn run(
             "Соединение OpenKKM с терминалом закрыто".to_string()
         } else {
             format!(
-                "Соединение OpenKKM с терминалом закрыто; через службу DualConnector также приостановлены терминалы {}",
-                others
-                    .iter()
-                    .map(|n| format!("№{n}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "Соединение OpenKKM с терминалом закрыто; на время перезапуска службы DualConnector также приостановлены терминалы {}",
+                terminals_list(&others)
             )
         },
     ));
+    let held = Held {
+        reservation,
+        device_set,
+        suspensions,
+    };
 
-    // Сценарий администратора. Приостановки держатся, пока процесс не завершился или
-    // не истёк `elevated_wait` (тогда сценарий доказуемо завершён или отказался работать).
+    // Сценарий администратора. Приостановки держатся, пока процесс администратора жив.
     let deadline = epoch_secs_after(UAC_CONFIRM_WINDOW);
     let mut script_ran = false;
-    match build_restart_script(&plan, deadline) {
-        Err(e) => steps.push(RestartStep::new("Сценарий администратора", false, e)),
-        Ok(script) => {
-            let h = Arc::clone(&host);
-            let elevated = tokio::time::timeout(
-                elevated_wait,
-                blocking(move || h.run_elevated(&script, elevated_wait)),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                Err(format!(
-                    "Окно UAC не подтверждено или сценарий администратора не завершился за {} с — результат перезапуска неизвестен",
-                    elevated_wait.as_secs()
-                ))
-            });
-            match elevated {
-                Ok(code) => {
-                    let outcome = decode_exit_code(&plan, code);
-                    script_ran = !outcome.aborted_late;
-                    steps.extend(outcome.steps);
+    let script = match build_restart_script(&plan, deadline) {
+        Err(e) => {
+            steps.push(RestartStep::new("Сценарий администратора", false, e));
+            None
+        }
+        Ok(s) => Some(s),
+    };
+    if let Some(script) = script {
+        let h = Arc::clone(&host);
+        let mut job = tokio::task::spawn_blocking(move || h.run_elevated(&script));
+        match tokio::time::timeout(safety_cap, &mut job).await {
+            Ok(joined) => {
+                match joined
+                    .map_err(|e| format!("Внутренняя ошибка: {e}"))
+                    .and_then(|r| r)
+                {
+                    Ok(code) => {
+                        let outcome = decode_exit_code(&plan, code);
+                        script_ran = !outcome.aborted_late;
+                        steps.extend(outcome.steps);
+                    }
+                    Err(e) => steps.push(RestartStep::new("Права администратора", false, e)),
                 }
-                Err(e) => steps.push(RestartStep::new("Права администратора", false, e)),
+            }
+            Err(_) => {
+                // Процесс администратора ещё жив: приостановку не снимаем, пока он не
+                // завершится (он может перезапускать службу или устройство). Удержание
+                // передаётся фоновой задаче; отчёт возвращается сразу.
+                let nums: Vec<u32> = targets.iter().map(|(n, _)| *n).collect();
+                let bg_mgr = Arc::clone(&mgr);
+                let bg_slots = slots.clone();
+                tokio::spawn(async move {
+                    let _ = job.await;
+                    let Held {
+                        reservation,
+                        device_set,
+                        suspensions,
+                    } = held;
+                    let (own, failed) = resume_all(&bg_mgr, suspensions, &bg_slots).await;
+                    drop(device_set);
+                    drop(reservation);
+                    bg_mgr.audit().log_system(
+                        if own.is_ok() && failed.is_empty() {
+                            "INFO"
+                        } else {
+                            "WARN"
+                        },
+                        &format!(
+                            "Перезапуск связи с терминалом №{num}: процесс администратора завершился с опозданием, приостановка терминалов снята{}",
+                            if own.is_ok() && failed.is_empty() {
+                                String::new()
+                            } else {
+                                " (не все терминалы переподключились — нажмите «Проверить связь»)"
+                                    .to_string()
+                            }
+                        ),
+                    );
+                });
+                steps.push(RestartStep::new(
+                    "Права администратора",
+                    false,
+                    format!(
+                        "Процесс администратора не завершился за {} мин. Терминалы {} остаются приостановленными, пока он не завершится: так безопаснее для оплат",
+                        safety_cap.as_secs().div_ceil(60),
+                        terminals_list(&nums)
+                    ),
+                ));
+                return RestartReport {
+                    ok: false,
+                    steps,
+                    link_ok: false,
+                    message: format!(
+                        "Перезапуск связи не завершён: процесс администратора ещё выполняется, терминалы {} приостановлены до его завершения.\n\
+                         1. Подождите несколько минут и нажмите «Проверить связь».\n\
+                         2. Если связь не вернулась — перезагрузите компьютер.\n\
+                         3. Если не помогло — обратитесь в банк, обслуживающий терминал «{}», с текстом ошибки.",
+                        terminals_list(&nums),
+                        cfg.name
+                    ),
+                    refusal: None,
+                };
             }
         }
     }
 
-    // Переподключение: сначала терминал перезапуска, затем остальные терминалы службы.
-    let mut suspensions = suspensions.into_iter();
-    let mut resumed = Err(openkkm_core::OpenKkmError::Internal(
-        "Приостановка терминала не найдена".into(),
-    ));
-    if let Some(own) = suspensions.next() {
-        resumed = mgr.resume_device_link(own).await;
-    }
+    // Переподключение. Набор устройств и занятые слоты держатся до конца проверки связи.
+    let Held {
+        reservation,
+        device_set,
+        suspensions,
+    } = held;
+    let (resumed, failed) = resume_all(&mgr, suspensions, &slots).await;
     steps.push(match &resumed {
         Ok(()) => RestartStep::new("Переподключение", true, "Соединение открыто"),
         Err(e) => RestartStep::new("Переподключение", false, e.to_string()),
     });
-    for s in suspensions {
-        let other = s.num();
-        let enabled = slots
-            .iter()
-            .any(|(c, _)| c.num_device == other && c.enabled);
-        if let Err(e) = mgr.resume_device_link(s).await {
-            if enabled {
-                steps.push(RestartStep::new(
-                    format!("Переподключение терминала №{other}"),
-                    false,
-                    e.to_string(),
-                ));
-            }
-        }
-    }
-    drop(device_set);
-    drop(reservation);
+    steps.extend(failed);
 
     // Проверка состояния без прав администратора.
     if script_ran {
         if let Some(name) = plan.service.clone() {
             let h = Arc::clone(&host);
-            let running = blocking(move || Ok(h.dualconnector_service()))
+            let state = blocking(move || Ok(h.dualconnector_service()))
                 .await
                 .ok()
                 .flatten();
-            steps.push(if running.as_deref() == Some(name.as_str()) {
+            let running = state.is_some_and(|s| s.name == name && s.running);
+            steps.push(if running {
                 RestartStep::new("Состояние службы DualConnector", true, "Служба работает")
             } else {
                 RestartStep::new(
@@ -1146,31 +1340,39 @@ async fn run(
         }
     }
 
+    // Проверка связи — именно с тем экземпляром актора, который перезапускался.
     let mut link_ok = false;
     if resumed.is_ok() {
         let req = serde_json::from_value::<openkkm_core::api::CommandRequest>(serde_json::json!({
             "Command": "DeviceTest",
             "NumDevice": num,
             "IdCommand": format!("ui-restart-link-{}", uuid::Uuid::new_v4()),
-            "Timeout": 45,
+            "Timeout": LINK_CHECK_TIMEOUT_SECS,
         }));
         let step = match req {
             Ok(req) => {
-                let resp = mgr.execute_command(req).await;
-                link_ok = resp.status == openkkm_core::api::ExecuteStatus::Ok;
-                let text = if link_ok {
-                    "Связь с терминалом подтверждена".to_string()
-                } else if resp.error.trim().is_empty() {
-                    "Терминал не подтвердил связь".to_string()
-                } else {
-                    resp.error.clone()
-                };
-                RestartStep::new("Проверка связи", link_ok, text)
+                let limit = Duration::from_secs(LINK_CHECK_TIMEOUT_SECS + 15);
+                match mgr.execute_on_generation(num, generation, req, limit).await {
+                    Ok(resp) => {
+                        link_ok = resp.status == openkkm_core::api::ExecuteStatus::Ok;
+                        let text = if link_ok {
+                            "Связь с терминалом подтверждена".to_string()
+                        } else if resp.error.trim().is_empty() {
+                            "Терминал не подтвердил связь".to_string()
+                        } else {
+                            resp.error.clone()
+                        };
+                        RestartStep::new("Проверка связи", link_ok, text)
+                    }
+                    Err(e) => RestartStep::new("Проверка связи", false, e.to_string()),
+                }
             }
             Err(e) => RestartStep::new("Проверка связи", false, e.to_string()),
         };
         steps.push(step);
     }
+    drop(device_set);
+    drop(reservation);
 
     let all_ok = script_ran && steps.iter().all(|s| s.ok);
     let message = if link_ok && all_ok {
@@ -1189,6 +1391,9 @@ async fn run(
         refusal: None,
     }
 }
+
+/// Тайм-аут итоговой проверки связи (`DeviceTest`), с.
+const LINK_CHECK_TIMEOUT_SECS: u64 = 45;
 
 #[cfg(test)]
 mod tests {
@@ -1235,9 +1440,13 @@ mod tests {
         assert!(!s.contains("Restart-Computer"));
         // Все подстановки выполнены.
         assert!(!s.contains("@MARKER@") && !s.contains("@SERVICE@") && !s.contains("@DEVICE@"));
-        let stop = s.find("& $sc stop").ok_or("нет остановки")?;
-        let usb = s.find("pnputil.exe").ok_or("нет pnputil")?;
-        let start = s.find("& $sc start").ok_or("нет запуска")?;
+        let stop = s
+            .find("Invoke-Bounded $sc @('stop'")
+            .ok_or("нет остановки")?;
+        let usb = s.find("Invoke-Bounded $pnputil").ok_or("нет pnputil")?;
+        let start = s
+            .find("Invoke-Bounded $sc @('start'")
+            .ok_or("нет запуска")?;
         assert!(stop < usb && usb < start);
         // Запуск службы — вне общего блока: ошибка сценария не оставит службу остановленной.
         let catch_all = s
@@ -1262,7 +1471,60 @@ mod tests {
             1,
         )?;
         assert!(!only_usb.contains("sc.exe stop") && !only_usb.contains("$svcName ="));
-        assert!(!only_usb.contains("& $sc start"));
+        assert!(!only_usb.contains("@('start'"));
+        Ok(())
+    }
+
+    /// Каждая внешняя программа запускается отдельным процессом с ограниченным ожиданием
+    /// и принудительным завершением при превышении; прямых вызовов нет.
+    #[test]
+    fn script_bounds_every_external_process() -> R {
+        let s = build_restart_script(&usb_plan(), 1_900_000_000)?;
+        let func = s
+            .find("function Invoke-Bounded")
+            .ok_or("нет функции ожидания")?;
+        let body = &s[func..s[func..].find("\n}\n").ok_or("нет конца функции")? + func];
+        assert!(body.contains("Start-Process -FilePath $file"));
+        assert!(body.contains("-PassThru"));
+        assert!(body.contains("$p.WaitForExit($waitMs)"));
+        assert!(body.contains(&format!(
+            "$p.Kill(); $null = $p.WaitForExit({})",
+            KILL_GRACE_SECS * 1000
+        )));
+        // Вызовы: две команды службе и pnputil, все через Invoke-Bounded со своим сроком.
+        let sc_ms = SC_CALL_WAIT_SECS * 1000;
+        assert!(s.contains(&format!("Invoke-Bounded $sc @('stop', $svcName) {sc_ms}")));
+        assert!(s.contains(&format!("Invoke-Bounded $sc @('start', $svcName) {sc_ms}")));
+        assert!(s.contains(&format!(
+            "Invoke-Bounded $pnputil @('/restart-device', $devId) {}",
+            USB_RESTART_WAIT_SECS * 1000
+        )));
+        assert_eq!(s.matches("Invoke-Bounded $").count(), 3);
+        assert_eq!(s.matches("Start-Process").count(), 1);
+        // Программы — только по полному пути, без прямого запуска (`&`, `Invoke-Expression`,
+        // `cmd /c`) и без ожидания без срока.
+        let lower = s.to_ascii_lowercase();
+        for forbidden in [
+            "& $sc",
+            "& $pnputil",
+            "& sc",
+            "invoke-expression",
+            "iex ",
+            "cmd.exe",
+            "cmd /c",
+            "-wait",
+            "waitforexit()",
+            "wait-process",
+        ] {
+            assert!(!lower.contains(forbidden), "{forbidden}");
+        }
+        for exe in ["sc.exe", "pnputil.exe"] {
+            assert_eq!(lower.matches(exe).count(), 1, "{exe}");
+            assert!(
+                lower.contains(&format!("join-path $sys32 '{exe}'")),
+                "{exe}"
+            );
+        }
         Ok(())
     }
 
@@ -1274,7 +1536,12 @@ mod tests {
             .find("if ($now -gt $deadline) { exit ($flags -bor 512) }")
             .ok_or("нет проверки срока")?;
         // Проверка срока — до любого действия.
-        for action in ["& $sc stop", "pnputil.exe", "& $sc start", "Get-Service"] {
+        for action in [
+            "Invoke-Bounded $sc @('stop'",
+            "Invoke-Bounded $pnputil",
+            "Invoke-Bounded $sc @('start'",
+            "Get-Service",
+        ] {
             assert!(check < s.find(action).ok_or(action)?, "{action}");
         }
         assert!(s.contains(&format!("$hard = $now + {SCRIPT_MAX_RUNTIME_SECS}")));
@@ -1282,9 +1549,8 @@ mod tests {
         assert!(s.contains(&format!(
             "WaitForStatus('Stopped', [TimeSpan]::FromSeconds({SERVICE_STOP_WAIT_SECS}))"
         )));
-        assert!(s.contains(&format!("WaitForExit({})", USB_RESTART_WAIT_SECS * 1000)));
-        assert!(s.contains("$p.Kill()"));
         assert!(s.contains("WaitForStatus('Running', [TimeSpan]::FromSeconds($wait))"));
+        assert!(s.contains(&format!("(Get-Left) -lt {}", usb_step_budget_secs(true))));
         // Ни сценарий, ни отчёт не пишут на диск и не обращаются к временным каталогам.
         let lower = s.to_ascii_lowercase();
         for forbidden in [
@@ -1340,16 +1606,31 @@ mod tests {
 
     #[test]
     fn step_waits_fit_into_script_limit() {
-        let steps = SERVICE_STOP_WAIT_SECS
-            + USB_RESTART_WAIT_SECS
-            + USB_SETTLE_SECS
-            + SERVICE_START_WAIT_SECS;
-        assert!(steps + 5 <= SCRIPT_MAX_RUNTIME_SECS, "{steps}");
+        // Худший случай всех шагов (с ожиданием после принудительного завершения программ)
+        // укладывается в предел сценария.
+        let steps = service_stop_budget_secs() + usb_step_budget_secs(true);
+        assert_eq!(
+            steps,
+            SC_CALL_WAIT_SECS
+                + KILL_GRACE_SECS
+                + SERVICE_STOP_WAIT_SECS
+                + USB_RESTART_WAIT_SECS
+                + KILL_GRACE_SECS
+                + USB_SETTLE_SECS
+                + SC_CALL_WAIT_SECS
+                + KILL_GRACE_SECS
+                + SERVICE_START_WAIT_SECS
+        );
+        assert!(steps <= SCRIPT_MAX_RUNTIME_SECS, "{steps}");
+        assert!(usb_step_budget_secs(false) < usb_step_budget_secs(true));
+        assert!(service_start_budget_secs() > SERVICE_START_MIN_WAIT_SECS);
         assert!(
             elevated_wait_limit()
                 > UAC_CONFIRM_WINDOW + Duration::from_secs(SCRIPT_MAX_RUNTIME_SECS)
         );
         assert!(elevated_wait_limit() <= Duration::from_secs(300));
+        // Предельное ожидание процесса — с большим запасом над худшим случаем.
+        assert!(ELEVATED_SAFETY_CAP >= elevated_wait_limit() * 2);
     }
 
     #[test]
@@ -1528,17 +1809,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_dualconnector_backend_counts_for_suspension() {
+        // Любой адрес шлюза (в т. ч. IP этого компьютера в сети или DNS-имя) и библиотека —
+        // через DualConnector; COM, TCP и другие типы устройств — нет.
+        for url in [
+            "",
+            "http://127.0.0.1:9015",
+            "http://192.168.1.20:9015",
+            "http://kassa-1.local:9015",
+            "bad url",
+        ] {
+            assert!(
+                uses_dualconnector_backend(&device_cfg(1, http(url))),
+                "{url}"
+            );
+        }
+        let dll = TransportConfig::DualConnectorDll {
+            dll_path: None,
+            timeout_ms: 60_000,
+        };
+        assert!(uses_dualconnector_backend(&device_cfg(1, dll)));
+        assert!(!uses_dualconnector_backend(&device_cfg(1, serial("COM5"))));
+        let tcp = TransportConfig::Tcp {
+            host: "127.0.0.1".into(),
+            port: 9015,
+            timeout_ms: 5_000,
+        };
+        assert!(!uses_dualconnector_backend(&device_cfg(1, tcp)));
+        let mut other_kind = device_cfg(1, http("http://127.0.0.1:9015"));
+        other_kind.kind = DeviceKind::SberbankPilot;
+        assert!(!uses_dualconnector_backend(&other_kind));
+    }
+
     // ---- Сценарий целиком с подменой окружения (без повышения прав) ----
 
     struct FakeHost {
         events: Events,
         supported: bool,
         service: Option<String>,
+        /// Состояние службы, которое видит итоговая проверка.
+        service_running: AtomicBool,
         devices: Vec<PortDevice>,
         script: Mutex<Option<String>>,
         exit: Mutex<Result<u32, String>>,
         /// Сколько «выполняется» сценарий администратора.
         delay: Duration,
+        /// Процесс администратора «жив».
+        alive: AtomicBool,
     }
 
     impl RestartHost for FakeHost {
@@ -1549,20 +1867,24 @@ mod tests {
                 Err("недоступно".into())
             }
         }
-        fn dualconnector_service(&self) -> Option<String> {
-            self.service.clone()
+        fn dualconnector_service(&self) -> Option<ServiceState> {
+            self.service.clone().map(|name| ServiceState {
+                name,
+                running: self.service_running.load(Ordering::SeqCst),
+            })
         }
         fn port_devices(&self) -> Result<Vec<PortDevice>, String> {
             Ok(self.devices.clone())
         }
-        fn run_elevated(&self, script: &str, wait: Duration) -> Result<u32, String> {
+        fn run_elevated(&self, script: &str) -> Result<u32, String> {
+            self.alive.store(true, Ordering::SeqCst);
             push(&self.events, "elevated");
-            assert!(wait >= Duration::from_millis(1));
             if let Ok(mut s) = self.script.lock() {
                 *s = Some(script.to_string());
             }
             std::thread::sleep(self.delay);
             push(&self.events, "elevated-done");
+            self.alive.store(false, Ordering::SeqCst);
             self.exit
                 .lock()
                 .map(|r| r.clone())
@@ -1710,12 +2032,14 @@ mod tests {
             events: Arc::clone(events),
             supported: true,
             service: service.map(str::to_string),
+            service_running: AtomicBool::new(true),
             devices: parse_port_devices(
                 "USB\\VID_1234&PID_0101\\5&1\tCOM5\tPAX (COM5)\nACPI\\PNP0501\\1\tCOM1\tПорт (COM1)",
             ),
             script: Mutex::new(None),
             exit: Mutex::new(exit),
             delay,
+            alive: AtomicBool::new(false),
         })
     }
 
@@ -1948,7 +2272,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_dualconnector_terminals_are_suspended_together() -> R {
+    async fn every_dualconnector_terminal_is_suspended_regardless_of_host() -> R {
         let mgr = manager()?;
         let own = add_device(&mgr, 7, http("http://127.0.0.1:9015"), Duration::ZERO)?;
         let shared = add_device(
@@ -1960,8 +2284,11 @@ mod tests {
             },
             Duration::ZERO,
         )?;
-        let remote = add_device(&mgr, 9, http("http://192.168.1.20:9015"), Duration::ZERO)?;
-        for d in [&own, &shared, &remote] {
+        // Тот же шлюз по IP-адресу компьютера в сети — тоже приостанавливается.
+        let lan = add_device(&mgr, 9, http("http://192.168.1.20:9015"), Duration::ZERO)?;
+        // Терминал без DualConnector (COM-порт) работает.
+        let direct = add_device(&mgr, 10, serial("COM9"), Duration::ZERO)?;
+        for d in [&own, &shared, &lan, &direct] {
             wait_init(&d.events).await;
         }
         let host = fake_with(
@@ -1974,11 +2301,12 @@ mod tests {
         let run_host = Arc::clone(&host);
         let restart = tokio::spawn(async move { restart_with_host(run_mgr, 7, run_host).await });
         wait_for(&own.events, "elevated").await;
-        // Пока служба перезапускается, терминал №8 той же службы не начинает операций,
-        // терминал №9 (служба на другом компьютере) работает.
-        let r8 = exec(&mgr, 8).await?;
-        assert!(r8.error.contains("перезапуск связи"), "{}", r8.error);
-        assert_eq!(exec(&mgr, 9).await?.status, ExecuteStatus::Ok);
+        // Пока служба перезапускается, терминалы DualConnector не начинают операций.
+        for n in [8, 9] {
+            let r = exec(&mgr, n).await?;
+            assert!(r.error.contains("перезапуск связи"), "№{n}: {}", r.error);
+        }
+        assert_eq!(exec(&mgr, 10).await?.status, ExecuteStatus::Ok);
         // Изменение устройств во время перезапуска отклоняется.
         assert!(mgr
             .remove_device(8)
@@ -1990,12 +2318,44 @@ mod tests {
         assert!(report
             .steps
             .iter()
-            .any(|st| st.result.contains("также приостановлены терминалы №8")));
-        assert_eq!(exec(&mgr, 8).await?.status, ExecuteStatus::Ok);
-        let ev8 = snapshot(&shared.events);
-        assert!(ev8.iter().filter(|e| *e == "reset").count() >= 2, "{ev8:?}");
-        assert!(!snapshot(&remote.events).iter().any(|e| e == "reset"));
+            .any(|st| st.result.contains("также приостановлены терминалы №8, №9")));
+        for (n, d) in [(8, &shared), (9, &lan)] {
+            assert_eq!(exec(&mgr, n).await?.status, ExecuteStatus::Ok);
+            let ev = snapshot(&d.events);
+            assert!(
+                ev.iter().filter(|e| *e == "reset").count() >= 2,
+                "№{n}: {ev:?}"
+            );
+        }
+        assert!(!snapshot(&direct.events).iter().any(|e| e == "reset"));
         mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stopped_service_is_reported_as_not_running() -> R {
+        let s = setup(http("http://127.0.0.1:9015"))?;
+        wait_init(&s.events).await;
+        let host = fake_with(
+            &s.events,
+            Some("DCService"),
+            Ok(flag::MARKER | flag::SERVICE_STOPPED | flag::SERVICE_STARTED),
+            Duration::ZERO,
+        );
+        // Служба найдена (`sc query … state= all`), но после сценария остановлена.
+        host.service_running.store(false, Ordering::SeqCst);
+        let report = restart_with_host(Arc::clone(&s.mgr), 7, host).await;
+        assert!(!report.ok && report.link_ok, "{report:?}");
+        let state = report
+            .steps
+            .iter()
+            .find(|st| st.name == "Состояние службы DualConnector")
+            .ok_or("нет шага состояния службы")?;
+        assert!(
+            !state.ok && state.result.contains("не работает"),
+            "{state:?}"
+        );
+        s.mgr.shutdown_all().await;
         Ok(())
     }
 
@@ -2065,29 +2425,141 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn elevated_wait_limit_keeps_suspension_until_expired() -> R {
+    async fn suspension_is_held_while_elevated_process_is_alive() -> R {
         let s = setup(serial("COM5"))?;
         wait_init(&s.events).await;
-        // Процесс «не завершается» дольше предела: терминал приостановлен до предела,
-        // затем переподключается, результат — ошибка.
-        let slow = fake_with(&s.events, None, Ok(ALL_OK), Duration::from_millis(1_500));
+        // Процесс администратора дольше обычного: пока он жив, терминал приостановлен.
+        let slow = fake_with(&s.events, None, Ok(ALL_OK), Duration::from_millis(600));
         let run_mgr = Arc::clone(&s.mgr);
-        let started = std::time::Instant::now();
+        let run_host = Arc::clone(&slow);
         let restart = tokio::spawn(async move {
-            restart_with_host_within(run_mgr, 7, slow, Duration::from_millis(200)).await
+            restart_with_host_within(run_mgr, 7, run_host, Duration::from_secs(30)).await
         });
         wait_for(&s.events, "elevated").await;
-        assert!(exec(&s.mgr, 7).await?.error.contains("перезапуск связи"));
+        let mut checks = 0;
+        while slow.alive.load(Ordering::SeqCst) {
+            let resp = exec(&s.mgr, 7).await?;
+            if slow.alive.load(Ordering::SeqCst) {
+                assert!(resp.error.contains("перезапуск связи"), "{}", resp.error);
+                checks += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(checks > 0);
         let report = restart.await?;
+        assert!(report.ok, "{report:?}");
+        // Переподключение — только после завершения процесса.
+        let ev = snapshot(&s.events);
+        let done = ev.iter().position(|e| e == "elevated-done").ok_or("нет")?;
+        let last_reset = ev.iter().rposition(|e| e == "reset").ok_or("нет")?;
+        assert!(done < last_reset, "{ev:?}");
+        s.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn safety_cap_reports_error_but_keeps_terminal_suspended() -> R {
+        let s = setup(serial("COM5"))?;
+        wait_init(&s.events).await;
+        let slow = fake_with(&s.events, None, Ok(ALL_OK), Duration::from_millis(1_500));
+        let run_mgr = Arc::clone(&s.mgr);
+        let run_host = Arc::clone(&slow);
+        let started = std::time::Instant::now();
+        let restart = tokio::spawn(async move {
+            restart_with_host_within(run_mgr, 7, run_host, Duration::from_millis(200)).await
+        });
+        let report = restart.await?;
+        // Отчёт возвращён по предельному сроку, процесс ещё жив.
         assert!(started.elapsed() >= Duration::from_millis(200));
         assert!(started.elapsed() < Duration::from_millis(1_400));
-        assert!(!report.ok, "{report:?}");
+        assert!(slow.alive.load(Ordering::SeqCst));
+        assert!(!report.ok && !report.link_ok, "{report:?}");
+        assert!(
+            report.message.contains("приостановлены"),
+            "{}",
+            report.message
+        );
         assert!(report
             .steps
             .iter()
             .any(|st| st.name == "Права администратора" && !st.ok));
-        assert_eq!(exec(&s.mgr, 7).await?.status, ExecuteStatus::Ok);
+        // Терминал остаётся приостановленным, изменения устройств отклоняются.
+        assert!(exec(&s.mgr, 7).await?.error.contains("перезапуск связи"));
+        assert!(s
+            .mgr
+            .remove_device(7)
+            .await
+            .is_err_and(|e| e.to_string().contains("перезапуск связи")));
+        assert!(s.mgr.begin_link_restart(&[7]).is_none());
+        // После завершения процесса приостановка снимается сама.
+        while slow.alive.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        wait_resumed(&s.mgr, 7).await?;
+        for _ in 0..100 {
+            if s.mgr.begin_link_restart(&[7]).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(s.mgr.begin_link_restart(&[7]).is_some());
         s.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn final_link_check_targets_original_actor_and_blocks_replacement() -> R {
+        let mgr = manager()?;
+        // Проверка связи «идёт» 400 мс.
+        let d = add_device(&mgr, 7, serial("COM5"), Duration::from_millis(400))?;
+        wait_init(&d.events).await;
+        let host = fake(&d.events, None);
+        let run_mgr = Arc::clone(&mgr);
+        let restart = tokio::spawn(async move { restart_with_host(run_mgr, 7, host).await });
+        // Во время итоговой проверки замена и удаление устройства отклоняются.
+        for _ in 0..300 {
+            if snapshot(&d.events).iter().any(|e| e == "exec:DeviceTest") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(snapshot(&d.events).iter().any(|e| e == "exec:DeviceTest"));
+        let upserted = mgr.upsert_device(device_cfg(7, serial("COM6"))).await;
+        assert!(
+            upserted
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("перезапуск связи")),
+            "{upserted:?}"
+        );
+        let report = restart.await?;
+        assert!(report.ok && report.link_ok, "{report:?}");
+        assert!(mgr.device_slot(7).is_some());
+
+        // Проверка связи с другим поколением актора не отправляется.
+        let g = generation(&mgr, 7)?;
+        let req = test_req(7, "t-gen")?;
+        let wrong = mgr
+            .execute_on_generation(7, g + 1_000, req.clone(), Duration::from_secs(5))
+            .await;
+        assert!(
+            wrong
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("заменено")),
+            "{wrong:?}"
+        );
+        let right = mgr
+            .execute_on_generation(7, g, req, Duration::from_secs(5))
+            .await?;
+        assert_eq!(right.status, ExecuteStatus::Ok);
+        // Денежные и меняющие состояние команды в обход журнала не выполняются.
+        let pay: CommandRequest = serde_json::from_value(serde_json::json!({
+            "Command": "PayByPaymentCard", "NumDevice": 7, "IdCommand": "t-pay"
+        }))?;
+        assert!(mgr
+            .execute_on_generation(7, g, pay, Duration::from_secs(5))
+            .await
+            .is_err());
+        mgr.shutdown_all().await;
         Ok(())
     }
 
@@ -2130,10 +2602,12 @@ mod tests {
             events: Arc::clone(&s.events),
             supported: false,
             service: None,
+            service_running: AtomicBool::new(false),
             devices: Vec::new(),
             script: Mutex::new(None),
             exit: Mutex::new(Ok(ALL_OK)),
             delay: Duration::ZERO,
+            alive: AtomicBool::new(false),
         });
         let report = restart_with_host(Arc::clone(&s.mgr), 7, host).await;
         assert_eq!(report.refusal, Some(RestartRefusal::Unsupported));
