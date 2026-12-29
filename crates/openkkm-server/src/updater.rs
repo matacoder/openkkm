@@ -10,11 +10,13 @@ use tokio::sync::{watch, RwLock};
 
 /// Публичный ключ Ed25519 (32 байта), которым подписывается `SHA256SUMS.txt` релиза.
 ///
-/// Пока ключ не задан (`None`), подпись не проверяется (в журнал пишется предупреждение),
-/// но сверка SHA-256 остаётся обязательной. Как только ключ задан, файл
-/// `SHA256SUMS.txt.sig` обязателен и обновление без валидной подписи отклоняется.
-/// Порядок генерации ключа и подписи релиза описан в `docs/RELEASE.md`.
-pub const UPDATE_SIGNING_PUBLIC_KEY: Option<[u8; 32]> = None;
+/// Начиная с `v0.9.4` ключ встроен в программу (проверено на боевой подписи `v0.9.3`):
+/// файл `SHA256SUMS.txt.sig` обязателен и обновление без валидной подписи отклоняется
+/// (fail-closed). Порядок ротации ключа описан в `docs/RELEASE.md`.
+pub const UPDATE_SIGNING_PUBLIC_KEY: Option<[u8; 32]> = Some([
+    0xaf, 0x3d, 0x60, 0xc3, 0xa3, 0x23, 0x05, 0x49, 0x8a, 0x44, 0x9d, 0xd5, 0xdf, 0xb9, 0x36, 0x97,
+    0xf2, 0x34, 0x63, 0x12, 0x72, 0xc1, 0x33, 0x64, 0xcd, 0x76, 0x09, 0x1e, 0x4c, 0x6e, 0x61, 0xb6,
+]);
 
 /// Имя файла контрольных сумм в релизе.
 pub const SHA256SUMS_ASSET: &str = "SHA256SUMS.txt";
@@ -2439,10 +2441,9 @@ mod tests {
     }
 
     #[test]
-    fn signing_key_placeholder_is_unset() {
-        // Пока владелец не сгенерировал ключ, подпись не обязательна (см. docs/RELEASE.md).
-        // Тест напоминает обновить его вместе с константой.
-        assert!(UPDATE_SIGNING_PUBLIC_KEY.is_none());
+    fn signing_key_is_configured() {
+        // Начиная с v0.9.4 публичный ключ Ed25519 встроен в бинарник (SEC-03, fail-closed).
+        assert!(UPDATE_SIGNING_PUBLIC_KEY.is_some());
     }
 
     #[tokio::test]

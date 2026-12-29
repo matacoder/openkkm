@@ -22,8 +22,8 @@
 ## Как выпускается релиз
 
 ```sh
-git tag v0.9.3
-git push origin v0.9.3
+git tag v0.9.4
+git push origin v0.9.4
 ```
 
 Тег вида `vX.Y.Z` запускает `release.yml`:
@@ -75,8 +75,8 @@ git push origin v0.9.3
 2c91…7d3e  openkkm-fleet-server-windows-x86_64.exe
 6e05…a418  openkkm-fleet-server-linux-x86_64
 51c0…e7f2  openkkm-linux-x86_64-packaging.tar.gz
-9d4e…1b70  openkkm_0.9.3_amd64.deb
-a6f3…5c28  openkkm-0.9.3-1.x86_64.rpm
+9d4e…1b70  openkkm_0.9.4_amd64.deb
+a6f3…5c28  openkkm-0.9.4-1.x86_64.rpm
 ```
 
 Проверка вручную: `sha256sum -c SHA256SUMS.txt --ignore-missing`.
@@ -107,7 +107,7 @@ a6f3…5c28  openkkm-0.9.3-1.x86_64.rpm
 
 ## Ключ подписи обновлений
 
-Ключ Ed25519 загружен в CI. С v0.9.3 выпускается `SHA256SUMS.txt.sig`. После проверки подписи релиза публичный ключ планируется встроить в v0.9.4.
+Ключ Ed25519 загружен в CI (подпись `SHA256SUMS.txt.sig` выпускается с `v0.9.3`). Начиная с `v0.9.4` публичный ключ встроен в программу (`UPDATE_SIGNING_PUBLIC_KEY = Some(...)`) — обновления без валидной подписи Ed25519 отклоняются.
 
 ### Генерация
 
