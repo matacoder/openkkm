@@ -10,6 +10,7 @@ use openkkm_core::api::{CommandRequest, CommandResponse, KktInfo, RegisterItem, 
 use openkkm_core::config::{DeviceConfig, ShtrihDeviceSettings};
 use openkkm_core::driver::DeviceDriver;
 use openkkm_core::marking::extract_unified_marking_code;
+use openkkm_core::marking_check::{self, CheckOutcome};
 use openkkm_core::reboot::{
     self, RebootSchedule, RebootVerdict, RebootWaiter, MANUAL_REBOOT_STEPS,
 };
@@ -305,14 +306,15 @@ fn planned_marking_status(type_check: i32, measured: bool) -> u8 {
     }
 }
 
-/// Tag 2106 is negative when a performed check failed (bit 0 without bit 1 — код проверки КМ
-/// в ФН отрицательный; bit 2 without bit 3 — отрицательный ответ ОИСМ).
+/// Позиция без AcceptOnBad не регистрируется, если результат проверки КМ (тег 2106) по
+/// таблице 111 приказа ФНС России № ЕД-7-20/662@ отрицателен («[М-]») или значение вне
+/// таблицы: из такого значения никакого вывода о результате проверки не следует.
+/// «[М]» (проверка не выполнена или нет ответа ОИСМ) продажу не блокирует.
 fn marking_result_is_bad(result_2106: u8) -> bool {
-    let fn_checked = result_2106 & 0x01 != 0;
-    let fn_ok = result_2106 & 0x02 != 0;
-    let oism_checked = result_2106 & 0x04 != 0;
-    let oism_ok = result_2106 & 0x08 != 0;
-    (fn_checked && !fn_ok) || (oism_checked && !oism_ok)
+    matches!(
+        marking_check::check_outcome(result_2106),
+        CheckOutcome::Negative | CheckOutcome::Unknown
+    )
 }
 
 impl ShtrihDriver {
@@ -1042,7 +1044,8 @@ impl ShtrihDriver {
             };
             if marking_result_is_bad(result_2106) && !m.accept_on_bad {
                 return Err(OpenKkmError::Marking(format!(
-                    "Код маркировки не прошёл проверку (тег 2106 = 0x{result_2106:02X}); для продажи с отрицательным результатом передайте AcceptOnBad"
+                    "{}; позиция не зарегистрирована. Для продажи с таким результатом проверки передайте AcceptOnBad",
+                    marking_check::describe_2106(result_2106)
                 )));
             }
         }
@@ -2014,6 +2017,36 @@ mod tests {
         assert!(log.iter().any(|p| p.first() == Some(&0x88)));
     }
 
+    /// Таблица 111: положительная проверка в ФН без ответа ОИСМ (3) — «[М]», продажа идёт;
+    /// значение вне таблицы (12) — без вывода о результате, позиция без AcceptOnBad
+    /// не регистрируется.
+    #[tokio::test]
+    async fn marking_result_follows_table_111() {
+        for (raw, registered) in [(0x03u8, true), (0x0C, false)] {
+            let (mut drv, log) = driver_with(Box::new(move |p| {
+                p.starts_with(&CMD_ACCEPT_MARKING)
+                    .then(|| vec![0xFF, 0x69, 0x00, raw])
+            }));
+            let mut it = item("Молоко", 1.0, 89.9, 89.9, 10);
+            it.good_code_data = Some(GoodCodeData {
+                try_bar_code: Some(MARKING_CODE.to_string()),
+                ..Default::default()
+            });
+            let res = drv.execute(&receipt(0, vec![it])).await;
+            let log = sent(&log);
+            if registered {
+                assert!(res.is_ok(), "0x{raw:02X}: {res:?}");
+                assert_eq!(with_code(&log, &CMD_OPERATION_V2).count(), 1);
+            } else {
+                assert!(
+                    matches!(&res, Err(OpenKkmError::Marking(m)) if m.contains("не определён") && !m.contains("[М")),
+                    "0x{raw:02X}: {res:?}"
+                );
+                assert_eq!(with_code(&log, &CMD_OPERATION_V2).count(), 0);
+            }
+        }
+    }
+
     /// Ревью: кадр `FF 69 00` без байта тега 2106 не должен превращаться в «результат 0»
     /// и регистрировать позицию при AcceptOnBad = false: чек аннулируется до закрытия.
     #[tokio::test]
@@ -2069,11 +2102,18 @@ mod tests {
 
     #[test]
     fn marking_result_bits() {
-        assert!(!marking_result_is_bad(0x0F));
-        assert!(!marking_result_is_bad(0x03));
-        assert!(!marking_result_is_bad(0x00));
-        assert!(marking_result_is_bad(0x01));
-        assert!(marking_result_is_bad(0x07));
+        // Таблица 111 приказа ФНС России № ЕД-7-20/662@: «[М+]» и «[М]» не блокируют,
+        // «[М-]» блокирует без AcceptOnBad.
+        for ok in [0x0F, 0x03, 0x00, 0x10, 0x13] {
+            assert!(!marking_result_is_bad(ok), "0x{ok:02X}");
+        }
+        for bad in [0x01, 0x05, 0x07, 0x11] {
+            assert!(marking_result_is_bad(bad), "0x{bad:02X}");
+        }
+        // Значения вне таблицы — без вывода о результате, позиция не проходит без AcceptOnBad.
+        for unknown in [0x02, 0x04, 0x08, 0x0C, 0x0D, 0x1F, 0x20, 0xFF] {
+            assert!(marking_result_is_bad(unknown), "0x{unknown:02X}");
+        }
     }
 
     // Находка 10: нефискальная печать пробрасывает ошибки.

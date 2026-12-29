@@ -14,6 +14,7 @@ use openkkm_core::api::{
 use openkkm_core::config::{AtolDeviceSettings, DeviceConfig};
 use openkkm_core::driver::DeviceDriver;
 use openkkm_core::marking::parse_marking_code;
+use openkkm_core::marking_check::{self, CheckOutcome};
 use openkkm_core::money;
 use openkkm_core::reboot::{
     self, RebootSchedule, RebootVerdict, RebootWaiter, MANUAL_REBOOT_STEPS,
@@ -2186,11 +2187,13 @@ impl Atol5Driver {
     }
 
     /// Результаты проверки КМ из ответа чека (`validateMarks`, тег 2106 в `itemInfoCheckResult.raw`)
-    /// и предупреждение кассиру, если хотя бы один код не прошёл проверку («[М-]»).
+    /// (таблица 111 приказа ФНС России № ЕД-7-20/662@) и предупреждение кассиру, если хотя бы
+    /// один код не прошёл проверку («[М-]») или вернулось значение вне таблицы.
     fn marking_results(out: &Value) -> Option<(Vec<MarkingCodeValidationItem>, Option<String>)> {
         let arr = out.get("validateMarks").and_then(Value::as_array)?;
         let mut list = Vec::with_capacity(arr.len());
         let mut negative = 0usize;
+        let mut unknown = 0usize;
         for item in arr {
             let code = item.get("code").and_then(Value::as_str).unwrap_or("");
             let raw = item
@@ -2200,10 +2203,12 @@ impl Atol5Driver {
                 .and_then(|v| u8::try_from(v).ok());
             let (res_val, desc) = match raw {
                 Some(v) => {
-                    if marking_diag::check_outcome(v) == marking_diag::CheckOutcome::Negative {
-                        negative += 1;
+                    match marking_check::check_outcome(v) {
+                        CheckOutcome::Negative => negative += 1,
+                        CheckOutcome::Unknown => unknown += 1,
+                        CheckOutcome::Positive | CheckOutcome::NotChecked => {}
                     }
-                    (v, marking_diag::describe_2106(v))
+                    (v, marking_check::describe_2106(v))
                 }
                 None => (
                     0,
@@ -2223,11 +2228,23 @@ impl Atol5Driver {
                 }),
             });
         }
-        let warning = (negative > 0).then(|| {
+        let mut parts = Vec::new();
+        if negative > 0 {
+            parts.push(format!(
+                "кодов маркировки с отрицательным результатом проверки «[М-]»: {negative}"
+            ));
+        }
+        if unknown > 0 {
+            parts.push(format!(
+                "кодов маркировки с результатом проверки вне таблицы 111 приказа ФНС России \
+                 № ЕД-7-20/662@ (результат не определён): {unknown}"
+            ));
+        }
+        let warning = (!parts.is_empty()).then(|| {
             format!(
-                "Чек пробит, но кодов маркировки с отрицательным результатом проверки «[М-]»: \
-                 {negative}. Подробности — в MarkingCodeValidation; сверьте статус этих кодов \
-                 в личном кабинете «Честный ЗНАК»"
+                "Чек пробит, но {}. Подробности — в MarkingCodeValidation; сверьте статус этих \
+                 кодов в личном кабинете «Честный ЗНАК»",
+                parts.join("; ")
             )
         });
         Some((list, warning))
@@ -5066,6 +5083,39 @@ mod tests {
             json!({ "validateMarks": [ { "code": "x", "itemInfoCheckResult": { "raw": 15 } } ] });
         assert!(Atol5Driver::marking_results(&ok).is_some_and(|(_, w)| w.is_none()));
         assert!(Atol5Driver::marking_results(&json!({})).is_none());
+
+        // Ревью: ФН проверил КП КМ положительно, ответа ОИСМ нет (3, 19) — «[М]», не «[М+]»;
+        // значение вне таблицы 111 — без вывода о результате и с предупреждением.
+        let partial = json!({ "validateMarks": [
+            { "code": "a", "itemInfoCheckResult": { "raw": 3 } },
+            { "code": "b", "itemInfoCheckResult": { "raw": 19 } },
+            { "code": "c", "itemInfoCheckResult": { "raw": 12 } },
+        ] });
+        let parsed = Atol5Driver::marking_results(&partial);
+        assert!(parsed.is_some());
+        let Some((list, warning)) = parsed else {
+            return;
+        };
+        let texts: Vec<_> = list
+            .iter()
+            .filter_map(|i| i.validation_kkt.as_ref())
+            .map(|v| v.decryption_result.clone())
+            .collect();
+        assert!(texts[0].starts_with("[М] "), "{}", texts[0]);
+        assert!(texts[1].starts_with("[М] "), "{}", texts[1]);
+        assert!(texts[1].contains("автономном режиме"), "{}", texts[1]);
+        assert!(
+            texts[2].starts_with("Результат проверки КМ не определён"),
+            "{}",
+            texts[2]
+        );
+        assert!(!texts[2].contains("[М"), "{}", texts[2]);
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|w| w.contains("вне таблицы 111") && !w.contains("[М-]")),
+            "{warning:?}"
+        );
     }
 
     #[test]
