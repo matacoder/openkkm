@@ -1,3 +1,9 @@
+#[path = "../../pan.rs"]
+mod pan;
+use crate::manager::DeviceManager;
+pub use pan::mask_pan_only;
+use std::sync::{OnceLock, RwLock, Weak};
+
 use chrono::{DateTime, Utc};
 use openkkm_core::config::TelemetryConfig;
 use serde::{Deserialize, Serialize};
@@ -6,11 +12,77 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
-/// How often a running cash desk reports that it is alive (version + OS only, no PII).
+#[cfg(any(windows, test))]
+fn decode_log(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    const HIGH: [char; 128] = [
+        'Ђ', 'Ѓ', '‚', 'ѓ', '„', '…', '†', '‡', '€', '‰', 'Љ', '‹', 'Њ', 'Ќ', 'Ћ', 'Џ', 'ђ', '‘',
+        '’', '“', '”', '•', '–', '—', '�', '™', 'љ', '›', 'њ', 'ќ', 'ћ', 'џ', '\u{a0}', 'Ў', 'ў',
+        'Ј', '¤', 'Ґ', '¦', '§', 'Ё', '©', 'Є', '«', '¬', '\u{ad}', '®', 'Ї', '°', '±', 'І', 'і',
+        'ґ', 'µ', '¶', '·', 'ё', '№', 'є', '»', 'ј', 'Ѕ', 'ѕ', 'ї', 'А', 'Б', 'В', 'Г', 'Д', 'Е',
+        'Ж', 'З', 'И', 'Й', 'К', 'Л', 'М', 'Н', 'О', 'П', 'Р', 'С', 'Т', 'У', 'Ф', 'Х', 'Ц', 'Ч',
+        'Ш', 'Щ', 'Ъ', 'Ы', 'Ь', 'Э', 'Ю', 'Я', 'а', 'б', 'в', 'г', 'д', 'е', 'ж', 'з', 'и', 'й',
+        'к', 'л', 'м', 'н', 'о', 'п', 'р', 'с', 'т', 'у', 'ф', 'х', 'ц', 'ч', 'ш', 'щ', 'ъ', 'ы',
+        'ь', 'э', 'ю', 'я',
+    ];
+    bytes
+        .iter()
+        .map(|&b| {
+            if b < 128 {
+                char::from(b)
+            } else {
+                HIGH[usize::from(b - 128)]
+            }
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+pub fn read_recent_dualconnector_log(max_bytes: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let (_, path) = [
+        r"C:\Program Files (x86)\INPAS\DualConnector",
+        r"C:\Program Files\INPAS\DualConnector",
+    ]
+    .into_iter()
+    .map(std::path::PathBuf::from)
+    .flat_map(|dir| [dir.join("Log"), dir])
+    .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten())
+    .filter_map(|entry| {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.starts_with("dualconnector")
+            || !name.ends_with(".log")
+            || !entry.file_type().ok()?.is_file()
+        {
+            return None;
+        }
+        Some((entry.metadata().ok()?.modified().ok()?, entry.path()))
+    })
+    .max_by_key(|(time, _)| *time)?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let offset = len.saturating_sub(max_bytes as u64);
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(len - offset).read_to_end(&mut bytes).ok()?;
+    Some(mask_pan_only(&decode_log(&bytes)))
+}
+
+#[cfg(not(windows))]
+pub fn read_recent_dualconnector_log(_: usize) -> Option<String> {
+    None
+}
+
+fn limited(raw: &str, limit: usize) -> String {
+    mask_pan_only(raw).chars().take(limit).collect()
+}
+
+/// Интервал отправки состояния кассы.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
-/// Anonymous technical event payload sent to the OpenKKM telemetry collector.
-/// Contains strictly non-PII diagnostic fields.
+/// Обычное событие обезличено. Подробности передаются только при явном согласии.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetryEvent {
     pub instance_id: String,
@@ -18,6 +90,13 @@ pub struct TelemetryEvent {
     pub os: String,
     pub arch: String,
     pub event_type: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verbose: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_detail: Option<String>,
+
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -94,9 +173,8 @@ pub fn sanitize_command_name(cmd: &str) -> String {
 /// Тип события — только из белого списка.
 pub fn sanitize_event_type(event_type: &str) -> String {
     match event_type {
-        "startup" | "heartbeat" | "error" | "init_error" | "discovery" | "diag_snapshot" => {
-            event_type.to_owned()
-        }
+        "startup" | "heartbeat" | "error" | "init_error" | "discovery" | "diag_snapshot"
+        | "command_trace" | "full_diag" => event_type.to_owned(),
         _ => "other".to_owned(),
     }
 }
@@ -443,11 +521,13 @@ fn redact_sensitive(raw: &str) -> String {
     out
 }
 
-/// Non-blocking, opt-out anonymous telemetry reporter.
-/// Never blocks POS operations and silently drops events if the collector is unreachable.
+/// Отправляет события в фоне. Расширенная диагностика включается отдельно.
 #[derive(Clone)]
 pub struct TelemetryReporter {
     enabled: Arc<AtomicBool>,
+    verbose: Arc<AtomicBool>,
+    diagnostic_label: Arc<RwLock<String>>,
+    manager: Arc<OnceLock<Weak<DeviceManager>>>,
     env_disabled: bool,
     send_heartbeat: bool,
     instance_id: String,
@@ -464,6 +544,12 @@ fn is_env_disabled(value: &str) -> bool {
 
 impl TelemetryReporter {
     pub fn start(cfg: &TelemetryConfig) -> Self {
+        let reporter = Self::new(cfg);
+        reporter.report_event("startup", None, None, None, None, None, None);
+        reporter
+    }
+
+    pub(crate) fn new(cfg: &TelemetryConfig) -> Self {
         let env_disabled = std::env::var("OPENKKM_TELEMETRY")
             .as_deref()
             .is_ok_and(is_env_disabled);
@@ -479,6 +565,8 @@ impl TelemetryReporter {
 
         let (tx, mut rx) = mpsc::channel::<TelemetryEvent>(256);
 
+        let verbose = Arc::new(AtomicBool::new(cfg.verbose_diagnostics));
+        let verbose_worker = Arc::clone(&verbose);
         let enabled_worker = Arc::clone(&enabled);
         let endpoint_worker = endpoint.clone();
         tokio::spawn(async move {
@@ -488,30 +576,57 @@ impl TelemetryReporter {
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new());
 
-            while let Some(ev) = rx.recv().await {
-                if !enabled_worker.load(Ordering::Relaxed) || endpoint_worker.is_empty() {
+            while let Some(mut ev) = rx.recv().await {
+                if ev.verbose
+                    && ev.event_type != "full_diag"
+                    && !verbose_worker.load(Ordering::Acquire)
+                {
+                    continue;
+                }
+                if ev.verbose
+                    && matches!(ev.event_type.as_str(), "error" | "init_error")
+                    && matches!(
+                        ev.device_kind.as_deref(),
+                        Some("InpasSmartSale" | "Acquiring")
+                    )
+                {
+                    if let Ok(Some(log)) =
+                        tokio::task::spawn_blocking(|| read_recent_dualconnector_log(4096)).await
+                    {
+                        let detail = ev.raw_detail.get_or_insert_default();
+                        detail.push_str("\nDualConnector.log\n");
+                        detail.push_str(&log);
+                        *detail = detail.chars().take(12_000).collect();
+                    }
+                }
+                if !enabled_worker.load(Ordering::Relaxed)
+                    || endpoint_worker.is_empty()
+                    || (ev.verbose
+                        && ev.event_type != "full_diag"
+                        && !verbose_worker.load(Ordering::Acquire))
+                {
                     continue;
                 }
                 if let Err(e) = client.post(&endpoint_worker).json(&ev).send().await {
-                    tracing::debug!(error = %e, "Anonymous telemetry send skipped (collector unreachable)");
+                    tracing::debug!(error = %e, "Сервер телеметрии недоступен");
                 }
             }
         });
 
-        let reporter = Self {
+        Self {
             enabled,
+            verbose,
+            diagnostic_label: Arc::new(RwLock::new(cfg.diagnostic_label.clone())),
+            manager: Arc::default(),
             env_disabled,
             send_heartbeat: cfg.send_heartbeat,
             instance_id,
             endpoint,
             tx,
-        };
-
-        reporter.report_event("startup", None, None, None, None, None, None);
-        reporter
+        }
     }
 
-    /// Spawn a periodic anonymous heartbeat so the collector can tell which cash desks are alive right now.
+    /// Периодическое сообщение о доступности кассы.
     pub fn spawn_heartbeat(&self, mut shutdown_rx: watch::Receiver<bool>) {
         if !self.send_heartbeat {
             return;
@@ -532,6 +647,77 @@ impl TelemetryReporter {
                 }
             }
         });
+    }
+
+    pub(crate) fn attach_manager(&self, manager: Weak<DeviceManager>) {
+        let _ = self.manager.set(manager);
+        self.report_event("startup", None, None, None, None, None, None);
+    }
+
+    pub fn is_verbose(&self) -> bool {
+        self.verbose.load(Ordering::Acquire)
+    }
+    pub fn set_verbose(&self, value: bool) {
+        self.verbose.store(value, Ordering::Release);
+    }
+    pub fn diagnostic_label(&self) -> String {
+        self.diagnostic_label
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    pub fn set_diagnostic_label(&self, label: String) {
+        *self
+            .diagnostic_label
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = label;
+    }
+    pub(crate) fn effective_label(&self) -> Option<String> {
+        std::iter::once(self.diagnostic_label())
+            .chain(
+                ["COMPUTERNAME", "HOSTNAME"]
+                    .into_iter()
+                    .filter_map(|key| std::env::var(key).ok()),
+            )
+            .find(|label| !label.trim().is_empty())
+            .map(|s| limited(s.trim(), 120))
+    }
+
+    pub fn record_verbose_command(
+        &self,
+        device_kind: &str,
+        command: &str,
+        latency_ms: u64,
+        summary: &str,
+        raw_detail: String,
+    ) {
+        if !self.is_enabled() || !self.is_verbose() {
+            return;
+        }
+        if let Some(mut ev) = self.build_event(
+            "command_trace",
+            Some(device_kind.into()),
+            Some(command.into()),
+            None,
+            None,
+            Some(summary),
+            Some(latency_ms),
+        ) {
+            ev.verbose = true;
+            ev.diagnostic_label = self.effective_label();
+            ev.raw_detail = Some(limited(&raw_detail, 12_000));
+            let _ = self.tx.try_send(ev);
+        }
+    }
+
+    pub fn record_full_diag(&self, detail: String) -> bool {
+        let Some(mut ev) = self.build_event("full_diag", None, None, None, None, None, None) else {
+            return false;
+        };
+        ev.verbose = true;
+        ev.diagnostic_label = self.effective_label();
+        ev.raw_detail = Some(limited(&detail, 14_000));
+        self.tx.try_send(ev).is_ok()
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -589,7 +775,22 @@ impl TelemetryReporter {
         if !self.is_enabled() {
             return None;
         }
+        let verbose = self.is_verbose()
+            && matches!(event_type, "error" | "init_error" | "startup" | "heartbeat");
+        let raw_detail = if !verbose {
+            None
+        } else if matches!(event_type, "startup" | "heartbeat") {
+            self.manager
+                .get()
+                .and_then(Weak::upgrade)
+                .map(|mgr| limited(&mgr.device_diagnostics(false), 12_000))
+        } else {
+            raw_message.map(|raw| limited(raw, 12_000))
+        };
         Some(TelemetryEvent {
+            verbose,
+            diagnostic_label: verbose.then(|| self.effective_label()).flatten(),
+            raw_detail,
             instance_id: self.instance_id.clone(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             os: std::env::consts::OS.to_string(),
@@ -635,6 +836,9 @@ impl TelemetryReporter {
     fn for_tests(tx: mpsc::Sender<TelemetryEvent>) -> Self {
         Self {
             enabled: Arc::new(AtomicBool::new(true)),
+            verbose: Arc::default(),
+            diagnostic_label: Arc::default(),
+            manager: Arc::default(),
             env_disabled: false,
             send_heartbeat: false,
             instance_id: "test".into(),
@@ -666,6 +870,63 @@ impl TelemetryReporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbose_is_opt_in() -> Result<(), Box<dyn std::error::Error>> {
+        let (tx, mut rx) = mpsc::channel(4);
+        let reporter = TelemetryReporter::for_tests(tx);
+        reporter.set_diagnostic_label("Тверь".into());
+        reporter.record_verbose_command("Other", "List", 1, "Тест", "Слип".into());
+        reporter.report_error(None, "List", "test", "ER3", 1);
+        let json = serde_json::to_value(rx.try_recv()?)?;
+        assert_eq!(json["event_type"], "error");
+        for key in ["verbose", "diagnostic_label", "raw_detail"] {
+            assert!(json.get(key).is_none());
+        }
+        reporter.set_verbose(true);
+        reporter.report_error(None, "List", "test", "ER3 4276111122223333", 1);
+        let event = rx.try_recv()?;
+        assert!(event.verbose);
+        assert_eq!(event.diagnostic_label.as_deref(), Some("Тверь"));
+        assert_eq!(event.raw_detail.as_deref(), Some("ER3 ****3333"));
+        reporter.set_verbose(false);
+        assert!(reporter.record_full_diag("я".repeat(15000)));
+        assert_eq!(
+            rx.try_recv()?
+                .raw_detail
+                .unwrap_or_default()
+                .chars()
+                .count(),
+            14000
+        );
+        reporter.set_enabled(false);
+        assert!(!reporter.record_full_diag("Снимок".into()));
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostics_mask_only_pan() {
+        let text = "RRN 123456789012 TID 12345678 ER3 СВЕРКА ИТОГОВ ИНН 1234567890 сумма 123.45";
+        assert_eq!(
+            mask_pan_only(&format!("{text} карта 4276 1111 2222 3333")),
+            format!("{text} карта ****3333")
+        );
+        assert_eq!(
+            mask_pan_only("4276111122223333, 4276-1111-2222-3333-444"),
+            "****3333, ****3444"
+        );
+        assert_eq!(decode_log(&[0xd2, 0xe2, 0xe5, 0xf0, 0xfc]), "Тверь");
+        assert_eq!(decode_log("Касса".as_bytes()), "Касса");
+        assert_eq!(mask_pan_only("ER3 4276 1111 2222 3333"), "ER3 ****3333");
+        assert_eq!(
+            mask_pan_only("123456789012 4276 1111 2222 3333 100.00"),
+            "123456789012 ****3333 100.00"
+        );
+        assert_eq!(
+            mask_pan_only("12345678901234567890"),
+            "12345678901234567890"
+        );
+    }
 
     #[test]
     fn masks_personal_data_before_truncation() {
@@ -858,6 +1119,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let reporter = TelemetryReporter {
             enabled: Arc::new(AtomicBool::new(false)),
+            verbose: Arc::default(),
+            diagnostic_label: Arc::default(),
+            manager: Arc::default(),
             env_disabled: true,
             send_heartbeat: false,
             instance_id: String::new(),

@@ -21,6 +21,39 @@ vm.runInContext([
   section("function fmtVer(", "async function saveUpdaterPolicy")
 ].join("\n"),ui);
 
+test("Проверка связи обновляет статус и сохраняет результат при запоздалом опросе",async()=>{
+  const list={}, result={};
+  const devices=health=>({
+    configs:[{num_device:2,name:"PAX S300",kind:"InpasSmartSale"}],
+    snapshots:[{num_device:2,health}]
+  });
+  let release;
+  const delayed=new Promise(resolve=>{release=resolve});
+  const responses=[devices("Degraded"),delayed,devices("Online")];
+  const ctx=vm.createContext({
+    document:{getElementById:id=>({"devices-list":list,"dev-res-2":result}[id] || {})},
+    apiJson:async path=>path==="/api/devices" ? responses.shift() : {alerts:[]},
+    performance,esc:ui.esc,formatTransportLabel:()=>"",renderLinkRestart:()=>{},
+    executeWithPoll:async()=>({Status:0}),commandState:ui.commandState,
+    renderParsedCommandResult:ui.renderParsedCommandResult,toast:()=>{},showFailure:assert.fail
+  });
+  vm.runInContext([
+    "let currentDevices=[]; const deviceCardResults={};",
+    section("let lastDevicesSig","function renderLinkRestart("),
+    section("async function quickCmd(","async function discoverNow(")
+  ].join("\n"),ctx);
+  await ctx.refreshAll();
+  assert.match(list.innerHTML,/badge warn[^>]*>Degraded/);
+  const poll=ctx.refreshAll(true);
+  await ctx.quickCmd("DeviceTest",2);
+  assert.match(list.innerHTML,/badge ok[^>]*>Online/);
+  assert.match(result.innerHTML,/Выполнено/);
+  assert.ok(list.innerHTML.includes(result.innerHTML));
+  release(devices("Degraded"));
+  await poll;
+  assert.match(list.innerHTML,/badge ok[^>]*>Online/);
+});
+
 test("Карточка различает выполнение, отсутствие устройства и повтор",()=>{
   for(const [Status,label] of [[0,"Выполнено"],[1,"Выполняется"],[3,"Не найдено"],[5,"Ранее выполнено"]]){
     const html=ui.renderParsedCommandResult("DeviceTest",{Status,Error:"Нет кассы",Warning:"Сверка <img>",IdCommand:"test-42"},9);
@@ -236,4 +269,28 @@ test("Перезапуск связи с терминалом: кнопка бл
   assert.ok(text.includes("<b>код 5</b>") && text.includes("<img src=x>"));
   assert.ok(text.includes("Перезапуск USB-устройства COM5 — ошибка"));
   assert.deepEqual(toasts,["Связь с терминалом не восстановлена"]);
+});
+
+test("Расширенная диагностика сохраняет метку и отправляет снимок только после подтверждения", async () => {
+  const calls = [], messages = [];
+  const controls = {
+    "sys-telemetry": {checked:true}, "sys-telemetry-verbose": {checked:true},
+    "sys-telemetry-label": {value:" Тверь "}, "sys-telemetry-save": {}
+  };
+  const ctx = vm.createContext({
+    document:{getElementById:id=>controls[id]}, confirm:()=>false,
+    apiJson:async (path,options)=>calls.push({path,options}),
+    loadSystemPanel:async()=>{}, toast:msg=>messages.push(msg), showFailure:assert.fail
+  });
+  vm.runInContext(section("async function saveDiagnostics(", "async function checkUpdates("),ctx);
+  await ctx.saveDiagnostics();
+  assert.equal(calls[0].path,"/api/telemetry");
+  assert.deepEqual(JSON.parse(calls[0].options.body),{enabled:true,verbose_diagnostics:true,diagnostic_label:"Тверь"});
+  await ctx.sendDiagnostics({});
+  assert.equal(calls.length,1);
+  ctx.confirm=()=>true;
+  await ctx.sendDiagnostics({});
+  assert.equal(calls[1].path,"/api/telemetry/diag-now");
+  assert.equal(calls[1].options.method,"POST");
+  assert.equal(messages.at(-1),"Диагностический снимок отправлен");
 });

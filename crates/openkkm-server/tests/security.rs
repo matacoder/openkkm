@@ -791,3 +791,32 @@ async fn terminal_restart_link_requires_admin_protection() {
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     mgr.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn diagnostics_require_csrf_and_preserve_legacy_settings(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (app, mgr) = app_with(|cfg| cfg.telemetry.enabled = false);
+    let path = "/api/telemetry/diag-now";
+    let req = Request::post(path)
+        .header("Origin", "http://localhost:5893")
+        .body(Body::empty())?;
+    assert_eq!(send(&app, req).await.status(), StatusCode::FORBIDDEN);
+    let req = Request::post(path)
+        .header("Origin", "http://localhost:5893")
+        .header(CSRF_HEADER, csrf_token())
+        .body(Body::empty())?;
+    assert_eq!(send(&app, req).await.status(), StatusCode::BAD_REQUEST);
+    for body in [
+        r#"{"enabled":false,"verbose_diagnostics":true,"diagnostic_label":"Тверь"}"#,
+        r#"{"enabled":false}"#,
+    ] {
+        let req = Request::post("/api/telemetry")
+            .header("Content-Type", "application/json")
+            .body(Body::from(body))?;
+        assert_eq!(send(&app, req).await.status(), StatusCode::OK);
+        assert!(mgr.telemetry().is_verbose());
+        assert_eq!(mgr.telemetry().diagnostic_label(), "Тверь");
+    }
+    mgr.shutdown_all().await;
+    Ok(())
+}

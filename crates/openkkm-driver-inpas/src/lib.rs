@@ -1593,6 +1593,33 @@ mod tests {
     }
 
     #[test]
+    fn offline_settlement_returns_clean_slip() {
+        let driver = InpasDriver::new(
+            test_inpas_cfg("123"),
+            Box::new(MockTransport::new("сверка")),
+        );
+        let request = CommandRequest {
+            command: "Settlement".into(),
+            ..Default::default()
+        };
+        let mut reply = SmartSaleMessage::new();
+        reply.set_str(tags::OPERATION_CODE, ops::SETTLEMENT);
+        reply.set_str(tags::STATUS, "1");
+        reply.set_str(tags::RESPONSE_CODE_HOST, "ER3");
+        reply.set_str(
+            tags::RECEIPT_DATA_90,
+            "~0xDF^^ВЫПОЛНЕНА УСПЕШНО В OFFLINE~0xDD^^\r\nСВЕРКА ИТОГОВ ЗАКОНЧЕНА",
+        );
+        let resp = driver.map_response(&request, &reply);
+        assert_eq!(resp.status, ExecuteStatus::Ok);
+        assert_eq!(resp.print_slip_on_terminal, Some(false));
+        assert_eq!(
+            resp.slip.as_deref(),
+            Some("ВЫПОЛНЕНА УСПЕШНО В OFFLINE\nСВЕРКА ИТОГОВ ЗАКОНЧЕНА")
+        );
+    }
+
+    #[test]
     fn approval_redacts_pan_in_slip_message_and_persisted_identifiers() -> Result<()> {
         let driver = InpasDriver::new(
             test_inpas_cfg("123"),
@@ -2735,6 +2762,8 @@ mod tests {
             ("", "", "", Indeterminate),
         ];
         let settlement = [
+            ("1", "ER3", "", Approved),
+            ("1", "ER3", "16", Indeterminate),
             ("1", "00", "0", Approved),
             ("1", "00", "", Approved),
             ("17", "", "", Approved),

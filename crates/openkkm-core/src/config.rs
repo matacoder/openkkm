@@ -61,16 +61,18 @@ impl Default for AppConfig {
     }
 }
 
-/// Анонимная техническая телеметрия (включена по умолчанию, отключается здесь,
+/// Техническая телеметрия (включена по умолчанию, отключается здесь,
 /// в веб-интерфейсе или переменной окружения `OPENKKM_TELEMETRY=0`).
 ///
-/// Отправляются только поля из белого списка: случайный `instance_id`, версия OpenKKM,
+/// Расширенная диагностика и ручной снимок передают метку или имя компьютера,
+/// данные устройств и журналы с маскировкой PAN.
+/// В обычном режиме отправляются только поля из белого списка: случайный `instance_id`, версия OpenKKM,
 /// ОС и архитектура, тип события (`startup`, `heartbeat`, `error`, `init_error`,
 /// `discovery`), тип устройства (например, `Atol5`), имя команды из белого списка,
 /// категория/код ошибки (латинский идентификатор), время выполнения и текст ошибки
 /// после агрессивной очистки: удаляются числа из 6 и более цифр, коды маркировки,
 /// идущие подряд слова с заглавной буквы (ФИО), e-mail, телефоны, ИНН, IP-адреса,
-/// пути профилей пользователей и всё в кавычках. Состав чеков, суммы, номера карт
+/// пути профилей пользователей и всё в кавычках. В обычном режиме состав чеков, суммы и номера карт
 /// не отправляются. Сервер приёма видит IP-адрес отправителя.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -83,6 +85,12 @@ pub struct TelemetryConfig {
     pub instance_id: Option<String>,
     /// Раз в 15 минут отправлять событие «на связи» (версия, ОС, архитектура).
     pub send_heartbeat: bool,
+    /// Полные ответы и журналы только для собственных касс.
+    #[serde(default)]
+    pub verbose_diagnostics: bool,
+    /// Подпись кассы в расширенной диагностике.
+    #[serde(default)]
+    pub diagnostic_label: String,
 }
 
 impl Default for TelemetryConfig {
@@ -92,6 +100,8 @@ impl Default for TelemetryConfig {
             endpoint: "https://openkkm.ru/api/v1/events".to_string(),
             instance_id: None,
             send_heartbeat: true,
+            verbose_diagnostics: false,
+            diagnostic_label: String::new(),
         }
     }
 }
@@ -2268,4 +2278,21 @@ company_email = "shop@example.ru"
             assert!(!text.contains(secret), "{secret} в {text}");
         }
     }
+}
+
+#[test]
+fn legacy_telemetry_defaults_and_roundtrip() -> std::result::Result<(), Box<dyn std::error::Error>>
+{
+    let mut cfg: AppConfig = toml::from_str("[telemetry]\nenabled = true")?;
+    assert!(!cfg.telemetry.verbose_diagnostics);
+    assert!(cfg.telemetry.diagnostic_label.is_empty());
+    cfg.telemetry.verbose_diagnostics = true;
+    cfg.telemetry.diagnostic_label = "Тверь — Центральный рынок".into();
+    let saved: AppConfig = toml::from_str(&toml::to_string(&cfg)?)?;
+    assert!(saved.telemetry.verbose_diagnostics);
+    assert_eq!(
+        saved.telemetry.diagnostic_label,
+        cfg.telemetry.diagnostic_label
+    );
+    Ok(())
 }
