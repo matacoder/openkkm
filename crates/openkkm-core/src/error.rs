@@ -61,6 +61,23 @@ impl OpenKkmError {
         )
     }
 
+    /// Сбой связи с устройством: достоверный ответ устройства не получен (порт не открылся
+    /// или пропал, тайм-аут, нет ответа на рукопожатие, `NAK`, искажённый или неполный кадр).
+    /// Ответ устройства с кодом ошибки ([`OpenKkmError::FiscalDevice`] и т. п.) сбоем связи
+    /// не считается: устройство на связи. Коды ошибок связи конкретного драйвера (например,
+    /// «нет связи» библиотеки производителя) драйвер проверяет сам.
+    pub fn is_link_failure(&self) -> bool {
+        matches!(
+            self,
+            OpenKkmError::Timeout { .. }
+                | OpenKkmError::Transport { .. }
+                | OpenKkmError::Protocol { .. }
+                | OpenKkmError::Indeterminate(_)
+                | OpenKkmError::DeviceInactive(_)
+                | OpenKkmError::DeviceNotFound(_)
+        )
+    }
+
     /// Код статуса `/Execute`. Неизвестный исход — `Run` (1), а не `Error` (2):
     /// статус 2 клиенты трактуют как «не выполнено» и повторяют с новым IdCommand,
     /// что даёт двойной чек/списание. Подробности — `CommandResponse::mark_indeterminate`.

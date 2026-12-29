@@ -29,6 +29,25 @@ pub const LIBFPTR_DT_STATUS: u32 = 0;
 pub const LIBFPTR_RT_CLOSED: u32 = 0;
 /// `LIBFPTR_ERROR_NO_CONNECTION` (libfptr10.h, `enum libfptr_error`): нет связи с ККТ.
 pub const LIBFPTR_ERROR_NO_CONNECTION: i32 = 2;
+/// `LIBFPTR_ERROR_CONNECTION_DISABLED` (libfptr10.h, `enum libfptr_error`): соединение не
+/// установлено.
+pub const LIBFPTR_ERROR_CONNECTION_DISABLED: i32 = 1;
+/// `LIBFPTR_ERROR_PORT_BUSY` (libfptr10.h, `enum libfptr_error`): порт занят.
+pub const LIBFPTR_ERROR_PORT_BUSY: i32 = 3;
+/// `LIBFPTR_ERROR_PORT_NOT_AVAILABLE` (libfptr10.h, `enum libfptr_error`): порт недоступен.
+pub const LIBFPTR_ERROR_PORT_NOT_AVAILABLE: i32 = 4;
+
+/// Код ошибки ДТО 10 — сбой связи с ККТ (соединение не установлено, нет связи, порт занят
+/// или недоступен), а не ответ ККТ.
+pub fn is_link_error_code(code: i32) -> bool {
+    matches!(
+        code,
+        LIBFPTR_ERROR_CONNECTION_DISABLED
+            | LIBFPTR_ERROR_NO_CONNECTION
+            | LIBFPTR_ERROR_PORT_BUSY
+            | LIBFPTR_ERROR_PORT_NOT_AVAILABLE
+    )
+}
 
 #[cfg(windows)]
 type WChar = u16;
