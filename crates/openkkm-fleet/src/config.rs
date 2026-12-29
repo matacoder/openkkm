@@ -8,6 +8,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
+use crate::problems::Severity;
 use crate::protocol::is_valid_point_id;
 use crate::window::UpdateWindow;
 
@@ -40,6 +41,323 @@ pub struct FleetServerConfig {
     pub groups: BTreeMap<String, GroupConfig>,
     #[serde(default)]
     pub points: Vec<PointConfig>,
+    /// История состояния точек.
+    #[serde(default)]
+    pub history: HistoryConfig,
+    /// Уведомления о проблемах (Telegram, webhook); нет раздела — уведомлений нет.
+    #[serde(default)]
+    pub notify: Option<NotifyConfig>,
+}
+
+/// История состояния точек: события «проблема появилась / устранена / нет связи / связь
+/// восстановлена». Хранится в `state_file` и ограничена по числу и возрасту событий.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HistoryConfig {
+    /// Не больше этого числа событий на точку (старые удаляются).
+    pub max_events_per_point: usize,
+    /// События старше этого числа дней удаляются.
+    pub max_age_days: u32,
+    /// Как часто сервер пересчитывает проблемы всех точек (и без входящих «пульсов» —
+    /// так фиксируется «нет связи»), секунд.
+    pub evaluate_interval_secs: u64,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            max_events_per_point: 200,
+            max_age_days: 30,
+            evaluate_interval_secs: 60,
+        }
+    }
+}
+
+/// Секрет из конфигурации: в отладочный вывод и журналы не попадает.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("«скрыто»")
+    }
+}
+
+/// Откуда взять секрет: прямо из конфигурации, из переменной окружения или из файла.
+/// Указывается ровно один вариант.
+#[derive(Debug, Clone, Default)]
+pub struct SecretSource<'a> {
+    pub name: &'a str,
+    pub plain: Option<&'a SecretString>,
+    pub env: Option<&'a str>,
+    pub file: Option<&'a std::path::Path>,
+}
+
+impl SecretSource<'_> {
+    fn count(&self) -> usize {
+        usize::from(self.plain.is_some())
+            + usize::from(self.env.is_some())
+            + usize::from(self.file.is_some())
+    }
+
+    /// Проверка на этапе разбора конфигурации (без чтения окружения и файлов).
+    pub fn validate(&self, required: bool) -> Result<(), String> {
+        let n = self.count();
+        if n > 1 {
+            return Err(format!(
+                "{0}: укажите только один из вариантов {0}, {0}_env, {0}_file",
+                self.name
+            ));
+        }
+        if required && n == 0 {
+            return Err(format!(
+                "{0}: укажите {0}, {0}_env (переменная окружения) или {0}_file (файл)",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+
+    /// Прочитать секрет. Ошибки не содержат значения секрета.
+    pub fn resolve(&self) -> Result<Option<SecretString>, String> {
+        self.validate(false)?;
+        let value = if let Some(p) = self.plain {
+            p.expose().trim().to_string()
+        } else if let Some(var) = self.env {
+            std::env::var(var)
+                .map_err(|_| format!("{}: переменная окружения {var} не задана", self.name))?
+        } else if let Some(path) = self.file {
+            std::fs::read_to_string(path).map_err(|e| {
+                format!(
+                    "{}: не удалось прочитать {}: {e}",
+                    self.name,
+                    path.display()
+                )
+            })?
+        } else {
+            return Ok(None);
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(format!("{}: пустое значение", self.name));
+        }
+        Ok(Some(SecretString::new(value)))
+    }
+}
+
+fn default_min_severity() -> Severity {
+    Severity::Error
+}
+
+/// Уведомления о проблемах точек.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotifyConfig {
+    /// Наименьшая важность для уведомления: `"error"` (по умолчанию) или `"warn"`.
+    #[serde(default = "default_min_severity")]
+    pub min_severity: Severity,
+    /// Проблема (или её устранение) должна держаться столько циклов проверки подряд.
+    #[serde(default = "default_confirm_cycles")]
+    pub confirm_cycles: u32,
+    /// …и не меньше этого числа секунд (защита от «мигания»).
+    #[serde(default)]
+    pub confirm_secs: u64,
+    /// Сколько секунд собирать события в одно сообщение.
+    #[serde(default = "default_group_secs")]
+    pub group_secs: u64,
+    /// Не больше этого числа сообщений в минуту (остальные события объединяются).
+    #[serde(default = "default_max_per_minute")]
+    pub max_per_minute: u32,
+    /// Наибольшее число событий в очереди отправки (при переполнении новые отбрасываются
+    /// с отметкой в следующем сообщении).
+    #[serde(default = "default_queue_size")]
+    pub queue_size: usize,
+    /// Повторные попытки отправки при сбое сети или ответе 5xx/429.
+    #[serde(default = "default_retries")]
+    pub retries: u32,
+    /// Внешний адрес страницы парка для ссылок в сообщениях (`https://fleet.example.ru`).
+    #[serde(default)]
+    pub public_url: Option<String>,
+    /// Разрешить `http://` для адресов отправки (только для испытаний в закрытой сети).
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+    #[serde(default)]
+    pub telegram: Option<TelegramConfig>,
+    #[serde(default)]
+    pub webhook: Option<WebhookConfig>,
+}
+
+fn default_confirm_cycles() -> u32 {
+    2
+}
+fn default_group_secs() -> u64 {
+    10
+}
+fn default_max_per_minute() -> u32 {
+    10
+}
+fn default_queue_size() -> usize {
+    1000
+}
+fn default_retries() -> u32 {
+    3
+}
+
+fn default_telegram_api() -> String {
+    "https://api.telegram.org".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramConfig {
+    /// Токен бота (лучше — `bot_token_env` или `bot_token_file`).
+    #[serde(default)]
+    pub bot_token: Option<SecretString>,
+    #[serde(default)]
+    pub bot_token_env: Option<String>,
+    #[serde(default)]
+    pub bot_token_file: Option<PathBuf>,
+    /// Чат: числовой идентификатор (`-1001234567890`) или `@канал`.
+    pub chat_id: String,
+    /// Тема в чате-форуме.
+    #[serde(default)]
+    pub message_thread_id: Option<i64>,
+    /// Адрес Bot API (собственный ретранслятор сети — вместо стандартного).
+    #[serde(default = "default_telegram_api")]
+    pub api_base_url: String,
+}
+
+impl TelegramConfig {
+    pub fn token_source(&self) -> SecretSource<'_> {
+        SecretSource {
+            name: "bot_token",
+            plain: self.bot_token.as_ref(),
+            env: self.bot_token_env.as_deref(),
+            file: self.bot_token_file.as_deref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookConfig {
+    /// Адрес, на который отправляется `POST` с JSON.
+    pub url: String,
+    /// Необязательный секрет: передаётся как `Authorization: Bearer <секрет>`.
+    #[serde(default)]
+    pub secret: Option<SecretString>,
+    #[serde(default)]
+    pub secret_env: Option<String>,
+    #[serde(default)]
+    pub secret_file: Option<PathBuf>,
+}
+
+impl WebhookConfig {
+    pub fn secret_source(&self) -> SecretSource<'_> {
+        SecretSource {
+            name: "secret",
+            plain: self.secret.as_ref(),
+            env: self.secret_env.as_deref(),
+            file: self.secret_file.as_deref(),
+        }
+    }
+}
+
+/// Проверить адрес отправки: `https://` (или `http://` при `allow_insecure_http`), без
+/// логина, пароля, параметров и фрагмента. Возвращает адрес без завершающего `/`.
+pub fn check_url(name: &str, url: &str, allow_http: bool) -> Result<String, String> {
+    let parsed =
+        reqwest::Url::parse(url.trim()).map_err(|_| format!("{name}: некорректный адрес"))?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" if allow_http => {}
+        "http" => {
+            return Err(format!(
+                "{name}: нужен https:// (http:// — только при allow_insecure_http = true)"
+            ))
+        }
+        _ => return Err(format!("{name}: нужен адрес https://")),
+    }
+    if parsed.host_str().is_none_or(str::is_empty)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(format!("{name}: адрес без логина, пароля и фрагмента (#…)"));
+    }
+    Ok(url.trim().trim_end_matches('/').to_string())
+}
+
+impl NotifyConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        let ctx = |e: String| format!("[notify] {e}");
+        if self.telegram.is_none() && self.webhook.is_none() {
+            return Err(ctx(
+                "укажите хотя бы один канал: [notify.telegram] или [notify.webhook]".into(),
+            ));
+        }
+        if !(1..=100).contains(&self.confirm_cycles) {
+            return Err(ctx("confirm_cycles: от 1 до 100".into()));
+        }
+        if self.confirm_secs > 86_400 {
+            return Err(ctx("confirm_secs: не больше 86400".into()));
+        }
+        if self.group_secs > 600 {
+            return Err(ctx("group_secs: не больше 600".into()));
+        }
+        if !(1..=60).contains(&self.max_per_minute) {
+            return Err(ctx("max_per_minute: от 1 до 60".into()));
+        }
+        if !(10..=100_000).contains(&self.queue_size) {
+            return Err(ctx("queue_size: от 10 до 100000".into()));
+        }
+        if self.retries > 10 {
+            return Err(ctx("retries: не больше 10".into()));
+        }
+        if let Some(u) = &self.public_url {
+            let parsed = reqwest::Url::parse(u.trim())
+                .map_err(|_| ctx("public_url: некорректный адрес".into()))?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(ctx("public_url: нужен адрес http:// или https://".into()));
+            }
+        }
+        if let Some(t) = &self.telegram {
+            t.token_source().validate(true).map_err(ctx)?;
+            let chat = t.chat_id.trim();
+            let ok = !chat.is_empty()
+                && chat.len() <= 64
+                && chat
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'@'));
+            if !ok {
+                return Err(ctx(
+                    "telegram.chat_id: числовой идентификатор чата или @имя канала".into(),
+                ));
+            }
+            check_url(
+                "telegram.api_base_url",
+                &t.api_base_url,
+                self.allow_insecure_http,
+            )
+            .map_err(ctx)?;
+        }
+        if let Some(w) = &self.webhook {
+            w.secret_source().validate(false).map_err(ctx)?;
+            check_url("webhook.url", &w.url, self.allow_insecure_http).map_err(ctx)?;
+        }
+        Ok(())
+    }
 }
 
 /// Пороги выявления проблем.
@@ -118,6 +436,19 @@ impl FleetServerConfig {
         }
         if self.points.len() > MAX_POINTS {
             return Err(format!("слишком много точек: больше {MAX_POINTS}"));
+        }
+        let h = &self.history;
+        if !(1..=10_000).contains(&h.max_events_per_point) {
+            return Err("[history] max_events_per_point: от 1 до 10000".into());
+        }
+        if !(1..=3650).contains(&h.max_age_days) {
+            return Err("[history] max_age_days: от 1 до 3650".into());
+        }
+        if !(5..=3600).contains(&h.evaluate_interval_secs) {
+            return Err("[history] evaluate_interval_secs: от 5 до 3600".into());
+        }
+        if let Some(n) = &self.notify {
+            n.validate()?;
         }
         for (name, g) in &self.groups {
             if let Some(w) = &g.update_window {
@@ -220,6 +551,73 @@ token_sha256 = "{H}"
         assert_eq!(w(1).map(|w| w.start), Some("06:00".to_string()));
         assert_eq!(w(2), None);
         Ok(())
+    }
+
+    #[test]
+    fn history_and_notify_sections() -> Result<(), String> {
+        let cfg = FleetServerConfig::from_toml(&text(""))?;
+        assert_eq!(cfg.history.max_events_per_point, 200);
+        assert_eq!(cfg.history.max_age_days, 30);
+        assert!(cfg.notify.is_none());
+        let cfg = FleetServerConfig::from_toml(&text(
+            r#"
+[history]
+max_events_per_point = 50
+[notify]
+min_severity = "warn"
+public_url = "https://fleet.example.ru"
+[notify.telegram]
+bot_token_file = "/run/secrets/tg"
+chat_id = "-1001234567890"
+message_thread_id = 7
+[notify.webhook]
+url = "https://hooks.example.ru/openkkm"
+secret_env = "HOOK_SECRET"
+"#,
+        ))?;
+        let n = cfg.notify.ok_or("нет [notify]")?;
+        assert_eq!(n.min_severity, Severity::Warn);
+        assert_eq!(n.confirm_cycles, 2);
+        let tg = n.telegram.ok_or("нет telegram")?;
+        assert_eq!(tg.api_base_url, "https://api.telegram.org");
+        assert_eq!(cfg.history.max_events_per_point, 50);
+        // Секрет в Debug не выводится.
+        let s = SecretString::new("очень-секретно");
+        assert!(!format!("{s:?}").contains("секретно"));
+        Ok(())
+    }
+
+    #[test]
+    fn packaged_example_config_parses() -> Result<(), String> {
+        let example = include_str!("../../../packaging/fleet/fleet-server.example.toml");
+        let text = example.replace("<sha256 токена администратора>", H);
+        let cfg = FleetServerConfig::from_toml(&text)?;
+        assert_eq!(cfg.history.max_events_per_point, 200);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_notify_configs_are_rejected() {
+        let tg = "[notify.telegram]\nbot_token = \"1:a\"\nchat_id = \"1\"";
+        for bad in [
+            text("[notify]"),
+            text("[history]\nmax_events_per_point = 0"),
+            text("[history]\nmax_age_days = 0"),
+            text(&format!("[notify]\nmax_per_minute = 0\n{tg}")),
+            text(&format!("[notify]\nmin_severity = \"info\"\n{tg}")),
+            text("[notify.telegram]\nchat_id = \"1\""),
+            text("[notify.telegram]\nbot_token = \"1:a\"\nchat_id = \"1/2\""),
+            text("[notify.telegram]\nbot_token = \"1:a\"\nchat_id = \"1\"\napi_base_url = \"http://relay.local\""),
+            text("[notify.telegram]\nbot_token = \"1:a\"\nchat_id = \"1\"\napi_base_url = \"https://user:pw@relay.local\""),
+            text("[notify.webhook]\nurl = \"ftp://hooks.example.ru\""),
+            text("[notify.webhook]\nurl = \"https://h.example.ru\"\nsecret = \"a\"\nsecret_file = \"/x\""),
+        ] {
+            assert!(FleetServerConfig::from_toml(&bad).is_err(), "{bad}");
+        }
+        assert!(FleetServerConfig::from_toml(&text(
+            "[notify]\nallow_insecure_http = true\n[notify.telegram]\nbot_token = \"1:a\"\nchat_id = \"1\"\napi_base_url = \"http://relay.local:8080\""
+        ))
+        .is_ok());
     }
 
     #[test]

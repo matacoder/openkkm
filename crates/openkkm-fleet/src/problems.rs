@@ -1,17 +1,50 @@
 //! Выявление проблем точки по последнему «пульсу».
 
 use chrono::{DateTime, Duration, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::Thresholds;
 use crate::protocol::{DeviceLink, FleetHeartbeat};
 use crate::window::MSK_OFFSET_MINUTES;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
     Warn,
     Error,
+}
+
+impl Severity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Warn => "предупреждение",
+            Self::Error => "ошибка",
+        }
+    }
+}
+
+impl Problem {
+    /// Ключ проблемы для истории и уведомлений: код и номер устройства (текст сообщения
+    /// может меняться от цикла к циклу, например длительность «нет связи»).
+    pub fn key(&self) -> String {
+        problem_key(self.kind, self.num_device)
+    }
+}
+
+pub fn problem_key(kind: &str, num_device: Option<u32>) -> String {
+    match num_device {
+        Some(n) => format!("{kind}#{n}"),
+        None => kind.to_string(),
+    }
+}
+
+/// Текст об устранении проблемы.
+pub fn resolved_text(kind: &str, message: &str) -> String {
+    match kind {
+        "offline" => "Связь с точкой восстановлена".to_string(),
+        "never_seen" => "Точка впервые вышла на связь с сервером парка".to_string(),
+        _ => format!("Устранено: {message}"),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

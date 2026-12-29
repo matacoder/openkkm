@@ -1267,6 +1267,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "clap",
+ "reqwest",
  "ring",
  "serde",
  "serde_json",
