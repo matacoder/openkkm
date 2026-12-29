@@ -7,6 +7,7 @@ pub mod error;
 pub mod idempotency;
 pub mod marking;
 pub mod money;
+pub mod reboot;
 pub mod tlv;
 
 pub use api::{CommandRequest, CommandResponse, ExecuteStatus};
