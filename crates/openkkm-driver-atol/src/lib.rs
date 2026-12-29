@@ -1,4 +1,5 @@
 pub mod dto10;
+pub mod marking_diag;
 pub mod native_path;
 pub mod protocol;
 
@@ -2184,6 +2185,54 @@ impl Atol5Driver {
         Ok((pos, has_marking))
     }
 
+    /// Результаты проверки КМ из ответа чека (`validateMarks`, тег 2106 в `itemInfoCheckResult.raw`)
+    /// и предупреждение кассиру, если хотя бы один код не прошёл проверку («[М-]»).
+    fn marking_results(out: &Value) -> Option<(Vec<MarkingCodeValidationItem>, Option<String>)> {
+        let arr = out.get("validateMarks").and_then(Value::as_array)?;
+        let mut list = Vec::with_capacity(arr.len());
+        let mut negative = 0usize;
+        for item in arr {
+            let code = item.get("code").and_then(Value::as_str).unwrap_or("");
+            let raw = item
+                .get("itemInfoCheckResult")
+                .and_then(|v| v.get("raw"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u8::try_from(v).ok());
+            let (res_val, desc) = match raw {
+                Some(v) => {
+                    if marking_diag::check_outcome(v) == marking_diag::CheckOutcome::Negative {
+                        negative += 1;
+                    }
+                    (v, marking_diag::describe_2106(v))
+                }
+                None => (
+                    0,
+                    "Результат проверки КМ (тег 2106) ККТ не вернула".to_string(),
+                ),
+            };
+            list.push(MarkingCodeValidationItem {
+                name: String::new(),
+                bar_code: code.to_string(),
+                try_bar_code: code.to_string(),
+                cis: parse_marking_code(code).cis,
+                industry_props: None,
+                validation_pr: None,
+                validation_kkt: Some(ValidationKktResult {
+                    validation_result: res_val,
+                    decryption_result: desc,
+                }),
+            });
+        }
+        let warning = (negative > 0).then(|| {
+            format!(
+                "Чек пробит, но кодов маркировки с отрицательным результатом проверки «[М-]»: \
+                 {negative}. Подробности — в MarkingCodeValidation; сверьте статус этих кодов \
+                 в личном кабинете «Честный ЗНАК»"
+            )
+        });
+        Some((list, warning))
+    }
+
     /// Compute official RF timezone tag 1011 (`1..=11`, where `2` = Moscow UTC+3)
     /// per FNS Order ЕД-7-20/236@.
     fn resolve_rf_timezone_tag(&self, explicit: Option<u8>) -> u8 {
@@ -2956,35 +3005,14 @@ impl Atol5Driver {
                 resp.credit = request.credit;
                 resp.cash_provision = request.cash_provision;
 
-                // Collect FFD 1.2 marking validation results if returned by KKT
-                if let Some(arr) = out.get("validateMarks").and_then(Value::as_array) {
-                    let mut list = Vec::with_capacity(arr.len());
-                    for item in arr {
-                        let code = item.get("code").and_then(Value::as_str).unwrap_or("");
-                        let raw_opt = item
-                            .get("itemInfoCheckResult")
-                            .and_then(|v| v.get("raw"))
-                            .and_then(Value::as_u64)
-                            .and_then(|v| u8::try_from(v).ok());
-                        let (res_val, desc) = match raw_opt {
-                            Some(15) => (15, "Проверка КМ в ФН пройдена [M+]".to_string()),
-                            Some(v) => (v, format!("Код результата проверки ФН: {v}")),
-                            None => (0, "Результат проверки КМ в ФН не получен".to_string()),
-                        };
-                        list.push(MarkingCodeValidationItem {
-                            name: String::new(),
-                            bar_code: code.to_string(),
-                            try_bar_code: code.to_string(),
-                            cis: parse_marking_code(code).cis,
-                            industry_props: None,
-                            validation_pr: None,
-                            validation_kkt: Some(ValidationKktResult {
-                                validation_result: res_val,
-                                decryption_result: desc,
-                            }),
-                        });
-                    }
+                // Результаты проверки КМ (тег 2106), если ККТ их вернула.
+                if let Some((list, warning)) = Self::marking_results(&out) {
                     resp.marking_code_validation = Some(list);
+                    if resp.message.is_empty() {
+                        if let Some(warning) = warning {
+                            resp.message = warning;
+                        }
+                    }
                 }
                 Ok(resp)
             }
@@ -4925,6 +4953,119 @@ mod tests {
         );
         assert!(task["operator"].get("vatin").is_none());
         Ok(())
+    }
+
+    fn marked_item(quantity: f64, unit: &str, package: Option<u32>) -> RegisterItem {
+        RegisterItem {
+            name: "Молоко".to_string(),
+            quantity,
+            price: 100.0,
+            measurement_unit: Some(unit.to_string()),
+            package_quantity: package,
+            tax: Some(22),
+            good_code_data: Some(GoodCodeData {
+                bar_code: Some(
+                    "010463010678999621VI3)2oZSN_nXf\u{001d}91EE06\u{001d}92abc".to_string(),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Объёмно-сортовой учёт и возврат КМ: планируемый статус (тег 2003) по типу чека и мере
+    /// количества, дробное количество (тег 1291) только для части упаковки.
+    #[test]
+    fn marked_estimated_status_for_piece_weight_and_fraction_sale_and_return() -> Result<()> {
+        let cases = [
+            // (TypeCheck, количество, мера, упаковка, статус, дробное количество)
+            (0, 1.0, "шт", None, "itemPieceSold", None),
+            (1, 1.0, "шт", None, "itemPieceReturn", None),
+            (0, 0.75, "кг", None, "itemDryForSale", None),
+            (1, 0.75, "кг", None, "itemDryReturn", None),
+            (0, 1.5, "л", None, "itemDryForSale", None),
+            (1, 1.5, "л", None, "itemDryReturn", None),
+            (0, 0.5, "шт", Some(10), "itemDryForSale", Some((1, 2))),
+            (1, 0.5, "шт", Some(10), "itemDryReturn", Some((1, 2))),
+            (1, 3.0, "шт", Some(10), "itemDryReturn", Some((3, 10))),
+            (11, 1.0, "шт", None, "itemPieceReturn", None),
+        ];
+        for (type_check, qty, unit, package, status, fraction) in cases {
+            let (pos, marked) =
+                Atol5Driver::build_atol_position(&marked_item(qty, unit, package), type_check)?;
+            assert!(marked);
+            let ctx = format!("TypeCheck={type_check}, {qty} {unit}, упаковка {package:?}");
+            assert_eq!(pos["imcParams"]["itemEstimatedStatus"], status, "{ctx}");
+            assert_eq!(pos["imcParams"]["imcType"], "auto", "{ctx}");
+            assert_eq!(pos["quantity"], qty, "{ctx}");
+            match fraction {
+                Some((n, d)) => assert_eq!(
+                    pos["fractionalQuantity"],
+                    json!({"numerator": n, "denominator": d}),
+                    "{ctx}"
+                ),
+                None => assert!(pos.get("fractionalQuantity").is_none(), "{ctx}"),
+            }
+        }
+        // Часть упаковки больше самой упаковки — ошибка запроса, а не чек.
+        assert!(Atol5Driver::build_atol_position(&marked_item(11.0, "шт", Some(10)), 1).is_err());
+        Ok(())
+    }
+
+    /// Возврат с результатом разрешительного режима: тег 1265 и реквизиты документа-основания
+    /// (ПП РФ № 1944: ФОИВ 030, 21.11.2023, № 1944) уходят в `industryInfo` позиции.
+    #[test]
+    fn marked_return_passes_permit_mode_tag_1265() -> Result<()> {
+        let mut item = marked_item(1.0, "шт", None);
+        if let Some(gc) = item.good_code_data.as_mut() {
+            gc.industry_props = Some("UUID=4a3b&Time=1700000000123".to_string());
+        }
+        let (pos, _) = Atol5Driver::build_atol_position(&item, 1)?;
+        assert_eq!(
+            pos["industryInfo"],
+            json!([{
+                "foivId": "030",
+                "date": "21.11.2023",
+                "number": "1944",
+                "industryAttribute": "UUID=4a3b&Time=1700000000123",
+            }])
+        );
+        Ok(())
+    }
+
+    /// Результаты проверки КМ из ответа чека расшифровываются по битам тега 2106,
+    /// отрицательный результат — предупреждение в `Message`.
+    #[test]
+    fn marking_results_decode_tag_2106_and_warn_on_negative() {
+        let out = json!({
+            "validateMarks": [
+                { "code": "0104630106789996215abc", "itemInfoCheckResult": { "raw": 15 } },
+                { "code": "0104630106789996215abd", "itemInfoCheckResult": { "raw": 7 } },
+                { "code": "0104630106789996215abe" },
+            ]
+        });
+        let parsed = Atol5Driver::marking_results(&out);
+        assert!(parsed.is_some());
+        let Some((list, warning)) = parsed else {
+            return;
+        };
+        assert_eq!(list.len(), 3);
+        let texts: Vec<_> = list
+            .iter()
+            .filter_map(|i| i.validation_kkt.as_ref())
+            .map(|v| (v.validation_result, v.decryption_result.clone()))
+            .collect();
+        assert_eq!(texts[0].0, 15);
+        assert!(texts[0].1.starts_with("[М+]"), "{}", texts[0].1);
+        assert_eq!(texts[1].0, 7);
+        assert!(texts[1].1.starts_with("[М-]"), "{}", texts[1].1);
+        assert!(texts[2].1.contains("не вернула"), "{}", texts[2].1);
+        assert!(warning.is_some_and(|w| w.contains("«[М-]»: 1")));
+
+        let ok =
+            json!({ "validateMarks": [ { "code": "x", "itemInfoCheckResult": { "raw": 15 } } ] });
+        assert!(Atol5Driver::marking_results(&ok).is_some_and(|(_, w)| w.is_none()));
+        assert!(Atol5Driver::marking_results(&json!({})).is_none());
     }
 
     #[test]
