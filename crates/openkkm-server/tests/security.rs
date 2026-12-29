@@ -113,6 +113,11 @@ async fn invalid_origins_and_foreign_admin_requests_are_rejected() {
         "null",
         "file://",
         "javascript:alert(1)",
+        "chrome-extension://bad",
+        "chrome-extension://mjeeklofjbnodnnfibjolokichkhcpog/x",
+        "chrome-extension://mjeeklofjbnodnnfibjolokichkhcpog:80",
+        "chrome-extension://qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+        "moz-extension://not-a-uuid",
         "bad",
         "https://bad host",
         "https://:443",
@@ -170,6 +175,69 @@ async fn invalid_origins_and_foreign_admin_requests_are_rejected() {
         );
     }
     mgr.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn browser_extensions_are_limited_to_command_access() -> Result<(), axum::http::Error> {
+    let ext = "chrome-extension://mjeeklofjbnodnnfibjolokichkhcpog";
+    let crm = "https://app.buenoscrm.ru".to_string();
+    assert!(origin_allowed(
+        "moz-extension://550e8400-e29b-41d4-a716-446655440000",
+        None,
+        &[]
+    ));
+    assert!(origin_allowed(
+        &format!(" {} ", ext.to_ascii_uppercase()),
+        None,
+        &[]
+    ));
+    for (allowed, accepted) in [
+        (vec![], true),
+        (vec![crm.clone()], false),
+        (vec![crm, ext.into()], true),
+    ] {
+        let (app, mgr) = app_with(|cfg| cfg.server.allowed_origins = allowed);
+        let request = |method: &str, path: &str| {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("Origin", ext)
+                .header("Host", "localhost:5893")
+        };
+        let post = execute(&[("Origin", ext), ("Host", "localhost:5893")]);
+        if accepted {
+            let options = request("OPTIONS", "/Execute")
+                .header("Access-Control-Request-Method", "POST")
+                .header("Access-Control-Request-Private-Network", "true")
+                .body(Body::empty())?;
+            for req in [options, post] {
+                let resp = send(&app, req).await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                assert_eq!(resp.headers()["access-control-allow-origin"], ext);
+                assert_eq!(
+                    resp.headers()["access-control-allow-private-network"],
+                    "true"
+                );
+            }
+        } else {
+            let resp = send(&app, post).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert!(!resp.headers().contains_key("access-control-allow-origin"));
+        }
+        for (method, path) in [
+            ("GET", "/api/devices"),
+            ("POST", "/api/security"),
+            ("GET", "/"),
+            ("GET", "/setup"),
+            ("GET", "/swagger"),
+        ] {
+            let resp = send(&app, request(method, path).body(Body::empty())?).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert!(!resp.headers().contains_key("access-control-allow-origin"));
+        }
+        mgr.shutdown_all().await;
+    }
+    Ok(())
 }
 
 #[tokio::test]

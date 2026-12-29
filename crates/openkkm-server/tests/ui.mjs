@@ -21,6 +21,65 @@ vm.runInContext([
   section("function fmtVer(", "async function saveUpdaterPolicy")
 ].join("\n"),ui);
 
+test("Мастер подтверждает остановку владельца порта и повторяет поиск только на втором шаге",async()=>{
+  const calls=[], prompts=[], elements={};
+  const fix={action:"stop_port_owner",target:"4321",label:"Остановить и отключить автозапуск",confirm:"Остановить службу?"};
+  const conflict={id:"port-owner-5893-4321",severity:"error",title:"Порты HTTP 5893, 5894",details:"<служба>",fix};
+  let accept=false, active=true;
+  function element(id) {
+    return elements[id] ??= {
+      classList:{add(){},toggle(){}},
+      querySelectorAll(){
+        this.button={dataset:{fix:"0"}};
+        return this.innerHTML.includes('data-fix="0"') ? [this.button] : [];
+      }
+    };
+  }
+  const ctx=vm.createContext({
+    document:{getElementById:element,querySelector:()=>({getAttribute:()=>"csrf-1"})},
+    window:{confirm:msg=>{prompts.push(msg);return accept}},
+    Headers,AbortSignal,performance,setInterval,clearInterval,esc:ui.esc,
+    scanTimerId:null,lastAtolDriverInstalled:true,renderWizardCandidates(){},
+    renderWizardDriversHtml:()=>"",toast(){},showFailure:assert.fail,
+    fetch:async(path,options)=>{
+      calls.push({path,options});
+      if(path==="/api/diagnostics/fix") active=false;
+      return {ok:true,json:async()=>({ok:true,checks:active ? [conflict] : [],candidates:active ? [] : [{kind:"Atol5"}]})};
+    }
+  });
+  vm.runInContext([
+    section("function csrfToken(","function showFailure("),
+    section("let wizardConflictRequest","function renderWizardCandidates(")
+  ].join("\n"),ctx);
+  const scans=()=>calls.filter(c=>c.path==="/api/wizard/scan").length;
+  const fixes=()=>calls.filter(c=>c.path==="/api/diagnostics/fix");
+  await ctx.loadWizardDrivers();
+  const box=element("wiz-conflicts-box");
+  assert.match(box.innerHTML,/Перед поиском касс освободите порт и оборудование/);
+  assert.ok(box.innerHTML.includes(fix.label) && box.innerHTML.includes("&lt;служба&gt;"));
+  await box.button.onclick();
+  assert.equal(fixes().length,0);
+  accept=true;
+  await box.button.onclick();
+  assert.equal(box.innerHTML,"");
+  assert.equal(scans(),0);
+  active=true;
+  await ctx.scanWizardDevices();
+  const second=element("wiz-step2-conflicts");
+  assert.match(second.innerHTML,/5893, 5894/);
+  await second.button.onclick();
+  assert.equal(scans(),2);
+  assert.equal(ctx.wizardCandidates[0].kind,"Atol5");
+  assert.equal(second.innerHTML,"");
+  assert.deepEqual(prompts,[fix.confirm,fix.confirm,fix.confirm]);
+  assert.equal(fixes().length,2);
+  for(const {options} of fixes()){
+    assert.equal(options.method,"POST");
+    assert.equal(options.headers.get("X-OpenKKM-CSRF"),"csrf-1");
+    assert.deepEqual(JSON.parse(options.body),{action:fix.action,target:fix.target});
+  }
+});
+
 test("Проверка связи обновляет статус и сохраняет результат при запоздалом опросе",async()=>{
   const list={}, result={};
   const devices=health=>({

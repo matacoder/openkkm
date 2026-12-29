@@ -453,10 +453,7 @@ pub(crate) async fn scan_host(manager: &DeviceManager, probing: ComProbing) -> H
     let uses_connector = uses_dualconnector(&cfg);
     let busy_online = manager.busy_online_endpoints();
 
-    let mut http_ports = vec![cfg.server.port];
-    if let Some(p) = cfg.server.https_port.filter(|p| *p != cfg.server.port) {
-        http_ports.push(p);
-    }
+    let http_ports = diagnostic_ports(cfg.server.port, cfg.server.https_port);
     let (procs, services, dc_port, dc_listening, locked_ports, port_owners, configured_serial) =
         tokio::task::spawn_blocking(move || {
             let procs = list_running_processes();
@@ -833,40 +830,11 @@ pub(crate) async fn report_from_scan(
 
     // 4a. HTTP-порт OpenKKM слушает ещё и другая программа (например, она обновилась и
     // снова заняла порт на другом адресе) — учётная система может попадать к ней.
-    for (port, listeners) in port_owners {
-        for owner in &listeners.owners {
-            let resolution = crate::port_conflict::decide(owner);
-            if resolution == Resolution::OpenKkm {
-                continue;
-            }
-            checks.push(port_owner_check(
-                *port,
-                owner,
-                &resolution,
-                locked_ports,
-                configured_serial,
-            ));
-        }
-        if listeners.unidentified
-            && listeners
-                .owners
-                .iter()
-                .all(|o| crate::port_conflict::decide(o) == Resolution::OpenKkm)
-        {
-            checks.push(DiagnosticCheck {
-                id: format!("port-owner-{port}-unknown"),
-                title: format!("Порт HTTP {port} слушает ещё одна программа"),
-                severity: "warn".to_string(),
-                details: format!(
-                    "Кроме OpenKKM порт {port} слушает процесс, который OpenKKM определить не может (нет прав)."
-                ),
-                recommendation: format!(
-                    "Посмотрите владельца от администратора: sudo ss -ltnp | grep :{port} (Linux) или netstat -ano | findstr :{port} (Windows)."
-                ),
-                fix: None,
-            });
-        }
-    }
+    checks.extend(port_owner_checks(
+        port_owners,
+        locked_ports,
+        configured_serial,
+    ));
 
     // 5. Slot numbering check (sole KKT != 1 or sole acquiring != 2)
     let fiscal_nums: Vec<u32> = cfg_now
@@ -1040,17 +1008,90 @@ fn configured_serial_devices(devices: &[openkkm_core::config::DeviceConfig]) -> 
     out
 }
 
+fn diagnostic_ports(port: u16, https_port: Option<u16>) -> Vec<u16> {
+    let mut ports = vec![port];
+    ports.extend(https_port.filter(|p| *p != port));
+    // При первом запуске HTTPS ещё может быть не настроен.
+    if port == 5893 && !ports.contains(&5894) {
+        ports.push(5894);
+    }
+    ports
+}
+
+fn port_owner_checks(
+    port_owners: &[(u16, PortListeners)],
+    locked_ports: &[(String, String)],
+    configured_serial: &[String],
+) -> Vec<DiagnosticCheck> {
+    let mut checks = Vec::new();
+    let mut grouped = std::collections::BTreeMap::new();
+    for (port, listeners) in port_owners {
+        for owner in &listeners.owners {
+            let resolution = crate::port_conflict::decide(owner);
+            if resolution == Resolution::OpenKkm {
+                continue;
+            }
+            let (_, _, ports) = grouped
+                .entry(owner.pid)
+                .or_insert_with(|| (owner, resolution, Vec::new()));
+            if !ports.contains(port) {
+                ports.push(*port);
+            }
+        }
+        if listeners.unidentified
+            && listeners
+                .owners
+                .iter()
+                .all(|o| crate::port_conflict::decide(o) == Resolution::OpenKkm)
+        {
+            checks.push(DiagnosticCheck {
+                id: format!("port-owner-{port}-unknown"),
+                title: format!("Порт HTTP {port} слушает ещё одна программа"),
+                severity: "warn".to_string(),
+                details: format!(
+                    "Кроме OpenKKM порт {port} слушает процесс, который OpenKKM определить не может (нет прав)."
+                ),
+                recommendation: format!(
+                    "Посмотрите владельца от администратора: sudo ss -ltnp | grep :{port} (Linux) или netstat -ano | findstr :{port} (Windows)."
+                ),
+                fix: None,
+            });
+        }
+    }
+
+    for (owner, resolution, ports) in grouped.into_values() {
+        checks.push(port_owner_check(
+            &ports,
+            owner,
+            &resolution,
+            locked_ports,
+            configured_serial,
+        ));
+    }
+    checks
+}
+
 /// Проверка «Порт HTTP занят другой программой».
 fn port_owner_check(
-    port: u16,
+    ports: &[u16],
     owner: &PortOwner,
     resolution: &Resolution,
     locked_com: &[(String, String)],
     configured_serial: &[String],
 ) -> DiagnosticCheck {
+    let port = ports
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let noun = if ports.len() == 1 {
+        "Порт"
+    } else {
+        "Порты"
+    };
     let who = crate::port_conflict::describe(owner);
     let mut details = format!(
-        "Порт {port} слушает программа {who}. Она мешает работе OpenKKM: учётная система может \
+        "{noun} {port} слушает программа {who}. Она мешает работе OpenKKM: учётная система может \
          обращаться к ней вместо OpenKKM, а после перезапуска OpenKKM не сможет занять порт."
     );
     let held: Vec<&str> = owner
@@ -1072,10 +1113,9 @@ fn port_owner_check(
         ));
     }
     let confirm = format!(
-        "{}\n\nOpenKKM покажет на экране этого компьютера окно подтверждения с точным списком \
+        "{noun} {port} слушает программа {who}. Она мешает работе OpenKKM.\n\nOpenKKM покажет на экране этого компьютера окно подтверждения с точным списком \
          изменений (служба, записи автозапуска, ярлыки) и выполнит их только после ответа «Да» \
-         в нём. Вернуть: «Диагностика» → «Вернуть отключённую программу».",
-        crate::port_conflict::conflict_text(port, owner)
+         в нём. Вернуть: «Диагностика» → «Вернуть отключённую программу»."
     );
     let action = |label: &str| DiagnosticFixAction {
         action: "stop_port_owner".to_string(),
@@ -1111,8 +1151,12 @@ fn port_owner_check(
         ),
     };
     DiagnosticCheck {
-        id: format!("port-owner-{port}-{}", owner.pid),
-        title: format!("Порт HTTP {port} занят другой программой"),
+        id: format!("port-owner-{}-{}", ports[0], owner.pid),
+        title: if ports.len() == 1 {
+            format!("Порт HTTP {port} занят другой программой")
+        } else {
+            format!("Порты HTTP {port} слушает {who}")
+        },
         severity: "error".to_string(),
         details,
         recommendation,
@@ -1285,8 +1329,7 @@ pub async fn apply_diagnostic_fix(
                 .and_then(|s| s.trim().parse::<u32>().ok());
             let cfg = manager.config_snapshot().await;
             let record = crate::port_conflict::record_path(&cfg.server.data_dir);
-            let mut ports = vec![cfg.server.port];
-            ports.extend(cfg.server.https_port);
+            let ports = diagnostic_ports(cfg.server.port, cfg.server.https_port);
             let res = tokio::task::spawn_blocking(move || {
                 let Some(pid) = pid else {
                     return Err("Некорректный PID процесса".to_string());
@@ -1772,10 +1815,31 @@ mod tests {
     }
 
     #[test]
+    fn one_owner_for_both_default_ports() {
+        assert_eq!(diagnostic_ports(5893, None), [5893, 5894]);
+        assert_eq!(diagnostic_ports(5893, Some(5894)), [5893, 5894]);
+        assert_eq!(diagnostic_ports(5893, Some(8443)), [5893, 8443, 5894]);
+        assert_eq!(diagnostic_ports(8080, None), [8080]);
+        let listeners = [5893, 5894].map(|port| {
+            (
+                port,
+                PortListeners {
+                    owners: vec![foreign_owner()],
+                    unidentified: false,
+                },
+            )
+        });
+        let checks = port_owner_checks(&listeners, &[], &[]);
+        assert_eq!(checks.len(), 1);
+        assert!(checks[0].title.contains("5893, 5894"));
+        assert_eq!(checks[0].id, "port-owner-5893-4321");
+    }
+
+    #[test]
     fn port_owner_check_offers_stop_with_confirmation() {
         let o = foreign_owner();
         let r = Resolution::StopService(o.services[0].clone());
-        let c = port_owner_check(5893, &o, &r, &[("COM3".into(), "занят".into())], &[]);
+        let c = port_owner_check(&[5893], &o, &r, &[("COM3".into(), "занят".into())], &[]);
         assert_eq!(c.title, "Порт HTTP 5893 занят другой программой");
         assert_eq!(c.severity, "error");
         assert!(c.details.contains("«cash-http.exe»"));
@@ -1792,7 +1856,7 @@ mod tests {
     fn port_owner_check_names_held_device_port_and_gives_no_fix_for_info_only() {
         let o = foreign_owner();
         let r = Resolution::InfoOnly("так нельзя".into());
-        let c = port_owner_check(5893, &o, &r, &[], &["/dev/ttyACM0".into()]);
+        let c = port_owner_check(&[5893], &o, &r, &[], &["/dev/ttyACM0".into()]);
         assert!(c
             .details
             .contains("держит порт настроенного устройства: /dev/ttyACM0"));

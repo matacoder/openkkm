@@ -392,8 +392,10 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
       <div id="wiz-drv-recheck-row" class="hidden" style="margin-top:12px;">
         <button class="btn sm" onclick="loadWizardDrivers()">Проверить снова</button>
       </div>
+      <div id="wiz-conflicts-box" aria-live="polite"></div>
       <div class="wiz-footer">
         <button class="btn" onclick="closeWizard()">Пропустить мастер</button>
+        <span id="wiz-conflicts-hint" class="meta hidden" style="flex:1">Сначала остановите мешающую программу выше, иначе касса АТОЛ может не найтись.</span>
         <button class="btn primary" id="wiz-next-1" onclick="goStep(2)">Далее: поиск касс →</button>
       </div>
     </div>
@@ -405,6 +407,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         <button class="btn" id="wiz-scan-btn" onclick="scanWizardDevices()">Сканировать заново</button>
         <span id="wiz-scan-note" class="meta"></span>
       </div>
+      <div id="wiz-step2-conflicts" aria-live="polite"></div>
       <div id="wiz-devices-list"></div>
       <div id="wiz-atol-missing-hint" class="callout warn hidden" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
         <div><b>Касса АТОЛ не нашлась?</b> На этом ПК ещё не установлен 64-битный драйвер ДТО 10.</div>
@@ -1358,7 +1361,61 @@ function renderWizardDriversHtml(report) {
   return html || `<div class="meta">Не удалось получить список драйверов.</div>`;
 }
 
+let wizardConflictRequests = [0, 0];
+let wizardFixBusy = false;
+async function loadWizardConflicts(rescanAfter = false) {
+  const index = rescanAfter ? 1 : 0;
+  const request = ++wizardConflictRequests[index];
+  const box = document.getElementById(rescanAfter ? "wiz-step2-conflicts" : "wiz-conflicts-box");
+  const hint = document.getElementById("wiz-conflicts-hint");
+  box.textContent = "Проверяем, свободны ли порты и оборудование…";
+  if (!rescanAfter) hint.classList.add("hidden");
+  try {
+    const report = await apiJson("/api/diagnostics", {cache:"no-store", signal:AbortSignal.timeout(35000)});
+    if (request !== wizardConflictRequests[index]) return;
+    const checks = (report.checks || []).filter(c =>
+      c.severity !== "ok" && /^(port-owner-|busy-com-|svc-atol-|svc-watchdog-|proc-)/.test(c.id));
+    if (!rescanAfter) hint.classList.toggle("hidden", !checks.length);
+    box.innerHTML = checks.length ? `
+      <div class="callout warn"><b>Перед поиском касс освободите порт и оборудование</b>
+        ${checks.map((c, i) => `<div class="item-card">
+          <strong>${esc(c.title)}</strong>
+          <div class="meta">${esc(c.details)}</div>
+          <div>${esc(c.recommendation)}</div>
+          ${c.fix ? `<button class="btn primary sm" data-fix="${i}">${esc(c.fix.label || "Остановить и отключить автозапуск")}</button>` : ""}
+        </div>`).join("")}
+      </div>` : "";
+    for (const button of box.querySelectorAll("button[data-fix]")) {
+      const fix = checks[button.dataset.fix].fix;
+      button.onclick = () => fixWizardConflict(fix.action, fix.target, fix.confirm, rescanAfter);
+    }
+  } catch (e) {
+    if (request === wizardConflictRequests[index]) box.innerHTML = `<div class="callout warn">Не удалось проверить порты. ${esc(e.message)}</div>`;
+  }
+}
+
+async function fixWizardConflict(action, target, confirmMsg, rescanAfter) {
+  if (wizardFixBusy || (confirmMsg && !window.confirm(confirmMsg))) return;
+  wizardFixBusy = true;
+  toast("Устраняем конфликт…");
+  try {
+    const result = await apiJson("/api/diagnostics/fix", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({action, target})
+    });
+    toast(result.message || "Конфликт устранён");
+    if (rescanAfter) await scanWizardDevices();
+    else await loadWizardConflicts();
+  } catch (e) {
+    showFailure(e);
+    await loadWizardConflicts(rescanAfter);
+  } finally {
+    wizardFixBusy = false;
+  }
+}
+
 async function loadWizardDrivers(silent = false) {
+  const conflicts = silent ? null : loadWizardConflicts();
   const el = document.getElementById("wiz-drivers-list");
   if (!silent) {
     el.innerHTML = `<div class="wiz-ok-row"><div class="wiz-ok-left"><span class="spinner"></span>Проверка установленных драйверов…</div></div>`;
@@ -1371,9 +1428,12 @@ async function loadWizardDrivers(silent = false) {
     stopDriverAutoPoll();
     el.innerHTML = `<div class="callout warn">Не удалось проверить драйверы. ${esc(e.message)} <button class="btn" onclick="loadWizardDrivers()">Повторить</button></div>`;
   }
+  await conflicts;
 }
 
 async function scanWizardDevices() {
+  ++wizardConflictRequests[1];
+  document.getElementById("wiz-step2-conflicts").textContent = "";
   const listEl = document.getElementById("wiz-devices-list");
   const btn = document.getElementById("wiz-scan-btn");
   const nextBtn = document.getElementById("wiz-next-2");
@@ -1435,6 +1495,7 @@ async function scanWizardDevices() {
     btn.disabled = false;
     if (nextBtn) nextBtn.disabled = false;
   }
+  await loadWizardConflicts(true);
 }
 
 function renderWizardCandidates() {

@@ -22,8 +22,8 @@
 ## Как выпускается релиз
 
 ```sh
-git tag v0.9.0
-git push origin v0.9.0
+git tag v0.9.1
+git push origin v0.9.1
 ```
 
 Тег вида `vX.Y.Z` запускает `release.yml`:
@@ -65,8 +65,8 @@ git push origin v0.9.0
 2c91…7d3e  openkkm-fleet-server-windows-x86_64.exe
 6e05…a418  openkkm-fleet-server-linux-x86_64
 51c0…e7f2  openkkm-linux-x86_64-packaging.tar.gz
-9d4e…1b70  openkkm_0.9.0_amd64.deb
-a6f3…5c28  openkkm-0.9.0-1.x86_64.rpm
+9d4e…1b70  openkkm_0.9.1_amd64.deb
+a6f3…5c28  openkkm-0.9.1-1.x86_64.rpm
 ```
 
 Проверка вручную: `sha256sum -c SHA256SUMS.txt --ignore-missing`.

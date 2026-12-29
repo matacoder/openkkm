@@ -157,6 +157,42 @@ fn origin_scheme_host(origin: &str) -> Option<(&str, String)> {
     Some((scheme, host.to_ascii_lowercase()))
 }
 
+/// Проверяет источник расширения без пути, порта и учётных данных.
+pub fn is_browser_extension_origin(origin: &str) -> bool {
+    let Some((scheme, id)) = origin.split_once("://") else {
+        return false;
+    };
+    if scheme.eq_ignore_ascii_case("chrome-extension") {
+        return id.len() == 32
+            && id
+                .bytes()
+                .all(|b| matches!(b.to_ascii_lowercase(), b'a'..=b'p'));
+    }
+    scheme.eq_ignore_ascii_case("moz-extension")
+        && id.len() == 36
+        && uuid::Uuid::parse_str(id).is_ok()
+}
+
+fn audit_origin(origin: &str) -> String {
+    let authority = origin.trim().split_once("://").and_then(|(scheme, rest)| {
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "chrome-extension" | "moz-extension"
+        ) {
+            return None;
+        }
+        let host = rest.split(['/', '?', '#']).next()?;
+        origin_scheme_host(&format!("{scheme}://{host}"))
+            .map(|(_, host)| format!("{scheme}://{host}"))
+    });
+    authority
+        .as_deref()
+        .unwrap_or("—")
+        .chars()
+        .take(120)
+        .collect()
+}
+
 fn is_http_origin(origin: &str) -> bool {
     origin_scheme_host(origin).is_some_and(|(scheme, _)| scheme == "http" || scheme == "https")
 }
@@ -187,17 +223,22 @@ pub fn is_same_origin(origin: &str, host: Option<&str>) -> bool {
 
 /// Разрешён ли браузерный источник для `/Execute` и CORS.
 pub fn origin_allowed(origin: &str, host: Option<&str>, allowed_origins: &[String]) -> bool {
+    let origin = origin.trim();
     if allowed_origins.is_empty() {
         return is_http_origin(origin)
+            || is_browser_extension_origin(origin)
             || origin.eq_ignore_ascii_case(&crate::browsers::extension_origin());
     }
-    let origin = origin.trim();
     is_local_origin(origin)
         || is_same_origin(origin, host)
         || origin.eq_ignore_ascii_case(&crate::browsers::extension_origin())
         || allowed_origins
             .iter()
             .any(|o| normalize_origin(o).eq_ignore_ascii_case(origin))
+}
+
+fn admin_path(path: &str) -> bool {
+    path.starts_with("/api/") || matches!(path, "/" | "/setup" | "/swagger")
 }
 
 /// Разрешён ли источник для админских запросов `/api/*`.
@@ -353,7 +394,7 @@ pub fn guard_request(
         let Ok(origin) = value.to_str() else {
             return RequestGuard::BadOrigin;
         };
-        if path.starts_with("/api/") && *method != Method::OPTIONS {
+        if admin_path(path) && *method != Method::OPTIONS {
             if !admin_origin_allowed(origin, host) {
                 return RequestGuard::BadOrigin;
             }
@@ -501,12 +542,14 @@ async fn authorize(
         }
         RequestGuard::BadOrigin => {
             let telemetry = state.manager.telemetry();
-            if telemetry.is_verbose() {
-                let origin = request
+            let origin = audit_origin(
+                request
                     .headers()
-                    .get("origin")
+                    .get(header::ORIGIN)
                     .and_then(|v| v.to_str().ok())
-                    .unwrap_or("—");
+                    .unwrap_or_default(),
+            );
+            if telemetry.is_verbose() {
                 telemetry.record_verbose_command(
                     "Other",
                     "Other",
@@ -522,7 +565,9 @@ async fn authorize(
             }
             state.manager.audit().log_system(
                 "WARN",
-                "Запрос отклонён: источник (Origin) не входит в список разрешённых",
+                &format!(
+                    "Запрос отклонён: источник (Origin) «{origin}» не входит в список разрешённых"
+                ),
             );
             return reject_unauthorized("Ошибка авторизации или недопустимый Origin", auth_enabled);
         }
@@ -588,7 +633,24 @@ async fn authorize(
         );
         return reject_unauthorized("Ошибка авторизации или недопустимый Origin", true);
     }
-    next.run(request).await
+    let extension_post = request.method() == Method::POST
+        && matches!(
+            request.uri().path(),
+            "/Execute" | "/execute" | "/Execute/sync" | "/Execute/async"
+        )
+        && request
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|o| is_browser_extension_origin(o.trim()));
+    let mut response = next.run(request).await;
+    if extension_post {
+        response.headers_mut().insert(
+            "access-control-allow-private-network",
+            axum::http::HeaderValue::from_static("true"),
+        );
+    }
+    response
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -599,8 +661,7 @@ pub fn build_router(state: AppState) -> Router {
         .allow_origin(AllowOrigin::async_predicate(
             move |origin: header::HeaderValue, parts: &axum::http::request::Parts| {
                 let path = parts.uri.path();
-                let admin =
-                    path.starts_with("/api/") || matches!(path, "/" | "/setup" | "/swagger");
+                let admin = admin_path(path);
                 let mgr = cors_mgr.clone();
                 let host = parts
                     .headers
@@ -1913,6 +1974,24 @@ async fn install_tls_cert(
 #[cfg(test)]
 mod tests {
     use super::parse_execute_request;
+
+    #[test]
+    fn audit_origin_omits_secrets_and_limits_length() {
+        use super::audit_origin;
+        assert_eq!(
+            audit_origin("https://example.org:443/path?key=secret#token"),
+            "https://example.org"
+        );
+        assert_eq!(audit_origin("https://user:secret@example.org"), "—");
+        assert_eq!(
+            audit_origin("chrome-extension://bad/x"),
+            "chrome-extension://bad"
+        );
+        assert_eq!(
+            audit_origin(&format!("https://{}", "a".repeat(150))).len(),
+            120
+        );
+    }
 
     /// Ревью: настройки автообновления применялись в памяти до сохранения на диск — при
     /// ошибке записи сервер работал с несохранёнными настройками (после перезапуска они

@@ -33,11 +33,11 @@ Edition 1.7 / 1.8** (пакет `.deb` или `install.sh`), **RHEL / AlmaLinux 
 2. Установите:
    ```sh
    # Debian, Ubuntu, Astra Linux
-   sudo apt install ./openkkm_0.9.0_amd64.deb
+   sudo apt install ./openkkm_0.9.1_amd64.deb
    # RHEL, AlmaLinux, Rocky Linux, РЕД ОС
-   sudo dnf install ./openkkm-0.9.0-1.x86_64.rpm
+   sudo dnf install ./openkkm-0.9.1-1.x86_64.rpm
    # ALT Linux
-   sudo apt-get install ./openkkm-0.9.0-1.x86_64.rpm
+   sudo apt-get install ./openkkm-0.9.1-1.x86_64.rpm
    ```
 3. Откройте веб-интерфейс: <http://127.0.0.1:5893/>.
 
