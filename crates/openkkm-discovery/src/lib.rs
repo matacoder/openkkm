@@ -337,7 +337,7 @@ pub async fn scan_all_with(
                             hardware_id: format!("inpas:{tid}"),
                             transport: TransportConfig::DualConnectorDll {
                                 dll_path: Some(client.dll_path().display().to_string()),
-                                timeout_ms: 60000,
+                                timeout_ms: 180_000,
                             },
                             serial_number: None,
                             terminal_id: Some(tid),

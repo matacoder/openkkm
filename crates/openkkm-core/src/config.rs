@@ -503,7 +503,7 @@ pub enum TransportConfig {
     DualConnectorDll {
         #[serde(default)]
         dll_path: Option<String>,
-        #[serde(default = "default_http_timeout")]
+        #[serde(default = "default_dualconnector_dll_timeout")]
         timeout_ms: u64,
     },
     Virtual,
@@ -515,6 +515,10 @@ fn default_baud() -> u32 {
 
 fn default_io_timeout() -> u64 {
     5_000
+}
+
+fn default_dualconnector_dll_timeout() -> u64 {
+    180_000
 }
 
 fn default_http_timeout() -> u64 {
@@ -577,7 +581,7 @@ impl Default for InpasDeviceSettings {
         Self {
             terminal_id: "00000001".to_string(),
             currency_code: "643".to_string(),
-            command_timeout_ms: 60_000,
+            command_timeout_ms: 180_000,
             print_slip_on_terminal: false,
             auto_print_slip_on_kkt: true,
             model_no: "EFT:SW:OpenKKM;0.1;;SA:;2;".to_string(),

@@ -4419,12 +4419,12 @@ impl DeviceManager {
 
         // Без Timeout в запросе драйвер берёт тайм-аут из настроек устройства (у терминала
         // Сбербанка — 180 с); ожидание ответа HTTP-клиенту — не меньше этого тайм-аута.
-        let client_timeout = req.timeout.filter(|v| *v > 0);
-        req.timeout = client_timeout;
+        let caller_timeout = req.timeout.filter(|v| *v > 0);
+        req.timeout = caller_timeout;
         let wait_secs = if cmd_name == "PayBySbp" {
             // Оставляем время на регистрацию, последний опрос, отмену и отправку чека.
             let ttl = self.config.read().await.sbp.qr_ttl_secs;
-            client_timeout
+            caller_timeout
                 .unwrap_or(ttl)
                 .min(ttl)
                 .min(MAX_COMMAND_TIMEOUT_SECS)
@@ -4486,7 +4486,9 @@ impl DeviceManager {
                 .get(&target_num)
                 .map(|h| h.config.name.clone())
                 .unwrap_or_else(|| format!("Устройство №{target_num}"));
-            let mut resp = mgr.execute_on_device(target_num, req_clone.clone()).await;
+            let mut resp = mgr
+                .execute_on_device(target_num, req_clone.clone(), caller_timeout)
+                .await;
             resp.id_command.clone_from(&id_for_task);
             if !auto_warning.is_empty() {
                 resp.warning = if resp.warning.is_empty() {
@@ -4760,7 +4762,12 @@ impl DeviceManager {
         }
     }
 
-    async fn execute_on_device(&self, target_num: u32, mut req: CommandRequest) -> CommandResponse {
+    async fn execute_on_device(
+        &self,
+        target_num: u32,
+        mut req: CommandRequest,
+        caller_timeout: Option<u64>,
+    ) -> CommandResponse {
         let id_cmd = req.id_command.clone().unwrap_or_default();
 
         req.num_device = target_num;
@@ -4794,7 +4801,9 @@ impl DeviceManager {
                 );
             }
         }
-        let mut resp = self.execute_prepared(target_num, req, pay).await;
+        let mut resp = self
+            .execute_prepared(target_num, req, pay, caller_timeout)
+            .await;
         if pay {
             resp.command = "PayBySbp".into()
         }
@@ -4805,6 +4814,7 @@ impl DeviceManager {
         target_num: u32,
         mut req: CommandRequest,
         pay: bool,
+        caller_timeout: Option<u64>,
     ) -> CommandResponse {
         let id_cmd = req.id_command.clone().unwrap_or_default();
         if let Err(e) = validate_acquiring_amount(&mut req) {
@@ -4960,7 +4970,7 @@ impl DeviceManager {
                 rrn_code: req.rrn_code.clone(),
                 authorization_code: req.authorization_code.clone(),
                 id_command: Some(acquiring_id_for(&id_cmd)),
-                timeout: req.timeout,
+                timeout: caller_timeout,
                 ..Default::default()
             };
             let acq_resp = self.send_to_actor(acq_num, acq_req).await;
@@ -5250,10 +5260,11 @@ impl DeviceManager {
             .then(|| self.resolve_acquiring_slot(req.num_device_by_processing))
             .flatten();
         if let Some(acq_num) = acq_slot {
-            // Терминалу уходит команда оплаты с тем же Timeout, что у чека.
+            // Для расчёта ожидания учитываем и способ оплаты, и тайм-аут клиента.
             let pay = CommandRequest {
                 command: "PayByPaymentCard".to_string(),
                 num_device: acq_num,
+                on_sbp: req.on_sbp,
                 timeout: req.timeout,
                 ..Default::default()
             };
@@ -8519,6 +8530,47 @@ mod late_result_tests {
         let done = get_rezult(&h.mgr, "bg-1").await?;
         assert_eq!(done.status, ExecuteStatus::Ok, "{done:?}");
         assert_eq!(done.rrn_code.as_deref(), Some("RRN-777"));
+        h.mgr.shutdown_all().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn register_check_preserves_inpas_timeout_and_sbp_wait() -> Result<()> {
+        let h = harness_with(
+            7,
+            DeviceKind::InpasSmartSale,
+            None,
+            |_| {},
+            |d| {
+                d.transport = TransportConfig::DualConnectorDll {
+                    dll_path: None,
+                    timeout_ms: 60_000,
+                };
+            },
+        )?;
+        for (id, timeout, on_sbp, seconds) in [
+            ("inpas-card", None, None, 120),
+            ("inpas-sbp", Some(60), Some(true), 180),
+            ("inpas-long", Some(240), None, 240),
+        ] {
+            let mut check = sale(id)?;
+            check.timeout = timeout;
+            check.on_sbp = on_sbp;
+            // Первичная проверка связи и два запаса времени на обмен с мостом.
+            let expected = seconds + 45 + 2 * 12;
+            assert_eq!(h.mgr.response_wait_secs(&check, 1, 60), expected);
+            let _ = h.mgr.execute_command(check).await;
+            let seen = h.seen.lock().map(|s| s.clone()).unwrap_or_default();
+            let acq_id = acquiring_id_for(id);
+            let pay = seen
+                .iter()
+                .find(|r| r.id_command.as_deref() == Some(&acq_id))
+                .ok_or_else(|| OpenKkmError::Internal(format!("Нет оплаты для {id}")))?;
+            assert_eq!(pay.command, "PayByPaymentCard");
+            assert_eq!(pay.timeout, timeout);
+            assert_eq!(pay.on_sbp, on_sbp);
+            assert_eq!(h.mgr.acquiring_timeout_secs(7, pay), Some(expected));
+        }
         h.mgr.shutdown_all().await;
         Ok(())
     }

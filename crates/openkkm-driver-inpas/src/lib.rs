@@ -53,15 +53,33 @@ const DLL_EXTRA: Duration = Duration::from_secs(12);
 /// Запас прямого SA-канала: запрос слипа после одобрения (Op 63, Mode2 = 16).
 const SA_EXTRA: Duration = Duration::from_secs(10);
 
-/// Тайм-аут команды: `Timeout` запроса (с) приоритетнее настройки устройства.
+/// Прежнее значение по умолчанию, сохранённое на действующих кассах.
+pub const LEGACY_DEFAULT_TIMEOUT_MS: u64 = 60_000;
+/// Минимальное ожидание карты при прежнем тайм-ауте.
+pub const FINANCIAL_MIN_TIMEOUT_MS: u64 = 120_000;
+/// Ожидание подтверждения в банковском приложении.
+pub const SBP_MIN_TIMEOUT_MS: u64 = 180_000;
+
 fn command_timeout(settings_ms: u64, req: &CommandRequest) -> Duration {
-    Duration::from_millis(
-        req.timeout
-            .filter(|&s| s > 0)
-            .map(|s| s.saturating_mul(1000))
-            .unwrap_or(settings_ms)
-            .clamp(5_000, protocol::MAX_TIMEOUT_SECS * 1000),
-    )
+    let financial = matches!(
+        req.command.as_str(),
+        "PayByPaymentCard"
+            | "ReturnPaymentByPaymentCard"
+            | "CancelPaymentByPaymentCard"
+            | "PreAuthByPaymentCard"
+            | "AuthorisationByPaymentCard"
+    );
+    let explicit = req.timeout.filter(|&s| s > 0);
+    let ms = explicit.map_or(settings_ms, |s| s.saturating_mul(1000));
+    let ms = match (financial, req.on_sbp, ms) {
+        (true, Some(true), LEGACY_DEFAULT_TIMEOUT_MS) => SBP_MIN_TIMEOUT_MS,
+        (true, _, LEGACY_DEFAULT_TIMEOUT_MS) => FINANCIAL_MIN_TIMEOUT_MS,
+        (true, Some(true), _) if explicit.is_none() && ms >= LEGACY_DEFAULT_TIMEOUT_MS => {
+            ms.max(SBP_MIN_TIMEOUT_MS)
+        }
+        _ => ms,
+    };
+    Duration::from_millis(ms.clamp(5_000, protocol::MAX_TIMEOUT_SECS * 1000))
 }
 
 /// Сколько драйвер может выполнять команду до ответа: тайм-аут обмена плюс запас транспорта
@@ -2275,6 +2293,55 @@ mod tests {
                 "tag={tag}: {res:?}"
             );
         }
+    }
+
+    #[test]
+    fn financial_timeouts_for_existing_and_new_devices() {
+        let default_ms = InpasDeviceSettings::default().command_timeout_ms;
+        assert_eq!(default_ms, 180_000);
+        for command in [
+            "PayByPaymentCard",
+            "ReturnPaymentByPaymentCard",
+            "CancelPaymentByPaymentCard",
+            "PreAuthByPaymentCard",
+            "AuthorisationByPaymentCard",
+        ] {
+            for (settings, timeout, card, sbp) in [
+                (60_000, None, 120, 180),
+                (60_000, Some(0), 120, 180),
+                (default_ms, None, 180, 180),
+                (default_ms, Some(60), 120, 180),
+                (60_000, Some(240), 240, 240),
+                (default_ms, Some(90), 90, 90),
+                (default_ms, Some(15), 15, 15),
+                (15_000, None, 15, 15),
+                (90_000, None, 90, 180),
+                (240_000, None, 240, 240),
+            ] {
+                for (on_sbp, seconds) in [(None, card), (Some(false), card), (Some(true), sbp)] {
+                    let req = CommandRequest {
+                        command: command.into(),
+                        timeout,
+                        on_sbp,
+                        ..Default::default()
+                    };
+                    assert_eq!(
+                        command_timeout(settings, &req),
+                        Duration::from_secs(seconds),
+                        "{command}, {settings}, {timeout:?}, {on_sbp:?}"
+                    );
+                }
+            }
+        }
+        let test = CommandRequest {
+            command: "DeviceTest".into(),
+            ..Default::default()
+        };
+        assert_eq!(command_timeout(60_000, &test), Duration::from_secs(60));
+        assert_eq!(
+            effective_timeout_for(BackendKind::DirectSa, default_ms, false, &test),
+            Some(Duration::from_secs(45) + SA_EXTRA)
+        );
     }
 
     /// Фактический тайм-аут учитывает тайм-аут транспорта DualConnector.dll (а не только
