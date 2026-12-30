@@ -43,6 +43,7 @@ async fn post_at(app: &axum::Router, path: &str, payload: Value) -> CommandRespo
 #[tokio::test]
 async fn full_fiscal_bridge_http_lifecycle_and_idempotency() {
     let mut cfg = AppConfig::default();
+    cfg.telemetry.enabled = false;
     cfg.server.allow_emulator = true;
     cfg.server.data_dir = String::new(); // in-memory WAL for test isolation
     let mgr = DeviceManager::new(cfg, None).unwrap_or_else(|_| unreachable!());
@@ -202,6 +203,7 @@ async fn full_fiscal_bridge_http_lifecycle_and_idempotency() {
 #[tokio::test]
 async fn cors_preflight_mirrors_origin_credentials_custom_headers_and_private_network() {
     let mut cfg = AppConfig::default();
+    cfg.telemetry.enabled = false;
     cfg.server.allow_emulator = true;
     cfg.server.data_dir = String::new();
     // CORS отражает только источники из списка разрешённых.
@@ -259,6 +261,7 @@ async fn cors_preflight_mirrors_origin_credentials_custom_headers_and_private_ne
 #[tokio::test]
 async fn basic_auth_and_allowed_origins_protect_execute_endpoint() {
     let mut cfg = AppConfig::default();
+    cfg.telemetry.enabled = false;
     cfg.server.allow_emulator = true;
     cfg.server.data_dir = String::new();
     cfg.server.auth_user = "cashier".to_string();
@@ -358,6 +361,7 @@ async fn basic_auth_and_allowed_origins_protect_execute_endpoint() {
 #[tokio::test]
 async fn forgiving_crm_json_internet_validation_not_found_and_sbp_qr() {
     let mut cfg = AppConfig::default();
+    cfg.telemetry.enabled = false;
     cfg.server.allow_emulator = true;
     cfg.server.data_dir = String::new();
     let mgr = DeviceManager::new(cfg, None).unwrap_or_else(|_| unreachable!());
@@ -453,6 +457,7 @@ async fn forgiving_crm_json_internet_validation_not_found_and_sbp_qr() {
 #[tokio::test]
 async fn updater_config_toggles_and_health_endpoint_work() {
     let mut cfg = AppConfig::default();
+    cfg.telemetry.enabled = false;
     cfg.server.allow_emulator = true;
     cfg.server.data_dir = String::new();
     let mgr = DeviceManager::new(cfg, None).unwrap_or_else(|_| unreachable!());
@@ -650,6 +655,7 @@ async fn chaos_inpas_recovers_from_nak_and_completes_payment() {
 #[tokio::test]
 async fn plug_and_play_auto_provisions_and_rebinds_com_and_ip_drift() {
     let mut cfg = AppConfig::default();
+    cfg.telemetry.enabled = false;
     cfg.server.allow_emulator = true;
     cfg.server.data_dir = String::new();
     let mgr = DeviceManager::new(cfg, None).unwrap_or_else(|_| unreachable!());
@@ -754,6 +760,7 @@ async fn plug_and_play_auto_provisions_and_rebinds_com_and_ip_drift() {
 #[tokio::test]
 async fn missing_slot_never_routes_to_another_terminal() {
     let mut cfg = AppConfig::default();
+    cfg.telemetry.enabled = false;
     cfg.server.allow_emulator = true;
     cfg.server.data_dir = String::new();
     // Move acquiring emulator from slot 2 to slot 3 (simulating deleted slot 2 + renumbered slot 3)
@@ -809,6 +816,7 @@ async fn missing_slot_never_routes_to_another_terminal() {
 #[tokio::test]
 async fn diagnostics_api_reports_and_rejects_unsafe_service_fix() {
     let mut cfg = AppConfig::default();
+    cfg.telemetry.enabled = false;
     cfg.server.allow_emulator = true;
     cfg.server.data_dir = String::new();
     let mgr = DeviceManager::new(cfg, None).unwrap_or_else(|_| unreachable!());
@@ -868,6 +876,7 @@ async fn diagnostics_api_reports_and_rejects_unsafe_service_fix() {
 #[tokio::test]
 async fn blocks_localhost_origin_spoofing_and_handles_async_and_correction_safely() {
     let mut cfg = AppConfig::default();
+    cfg.telemetry.enabled = false;
     cfg.server.allow_emulator = true;
     cfg.server.data_dir = String::new();
     cfg.server.allowed_origins = vec!["https://crm.example.com".to_string()];

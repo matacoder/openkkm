@@ -599,6 +599,7 @@ async fn emulator_access_and_secrets() -> std::result::Result<(), Box<dyn std::e
     };
     use tower::ServiceExt;
     let mut cfg = openkkm_core::config::AppConfig::default();
+    cfg.telemetry.enabled = false;
     cfg.server.data_dir.clear();
     cfg.sbp.enabled = true;
     cfg.sbp.secret_token = "sbp-private-value".into();

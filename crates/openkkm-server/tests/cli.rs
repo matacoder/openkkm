@@ -9,6 +9,7 @@ type TestResult = Result<(), String>;
 fn server() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_openkkm-server"));
     cmd.env_remove("OPENKKM_CONFIG")
+        .env("OPENKKM_TELEMETRY", "0")
         .env("RUST_LOG", "error")
         .stdin(Stdio::null());
     cmd
@@ -260,6 +261,7 @@ fn diag_writes_archive_without_running_server() -> TestResult {
     )
     .map_err(|e| e.to_string())?;
     let mut cfg = openkkm_core::config::AppConfig::default();
+    cfg.telemetry.enabled = false;
     cfg.server.port = free_port()?;
     cfg.server.data_dir = data.display().to_string();
     cfg.server.auth_password = "CLI-SECRET-PASS".into();

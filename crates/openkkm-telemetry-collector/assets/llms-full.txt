@@ -87,3 +87,7 @@
 - [План развития](https://openkkm.ru/roadmap)
 - [Исходный код](https://github.com/matacoder/openkkm): MIT или Apache-2.0.
 - [МТКВ](https://mtkv.ru): Денис Матаков, [d@mtkv.ru](mailto:d@mtkv.ru).
+
+## Мониторинг парка касс
+
+[OpenKKM Fleet](https://openkkm.ru/fleet) работает по модели Open-Core. Касса OpenKKM и агент в openkkm-server бесплатны и открыты. Коммерческий сервер Fleet доступен в облаке и на сервере сети. До двух касс можно подключить бесплатно.

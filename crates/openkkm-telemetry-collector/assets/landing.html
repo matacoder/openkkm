@@ -440,6 +440,9 @@ footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between;
 .compat caption { text-align:left; font-weight:600; font-size:18px; }
 .compat th, .compat td { padding:12px 8px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top; overflow-wrap:anywhere; }
 .compat thead { background:var(--subtle); }
+.fleet-banner{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:16px;margin-top:32px;padding:24px;background:var(--accent-tint);border-radius:var(--r)}
+.fleet-banner div{flex:1 1 420px}
+@media(max-width:1100px){nav .wrap{height:auto;min-height:60px;gap:12px;padding-block:8px}.nav-links{gap:4px 12px}}
 </style>
 </head>
 <body>
@@ -451,6 +454,7 @@ footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between;
     <a href="#drivers">Драйверы</a>
     <a href="/swagger">Swagger API</a>
     <a href="/help">Справка</a>
+    <a href="/fleet">Мониторинг парка</a>
     <a href="/roadmap">План развития</a>
     <a href="#faq">Вопросы</a>
     <a href="#mtkv">О проекте</a>
@@ -719,6 +723,13 @@ sc.exe start OpenKKM</pre>
   </div>
 </div></section>
 
+<aside class="wrap">
+  <div class="fleet-banner">
+    <div><strong>У вас от 3 до 500 касс?</strong><br>Подключите OpenKKM Fleet — единый мониторинг ФН/ОФД, алерты и окна обновлений.</div>
+    <a class="btn" href="/fleet">Подробнее об OpenKKM Fleet →</a>
+  </div>
+</aside>
+
 <section id="mtkv"><div class="wrap">
   <div class="about">
     <img src="/denis.jpg" width="180" height="180" alt="Денис Матаков" loading="lazy">
@@ -737,7 +748,7 @@ sc.exe start OpenKKM</pre>
 <footer><div class="wrap">
   <span>OpenKKM · MIT / Apache-2.0 · <a href="/llms.txt">llms.txt</a></span>
   <span class="credit">Поддержка и развитие <a href="https://mtkv.ru/?utm_source=openkkm&amp;utm_medium=footer" aria-label="МТКВ — основной сайт"><img src="/mtkv-192.png" alt=""><span>МТКВ</span></a></span>
-  <span><a href="/help">Справка</a> · <a href="/swagger">Swagger API</a> · <a href="/roadmap">План развития</a> · <a href="https://github.com/matacoder/openkkm">GitHub</a> · <a href="https://github.com/matacoder/openkkm/releases">Релизы</a> · <a href="https://github.com/matacoder/openkkm/blob/main/docs/guide.html">Инструкция</a></span>
+  <span><a href="/help">Справка</a> · <a href="/swagger">Swagger API</a> · <a href="/fleet">Мониторинг парка</a> · <a href="/roadmap">План развития</a> · <a href="https://github.com/matacoder/openkkm">GitHub</a> · <a href="https://github.com/matacoder/openkkm/releases">Релизы</a> · <a href="https://github.com/matacoder/openkkm/blob/main/docs/guide.html">Инструкция</a></span>
 </div></footer>
 
 <div id="lightbox" class="lightbox" onclick="closeLightbox()"><img id="lightbox-img" src="" alt="Просмотр скриншота"></div>

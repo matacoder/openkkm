@@ -31,6 +31,7 @@ const MAX_RECENT_EVENTS: usize = 500;
 const RELEASE_CACHE_TTL: Duration = Duration::from_secs(300);
 const LANDING_HTML: &str = include_str!("../assets/landing.html");
 const SWAGGER_HTML: &str = include_str!("../assets/swagger.html");
+const FLEET_HTML: &str = include_str!("../assets/fleet.html");
 const ROADMAP_HTML: &str = include_str!("../assets/roadmap.html");
 const HELP_HTML: &str = include_str!("../assets/help.html");
 const ICON_512: &[u8] = include_bytes!("../assets/icon-512.png");
@@ -38,6 +39,8 @@ const ICON_192: &[u8] = include_bytes!("../assets/icon-192.png");
 const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../assets/apple-touch-icon.png");
 const DENIS_PHOTO: &[u8] = include_bytes!("../assets/denis.jpg");
 const MTKV_ICON: &[u8] = include_bytes!("../assets/mtkv-192.png");
+const SHOT_FLEET_DASHBOARD: &[u8] = include_bytes!("../assets/shots/fleet-dashboard.png");
+const SHOT_FLEET_MANAGE: &[u8] = include_bytes!("../assets/shots/fleet-manage.png");
 const SHOT_WIZARD: &[u8] = include_bytes!("../assets/shots/wizard.png");
 const SHOT_SETTINGS: &[u8] = include_bytes!("../assets/shots/settings.png");
 const SHOT_SWAGGER: &[u8] = include_bytes!("../assets/shots/swagger.png");
@@ -478,6 +481,11 @@ fn collector_router(state: Arc<CollectorState>) -> Router {
         .route("/favicon.ico", get(|| png(ICON_192)))
         .route("/mtkv-192.png", get(|| png(MTKV_ICON)))
         .route("/denis.jpg", get(|| image(DENIS_PHOTO, "image/jpeg")))
+        .route(
+            "/shots/fleet-dashboard.png",
+            get(|| png(SHOT_FLEET_DASHBOARD)),
+        )
+        .route("/shots/fleet-manage.png", get(|| png(SHOT_FLEET_MANAGE)))
         .route("/shots/wizard.png", get(|| png(SHOT_WIZARD)))
         .route("/shots/settings.png", get(|| png(SHOT_SETTINGS)))
         .route("/shots/swagger.png", get(|| png(SHOT_SWAGGER)))
@@ -855,6 +863,7 @@ Host: https://openkkm.ru
 const SITEMAP: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url><loc>https://openkkm.ru/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url>
+  <url><loc>https://openkkm.ru/fleet</loc><changefreq>weekly</changefreq><priority>0.9</priority></url>
   <url><loc>https://openkkm.ru/help</loc><changefreq>weekly</changefreq><priority>0.9</priority></url>
   <url><loc>https://openkkm.ru/roadmap</loc><changefreq>weekly</changefreq><priority>0.8</priority></url>
   <url><loc>https://openkkm.ru/swagger</loc><changefreq>monthly</changefreq><priority>0.8</priority></url>
@@ -866,6 +875,7 @@ fn public_pages() -> Router {
     const MARKDOWN: &str = "text/markdown; charset=utf-8";
     Router::new()
         .route("/swagger", get(swagger_page))
+        .route("/fleet", get(fleet_page))
         .route("/roadmap", get(roadmap_page))
         .route("/help", get(help_page))
         .route("/robots.txt", get(|| async { ROBOTS }))
@@ -911,6 +921,10 @@ async fn swagger_page() -> Html<&'static str> {
 </head>"#, 1)
     });
     Html(PAGE.as_str())
+}
+
+async fn fleet_page() -> Html<&'static str> {
+    Html(FLEET_HTML)
 }
 
 async fn roadmap_page() -> Html<&'static str> {
@@ -1144,7 +1158,7 @@ mod tests {
 
     #[test]
     fn structured_data_is_valid() -> Result<(), Box<dyn std::error::Error>> {
-        for html in [LANDING_HTML, HELP_HTML, ROADMAP_HTML] {
+        for html in [LANDING_HTML, HELP_HTML, ROADMAP_HTML, FLEET_HTML] {
             let mut blocks = html
                 .split(r#"<script type="application/ld+json">"#)
                 .skip(1)
@@ -1591,6 +1605,11 @@ mod tests {
                 r#"rel="canonical" href="https://openkkm.ru/""#,
             ),
             (
+                "/fleet",
+                "text/html",
+                r#"rel="canonical" href="https://openkkm.ru/fleet""#,
+            ),
+            (
                 "/roadmap",
                 "text/html",
                 r#"rel="canonical" href="https://openkkm.ru/roadmap""#,
@@ -1630,8 +1649,25 @@ mod tests {
             }
             if path == "/sitemap.xml" {
                 assert!(!body.contains("/dashboard"));
-                assert_eq!(body.matches("<url>").count(), 5);
+                assert!(body.contains("<loc>https://openkkm.ru/fleet</loc>"));
+                assert_eq!(body.matches("<url>").count(), 6);
             }
+        }
+        for (path, expected) in [
+            ("/shots/fleet-dashboard.png", SHOT_FLEET_DASHBOARD),
+            ("/shots/fleet-manage.png", SHOT_FLEET_MANAGE),
+        ] {
+            assert!(FLEET_HTML.contains(path));
+            let response = client.get(format!("http://{addr}{path}")).send().await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "public, max-age=86400"
+            );
+            let bytes = response.bytes().await?;
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert!(bytes.as_ref() == expected, "{path}");
         }
         server.abort();
         Ok(())

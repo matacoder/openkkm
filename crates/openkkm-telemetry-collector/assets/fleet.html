@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenKKM Fleet — мониторинг и управление парком касс для сетей</title>
+<meta name="description" content="Следите за ФН, очередью ОФД и связью с кассами и пинпадами. Настройте уведомления и ночные обновления. До двух касс бесплатно, Pro от 190 ₽ за кассу в месяц.">
+<link rel="canonical" href="https://openkkm.ru/fleet">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="ru_RU">
+<meta property="og:site_name" content="OpenKKM">
+<meta property="og:title" content="OpenKKM Fleet — мониторинг и управление парком касс для сетей">
+<meta property="og:description" content="Состояние касс, контроль ФН и ОФД, уведомления и ночные обновления в одном окне. До двух касс бесплатно.">
+<meta property="og:url" content="https://openkkm.ru/fleet">
+<meta property="og:image" content="https://openkkm.ru/shots/fleet-dashboard.png">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "name": "OpenKKM Fleet",
+      "url": "https://openkkm.ru/fleet",
+      "operatingSystem": "Linux, Windows",
+      "applicationCategory": "BusinessApplication",
+      "offers": [
+        {"@type":"Offer","name":"Старт для 1–2 касс","price":"0","priceCurrency":"RUB"},
+        {"@type":"Offer","name":"Сеть Pro от 190 ₽ за кассу в месяц","price":"190","priceCurrency":"RUB",
+         "priceSpecification":{"@type":"UnitPriceSpecification","minPrice":190,"priceCurrency":"RUB","unitText":"касса в месяц"}}
+      ]
+    },
+    {
+      "@type":"BreadcrumbList",
+      "itemListElement":[
+        {"@type":"ListItem","position":1,"name":"Главная","item":"https://openkkm.ru/"},
+        {"@type":"ListItem","position":2,"name":"OpenKKM Fleet","item":"https://openkkm.ru/fleet"}
+      ]
+    }
+  ]
+}
+</script>
+<meta name="theme-color" content="#fafaf8">
+<link rel="icon" type="image/png" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<script>
+// Применяем сохранённую тему до отрисовки страницы.
+(() => {
+  const root = document.documentElement, mq = matchMedia('(prefers-color-scheme: dark)');
+  const saved = () => { try { return localStorage.getItem('openkkm-theme'); } catch (_) { return null; } };
+  const apply = t => {
+    root.dataset.theme = t;
+    document.querySelector('meta[name="theme-color"]').setAttribute('content', t === 'dark' ? '#0d0e11' : '#fafaf8');
+  };
+  window.openkkmTheme = { apply, saved };
+  apply(saved() || (mq.matches ? 'dark' : 'light'));
+  mq.addEventListener('change', e => { if (!saved()) apply(e.matches ? 'dark' : 'light'); });
+})();
+</script>
+<style>
+:root{
+  --bg:#fafaf8;
+  --surface:#ffffff;
+  --subtle:#f3f2ee;
+  --ink:#141518;
+  --muted:#5c606b;
+  --line:#e5e4df;
+  --line-strong:#d3d1c9;
+  --accent:#1d4ed8;
+  --accent-hover:#1e40af;
+  --link:#1d4ed8;
+  --accent-tint:rgba(29,78,216,.08);
+  --ok:#15803d;
+  --ok-tint:rgba(21,128,61,.10);
+  --warn:#b45309;
+  --warn-tint:rgba(180,83,9,.10);
+  --code-bg:#111318;
+  --code-fg:#e6e8ee;
+  --r:14px;
+}
+:root[data-theme="dark"]{
+    --bg:#0d0e11;
+    --surface:#14161b;
+    --subtle:#1a1d24;
+    --ink:#f2f3f5;
+    --muted:#9aa0ad;
+    --line:#252832;
+    --line-strong:#353947;
+    --accent:#2563eb;
+    --accent-hover:#3b82f6;
+    --link:#60a5fa;
+    --accent-tint:rgba(37,99,235,.16);
+    --ok:#4ade80;
+    --ok-tint:rgba(74,222,128,.12);
+    --warn:#fbbf24;
+    --warn-tint:rgba(251,191,36,.12);
+    --code-bg:#090a0d;
+    --code-fg:#e6e8ee;
+  }
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    --bg:#0d0e11;
+    --surface:#14161b;
+    --subtle:#1a1d24;
+    --ink:#f2f3f5;
+    --muted:#9aa0ad;
+    --line:#252832;
+    --line-strong:#353947;
+    --accent:#2563eb;
+    --accent-hover:#3b82f6;
+    --link:#60a5fa;
+    --accent-tint:rgba(37,99,235,.16);
+    --ok:#4ade80;
+    --ok-tint:rgba(74,222,128,.12);
+    --warn:#fbbf24;
+    --warn-tint:rgba(251,191,36,.12);
+    --code-bg:#090a0d;
+    --code-fg:#e6e8ee;
+  }
+}
+:root{color-scheme:light}
+:root[data-theme="dark"]{color-scheme:dark}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  margin:0;
+  background:var(--bg);
+  color:var(--ink);
+  font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","SF Pro Text",Inter,Roboto,system-ui,sans-serif;
+  -webkit-font-smoothing:antialiased;
+}
+a{color:var(--link);text-decoration:none}
+a:hover{text-decoration:underline}
+.wrap{max-width:1120px;margin:0 auto;padding:0 24px}
+
+/* Навигация */
+nav{
+  position:sticky;top:0;z-index:20;
+  background:color-mix(in srgb,var(--bg) 88%,transparent);
+  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  border-bottom:1px solid var(--line);
+}
+nav .wrap{display:flex;align-items:center;gap:24px;height:60px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:15px;color:var(--ink);letter-spacing:-.01em}
+.brand:hover{text-decoration:none}
+.brand img{width:26px;height:26px;border-radius:6px}
+.nav-links{display:flex;flex-wrap:wrap;gap:4px 18px;margin-left:auto;font-size:14px}
+.nav-links a{color:var(--muted);font-weight:500}
+.nav-links a:hover{color:var(--ink);text-decoration:none}
+.nav-cta{
+  padding:7px 14px;border-radius:8px;background:var(--ink);color:var(--bg);
+  font-size:13px;font-weight:600;white-space:nowrap;
+}
+.nav-cta:hover{opacity:.88;text-decoration:none}
+.theme-toggle{flex:none;display:grid;place-items:center;width:40px;height:40px;border-radius:10px;border:1px solid var(--line);
+  background:var(--surface);color:var(--muted);cursor:pointer;padding:0}
+.theme-toggle:hover{color:var(--ink);border-color:var(--line-strong)}
+.theme-toggle svg{width:18px;height:18px}
+.theme-toggle .moon{display:none}
+:root[data-theme="dark"] .theme-toggle .sun{display:none}
+:root[data-theme="dark"] .theme-toggle .moon{display:block}
+
+.hero{padding:36px 0 46px;border-bottom:1px solid var(--line)}
+.hero-grid{display:grid;grid-template-columns:minmax(0,0.94fr) minmax(0,1.15fr);gap:32px;align-items:center}
+.ver-chip{
+  display:inline-flex;align-items:center;gap:8px;
+  font-size:12.5px;font-weight:500;color:var(--muted);
+  padding:4px 12px;border-radius:999px;border:1px solid var(--line);background:var(--surface);
+  margin-bottom:16px;line-height:1.5;
+}
+.ver-dot{width:7px;height:7px;border-radius:50%;background:var(--ok);flex:none}
+h1{
+  margin:0 0 18px;
+  font-size:clamp(32px,4.2vw,48px);
+  line-height:1.1;
+  letter-spacing:-.03em;
+  font-weight:700;
+}
+.lead{margin:0 0 28px;font-size:18px;line-height:1.55;color:var(--muted);max-width:520px}
+.hero-actions{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.btn{
+  display:inline-flex;align-items:center;gap:9px;
+  padding:11px 14px;border-radius:10px;font-size:14px;font-weight:600;
+  border:1px solid var(--line-strong);background:var(--surface);color:var(--ink);
+  cursor:pointer;transition:background .15s ease,border-color .15s ease;
+}
+.btn:hover{text-decoration:none;border-color:var(--ink)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.primary:hover{background:var(--accent-hover);border-color:var(--accent-hover);color:#fff}
+.stage{
+  background:var(--surface);
+  border:1px solid var(--line);
+  border-radius:16px;
+  overflow:hidden;
+  box-shadow:0 20px 50px rgba(0,0,0,.09);
+}
+.stage-bar{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:10px 14px;border-bottom:1px solid var(--line);background:var(--subtle);
+  flex-wrap:wrap;
+}
+.dots{display:flex;gap:6px}
+.dots i{width:10px;height:10px;border-radius:50%;background:var(--line-strong);display:block}
+.shot-tabs{display:flex;gap:4px;flex-wrap:wrap}
+.shot-tab{
+  border:1px solid transparent;background:transparent;color:var(--muted);
+  font:600 13px/1.4 system-ui;padding:6px 11px;border-radius:7px;cursor:pointer;
+}
+.shot-tab:hover{color:var(--ink)}
+.shot-tab[aria-pressed="true"]{background:var(--surface);color:var(--ink);border-color:var(--line)}
+.stage-img-wrap{position:relative;background:var(--subtle);cursor:zoom-in}
+.stage-img-wrap img{display:block;width:100%;height:auto;aspect-ratio:2720/1640}
+.stage-cap{
+  padding:11px 16px;border-top:1px solid var(--line);font-size:13px;color:var(--muted);
+  display:flex;justify-content:space-between;gap:12px;align-items:center;
+}
+
+.nav-links [aria-current]{color:var(--link);font-weight:700}
+.stage{margin:0;min-width:0}
+.stage-img-wrap{display:block;width:100%;border:0;padding:0}
+.stage-cap{min-height:86px}
+dialog{padding:0;border:0;border-radius:12px;background:var(--surface);max-width:96vw;max-height:94vh}
+dialog::backdrop{background:rgba(0,0,0,.8)}
+dialog img{display:block;max-width:96vw;max-height:84vh;cursor:zoom-out}
+dialog button{display:block;margin:6px 10px 6px auto;color:var(--ink);background:none;border:none;font:inherit;cursor:pointer}
+section{padding:56px 0;border-bottom:1px solid var(--line);scroll-margin-top:70px}
+.alt{background:var(--subtle)}
+h2{font-size:clamp(26px,3vw,36px);line-height:1.2;letter-spacing:-.03em;margin:0 0 26px}
+h3{font-size:19px;line-height:1.35;margin:0 0 10px}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+article{border-radius:var(--r);border:1px solid var(--line);background:var(--surface);padding:24px}
+article p,li,td{color:var(--muted)}
+article p,ul,ol{margin:0}
+ul{padding-left:20px}
+li+li{margin-top:8px}
+li::marker{color:var(--link);font-weight:700}
+.pro{border:2px solid var(--accent);padding:23px;background:var(--accent-tint)}
+.price{margin:16px 0;font-size:14px}
+.price strong{display:block;font-size:28px;letter-spacing:-.03em;color:var(--ink)}
+table{border-collapse:collapse;width:100%}
+th,td{text-align:left;padding:14px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+th:last-child,td:last-child{background:var(--accent-tint)}
+ol{padding-left:24px;max-width:780px}
+footer .wrap{display:flex;flex-wrap:wrap;justify-content:space-between;gap:12px;padding-block:28px;color:var(--muted);font-size:14px}
+@media(max-width:980px){
+  nav .wrap{flex-wrap:wrap;gap:8px;height:auto;padding-block:8px}
+  .theme-toggle{margin-left:auto}
+  .nav-links{order:1;width:100%;flex-wrap:nowrap;overflow-x:auto;white-space:nowrap}
+  .hero-grid{grid-template-columns:1fr}
+  .lead{max-width:750px}
+  section{scroll-margin-top:100px}
+  .grid{grid-template-columns:1fr}
+}
+@media(max-width:600px){
+  .wrap{padding-inline:14px}
+  .nav-cta{padding:8px;font-size:12px}
+  .brand{gap:5px}
+  .hero-actions .btn{width:100%;justify-content:center}
+  .dots{display:none}
+  .stage-bar{padding:6px}
+  .shot-tabs{display:grid;grid-template-columns:2fr 3fr;width:100%}
+  .shot-tab{padding:6px 3px}
+  section{padding-block:36px}
+  th,td{padding:10px 5px;font-size:14px;overflow-wrap:anywhere;width:50%}
+}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<nav><div class="wrap">
+  <a class="brand" href="/"><img src="/icon-192.png" alt="">OpenKKM</a>
+  <div class="nav-links">
+    <a href="/">Главная</a>
+    <a href="/fleet" aria-current="page">OpenKKM Fleet</a>
+    <a href="/swagger">Swagger API</a>
+    <a href="/help">Справка</a>
+    <a href="/roadmap">План развития</a>
+  </div>
+  <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Переключить тему" title="Светлая / тёмная тема">
+    <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+    <svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>
+  </button>
+  <a class="nav-cta" href="https://t.me/matakov">Подключить Fleet</a>
+</div></nav>
+<main>
+<header class="hero"><div class="wrap hero-grid">
+  <div>
+    <div class="ver-chip"><span class="ver-dot"></span>Open-Core · Касса бесплатно навсегда · Fleet для сетей от 1 до 500+ точек</div>
+    <h1>Единый центр мониторинга парка касс OpenKKM Fleet</h1>
+    <p class="lead">Контролируйте АТОЛ, Штрих-М, Дримкас, INPAS и Сбербанк на всех торговых точках в одном окне. Следите за остатком срока ФН, очередью ОФД, чековой лентой и прошивками. Задайте безопасные ночные окна автообновлений.</p>
+    <div class="hero-actions">
+      <a class="btn primary" href="https://t.me/matakov">Запросить доступ в Telegram</a>
+      <a class="btn" href="mailto:d@mtkv.ru?subject=OpenKKM%20Fleet">Написать на d@mtkv.ru</a>
+      <a href="#pricing">К тарифам ↓</a>
+    </div>
+  </div>
+  <figure class="stage">
+    <div class="stage-bar">
+      <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+      <div class="shot-tabs" role="group" aria-label="Снимки интерфейса">
+        <button class="shot-tab" aria-pressed="true" data-src="/shots/fleet-dashboard.png">Мониторинг парка</button>
+        <button class="shot-tab" aria-pressed="false" data-src="/shots/fleet-manage.png">Управление без перезапуска</button>
+      </div>
+    </div>
+    <button class="stage-img-wrap" aria-label="Увеличить снимок" aria-haspopup="dialog">
+      <img src="/shots/fleet-dashboard.png" alt="Мониторинг парка" width="2720" height="1640">
+    </button>
+    <figcaption class="stage-cap" aria-live="polite">
+      <span>Сводка по всем точкам сети: ККТ АТОЛ, Штрих-М и Дримкас, пинпады INPAS и Сбербанк, контроль ФН/ОФД, окна обновлений и статус лицензии Ed25519</span>
+      <span hidden>Добавление точек с автогенерацией токенов, группы, окна обновлений и групповая пауза уведомлений прямо из браузера</span>
+    </figcaption>
+  </figure>
+</div></header>
+<section><div class="wrap">
+  <h2>Что можно контролировать из центра</h2>
+  <div class="grid">
+    <article><h3>Устройства разных марок</h3><p>Проверяйте кассы АТОЛ, Штрих-М и Дримкас вместе с пинпадами INPAS и Сбербанка в одном интерфейсе.</p></article>
+    <article><h3>Риски остановки торговли</h3><p>Узнайте, где истекает срок ФН, его память заполнена более чем на 95%, зависли чеки в ОФД, устарела прошивка или версия ФФД, закончилась бумага или пропала связь.</p></article>
+    <article><h3>Уведомления для дежурных</h3><p>Подключите Telegram, E-mail (SMTP/STARTTLS) и Webhook. Защита от «мигания» отсекает повторы при нестабильной связи. На время работ поставьте уведомления группы на паузу.</p></article>
+    <article><h3>Ночные обновления</h3><p>Назначьте каждой группе точек своё окно. Касса обновится только при закрытой смене и после обязательной проверки подписи Ed25519.</p></article>
+    <article><h3>Управление без перезапуска</h3><p>Добавляйте точки, меняйте группы и обновляйте токены в браузере. В истории событий видно, когда возникла проблема и когда связь восстановилась.</p></article>
+    <article><h3>Открытый агент для аудита</h3><p>Служба безопасности может проверить код агента в открытом <code>openkkm-server</code>. Он использует только исходящие соединения HTTPS и никогда не передаёт чеки, суммы, ИНН, ФИО кассиров и данные карт.</p></article>
+  </div>
+</div></section>
+<section><div class="wrap">
+  <h2>Как устроена модель Open-Core</h2>
+  <table>
+    <thead><tr><th scope="col">Бесплатный OpenKKM (на кассе)</th><th scope="col">OpenKKM Fleet (для сети)</th></tr></thead>
+    <tbody>
+      <tr><td>Открытый сервер кассы и встроенный агент мониторинга</td><td>Коммерческий сервер мониторинга в облаке или внутри сети</td></tr>
+      <tr><td>Работа с оборудованием и диагностика на месте</td><td>Сводка по всем точкам, история событий и уведомления</td></tr>
+      <tr><td>Настройки отдельной кассы</td><td>Общие правила для групп и расписание обновлений</td></tr>
+      <tr><td>Бесплатно навсегда, работает самостоятельно</td><td>До двух касс бесплатно, для крупных парков — лицензия</td></tr>
+    </tbody>
+  </table>
+</div></section>
+<section class="alt" id="pricing"><div class="wrap">
+  <h2>Тарифы OpenKKM Fleet</h2>
+  <div class="grid">
+    <article>
+      <h3>Старт</h3>До 2 касс
+      <p class="price"><strong>0 ₽</strong>навсегда</p>
+      <ul><li>Статус устройств</li><li>Контроль ФН и ОФД</li><li>Уведомления в Telegram</li><li>Можно проверить Fleet на одной или двух кассах</li></ul>
+    </article>
+    <article class="pro">
+      <h3>Сеть Pro</h3>От 3 до 100 касс
+      <p class="price"><strong>от 190 ₽</strong>за кассу в месяц</p>
+      <ul><li>Облако или свой сервер</li><li>История событий, E-mail и Webhook</li><li>Группы и окна обновлений</li><li>Управление без перезапуска</li><li>Оплата по счёту для ООО и ИП с закрывающими документами</li></ul>
+    </article>
+    <article>
+      <h3>Enterprise On-Premise</h3>От 50 до 500+ касс
+      <p class="price"><strong>от 50 000 ₽</strong>в год</p>
+      <ul><li>Сервер внутри контура сети</li><li>Офлайн-лицензия Ed25519 работает без интернета. Льготный период — 14 дней</li><li>Docker, .deb или .rpm</li><li>Соглашение об уровне обслуживания (SLA)</li></ul>
+    </article>
+  </div>
+</div></section>
+<section><div class="wrap">
+  <h2>Как подключить кассу за 60 секунд</h2>
+  <ol>
+    <li>Установите бесплатный <a href="/#install">OpenKKM</a> на кассу.</li>
+    <li>Получите адрес сервера Fleet, ID точки и токен в облаке или на своём сервере.</li>
+    <li>В веб-интерфейсе кассы откройте <strong>«Система → Мониторинг парка»</strong>, введите эти данные и нажмите «Проверить связь».</li>
+  </ol>
+  <p><a class="btn primary" href="https://t.me/matakov">Подключить Fleet</a></p>
+</div></section>
+</main>
+<footer><div class="wrap">
+  <span>OpenKKM · Денис Матаков / <a href="https://mtkv.ru/">МТКВ</a></span>
+  <span><a href="mailto:d@mtkv.ru?subject=OpenKKM%20Fleet">d@mtkv.ru</a> · <a href="https://t.me/matakov">@matakov</a></span>
+</div></footer>
+<dialog aria-label="Снимок интерфейса Fleet"><button>Закрыть ×</button><img alt=""></dialog>
+<script>
+document.getElementById('theme-toggle').addEventListener('click', () => {
+  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  window.openkkmTheme.apply(next);
+  try { localStorage.setItem('openkkm-theme', next); } catch (_) {}
+});
+const tabs = document.querySelectorAll('.shot-tab');
+const captions = document.querySelectorAll('figcaption span');
+const shot = document.querySelector('.stage-img-wrap img');
+tabs.forEach((tab, index) => tab.addEventListener('click', () => {
+  tabs.forEach((button, i) => {
+    button.setAttribute('aria-pressed', String(i === index));
+    captions[i].hidden = i !== index;
+  });
+  shot.src = tab.dataset.src;
+  shot.alt = tab.textContent;
+}));
+const viewer = document.querySelector('dialog');
+document.querySelector('.stage-img-wrap').addEventListener('click', () => {
+  const full = viewer.querySelector('img');
+  full.src = shot.src;
+  full.alt = shot.alt;
+  viewer.showModal();
+});
+viewer.addEventListener('click', () => viewer.close());
+</script>
+</body>
+</html>

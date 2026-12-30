@@ -508,6 +508,7 @@ async fn second_manager_with_same_data_dir_fails() -> TestResult {
 #[tokio::test]
 async fn untrusted_native_library_path_is_rejected_by_manager() -> TestResult {
     let mut cfg = AppConfig::default();
+    cfg.telemetry.enabled = false;
     cfg.server.allow_emulator = true;
     cfg.server.data_dir = String::new();
     let mgr = DeviceManager::new(cfg, None)?;

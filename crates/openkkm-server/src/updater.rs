@@ -795,7 +795,7 @@ struct GithubRelease {
     tag_name: String,
     html_url: String,
     #[serde(default)]
-    body: String,
+    body: Option<String>,
     #[serde(default)]
     assets: Vec<GithubAsset>,
 }
@@ -1493,7 +1493,8 @@ impl AutoUpdater {
                     st.latest_version = Some(rel.tag_name);
                     st.update_available = newer;
                     st.release_url = Some(rel.html_url);
-                    st.release_notes = Some(rel.body.chars().take(1200).collect());
+                    st.release_notes =
+                        Some(rel.body.unwrap_or_default().chars().take(1200).collect());
                     st.asset_name = bin_asset.map(|a| a.name.clone());
                     st.asset_download_url = bin_asset.map(|a| a.browser_download_url.clone());
                     st.sha256_url = sha_asset.map(|a| a.browser_download_url.clone());

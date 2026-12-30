@@ -426,6 +426,7 @@ fn validate_named(spec: &Value, name: &str, value: &Value, strict: bool) -> Vec<
 
 fn emulator_app(user: &str, password: &str) -> Result<axum::Router, Box<dyn std::error::Error>> {
     let mut cfg = AppConfig::default();
+    cfg.telemetry.enabled = false;
     cfg.server.allow_emulator = true;
     cfg.server.data_dir = String::new(); // журнал команд в памяти
     let manager = DeviceManager::new(cfg, None)?;

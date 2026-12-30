@@ -14,6 +14,7 @@ use tower::ServiceExt;
 
 fn app_with(mutate: impl FnOnce(&mut AppConfig)) -> (axum::Router, Arc<DeviceManager>) {
     let mut cfg = AppConfig::default();
+    cfg.telemetry.enabled = false;
     cfg.server.allow_emulator = true;
     cfg.server.data_dir = String::new();
     mutate(&mut cfg);
@@ -697,6 +698,7 @@ async fn cleared_credentials_in_ui_take_priority_over_startup_pair() {
 #[tokio::test]
 async fn startup_credentials_are_reported_and_kept_on_masked_save() {
     let mut cfg = AppConfig::default();
+    cfg.telemetry.enabled = false;
     cfg.server.allow_emulator = true;
     cfg.server.data_dir = String::new();
     let mgr = DeviceManager::new(cfg, None).unwrap_or_else(|_| unreachable!());
@@ -757,6 +759,7 @@ async fn fleet_status_never_returns_token() -> Result<(), Box<dyn std::error::Er
     for attach in [false, true] {
         if attach {
             let mut cfg = AppConfig::default();
+            cfg.telemetry.enabled = false;
             fleet_cfg(&mut cfg);
             cfg.fleet.server_url = "http://fleet.example.ru/secret-path".into();
             let (_tx, rx) = tokio::sync::watch::channel(false);

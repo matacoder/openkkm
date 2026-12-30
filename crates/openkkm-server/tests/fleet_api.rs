@@ -35,6 +35,7 @@ impl Harness {
         std::fs::create_dir_all(&dir)?;
         let config_path = dir.join("openkkm.toml");
         let mut cfg = AppConfig::default();
+        cfg.telemetry.enabled = false;
         cfg.server.allow_emulator = true;
         cfg.server.data_dir = dir.join("data").to_string_lossy().into_owned();
         cfg.server.auth_user = "admin".into();

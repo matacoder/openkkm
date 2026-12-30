@@ -2144,23 +2144,33 @@ for f in "$CI_YML" "$RELEASE_YML"; do
     fi
 done
 
-# Сервер парка (docs/FLEET.md) в релизе: сборка для Windows и Linux (glibc 2.28), оба файла
-# в артефактах и в SHA256SUMS.txt (подпись SHA256SUMS.txt.sig покрывает и их).
-# shellcheck disable=SC2016 # ищется буквальный текст
-for d in '-p openkkm-fleet --bin openkkm-server --bin openkkm-fleet-server' \
-    '--bin openkkm-fleet-server --target "$TARGET.$GLIBC_MAX"' \
-    'for NAME in openkkm-server openkkm-fleet-server' \
-    'Copy-Item target/release/openkkm-fleet-server.exe openkkm-fleet-server-windows-x86_64.exe' \
-    'cp "target/$TARGET/release/openkkm-fleet-server" openkkm-fleet-server-linux-x86_64'; do
-    if grep -v '^[[:space:]]*#' "$RELEASE_YML" | grep -qF -- "$d"; then
-        ok "release.yml: $d"
-    else
-        err "release.yml: нет «$d»"
+# Пока действующий процесс выпускает оба сервера, сохраняем проверки его артефактов.
+if has_line "$RELEASE_YML" 'cargo build --release -p openkkm-server --bin openkkm-server'; then
+    require_line "$RELEASE_YML" 'cargo zigbuild --release -p openkkm-server --bin openkkm-server'
+    if grep -v '^[[:space:]]*#' "$RELEASE_YML" | grep -q 'openkkm-fleet'; then
+        err "release.yml: публичный релиз содержит сервер парка"
     fi
-done
+    EXTRA_ASSETS=
+else
+    EXTRA_ASSETS="openkkm-fleet-server-windows-x86_64.exe openkkm-fleet-server-linux-x86_64"
+    # Сервер парка (docs/FLEET.md) в релизе: сборка для Windows и Linux (glibc 2.28), оба файла
+    # в артефактах и в SHA256SUMS.txt (подпись SHA256SUMS.txt.sig покрывает и их).
+    # shellcheck disable=SC2016 # ищется буквальный текст
+    for d in '-p openkkm-fleet --bin openkkm-server --bin openkkm-fleet-server' \
+        '--bin openkkm-fleet-server --target "$TARGET.$GLIBC_MAX"' \
+        'for NAME in openkkm-server openkkm-fleet-server' \
+        'Copy-Item target/release/openkkm-fleet-server.exe openkkm-fleet-server-windows-x86_64.exe' \
+        'cp "target/$TARGET/release/openkkm-fleet-server" openkkm-fleet-server-linux-x86_64'; do
+        if grep -v '^[[:space:]]*#' "$RELEASE_YML" | grep -qF -- "$d"; then
+            ok "release.yml: $d"
+        else
+            err "release.yml: нет «$d»"
+        fi
+    done
+fi
 SUMS_FILES=$(grep -v '^[[:space:]]*#' "$RELEASE_YML" | sed -n 's/^[[:space:]]*FILES="\(.*\)"[[:space:]]*$/\1/p')
 for a in openkkm-server-windows-x86_64.exe openkkm-server-linux-x86_64 \
-    openkkm-fleet-server-windows-x86_64.exe openkkm-fleet-server-linux-x86_64 \
+    $EXTRA_ASSETS \
     openkkm-linux-x86_64-packaging.tar.gz; do
     case " $SUMS_FILES " in
     *" $a "*) ok "release.yml: $a в SHA256SUMS.txt" ;;

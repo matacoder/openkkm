@@ -4,6 +4,14 @@
 (`.github/workflows/release.yml`). Вручную выполняется только подготовка версии и
 постановка тега.
 
+## Переход на Open-Core
+
+[Шаблон публичного релиза](workflows/release.yml) собирает только кассовый сервер
+и отключает телеметрию в задаче `verify`. Ниже описан действующий совместный выпуск.
+Перед удалением `crates/openkkm-fleet` из workspace перенесите шаблон в
+`.github/workflows/release.yml`, отделите сборки Fleet в `.github/workflows/ci.yml`
+и синхронизируйте проверки CI и образа Docker в `packaging/linux/check-packaging.sh`.
+
 ## Чек-лист перед релизом
 
 Требования из [`AGENTS.md`](../AGENTS.md), п. 3:

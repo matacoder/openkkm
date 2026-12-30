@@ -1,4 +1,4 @@
-name: Release
+name: Выпуск OpenKKM
 
 on:
   push:
@@ -25,6 +25,8 @@ jobs:
 
   # Обязательные проверки перед релизом (AGENTS.md, п. 3): clippy и тесты.
   verify:
+    env:
+      OPENKKM_TELEMETRY: "0"
     name: Clippy и тесты (${{ matrix.os }})
     needs: version
     runs-on: ${{ matrix.os }}
@@ -60,23 +62,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: cargo build
-        run: cargo build --release -p openkkm-server -p openkkm-fleet --bin openkkm-server --bin openkkm-fleet-server
+        run: cargo build --release -p openkkm-server --bin openkkm-server
 
-      # Сервер парка (docs/FLEET.md) — отдельный файл openkkm-fleet-server-*: самообновление
-      # кассы выбирает только точное имя openkkm-server-*, сервер парка им не подхватывается.
       - name: Переименование
         shell: pwsh
         run: |
           Copy-Item target/release/openkkm-server.exe openkkm-server-windows-x86_64.exe
-          Copy-Item target/release/openkkm-fleet-server.exe openkkm-fleet-server-windows-x86_64.exe
-          ./openkkm-fleet-server-windows-x86_64.exe --version
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows
           path: |
             openkkm-server-windows-x86_64.exe
-            openkkm-fleet-server-windows-x86_64.exe
           if-no-files-found: error
 
   linux:
@@ -96,7 +93,6 @@ jobs:
       - name: Проверка упаковки
         run: |
           sh packaging/linux/check-packaging.sh
-          sh packaging/fleet/check-packaging.sh
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -116,33 +112,27 @@ jobs:
           tool: cargo-zigbuild
 
       - name: cargo zigbuild
-        run: cargo zigbuild --release -p openkkm-server -p openkkm-fleet --bin openkkm-server --bin openkkm-fleet-server --target "$TARGET.$GLIBC_MAX"
+        run: cargo zigbuild --release -p openkkm-server --bin openkkm-server --target "$TARGET.$GLIBC_MAX"
 
       - name: Проверка максимальной версии glibc
         run: |
-          for NAME in openkkm-server openkkm-fleet-server; do
-            BIN="target/$TARGET/release/$NAME"
-            MAX=$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -1)
-            echo "$NAME: максимальная требуемая версия glibc: $MAX (допустимо не выше $GLIBC_MAX)"
-            if [ -z "$MAX" ]; then
-              echo "Не удалось определить версии glibc в $BIN" >&2
-              exit 1
-            fi
-            HIGHEST=$(printf '%s\n%s\n' "$MAX" "$GLIBC_MAX" | sort -V | tail -1)
-            if [ "$HIGHEST" != "$GLIBC_MAX" ]; then
-              echo "Бинарник $NAME требует glibc $MAX — выше $GLIBC_MAX" >&2
-              exit 1
-            fi
-          done
+          BIN="target/$TARGET/release/openkkm-server"
+          MAX=$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -1)
+          echo "openkkm-server: максимальная требуемая версия glibc: $MAX (допустимо не выше $GLIBC_MAX)"
+          if [ -z "$MAX" ]; then
+            echo "Не удалось определить версии glibc в $BIN" >&2
+            exit 1
+          fi
+          HIGHEST=$(printf '%s\n%s\n' "$MAX" "$GLIBC_MAX" | sort -V | tail -1)
+          if [ "$HIGHEST" != "$GLIBC_MAX" ]; then
+            echo "Бинарник openkkm-server требует glibc $MAX — выше $GLIBC_MAX" >&2
+            exit 1
+          fi
 
       - name: Бинарник и архив упаковки
         run: |
           cp "target/$TARGET/release/openkkm-server" openkkm-server-linux-x86_64
           chmod 0755 openkkm-server-linux-x86_64
-          # Сервер парка (docs/FLEET.md) — отдельный файл, в пакеты .deb/.rpm кассы не входит.
-          cp "target/$TARGET/release/openkkm-fleet-server" openkkm-fleet-server-linux-x86_64
-          chmod 0755 openkkm-fleet-server-linux-x86_64
-          ./openkkm-fleet-server-linux-x86_64 --version
           # Архив для install.sh — без описания и скриптов пакетов .deb/.rpm.
           tar -czf openkkm-linux-x86_64-packaging.tar.gz --exclude=./package --exclude=./nfpm.yaml \
             -C packaging/linux .
@@ -158,24 +148,15 @@ jobs:
           lintian --fail-on error --tag-display-limit 0 "openkkm_${VERSION}_amd64.deb"
           rpm -qip "openkkm-${VERSION}-1.x86_64.rpm"
           rpm -qlp "openkkm-${VERSION}-1.x86_64.rpm"
-          sh scripts/build-fleet-packages.sh openkkm-fleet-server-linux-x86_64 "$VERSION" .
-          dpkg-deb --info "openkkm-fleet_${VERSION}_amd64.deb"
-          dpkg-deb --contents "openkkm-fleet_${VERSION}_amd64.deb"
-          lintian --fail-on error --tag-display-limit 0 "openkkm-fleet_${VERSION}_amd64.deb"
-          rpm -qip "openkkm-fleet-${VERSION}-1.x86_64.rpm"
-          rpm -qlp "openkkm-fleet-${VERSION}-1.x86_64.rpm"
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux
           path: |
             openkkm-server-linux-x86_64
-            openkkm-fleet-server-linux-x86_64
             openkkm-linux-x86_64-packaging.tar.gz
             openkkm_*_amd64.deb
             openkkm-*-1.x86_64.rpm
-            openkkm-fleet_*_amd64.deb
-            openkkm-fleet-*-1.x86_64.rpm
           if-no-files-found: error
 
   publish:
@@ -193,8 +174,8 @@ jobs:
           cd dist
           VERSION=${GITHUB_REF_NAME#v}
           # Имена openkkm-server-linux-x86_64 и SHA256SUMS.txt ищет самообновление v0.6.12+:
-          # не переименовывать. Сервер парка — openkkm-fleet-server-* (v0.8.1+).
-          FILES="openkkm-server-windows-x86_64.exe openkkm-server-linux-x86_64 openkkm-fleet-server-windows-x86_64.exe openkkm-fleet-server-linux-x86_64 openkkm-linux-x86_64-packaging.tar.gz openkkm_${VERSION}_amd64.deb openkkm-${VERSION}-1.x86_64.rpm openkkm-fleet_${VERSION}_amd64.deb openkkm-fleet-${VERSION}-1.x86_64.rpm"
+          # не переименовывать.
+          FILES="openkkm-server-windows-x86_64.exe openkkm-server-linux-x86_64 openkkm-linux-x86_64-packaging.tar.gz openkkm_${VERSION}_amd64.deb openkkm-${VERSION}-1.x86_64.rpm"
           for f in $FILES; do
             [ -f "$f" ] || { echo "Нет файла релиза: $f" >&2; exit 1; }
           done

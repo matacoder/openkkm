@@ -23,3 +23,7 @@ OpenKKM работает на кассовом компьютере. Учётн�
 - [GitHub](https://github.com/matacoder/openkkm): исходный код под лицензиями MIT или Apache-2.0.
 - [МТКВ](https://mtkv.ru): автор проекта — Денис Матаков.
 - [d@mtkv.ru](mailto:d@mtkv.ru): поддержка.
+
+## Мониторинг парка касс
+
+[OpenKKM Fleet](https://openkkm.ru/fleet) работает по модели Open-Core. Касса OpenKKM и агент в openkkm-server бесплатны и открыты. Коммерческий сервер Fleet доступен в облаке и на сервере сети. До двух касс можно подключить бесплатно.

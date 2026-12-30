@@ -549,6 +549,14 @@ fn is_env_disabled(value: &str) -> bool {
     )
 }
 
+#[cfg(test)]
+fn local_test_endpoint(endpoint: &str) -> bool {
+    reqwest::Url::parse(endpoint).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+    })
+}
+
 impl TelemetryReporter {
     pub fn start(cfg: &TelemetryConfig) -> Self {
         let reporter = Self::new(cfg);
@@ -560,6 +568,10 @@ impl TelemetryReporter {
         let env_disabled = std::env::var("OPENKKM_TELEMETRY")
             .as_deref()
             .is_ok_and(is_env_disabled);
+
+        // В тестах разрешаем только локальный приёмник, даже после включения через API.
+        #[cfg(test)]
+        let env_disabled = env_disabled || !local_test_endpoint(&cfg.endpoint);
 
         let initial_enabled = cfg.enabled && !env_disabled;
         let enabled = Arc::new(AtomicBool::new(initial_enabled));
@@ -877,6 +889,15 @@ impl TelemetryReporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_endpoints_are_local() {
+        assert!(local_test_endpoint("http://127.0.0.1:1234/events"));
+        assert!(local_test_endpoint("http://localhost:1234"));
+        assert!(!local_test_endpoint("https://openkkm.ru/api/v1/events"));
+        assert!(!local_test_endpoint("http://localhost.example.org"));
+        assert!(!local_test_endpoint("http://localhost@openkkm.ru"));
+    }
 
     #[test]
     fn verbose_is_opt_in() -> Result<(), Box<dyn std::error::Error>> {

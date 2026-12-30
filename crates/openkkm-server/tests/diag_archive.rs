@@ -91,6 +91,7 @@ fn device(num: u32, kind: DeviceKind) -> DeviceConfig {
 /// Конфигурация, в которой заполнены все секретные поля.
 fn secret_config(data_dir: &std::path::Path) -> AppConfig {
     let mut cfg = AppConfig::default();
+    cfg.telemetry.enabled = false;
     cfg.server.data_dir = data_dir.display().to_string();
     cfg.server.auth_user = STRING_SECRETS[0].into();
     cfg.server.auth_password = STRING_SECRETS[1].into();
@@ -361,6 +362,7 @@ const BASIC: &str = "Basic ";
 
 fn app(dir: &std::path::Path) -> Result<(axum::Router, Arc<DeviceManager>, String), String> {
     let mut cfg = AppConfig::default();
+    cfg.telemetry.enabled = false;
     cfg.server.allow_emulator = true;
     cfg.server.data_dir = dir.display().to_string();
     cfg.server.allowed_origins = vec!["https://crm.example.ru".into()];

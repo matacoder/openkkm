@@ -562,6 +562,7 @@ mod tests {
 
     fn manager() -> std::result::Result<Arc<DeviceManager>, openkkm_core::OpenKkmError> {
         let mut cfg = openkkm_core::config::AppConfig::default();
+        cfg.telemetry.enabled = false;
         cfg.server.data_dir = String::new();
         DeviceManager::new(cfg, None)
     }

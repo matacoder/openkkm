@@ -6380,6 +6380,7 @@ mod connector_tests {
     #[tokio::test]
     async fn untrusted_dll_does_not_replace_active_slot() -> Result<()> {
         let mut cfg = AppConfig::default();
+        cfg.telemetry.enabled = false;
         cfg.server.allow_emulator = true;
         cfg.server.data_dir.clear();
         let mut replacement = cfg
@@ -10108,6 +10109,7 @@ mod alias_repeat_tests {
     #[tokio::test]
     async fn alias_registration_survives_handler_cancellation() -> Result<()> {
         let mut cfg = AppConfig::default();
+        cfg.telemetry.enabled = false;
         cfg.server.allow_emulator = true;
         cfg.server.data_dir.clear();
         let mgr = DeviceManager::new(cfg, None)?;
