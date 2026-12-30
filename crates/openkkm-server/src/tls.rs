@@ -348,6 +348,22 @@ pub fn generate_localhost_cert_files(data_dir: &Path) -> Result<(PathBuf, PathBu
     Ok((cert_path, key_path, der_path))
 }
 
+/// Проверяет именно настроенный сертификат, в том числе после отмены установки.
+#[cfg(windows)]
+pub(crate) fn trusted_by_current_user(path: &str) -> bool {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    use std::os::windows::process::CommandExt;
+
+    let Ok(cert) = CertificateDer::from_pem_file(path) else {
+        return false;
+    };
+    std::process::Command::new("certutil")
+        .args(["-user", "-store", "Root", &sha1_thumbprint(&cert)])
+        .creation_flags(0x0800_0000)
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
 /// Удаляет из хранилища доверенных корней текущего пользователя заменённые сертификаты OpenKKM.
 /// Возвращает число удалённых. Windows может показать окно подтверждения, поэтому функция
 /// вызывается только по действию пользователя (установка сертификата).

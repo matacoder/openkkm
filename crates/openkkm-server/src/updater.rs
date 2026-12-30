@@ -1800,6 +1800,15 @@ impl AutoUpdater {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_with_null_body_is_valid() -> serde_json::Result<()> {
+        let release: GithubRelease = serde_json::from_str(
+            r#"{"tag_name":"v0.9.6","html_url":"https://openkkm.ru","body":null}"#,
+        )?;
+        assert!(release.body.is_none());
+        Ok(())
+    }
     use std::sync::atomic::{AtomicBool, Ordering};
 
     fn release_assets(names: &[&str]) -> Vec<GithubAsset> {

@@ -1976,6 +1976,18 @@ async fn init_lm_chz_handler(State(state): State<AppState>) -> Response {
 
 async fn get_security(State(state): State<AppState>) -> impl IntoResponse {
     let cfg = state.manager.config_snapshot().await;
+    #[cfg(windows)]
+    let trusted = match cfg.server.tls_cert_path.clone() {
+        Some(path) => {
+            tokio::task::spawn_blocking(move || crate::tls::trusted_by_current_user(&path))
+                .await
+                .unwrap_or(false)
+        }
+        None => false,
+    };
+    // В Linux пользователь добавляет сертификат в хранилище своего браузера вручную.
+    #[cfg(not(windows))]
+    let trusted = false;
     // Показываем действующую пару: если она задана параметрами запуска, UI не должен
     // выглядеть как «пароль не задан».
     let startup = state.uses_startup_credentials(&cfg);
@@ -1994,6 +2006,7 @@ async fn get_security(State(state): State<AppState>) -> impl IntoResponse {
         "allowed_origins": cfg.server.allowed_origins,
         "https_port": cfg.server.https_port,
         "tls_cert_path": cfg.server.tls_cert_path,
+        "trusted_installed": trusted,
     }))
 }
 

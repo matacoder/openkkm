@@ -34,7 +34,7 @@ pub struct DiagnosticFixAction {
 pub struct DiagnosticCheck {
     pub id: String,
     pub title: String,
-    /// `"ok"` | `"warn"` | `"error"`
+    /// `"ok"` | `"info"` | `"warn"` | `"error"`
     pub severity: String,
     pub details: String,
     pub recommendation: String,
@@ -800,41 +800,22 @@ pub(crate) async fn report_from_scan(
         }
     }
 
-    // 4. Busy / Access-Denied COM ports
-    for (port, reason) in locked_ports {
-        let java_hint = if !java_procs.is_empty() {
-            format!(
-                " Также в системе запущены Java-процессы: {} (часто это служба DualConnector / EoU / УТМ).",
-                java_procs.join(", ")
-            )
-        } else {
-            String::new()
-        };
-        checks.push(DiagnosticCheck {
-            id: format!("busy-com-{port}"),
-            title: format!("Порт {port} занят другим процессом (Отказано в доступе)"),
-            severity: "error".to_string(),
-            details: format!(
-                "Windows не даёт открыть {port}: {reason}.{java_hint}"
-            ),
-            recommendation: "Остановите конфликтующие службы выше (или проверьте в Мониторе ресурсов resmon.exe → ЦП → Связанные дескрипторы → USBSER), затем нажмите «Переподключить».".to_string(),
-            fix: Some(DiagnosticFixAction {
-                action: "reconnect_all".to_string(),
-                label: "Проверить и переподключить".to_string(),
-                target: Some(port.clone()),
-                needs_admin: false,
-                confirm: None,
-            }),
+    // Служебные порты не мешают работающей кассе и терминалу.
+    let owners = port_owner_checks(port_owners, locked_ports, configured_serial);
+    let ready = owners.is_empty()
+        && hardware_ready(&cfg_now.devices, |num| {
+            snaps.iter().find(|s| s.num_device == num).map(|s| s.health)
         });
+    for (port, reason) in locked_ports {
+        checks.push(busy_com_check(
+            port,
+            reason,
+            configured_serial,
+            ready,
+            &java_procs,
+        ));
     }
-
-    // 4a. HTTP-порт OpenKKM слушает ещё и другая программа (например, она обновилась и
-    // снова заняла порт на другом адресе) — учётная система может попадать к ней.
-    checks.extend(port_owner_checks(
-        port_owners,
-        locked_ports,
-        configured_serial,
-    ));
+    checks.extend(owners);
 
     // 5. Slot numbering check (sole KKT != 1 or sole acquiring != 2)
     let fiscal_nums: Vec<u32> = cfg_now
@@ -985,6 +966,75 @@ pub(crate) async fn report_from_scan(
         fixable_count,
         checked_at: chrono::Utc::now().to_rfc3339(),
         checks,
+    }
+}
+
+fn hardware_ready(
+    devices: &[openkkm_core::config::DeviceConfig],
+    health: impl Fn(u32) -> Option<DeviceHealth>,
+) -> bool {
+    let mut found = false;
+    for device in devices.iter().filter(|d| {
+        d.enabled && !matches!(d.kind, DeviceKind::KktEmulator | DeviceKind::GateEmulator)
+    }) {
+        let connected = match health(device.num_device) {
+            Some(status) => status == DeviceHealth::Online,
+            None => matches!(
+                device.transport,
+                TransportConfig::UsbAuto | TransportConfig::DualConnectorDll { .. }
+            ),
+        };
+        if !connected {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
+fn busy_com_check(
+    port: &str,
+    reason: &str,
+    configured_serial: &[String],
+    ready: bool,
+    java_procs: &[String],
+) -> DiagnosticCheck {
+    let configured = configured_serial
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(port));
+    if !configured && ready {
+        return DiagnosticCheck {
+            id: format!("busy-com-{port}"),
+            title: format!("Порт {port} используется другой программой (информация)"),
+            severity: "info".into(),
+            details: format!("Windows сообщает, что {port} уже открыт — часто это служебный порт АТОЛ EoU (обмен с ОФД), сканер штрихкодов или уже подключённая касса."),
+            recommendation: "Если ваши касса и терминал найдены, освобождать этот порт не нужно.".into(),
+            fix: None,
+        };
+    }
+    let java_hint = if !java_procs.is_empty() {
+        format!(
+            " Также в системе запущены Java-процессы: {} (часто это служба DualConnector / EoU / УТМ).",
+            java_procs.join(", ")
+        )
+    } else {
+        String::new()
+    };
+    DiagnosticCheck {
+        id: format!("busy-com-{port}"),
+        title: format!("Порт {port} занят другим процессом"),
+        severity: if configured { "error" } else { "warn" }.to_string(),
+        details: format!(
+            "Windows не даёт открыть {port}: {reason}.{java_hint}"
+        ),
+        recommendation: "Проверьте, какая программа открыла порт, в Мониторе ресурсов Windows (ЦП → Связанные дескрипторы → USBSER). Если порт нужен кассе, закройте эту программу и нажмите «Проверить и переподключить».".to_string(),
+        fix: Some(DiagnosticFixAction {
+            action: "reconnect_all".to_string(),
+            label: "Проверить и переподключить".to_string(),
+            target: Some(port.to_string()),
+            needs_admin: false,
+            confirm: None,
+        }),
     }
 }
 
@@ -1799,6 +1849,59 @@ pub(crate) fn elevated_powershell_params(script: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrelated_com_with_usb_and_dll_is_informational() {
+        let mut devices = openkkm_core::config::AppConfig::default().devices;
+        devices[0].kind = DeviceKind::Atol5;
+        devices[0].transport = TransportConfig::UsbAuto;
+        devices[1].kind = DeviceKind::InpasSmartSale;
+        devices[1].transport = TransportConfig::DualConnectorDll {
+            dll_path: None,
+            timeout_ms: 5000,
+        };
+        let ready = hardware_ready(&devices, |_| Some(DeviceHealth::Online));
+        let check = busy_com_check(
+            "COM3",
+            "Занят",
+            &configured_serial_devices(&devices),
+            ready,
+            &[],
+        );
+        assert_eq!(check.severity, "info");
+        assert!(check.fix.is_none());
+    }
+
+    #[test]
+    fn offline_configured_com_is_error() {
+        let mut devices = openkkm_core::config::AppConfig::default().devices;
+        devices[0].kind = DeviceKind::Atol5;
+        devices[0].transport = TransportConfig::Serial {
+            port: "com5".into(),
+            baud_rate: 115200,
+            timeout_ms: 5000,
+        };
+        let ready = hardware_ready(&devices, |_| Some(DeviceHealth::Offline));
+        assert!(!ready);
+        let check = busy_com_check(
+            "com5",
+            "Занят",
+            &configured_serial_devices(&devices),
+            ready,
+            &[],
+        );
+        assert_eq!(check.severity, "error");
+        assert!(check.fix.is_some());
+    }
+
+    #[test]
+    fn emulators_do_not_hide_a_busy_port() {
+        let devices = openkkm_core::config::AppConfig::default().devices;
+        let ready = hardware_ready(&devices, |_| Some(DeviceHealth::Online));
+        let check = busy_com_check("COM3", "Занят", &[], ready, &[]);
+        assert_eq!(check.severity, "warn");
+        assert!(check.fix.is_some());
+    }
 
     fn foreign_owner() -> PortOwner {
         PortOwner {

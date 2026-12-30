@@ -139,9 +139,9 @@ allow_insecure_http = false
 В примерах замените номер версии на версию полученного пакета.
 
 ```sh
-sudo apt install ./openkkm-fleet_0.9.5_amd64.deb
+sudo apt install ./openkkm-fleet_0.9.6_amd64.deb
 # Для систем с RPM
-sudo dnf install ./openkkm-fleet-0.9.5-1.x86_64.rpm
+sudo dnf install ./openkkm-fleet-0.9.6-1.x86_64.rpm
 ```
 
 При первой установке создайте конфигурацию. Не копируйте пример поверх рабочего файла.

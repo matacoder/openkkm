@@ -1,4 +1,4 @@
-//! Clean, native-styled Settings Window and Gentle 5-Step Onboarding Wizard (100% offline, zero external assets).
+//! Локальная панель настроек и пошаговый Мастер без внешних зависимостей.
 
 pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 <html lang="ru">
@@ -8,6 +8,12 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 <title>OpenKKM — Настройки кассового сервера</title>
 <style>
   :root {
+    --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --font-mono: ui-monospace, "SF Mono", Consolas, monospace;
+    --input-bg: var(--surface);
+    --btn-bg: var(--surface);
+    --accent-ring: rgba(37,99,235,.22);
+    color-scheme: light;
     --bg: #fafaf8;
     --surface: #ffffff;
     --subtle: #f3f2ee;
@@ -15,7 +21,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     --muted: #5c606b;
     --line: #e5e4df;
     --line-strong: #d3d1c9;
-    --accent: #1d4ed8;
+    --accent: #2563eb;
     --accent-hover: #1e40af;
     --link: #1d4ed8;
     --accent-tint: rgba(29,78,216,.08);
@@ -37,8 +43,12 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     --muted: #9aa0ad;
     --line: #252832;
     --line-strong: #353947;
-    --accent: #2563eb;
-    --accent-hover: #3b82f6;
+    color-scheme: dark;
+    --input-bg: var(--bg);
+    --btn-bg: var(--subtle);
+    --accent-ring: rgba(59,130,246,.3);
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
     --link: #60a5fa;
     --accent-tint: rgba(37,99,235,.16);
     --ok: #4ade80;
@@ -53,7 +63,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    font: 14.5px/1.55 "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, Inter, system-ui, sans-serif;
+    font: 14px/1.55 var(--font-sans);
     background: var(--bg);
     color: var(--ink);
     -webkit-font-smoothing: antialiased;
@@ -61,7 +71,9 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   a { color: var(--link); text-decoration: none; }
   a:hover { text-decoration: underline; }
 
-  /* Top bar */
+  button, input, select, textarea, table { font: 14px/1.45 var(--font-sans); }
+  small { font-size: 12.5px; }
+  /* Верхняя панель */
   .topbar {
     position: sticky; top: 0; z-index: 30;
     background: color-mix(in srgb, var(--surface) 92%, transparent);
@@ -70,11 +82,11 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     padding: 0 22px; height: 56px;
     display: flex; align-items: center; justify-content: space-between; gap: 14px;
   }
-  .brand { display: flex; align-items: center; gap: 10px; }
-  .mark {
+  .brand { min-width: 0; display: flex; align-items: center; gap: 10px; }
+  .mark { flex: none;
     width: 28px; height: 28px; border-radius: 7px;
     background: var(--ink); color: var(--bg);
-    display: grid; place-items: center; font-weight: 700; font-size: 11px; letter-spacing: .02em;
+    display: grid; place-items: center; font-weight: 700; font-size: 12.5px; letter-spacing: .02em;
     position: relative;
   }
   .mark::after {
@@ -83,27 +95,37 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     border: 2px solid var(--surface);
   }
   .brand-title { font-weight: 700; font-size: 15px; letter-spacing: -.01em; display: flex; align-items: center; gap: 8px; }
-  .brand-sub { font-size: 12px; color: var(--muted); }
+  .brand-sub { font-size: 12.5px; color: var(--muted); }
   .top-actions { display: flex; gap: 8px; align-items: center; }
 
   .btn {
     display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-    padding: 7px 13px; border-radius: 8px;
-    border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink);
-    font: 600 13px/1.2 inherit; cursor: pointer; text-decoration: none;
+    width: auto; max-width: 100%; min-height: 38px; padding: 8px 14px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--btn-bg); color: var(--ink);
+    font: 600 13.5px/1.2 var(--font-sans); text-align: center; cursor: pointer;
     transition: border-color .14s ease, background .14s ease;
   }
-  .btn:hover { border-color: var(--ink); text-decoration: none; }
-  .btn:disabled { opacity: .5; cursor: not-allowed; }
+  .btn:hover { background: var(--accent-tint); border-color: var(--line-strong); text-decoration: none; }
+  .btn:focus-visible, .step-pill:focus-visible, .switch input:focus-visible + .slider {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
   .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: #fff; }
-  .btn.ok { background: var(--ok); border-color: var(--ok); color: #fff; }
-  .btn.danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 35%, transparent); }
-  .btn.danger:hover { background: var(--err-tint); border-color: var(--err); }
-  .btn.sm { padding: 5px 10px; font-size: 12px; border-radius: 7px; }
+  .btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+  .btn.ok { --ok: #15803d; background: var(--ok); border-color: var(--ok); color: #fff; }
+  .btn.ok:hover { background: #166534; border-color: #166534; }
+  .btn.warn { color: var(--warn); border-color: var(--warn); background: var(--warn-tint); }
+  .btn.warn:hover { background: #92400e; color: #fff; }
+  .btn.danger { color: var(--err); border-color: var(--err); background: var(--err-tint); }
+  .btn.danger:hover { background: #b91c1c; color: #fff; }
+  .btn.sm { min-height: 32px; padding: 6px 11px; font-size: 12.5px; border-radius: 7px; }
+  .option-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; cursor: pointer; }
+  .option-list { display: grid; gap: 8px; margin-bottom: 14px; }
+  .update-options { padding-top: 14px; border-top: 1px solid var(--line); margin-bottom: 0; }
+  .spaced { margin-bottom: 14px; }
+  .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .btn svg, .nav-item svg { width: 15px; height: 15px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 
-  /* Main layout */
   .shell {
     max-width: 1180px; margin: 22px auto 48px; padding: 0 20px;
     display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 22px; align-items: start;
@@ -119,28 +141,35 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   .nav-item {
     width: 100%; display: flex; align-items: center; gap: 9px;
     padding: 8px 11px; border-radius: 8px; border: 1px solid transparent; background: transparent;
-    color: var(--muted); font: 600 13.5px/1.3 inherit; cursor: pointer; text-align: left;
+    color: var(--muted); font: 600 14px/1.3 var(--font-sans); cursor: pointer; text-align: left;
     margin-bottom: 2px; text-decoration: none;
   }
   .nav-item:hover { background: var(--subtle); color: var(--ink); text-decoration: none; }
   .nav-item.active { background: var(--subtle); color: var(--ink); border-color: var(--line); }
   .nav-sep { height: 1px; background: var(--line); margin: 8px 6px; }
 
-  /* Cards & alerts */
-  .card {
+  .card, .item-card, .wiz-card, .wizard-card, .cand-card, .scan-box, .wiz-ok-row {
     background: var(--surface); border: 1px solid var(--line); border-radius: var(--r);
-    padding: 20px 22px; margin-bottom: 16px; min-width: 0; max-width: 100%; overflow: hidden;
+    padding: 18px 20px; min-width: 0; max-width: 100%; overflow: hidden;
   }
+  .card, .cand-card { margin-bottom: 14px; }
+  .wiz-card, .item-card { display: flex; flex-direction: column; gap: 14px; background: var(--bg); }
+  :is(.wiz-card, .item-card, .cmd-card, .field) > .btn { align-self: flex-start; }
+  .wiz-card + .wiz-card, .card > .item-card + .item-card, .callout > .item-card { margin-top: 14px; }
+  .wiz-card { overflow-wrap: anywhere; }
+  .wiz-card > p, .wiz-card > h3 { margin: 0; }
+  .wiz-card h3, .card h2, .wiz-action-card h3 { font-size: 15px; font-weight: 600; }
+  .tab-pane > .card:first-of-type h2, .wiz-title { font-size: 20px; font-weight: 700; }
   .card-head {
     display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-    margin-bottom: 16px;
+    margin-bottom: 14px;
   }
-  .card h2 { margin: 0; font-size: 16.5px; letter-spacing: -.015em; }
+  .card h2 { margin: 0; letter-spacing: -.015em; }
   .card p.sub { margin: 3px 0 0; color: var(--muted); font-size: 13px; }
 
   .badge {
     display: inline-flex; align-items: center; gap: 5px;
-    padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+    padding: 2px 9px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
     border: 1px solid var(--line); background: var(--subtle); color: var(--muted);
   }
   .badge.ok { background: var(--ok-tint); color: var(--ok); border-color: transparent; }
@@ -164,16 +193,13 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   .callout.ok { border-left-color: var(--ok); }
   .callout.warn { border-left-color: var(--warn); }
 
-  .grid-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; }
-  .item-card {
-    background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
-    padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; min-width: 0; max-width: 100%;
-  }
+  .grid-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; min-width: 0; }
   .item-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; min-width: 0; }
-  .item-title { font-weight: 600; font-size: 14px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: 1 1 220px; min-width: 0; }
+  .item-card > .item-title { flex: none; }
+  .item-title { font-weight: 600; font-size: 15px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: 1 1 220px; min-width: 0; }
   .meta { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; word-break: break-word; min-width: 0; }
   code {
-    font: 12px/1.4 ui-monospace, "SF Mono", Consolas, monospace;
+    font: 12.5px/1.4 var(--font-mono);
     overflow-wrap: anywhere; word-break: break-word;
   }
   .log-tools,.log-row {display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 0}
@@ -186,7 +212,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   .log-body {flex:1 1 270px;line-height:1.55;overflow-wrap:anywhere}
   .log-body b {display:block}
   #log-lines-box {min-width:0;overflow-wrap:anywhere}
-  #log-lines-box.raw {white-space:pre-wrap;font:12px/1.7 Consolas,monospace}
+  #log-lines-box.raw {white-space:pre-wrap;font:12.5px/1.7 var(--font-mono)}
   #log-more {margin:14px auto}
   #log-more[hidden] {display:none}
   .cmd-card {
@@ -197,44 +223,60 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   .cmd-card.ok { border-left: 3px solid var(--ok); }
   .cmd-card.err { border-left: 3px solid var(--err); }
   .cmd-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-  .cmd-card-title { font-weight: 600; font-size: 13.5px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .cmd-card-title { font-weight: 600; font-size: 15px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .kv-grid {
     display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 8px 14px;
     padding: 8px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line);
   }
   .kv-item { min-width: 0; }
-  .kv-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+  .kv-label { font-size: 12.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
   .kv-val { font-size: 13px; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
   .slip-box {
     margin: 0; padding: 10px 12px; border-radius: 8px;
     background: var(--subtle); border: 1px solid var(--line); color: var(--ink);
-    font: 12px/1.45 ui-monospace, "SF Mono", Consolas, monospace;
+    font: 12.5px/1.45 var(--font-mono);
     white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto;
   }
-    background: var(--subtle); border: 1px solid var(--line); padding: 1px 6px; border-radius: 5px; color: var(--ink);
-  }
 
-  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  @media (max-width: 720px) { .form-grid { grid-template-columns: 1fr; } }
-  .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; }
-  .field label { font-size: 12.5px; font-weight: 600; color: var(--muted); }
-  input[type="text"], input[type="password"], input[type="number"], textarea, select {
-    border: 1px solid var(--line-strong); border-radius: 8px;
-    background: var(--surface); color: var(--ink);
-    padding: 8px 10px; font: 13.5px/1.4 inherit;
+  .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 14px 16px; margin-bottom: 14px; }
+  @media (max-width: 720px) { .form-grid { grid-template-columns: minmax(0, 1fr); } }
+  .field { display: flex; flex-direction: column; min-width: 0; margin-bottom: 14px; }
+  .form-grid > .field { margin-bottom: 0; }
+  .item-card > .form-grid { margin-bottom: 0; }
+  @supports (grid-template-rows: subgrid) {
+    .form-grid > .field, .form-grid > label {
+      display: grid; grid-row: span 2; grid-template-rows: subgrid; grid-template-columns: minmax(0, 1fr);
+      row-gap: 0; align-items: start;
+    }
+    .form-grid > .field:has(> :nth-child(3)) { grid-row: span 3; }
   }
-  input:focus, textarea:focus, select:focus { outline: 2px solid var(--accent-tint); border-color: var(--accent); }
-  textarea.code {
-    width: 100%; min-height: 145px; background: var(--code-bg); color: var(--code-fg);
-    border-color: var(--line); font: 12.5px/1.5 ui-monospace, Consolas, monospace;
+  .field label, .form-grid > label { font-size: 13px; font-weight: 500; color: var(--muted); }
+  .field label { margin-bottom: 6px; }
+  .form-grid > label { display: grid; min-width: 0; }
+  .form-grid > label > :is(input, select) { margin-top: 6px; }
+  .field > .meta { margin-top: 6px; }
+  #sbp-settings .form-grid, #sbp-settings .btn { margin-top: 14px; }
+  :where(input:not([type=checkbox],[type=radio],[type=hidden]), select, textarea) {
+    box-sizing: border-box; min-width: 0; max-width: 100%; height: 40px; padding: 0 12px;
+    border: 1px solid var(--line); border-radius: 8px; background: var(--input-bg); color: var(--ink);
   }
+  :is(input:not([type=checkbox],[type=radio]), textarea, select):focus {
+    outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring);
+  }
+  textarea { height: auto; min-height: 88px; padding: 10px 12px; font: 14px/1.45 var(--font-sans); resize: vertical; }
+  textarea.code, #sec-origins { width: 100%; font-family: var(--font-mono); }
+  .device-name { flex: 1 1 170px; max-width: 290px; }
+  #pr-lmchz-user, #pr-lmchz-pass { flex: 1; }
+  #log-file-select { flex: 0 1 240px; }
+  .result-lines { margin-top: 6px; display: grid; gap: 3px; font-size: 13px; }
+  .technical { cursor: pointer; font-size: 12.5px; color: var(--muted); font-weight: 600; }
+  .success { color: var(--ok); font-weight: 600; }
   pre.out {
     background: var(--code-bg); color: var(--code-fg); border: 1px solid var(--line);
-    padding: 12px 14px; border-radius: 8px; font: 12.5px/1.45 ui-monospace, Consolas, monospace;
+    padding: 12px 14px; border-radius: 8px; font: 12.5px/1.45 var(--font-mono);
     overflow: auto; max-height: 300px; white-space: pre-wrap; margin: 10px 0 0;
   }
 
-  /* Clean Toggle Switch */
   .toggle-row {
     display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
     background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
@@ -252,44 +294,38 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   .switch input:checked + .slider { background: var(--ok); }
   .switch input:checked + .slider::before { transform: translateX(18px); }
 
-  /* Onboarding Wizard */
   .wizard-wrap { max-width: 820px; margin: 26px auto 52px; padding: 0 20px; }
-  .wizard-card {
-    background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
-    padding: 26px 28px;
-  }
   .stepper {
-    display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-bottom: 22px;
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin-bottom: 14px;
   }
   @media (max-width: 640px) { .stepper { grid-template-columns: repeat(2, 1fr); } }
   .step-pill {
-    text-align: center; padding: 7px 6px; border-radius: 8px; font-size: 12px; font-weight: 600;
+    display: grid; place-items: center; overflow-wrap: anywhere; text-align: center; padding: 8px 6px; border-radius: 8px; font-size: 12.5px; font-weight: 600;
     background: var(--subtle); color: var(--muted); border: 1px solid var(--line); cursor: pointer;
   }
   .step-pill.active { background: var(--accent-tint); color: var(--link); border-color: var(--accent); }
   .step-pill.done { background: var(--ok-tint); color: var(--ok); border-color: transparent; }
-  .wiz-title { margin: 0 0 6px; font-size: 20px; letter-spacing: -.02em; }
+  .wiz-title { margin: 0 0 6px; letter-spacing: -.02em; }
   .wiz-lead { margin: 0 0 18px; color: var(--muted); font-size: 14px; }
   .wiz-footer {
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-    margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line);
+    margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line);
   }
+  .wiz-footer .primary { margin-left: auto; }
+  .wiz-footer .btn:first-child { margin-right: auto; }
   .cand-card {
     display: flex; align-items: flex-start; gap: 12px;
-    background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
-    padding: 13px 15px; margin-bottom: 10px;
+    background: var(--bg);
   }
   .cand-card.selected { border-color: var(--accent); background: var(--accent-tint); }
   .cand-check { width: 18px; height: 18px; accent-color: var(--accent); margin-top: 2px; cursor: pointer; }
-  .cand-body { flex: 1; }
+  .cand-body { flex: 1; min-width: 0; overflow-wrap: anywhere; }
   .label-row { display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
-  .label-row input { flex: 1; min-width: 220px; }
+  .label-row input { flex: 1 1 220px; }
 
-  /* Focused Step 1 & Step 2 scanning UI */
   .wiz-ok-row {
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-    background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
-    padding: 12px 15px;
+    background: var(--bg);
   }
   .wiz-ok-left { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; }
   .dot-ok { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
@@ -297,18 +333,15 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     background: var(--bg); border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line));
     border-left: 4px solid var(--warn); border-radius: 10px; padding: 16px 18px;
   }
-  .wiz-action-card h3 { margin: 0 0 6px; font-size: 15.5px; letter-spacing: -.01em; }
-  .wiz-action-card p { margin: 0 0 12px; font-size: 13.5px; color: var(--muted); }
-  .wiz-steps { margin: 0 0 14px; padding-left: 18px; font-size: 13.5px; color: var(--ink); }
+  .wiz-action-card h3 { margin: 0 0 6px; letter-spacing: -.01em; }
+  .wiz-action-card p { margin: 0 0 12px; font-size: 14px; color: var(--muted); }
+  .wiz-steps { margin: 0 0 14px; padding-left: 18px; font-size: 14px; color: var(--ink); }
   .wiz-steps li { margin: 5px 0; }
   .wiz-steps .hint { color: var(--muted); }
 
-  .scan-box {
-    background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
-    padding: 18px 20px;
-  }
-  .scan-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
-  .scan-title { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14.5px; }
+  .scan-box { background: var(--bg); }
+  .scan-head { flex-wrap: wrap; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+  .scan-title { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; }
   .spinner {
     display: inline-block; vertical-align: -3px; margin-right: 6px;
     width: 17px; height: 17px; border-radius: 50%;
@@ -341,15 +374,18 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   }
   .help-actions { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
   .help-actions .btn { white-space: normal; }
-  #help-search {
-    min-width: 0; width: 100%; padding: 11px 12px; font: inherit;
-    border: 1px solid var(--line-strong); border-radius: 8px; background: var(--bg); color: var(--ink);
+  #help-search { width: 100%; }
+  @media (max-width: 640px) {
+    .topbar { position: static; height: auto; flex-wrap: wrap; padding: 10px 14px; gap: 8px; }
+    .top-actions { flex-wrap: wrap; }
+    .wizard-wrap, .shell { padding: 0 10px; }
+    .wiz-footer { gap: 8px; }
+    .stepper { grid-auto-rows: 1fr; }
   }
-  #help-search:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
   #help-status { color: var(--muted); font-size: 14px; margin: 8px 0 0; }
   #help-status:empty { margin: 0; }
   #help-topics { min-width: 0; overflow-wrap: anywhere; }
-  #help-topics summary { cursor: pointer; font-size: 16px; font-weight: 600; }
+  #help-topics summary { cursor: pointer; font-size: 15px; font-weight: 600; }
   #help-topics summary::marker { color: var(--link); }
   #help-topics p, #help-topics ul { margin: 12px 0 0; line-height: 1.6; }
   #help-topics ul { padding-left: 20px; }
@@ -363,7 +399,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <div class="brand">
     <div class="mark">KKM</div>
     <div>
-      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.6.11</span></div>
+      <div class="brand-title">OpenKKM <span id="ver-pill" class="badge">v0.9.6</span></div>
       <div class="brand-sub">АТОЛ · Штрих-М · ФФД 1.2 · Честный ЗНАК · INPAS · Сбербанк</div>
     </div>
   </div>
@@ -378,24 +414,24 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 <div id="wizard-view" class="wizard-wrap hidden">
   <div class="wizard-card">
     <div class="stepper">
-      <div class="step-pill" id="sp-1" onclick="goStep(1)">1. Драйверы</div>
-      <div class="step-pill" id="sp-2" onclick="goStep(2)">2. Кассы и сеть</div>
-      <div class="step-pill" id="sp-3" onclick="goStep(3)">3. Система</div>
-      <div class="step-pill" id="sp-4" onclick="goStep(4)">4. Браузеры</div>
-      <div class="step-pill" id="sp-5" onclick="goStep(5)">5. Проверка</div>
+      <button class="step-pill" id="sp-1" onclick="goStep(1)">1. Драйверы</button>
+      <button class="step-pill" id="sp-2" onclick="goStep(2)">2. Кассы и сеть</button>
+      <button class="step-pill" id="sp-3" onclick="goStep(3)">3. Система</button>
+      <button class="step-pill" id="sp-4" onclick="goStep(4)">4. Браузеры и HTTPS</button>
+      <button class="step-pill" id="sp-5" onclick="goStep(5)">5. Проверка</button>
     </div>
 
     <div id="wstep-1">
       <h2 class="wiz-title">Шаг 1. Проверка драйверов</h2>
       <p class="wiz-lead" id="wiz-drv-lead">Проверяем, готово ли всё для подключения касс АТОЛ и терминалов INPAS.</p>
       <div id="wiz-drivers-list" class="grid-list">Проверка драйверов...</div>
-      <div id="wiz-drv-recheck-row" class="hidden" style="margin-top:12px;">
+      <div id="wiz-drv-recheck-row" class="hidden" style="margin-top:14px;">
         <button class="btn sm" onclick="loadWizardDrivers()">Проверить снова</button>
       </div>
       <div id="wiz-conflicts-box" aria-live="polite"></div>
       <div class="wiz-footer">
         <button class="btn" onclick="closeWizard()">Пропустить мастер</button>
-        <span id="wiz-conflicts-hint" class="meta hidden" style="flex:1">Сначала остановите мешающую программу выше, иначе касса АТОЛ может не найтись.</span>
+        <span id="wiz-conflicts-hint" class="meta hidden" style="flex:1">Проверьте предупреждения перед поиском оборудования.</span>
         <button class="btn primary" id="wiz-next-1" onclick="goStep(2)">Далее: поиск касс →</button>
       </div>
     </div>
@@ -403,17 +439,17 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     <div id="wstep-2" class="hidden">
       <h2 class="wiz-title">Шаг 2. Найденные кассы и терминалы</h2>
       <p class="wiz-lead">Отметьте нужные устройства (снимите галочки с лишних сетевых терминалов) и задайте удобные названия.</p>
-      <div style="margin-bottom:12px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+      <div class="actions spaced">
         <button class="btn" id="wiz-scan-btn" onclick="scanWizardDevices()">Сканировать заново</button>
         <span id="wiz-scan-note" class="meta"></span>
       </div>
       <div id="wiz-step2-conflicts" aria-live="polite"></div>
       <div id="wiz-devices-list"></div>
-      <div id="wiz-atol-missing-hint" class="callout warn hidden" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+      <div id="wiz-atol-missing-hint" class="callout warn hidden item-row">
         <div><b>Касса АТОЛ не нашлась?</b> На этом ПК ещё не установлен 64-битный драйвер ДТО 10.</div>
         <button class="btn sm" onclick="goStep(1)">← Установить на Шаге 1</button>
       </div>
-      <div class="callout" style="margin-top:12px;">
+      <div class="callout" style="margin-top:14px;">
         <b>Подсказка для INPAS:</b> если сетевой терминал PAX не найден, проверьте, что он в той же сети и на экране написано <i>«ОЖИДАНИЕ КОМАНДЫ ОТ ККМ»</i>.
       </div>
       <div class="wiz-footer">
@@ -457,36 +493,47 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     </div>
 
     <div id="wstep-4" class="hidden">
-      <h2 class="wiz-title">Шаг 4. Расширение для браузера</h2>
-      <p class="wiz-lead">Если касса работает в браузере, нажмите кнопку ниже (права админа не нужны). При прямой интеграции по <code>127.0.0.1:5893</code> шаг можно пропустить.</p>
-      <div style="margin-bottom:14px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-        <button class="btn primary" id="wiz-browser-install-btn" onclick="installBrowsersNow(true)">Установить расширение и мост (1 клик)</button>
-        <button class="btn" onclick="openExtFolder()">Открыть папку расширения</button>
-      </div>
-      <div id="wiz-browser-howto" class="callout ok hidden" style="margin-bottom:12px;">
-        <b>Готово:</b> откройте страницу расширений вашего браузера, включите «Режим разработчика» и выберите «Загрузить распакованное расширение» → папку <code>openkkm-extension</code>.
-      </div>
-      <div id="wiz-browsers-box" class="grid-list">Поиск установленных браузеров…</div>
+      <h2 class="wiz-title">Шаг 4. Браузеры и локальный HTTPS-сертификат</h2>
+      <p class="wiz-lead">При прямом подключении к <code>127.0.0.1:5893</code> этот шаг можно пропустить.</p>
+      <section class="wiz-card">
+        <h3>Локальный HTTPS-сертификат</h3>
+        <p>Рекомендуется для веб-касс и CRM. Они открываются по защищённому адресу <code>https://</code>. Чтобы браузер не блокировал запросы к локальной кассе и не показывал предупреждения безопасности, OpenKKM выпускает персональный сертификат только для этого компьютера (<code>127.0.0.1</code> / <code>localhost</code>). В Windows он добавляется в хранилище текущего пользователя без прав администратора.</p>
+        <div id="wiz-tls-status" role="status">Проверяем сертификат…</div>
+        <button class="btn ok" id="wiz-install-tls" disabled onclick="installTrustedHttps(true)">Установить HTTPS-сертификат</button>
+        <p class="meta" id="wiz-tls-hint">Если Windows покажет окно «Предупреждение безопасности», нажмите «Да», чтобы доверять локальному сертификату OpenKKM на этом ПК.</p>
+      </section>
+      <section class="wiz-card">
+        <h3>Расширение для браузера (Chrome, Яндекс Браузер, Edge и Firefox)</h3>
+        <div class="actions">
+          <button class="btn primary" id="wiz-browser-install-btn" onclick="installBrowsersNow(true)">Установить расширение и мост (1 клик)</button>
+          <button class="btn" onclick="openExtFolder()">Открыть папку расширения</button>
+        </div>
+        <div id="wiz-browser-howto" class="callout ok hidden">
+          <b>Готово</b> Откройте страницу расширений браузера, включите «Режим разработчика» и выберите «Загрузить распакованное расширение» → папку <code>openkkm-extension</code>.
+        </div>
+        <div id="wiz-browsers-box" class="grid-list">Поиск установленных браузеров…</div>
+      </section>
       <div class="wiz-footer">
         <button class="btn" onclick="goStep(3)">← Назад</button>
-        <button class="btn primary" onclick="goStep(5)">Далее: проверка печати →</button>
+        <button class="btn" onclick="goStep(5)">Пропустить</button>
+        <button class="btn primary" onclick="goStep(5)">Далее: проверка оборудования →</button>
       </div>
     </div>
 
     <div id="wstep-5" class="hidden">
       <h2 class="wiz-title">Шаг 5. Проверка оборудования</h2>
       <p class="wiz-lead">Проверьте каждое подключённое устройство отдельно: для кассы АТОЛ печатается безопасный X-отчёт (смену не закрывает), а для терминала INPAS проверяется связь без списания денег.</p>
-      <div id="wiz-all-ok-banner" class="callout ok hidden" style="margin-bottom:14px;padding:14px 16px;">
-        <b style="font-size:15px;">Всё оборудование проверено и работает отлично</b>
+      <div id="wiz-all-ok-banner" class="callout ok hidden">
+        <b>Всё оборудование проверено и работает отлично</b>
         <div style="margin-top:3px;">Касса и терминал на связи. Можно завершать мастер и начинать работу.</div>
       </div>
-      <div style="margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+      <div class="actions spaced">
         <button class="btn primary" id="wiz-check-all-btn" onclick="runWizardCheckAll()">Проверить всё оборудование сразу</button>
         <a class="btn" href="/swagger" target="_blank">Открыть Swagger API</a>
       </div>
       <div id="wiz-test-devices-list" class="grid-list">Загрузка списка устройств…</div>
-      <details id="wiz-test-raw-wrap" class="hidden" style="margin-top:12px;">
-        <summary style="cursor:pointer;font-size:12.5px;color:var(--muted);font-weight:600;">Технический ответ последнего запроса (JSON)</summary>
+      <details id="wiz-test-raw-wrap" class="hidden" style="margin-top:14px;">
+        <summary class="technical">Технический ответ последнего запроса (JSON)</summary>
         <pre id="wiz-test-out" class="out"></pre>
       </details>
       <div class="wiz-footer">
@@ -558,7 +605,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             <h2>Подключённые кассы и терминалы</h2>
             <p class="sub">Изолированные очереди устройств + Plug &amp; Play перепривязка COM и DHCP IP</p>
           </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <div class="actions">
             <button class="btn primary" id="btn-discover" onclick="discoverNow()">Найти оборудование</button>
             <button class="btn" onclick="openDiagnosticsTab()">Диагностика и починка</button>
             <button class="btn" onclick="toggleAddDeviceForm()">+ Добавить вручную</button>
@@ -566,10 +613,10 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           </div>
         </div>
         <div id="add-device-form" class="item-card hidden" style="margin-bottom:14px;">
-          <div class="item-title" style="margin-bottom:6px;">Добавить устройство (Штрих-М, Сбербанк, весы, сканер ШК)</div>
+          <div class="item-title">Добавить устройство (Штрих-М, Сбербанк, весы, сканер ШК)</div>
           <div class="form-grid">
             <div class="field">
-              <label>Тип оборудования</label>
+              <label for="new-dev-kind">Тип оборудования</label>
               <select id="new-dev-kind" onchange="onNewDevKindChange()">
                 <option value="DreamkasPirit">Дримкас Вики Принт / Пирит (ФФД 1.2)</option>
                 <option value="ShtrihM">ККТ Штрих-М / Ритейл-01Ф (COM / TCP)</option>
@@ -581,21 +628,21 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
               </select>
             </div>
             <div class="field">
-              <label>Название (лейбл)</label>
+              <label for="new-dev-name">Название (лейбл)</label>
               <input type="text" id="new-dev-name" placeholder="Например: Ритейл-01Ф (Касса 2)" />
             </div>
           </div>
           <div class="form-grid">
             <div class="field">
-              <label>Подключение (COM-порт, IP:порт, http://127.0.0.1:9015 или пусто для USB/DLL)</label>
+              <label for="new-dev-conn">Подключение (COM-порт, IP:порт, http://127.0.0.1:9015 или пусто для USB/DLL)</label>
               <input type="text" id="new-dev-conn" placeholder="COM4, 192.168.1.50:7778 или http://127.0.0.1:9015" />
             </div>
             <div class="field">
-              <label>Доп. параметр (протокол весов massa_k / shtrih_print или путь к pilot_nt.dll)</label>
+              <label for="new-dev-extra">Доп. параметр (протокол весов massa_k / shtrih_print или путь к pilot_nt.dll)</label>
               <input type="text" id="new-dev-extra" placeholder="Опционально" />
             </div>
           </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <div class="actions">
             <button class="btn primary sm" onclick="addManualDevice()">Добавить устройство</button>
             <button class="btn sm" onclick="toggleAddDeviceForm()">Отмена</button>
           </div>
@@ -609,7 +656,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             <h2>Проверка команды (POST /Execute)</h2>
             <p class="sub">Полный список команд с пояснениями и рекомендациями — в <a href="/swagger" target="_blank">Swagger API</a></p>
           </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <div class="actions">
             <button class="btn sm" onclick="preset('List')">List</button>
             <button class="btn sm" onclick="preset('XReport')">X-отчёт</button>
             <button class="btn sm" onclick="preset('OfdReport')">ОФД</button>
@@ -638,8 +685,8 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             <h2>Диагностика конфликтов и автопочинка</h2>
             <p class="sub">Проверка занятых COM/USB портов, служб АТОЛ Web-сервера, DualConnector, WatchDog, лишних копий OpenKKM и слотов №1/№2</p>
           </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button class="btn primary" id="btn-diag-fix-all" disabled onclick="runDiagnosticFix('fix_all', null)">Починить всё автоматически</button>
+          <div class="actions">
+            <button class="btn warn" id="btn-diag-fix-all" disabled onclick="runDiagnosticFix('fix_all', null)">Починить всё автоматически</button>
             <button class="btn" id="btn-diag-scan" onclick="loadDiagnosticsPanel()">Проверить снова</button>
             <button class="btn" id="btn-diag-archive" onclick="downloadDiagArchive(this)" title="ZIP для поддержки: версия, конфигурация без паролей и ключей, состояние устройств, обезличенные журналы">Собрать диагностический архив</button>
           </div>
@@ -696,13 +743,13 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           </div>
           <span class="switch"><input type="checkbox" id="pr-sandbox" /><span class="slider"></span></span>
         </label>
-        <div class="form-grid" style="margin-top:12px;">
+        <div class="form-grid" style="margin-top:14px;">
           <div class="field">
-            <label>Токен X-API-KEY (из ЛК Честного ЗНАКа)</label>
+            <label for="pr-key">Токен X-API-KEY (из ЛК Честного ЗНАКа)</label>
             <input type="password" id="pr-key" placeholder="Вставьте X-API-KEY" />
           </div>
           <div class="field">
-            <label>Шлюз ТС ПИоТ URL (опционально)</label>
+            <label for="pr-lm">Шлюз ТС ПИоТ URL (опционально)</label>
             <input type="text" id="pr-lm" placeholder="https://localhost:51401" />
           </div>
         </div>
@@ -715,18 +762,18 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         </label>
         <div class="form-grid" style="margin-top:10px;">
           <div class="field">
-            <label>URL Локального модуля ЧЗ</label>
+            <label for="pr-lmchz-url">URL Локального модуля ЧЗ</label>
             <input type="text" id="pr-lmchz-url" placeholder="http://127.0.0.1:5995" />
           </div>
           <div class="field">
             <label>Логин / Пароль ЛМ ЧЗ (Basic Auth)</label>
             <div style="display:flex;gap:8px;">
-              <input type="text" id="pr-lmchz-user" placeholder="admin" style="flex:1;" />
-              <input type="password" id="pr-lmchz-pass" placeholder="admin" style="flex:1;" />
+              <input type="text" id="pr-lmchz-user" aria-label="Логин ЛМ ЧЗ" placeholder="admin" />
+              <input type="password" id="pr-lmchz-pass" aria-label="Пароль ЛМ ЧЗ" placeholder="admin" />
             </div>
           </div>
         </div>
-        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:6px;">
+        <div class="actions">
           <button class="btn primary" onclick="savePermitRegim()">Сохранить настройки ЧЗ</button>
           <button class="btn" onclick="initLmChzNow()">Инициализировать ЛМ ЧЗ (/api/v1/init)</button>
           <span class="meta">Применяется мгновенно без перезапуска сервера</span>
@@ -742,7 +789,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             <h2>Расширение для Chrome, Яндекс Браузера, Edge и Firefox</h2>
             <p class="sub">Генерация расширения Manifest V3 и регистрация Native Host в HKCU без прав администратора</p>
           </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <div class="actions">
             <button class="btn primary" onclick="installBrowsersNow(false)">Настроить в 1 клик</button>
             <button class="btn" onclick="openExtFolder()">Папка расширения</button>
           </div>
@@ -769,7 +816,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
               </div>
               <div id="tls-status-text" class="meta">Нажмите кнопку, чтобы сгенерировать сертификат и установить его в хранилище текущего пользователя Windows.</div>
             </div>
-            <button class="btn primary" id="btn-install-tls" onclick="installTrustedHttps()">Установить HTTPS-сертификат</button>
+            <button class="btn ok" id="btn-install-tls" onclick="installTrustedHttps()">Установить HTTPS-сертификат</button>
           </div>
         </div>
       </div>
@@ -783,21 +830,21 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         </div>
         <div class="form-grid">
           <div class="field">
-            <label>Логин HTTP Basic Auth (пусто = без пароля)</label>
+            <label for="sec-user">Логин HTTP Basic Auth (пусто = без пароля)</label>
             <input type="text" id="sec-user" placeholder="admin" />
           </div>
           <div class="field">
-            <label>Пароль HTTP Basic Auth</label>
+            <label for="sec-pass">Пароль HTTP Basic Auth</label>
             <input type="password" id="sec-pass" placeholder="Оставьте пустым чтобы не менять" />
           </div>
         </div>
         <div class="form-grid">
           <div class="field">
-            <label>Разрешённые домены CORS (по одному в строке; пусто = разрешены все веб-кассы для /Execute)</label>
-            <textarea id="sec-origins" style="min-height:84px;" placeholder="https://pos.example.ru&#10;https://crm.example.ru"></textarea>
+            <label for="sec-origins">Разрешённые домены CORS (по одному в строке; пусто = разрешены все веб-кассы для /Execute)</label>
+            <textarea id="sec-origins" placeholder="https://pos.example.ru&#10;https://crm.example.ru"></textarea>
           </div>
           <div class="field">
-            <label>HTTPS порт (например 5894; пусто = только HTTP)</label>
+            <label for="sec-https-port">HTTPS порт (например 5894; пусто = только HTTP)</label>
             <input type="number" id="sec-https-port" placeholder="5894" />
           </div>
         </div>
@@ -811,7 +858,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         <div class="card-head"><h2>Прямой СБП B2C</h2>
           <a href="/sbp-display" target="_blank" rel="noopener">Открыть экран покупателя</a></div>
         <label><input type="checkbox" name="enabled"> Включить СБП</label>
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin:16px 0">
+        <div class="form-grid">
           <label>Провайдер<select name="provider"><option value="Emulator">Эмулятор</option><option value="Raiffeisen">Райффайзенбанк</option><option value="Tochka">Точка Банк</option></select></label>
           <label>Идентификатор продавца<input name="merchant_id"></label>
           <label>Счёт и БИК (Точка Банк)<input name="account_id" placeholder="40702…/044525104"></label>
@@ -841,7 +888,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           <span class="switch"><input type="checkbox" id="sys-autostart" onchange="toggleAutostart(this.checked)" /><span class="slider"></span></span>
         </label>
 
-        <div class="item-card" style="margin-top:10px;">
+        <div class="item-card">
           <div class="item-row">
             <div>
               <div class="item-title">Ярлык на Рабочем столе и папка программы</div>
@@ -858,7 +905,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           </div>
           <span class="switch"><input type="checkbox" id="sys-telemetry" onchange="toggleTelemetry(this.checked)" /><span class="slider"></span></span>
         </label>
-        <div class="item-card" style="margin-top:10px">
+        <div class="item-card">
           <label class="toggle-row">
             <strong>Расширенная диагностика (только для своих касс)</strong>
             <span class="switch"><input type="checkbox" id="sys-telemetry-verbose" onchange="saveDiagnostics()" /><span class="slider"></span></span>
@@ -873,32 +920,32 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           <button class="btn sm" id="sys-telemetry-now" disabled onclick="sendDiagnostics(this)">Отправить полный снимок сейчас</button>
         </div>
 
-        <div class="item-card" style="margin-top:10px;">
+        <div class="item-card">
           <div class="item-row">
             <div>
               <div class="item-title">Автообновление OpenKKM (GitHub Releases + SHA-256)</div>
               <div id="sys-update-text" class="meta">Проверка статуса...</div>
               <div id="sys-update-blocked" class="meta hidden" role="note" style="color:var(--warn)"></div>
             </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <div class="actions">
               <button class="btn" id="btn-check-update" onclick="checkUpdates()">Проверить обновления</button>
               <button class="btn ok hidden" id="btn-apply-update" onclick="applyUpdate()">Установить обновление</button>
             </div>
           </div>
           <div id="sys-update-progress" class="hidden" style="margin-top:8px;"></div>
-          <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line);display:grid;gap:8px;">
-            <label style="display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;">
-              <span class="meta" style="color:var(--ink);font-weight:500;">Устанавливать обновления автоматически в фоне (проверка каждые 6 ч)</span>
+          <div class="option-list update-options">
+            <label class="option-row">
+              <span class="meta">Устанавливать обновления автоматически в фоне (проверка каждые 6 ч)</span>
               <span class="switch"><input type="checkbox" id="sys-upd-auto" onchange="saveUpdaterPolicy()" /><span class="slider"></span></span>
             </label>
-            <label style="display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;">
+            <label class="option-row">
               <span class="meta">Только при закрытой смене (чтобы не прерывать кассира посреди работы)</span>
               <span class="switch"><input type="checkbox" id="sys-upd-shift" checked onchange="saveUpdaterPolicy()" /><span class="slider"></span></span>
             </label>
           </div>
         </div>
 
-        <div class="item-card" style="margin-top:10px;">
+        <div class="item-card">
           <div class="item-row">
             <div>
               <div class="item-title">Разработчик и поддержка</div>
@@ -948,21 +995,21 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             <input type="number" id="fleet-interval" min="60" max="3600" step="1" placeholder="300" />
           </div>
         </div>
-        <div style="display:grid;gap:8px;margin:6px 0 12px;">
-          <label style="display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;">
+        <div class="option-list">
+          <label class="option-row">
             <span class="meta">Соблюдать окно автоустановки обновлений, заданное сервером парка</span>
             <span class="switch"><input type="checkbox" id="fleet-respect-window" checked /><span class="slider"></span></span>
           </label>
-          <label style="display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;">
+          <label class="option-row">
             <span class="meta">Передавать заводской номер ККТ открыто (иначе — только псевдоним)</span>
             <span class="switch"><input type="checkbox" id="fleet-send-serial" /><span class="slider"></span></span>
           </label>
-          <label style="display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;">
+          <label class="option-row">
             <span class="meta">Разрешить http:// без шифрования (только для испытаний в закрытой сети)</span>
             <span class="switch"><input type="checkbox" id="fleet-insecure" /><span class="slider"></span></span>
           </label>
         </div>
-        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+        <div class="actions">
           <button class="btn primary" id="btn-fleet-save" onclick="saveFleet()">Сохранить мониторинг парка</button>
           <span class="meta">Применяется сразу, без перезапуска. Токен после сохранения не показывается.</span>
         </div>
@@ -977,16 +1024,16 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             <h2>Журнал чеков, смен, оплат и ошибок</h2>
             <p class="sub">Текстовые файлы с авторотацией по дням и по 10 МБ (хранится до 30 последних файлов)</p>
           </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <div class="actions">
             <button class="btn sm" onclick="loadLogsPanel()">Обновить</button>
             <button class="btn sm primary" id="btn-log-download" onclick="downloadActiveLog()">Скачать .log</button>
             <button class="btn sm" onclick="openLogsFolder()">Папка логов</button>
             <button class="btn sm" id="btn-log-diag-archive" onclick="downloadDiagArchive(this)" title="ZIP для поддержки с обезличенными журналами">Диагностический архив</button>
           </div>
         </div>
-        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">
-          <select id="log-file-select" onchange="loadLogsPanel()" style="min-width:240px;"></select>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;" id="log-filter-pills">
+        <div class="actions spaced">
+          <select id="log-file-select" onchange="loadLogsPanel()"></select>
+          <div class="actions" id="log-filter-pills">
             <button class="btn sm primary" data-flt="all" onclick="setLogFilter('all', this)">Все</button>
             <button class="btn sm" data-flt="check" onclick="setLogFilter('check', this)">Чеки</button>
             <button class="btn sm" data-flt="shift" onclick="setLogFilter('shift', this)">Смены и отчёты</button>
@@ -1257,7 +1304,7 @@ function goStep(step) {
   }
   if (step === 1) loadWizardDrivers(false);
   if (step === 2) scanWizardDevices();
-  if (step === 4) loadWizardBrowsers();
+  if (step === 4) { loadWizardBrowsers(); loadSecurityPanel(true); }
   if (step === 5) loadWizardTestDevices();
 }
 
@@ -1348,7 +1395,7 @@ function renderWizardDriversHtml(report) {
           <li>Скачайте <code>KKT10-…-windows64-setup</code> <span class="hint">(Инсталлер x64, ~240 МБ)</span> и установите его</li>
           <li>Окно обновится само сразу после установки <span class="hint">(проверяем каждые 3 сек)</span></li>
         </ol>
-        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+        <div class="actions">
           <a class="btn primary" href="${esc(dtoUrl)}" target="_blank" rel="noopener">Открыть ДТО 10.x на fs.atol.ru ↗</a>
           <button class="btn" onclick="loadWizardDrivers(false)">Проверить сейчас</button>
           <span class="meta" style="display:inline-flex;align-items:center;gap:6px;"><span class="spinner" style="width:13px;height:13px;border-width:1.8px;"></span>Ждём установку…</span>
@@ -1392,8 +1439,11 @@ async function loadWizardConflicts(rescanAfter = false) {
   try {
     const report = await apiJson("/api/diagnostics", {cache:"no-store", signal:AbortSignal.timeout(35000)});
     if (request !== wizardConflictRequests[index]) return;
+    const foundDevice = rescanAfter && wizardCandidates.some(device => !device.is_emulator);
     const checks = (report.checks || []).filter(c =>
-      c.severity !== "ok" && /^(port-owner-|busy-com-|svc-atol-|svc-watchdog-|proc-)/.test(c.id));
+      (c.severity === "error" || c.severity === "warn") &&
+      !(foundDevice && c.severity === "warn" && c.id.startsWith("busy-com-")) &&
+      /^(port-owner-|busy-com-|svc-atol-|svc-watchdog-|proc-)/.test(c.id));
     if (!rescanAfter) hint.classList.toggle("hidden", !checks.length);
     box.innerHTML = checks.length ? `
       <div class="callout warn"><b>Перед поиском касс освободите порт и оборудование</b>
@@ -1401,7 +1451,7 @@ async function loadWizardConflicts(rescanAfter = false) {
           <strong>${esc(c.title)}</strong>
           <div class="meta">${esc(c.details)}</div>
           <div>${esc(c.recommendation)}</div>
-          ${c.fix ? `<button class="btn primary sm" data-fix="${i}">${esc(c.fix.label || "Остановить и отключить автозапуск")}</button>` : ""}
+          ${c.fix ? `<button class="btn warn sm" data-fix="${i}">${esc(c.fix.label || "Остановить и отключить автозапуск")}</button>` : ""}
         </div>`).join("")}
       </div>` : "";
     for (const button of box.querySelectorAll("button[data-fix]")) {
@@ -1452,6 +1502,7 @@ async function loadWizardDrivers(silent = false) {
 
 async function scanWizardDevices() {
   ++wizardConflictRequests[1];
+  wizardCandidates = [];
   document.getElementById("wiz-step2-conflicts").textContent = "";
   const listEl = document.getElementById("wiz-devices-list");
   const btn = document.getElementById("wiz-scan-btn");
@@ -1593,10 +1644,10 @@ function renderBrowsersHtml(st, compact = false) {
       : `<span class="badge warn">Готов к настройке</span>`;
     const openBtn = `<button class="btn sm" onclick="openBrowserExt('${esc(b.id)}')">Открыть ${esc(b.extensions_url)}</button>`;
     return `
-      <div class="item-card" style="padding:11px 14px;">
+      <div class="item-card">
         <div class="item-row">
           <div class="item-title">${esc(b.name)}</div>
-          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">${status}${openBtn}</div>
+          <div class="actions">${status}${openBtn}</div>
         </div>
         ${!compact && b.exe_path ? `<div class="meta">${esc(b.exe_path)}</div>` : ""}
       </div>`;
@@ -1606,7 +1657,7 @@ function renderBrowsersHtml(st, compact = false) {
     ? `<div class="callout">Поддерживаемые браузеры (Chrome, Яндекс, Edge, Firefox) на этом ПК не найдены.</div>`
     : "";
   const missingNote = missing.length
-    ? `<div class="meta" style="padding:2px 4px;">Не установлены на этом ПК: ${missing.map(b => esc(b.name)).join(", ")}</div>`
+    ? `<div class="meta">Не установлены на этом ПК: ${missing.map(b => esc(b.name)).join(", ")}</div>`
     : "";
   const extInfo = (!compact && st.extension_ready)
     ? `<div class="callout ok">Папка расширения Manifest V3 готова: <code>${esc(st.extension_dir)}</code></div>`
@@ -1762,7 +1813,7 @@ function buildDeviceResultHtml(isFiscal, cmd, data, terminal) {
     ? (cmd === "XReport" ? "Успешно — X-отчёт отправлен на печать, касса работает отлично" : "Успешно — касса на связи и готова к работе")
     : terminal ? "Банковский терминал на связи" : "Устройство на связи";
   const details = rows.length
-    ? `<div style="margin-top:6px;display:grid;gap:3px;font-size:13px;color:var(--ink);">${rows.join("")}</div>`
+    ? `<div class="result-lines">${rows.join("")}</div>`
     : "";
   return { ok: true, html: commandNotice(data) + `<div class="callout ok" style="margin:0;"><b>${headline}</b>${details}</div>` };
 }
@@ -1920,7 +1971,7 @@ async function refreshAll(quiet = false) {
     bannerEl.innerHTML = hasPortConflict
       ? `<div class="alert-bar error" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
            <div><b>Обнаружен конфликт порта (устройство занято другой службой/процессом)</b><br>Нажмите «Диагностировать и починить» — OpenKKM найдёт мешающую службу (например, WEB Requests KKT / DualConnector / WatchDog) и освободит порт.</div>
-           <div style="display:flex;gap:8px;flex-wrap:wrap;">
+           <div class="actions">
              <button class="btn primary sm" onclick="openDiagnosticsTab()">Диагностировать и починить</button>
            </div>
          </div>`
@@ -1948,13 +1999,13 @@ async function refreshAll(quiet = false) {
         <div class="item-row">
           <div class="item-title">
             <span class="badge info">№${cfg.num_device}</span>
-            <input type="text" value="${esc(cfg.name)}" id="dev-name-${cfg.num_device}" style="font-weight:600;flex:1 1 170px;min-width:130px;max-width:290px;" />
+            <input type="text" value="${esc(cfg.name)}" id="dev-name-${cfg.num_device}" class="device-name" />
             <button class="btn sm" onclick="renameDevice(${cfg.num_device})">Сохранить лейбл</button>
           </div>
           <span class="badge ${hCls}" style="flex:none;">${esc(health)}</span>
         </div>
         <div class="meta">Тип: <code>${esc(cfg.kind)}</code> · Транспорт: <code title="${esc(trFull)}">${esc(trShort)}</code>${snap && snap.last_error ? ` · <span style="color:var(--err)">${escSteps(snap.last_error)}</span>` : ""}</div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <div class="actions">
           ${isFiscal ? `<button class="btn sm ok" onclick="quickCmd('XReport', ${cfg.num_device})">X-отчёт</button>` : ""}
           ${isFiscal ? `<button class="btn sm" onclick="quickCmd('OfdReport', ${cfg.num_device})">Статус ОФД</button>` : ""}
           ${isFiscal ? `<button class="btn sm" onclick="quickCmd('OpenCashDrawer', ${cfg.num_device})">Денежный ящик</button>` : ""}
@@ -2157,7 +2208,7 @@ function renderParsedCommandResult(cmd, data, ms, closeOnClick) {
       OpenCashDrawer: "Команда на открытие денежного ящика выполнена.",
       DeviceTest: "Связь с банковским терминалом подтверждена."
     }[cmd] || "Команда выполнена успешно.";
-    bodyHtml += `<div class="meta" style="color:var(--ok);font-weight:600;">${esc(fallbackOk)}</div>`;
+    bodyHtml += `<div class="meta success">${esc(fallbackOk)}</div>`;
   }
 
   if (data && data.Slip && String(data.Slip).trim()) {
@@ -2174,7 +2225,7 @@ function renderParsedCommandResult(cmd, data, ms, closeOnClick) {
       </div>
       ${bodyHtml}
       <details>
-        <summary style="cursor:pointer;font-size:12px;color:var(--muted);font-weight:600;">Технический ответ (JSON)</summary>
+        <summary class="technical">Технический ответ (JSON)</summary>
         <pre class="out" style="margin-top:6px;max-height:260px;">${esc(rawJson)}</pre>
       </details>
     </div>`;
@@ -2339,15 +2390,14 @@ function renderDiagnosticsReport(report) {
   if (!report) return;
   lastDiagnosticsReport = report;
 
-  const cls = report.overall === "ok" ? "ok" : (report.overall === "warn" ? "warn" : "err");
   const calloutCls = report.overall === "ok" ? "callout ok" : (report.overall === "warn" ? "callout warn" : "alert-bar error");
   sumEl.innerHTML = `<div class="${calloutCls}" style="margin:0;"><b>${esc(report.summary)}</b></div>`;
   const checks = report.checks || [];
   listEl.innerHTML = checks.map((c, i) => {
-    const bCls = c.severity === "ok" ? "ok" : (c.severity === "warn" ? "warn" : "err");
-    const bTxt = c.severity === "ok" ? "В порядке" : (c.severity === "warn" ? "Внимание" : "Конфликт");
+    const bCls = c.severity === "info" ? "info" : c.severity === "ok" ? "ok" : (c.severity === "warn" ? "warn" : "err");
+    const bTxt = c.severity === "info" ? "Информация" : c.severity === "ok" ? "В порядке" : (c.severity === "warn" ? "Внимание" : "Конфликт");
     const fixBtn = c.fix
-      ? `<button class="btn primary sm" onclick="runReportedFix(${i})">${esc(c.fix.label)}${c.fix.needs_admin ? " (UAC)" : ""}</button>`
+      ? `<button class="btn warn sm" onclick="runReportedFix(${i})">${esc(c.fix.label)}${c.fix.needs_admin ? " (UAC)" : ""}</button>`
       : "";
     return `
       <div class="item-card">
@@ -2356,8 +2406,8 @@ function renderDiagnosticsReport(report) {
           <span class="badge ${bCls}">${bTxt}</span>
         </div>
         <div class="meta">${esc(c.details)}</div>
-        <div style="font-size:13px;color:var(--ink-muted);margin-top:6px;">${esc(c.recommendation)}</div>
-        ${fixBtn ? `<div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">${fixBtn}</div>` : ""}
+        <div class="meta">${esc(c.recommendation)}</div>
+        ${fixBtn ? `<div class="actions">${fixBtn}</div>` : ""}
       </div>`;
   }).join("");
 }
@@ -2497,36 +2547,56 @@ async function loadBrowsersPanel() {
     document.getElementById("browsers-panel").innerHTML = renderBrowsersHtml(st);
   } catch (e) { showFailure(e); }
 }
-function setTlsUiState(installed, statusText) {
+let tlsRequest = 0;
+let tlsInstalling = false;
+let wizardHttpsPort = 5894;
+
+function setTlsUiState(installed, message, port) {
+  wizardHttpsPort = port;
+  document.getElementById("tls-port-label").textContent = String(port);
   const badge = document.getElementById("tls-badge");
+  badge.textContent = "✓ Готово";
+  badge.className = installed ? "badge ok" : "badge hidden";
   const btn = document.getElementById("btn-install-tls");
-  const txt = document.getElementById("tls-status-text");
-  if (statusText) txt.textContent = statusText;
-  if (installed) {
-    badge.textContent = "✓ Установлен";
-    badge.className = "badge ok";
-    btn.textContent = "Переустановить сертификат";
-    btn.className = "btn";
-  } else {
-    badge.className = "badge hidden";
-    btn.textContent = "Установить HTTPS-сертификат";
-    btn.className = "btn primary";
-  }
+  btn.textContent = installed ? "Переустановить сертификат" : "Установить HTTPS-сертификат";
+  btn.className = installed ? "btn" : "btn ok";
+  const status = document.getElementById("wiz-tls-status");
+  status.className = installed ? "success" : "";
+  const text = installed
+    ? "Доверенный HTTPS-сертификат уже установлен (порт " + port + ")"
+    : "Сертификат ещё не установлен — веб-кассы по HTTPS могут не видеть OpenKKM";
+  const detail = message ? text + ". " + message : text;
+  status.textContent = (installed ? "✓ Готово. " : "") + detail;
+  document.getElementById("tls-status-text").textContent = detail;
+  document.getElementById("wiz-install-tls").classList.toggle("hidden", installed);
+  document.getElementById("wiz-tls-hint").classList.toggle("hidden", installed);
 }
-async function loadSecurityPanel() {
+
+async function loadSecurityPanel(inWizard = false) {
+  const request = ++tlsRequest;
+  const btn = document.getElementById("wiz-install-tls");
+  btn.disabled = true;
   try {
-    const d = await (await apiFetch("/api/security")).json();
-    document.getElementById("sec-user").value = d.auth_user || "";
-    document.getElementById("sec-pass").value = d.has_password ? "••••••••" : "";
-    document.getElementById("sec-origins").value = (d.allowed_origins || []).join("\n");
-    document.getElementById("sec-https-port").value = d.https_port || "";
-    if (d.https_port) document.getElementById("tls-port-label").textContent = String(d.https_port);
-    if (d.tls_cert_path) {
-      setTlsUiState(true, `Доверенный сертификат установлен (${d.tls_cert_path}).`);
-    } else {
-      setTlsUiState(false, "Нажмите кнопку, чтобы сгенерировать сертификат и установить его в хранилище текущего пользователя Windows.");
+    const d = await apiJson("/api/security", {cache:"no-store"});
+    if (request !== tlsRequest || tlsInstalling) return;
+    if (!inWizard) {
+      document.getElementById("sec-user").value = d.auth_user || "";
+      document.getElementById("sec-pass").value = d.has_password ? "••••••••" : "";
+      document.getElementById("sec-origins").value = (d.allowed_origins || []).join("\n");
+      document.getElementById("sec-https-port").value = d.https_port || "";
     }
-  } catch (e) { showFailure(e); }
+    const installed = Boolean(d.https_port && d.trusted_installed);
+    const note = d.tls_cert_path && !installed
+      ? (d.https_port ? "Доверие к сертификату не подтверждено." : "HTTPS отключён.") : "";
+    setTlsUiState(installed, note, d.https_port || 5894);
+    btn.disabled = false;
+  } catch (e) {
+    if (request !== tlsRequest) return;
+    const status = document.getElementById("wiz-tls-status");
+    status.className = "";
+    status.textContent = "Не удалось проверить сертификат. Откройте шаг ещё раз для повторной проверки.";
+    showFailure(e);
+  }
 }
 async function saveSecurity() {
   try {
@@ -2545,28 +2615,35 @@ async function saveSecurity() {
     toast(d.ok ? "Настройки безопасности сохранены" : ("Ошибка: " + d.error));
   } catch (e) { showFailure(e); }
 }
-async function installTrustedHttps() {
-  const btn = document.getElementById("btn-install-tls");
-  btn.disabled = true;
-  btn.textContent = "Установка сертификата…";
+async function installTrustedHttps(inWizard = false) {
+  if (tlsInstalling) return;
+  tlsInstalling = true;
+  ++tlsRequest;
+  const field = document.getElementById("sec-https-port");
+  const port = inWizard ? wizardHttpsPort : Number(field.value || 5894);
+  const buttons = ["btn-install-tls", "wiz-install-tls"].map(id => document.getElementById(id));
+  for (const btn of buttons) {
+    btn.disabled = true;
+    btn.textContent = "Установка сертификата…";
+  }
   try {
-    const portVal = Number(document.getElementById("sec-https-port").value || 5894);
-    const d = await (await apiFetch("/api/tls/install-cert", {
+    const {result} = await apiJson("/api/tls/install-cert", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ https_port: portVal })
-    })).json();
-    if (d.ok && d.result) {
-      document.getElementById("sec-https-port").value = d.result.https_port;
-      document.getElementById("tls-port-label").textContent = String(d.result.https_port);
-      setTlsUiState(true, d.result.message);
-      toast("HTTPS-сертификат установлен");
-    } else {
-      toast("Ошибка TLS: " + (d.error || ""));
-      setTlsUiState(false, "Не удалось установить сертификат: " + (d.error || ""));
-    }
+      body: JSON.stringify({ https_port: port })
+    });
+    if (!result) throw new Error("Сервер не подтвердил установку сертификата");
+    field.value = result.https_port;
+    setTlsUiState(result.trusted_installed, result.message, result.https_port);
+    toast(result.trusted_installed ? "HTTPS-сертификат установлен" : "Доверие к сертификату не подтверждено");
+  } catch (e) {
+    setTlsUiState(false, "Ошибка установки. " + e.message, port);
+    showFailure(e);
   } finally {
-    btn.disabled = false;
+    tlsInstalling = false;
+    ++tlsRequest;
+    buttons[1].textContent = "Установить HTTPS-сертификат";
+    for (const btn of buttons) btn.disabled = false;
   }
 }
 // --- Мониторинг парка (FLT-01): GET/POST /api/fleet, POST /api/fleet/test ---
@@ -2920,9 +2997,9 @@ async function applyUpdate(force = false) {
   progBox.classList.remove("hidden");
   const t0 = performance.now();
   progBox.innerHTML = `
-    <div class="scan-box" style="padding:12px 14px;">
+    <div class="scan-box">
       <div class="scan-head" style="margin-bottom:8px;">
-        <div class="scan-title" style="font-size:13.5px;"><span class="spinner"></span><span id="upd-stage">Скачивание обновления с GitHub и проверка SHA-256…</span></div>
+        <div class="scan-title"><span class="spinner"></span><span id="upd-stage">Скачивание обновления с GitHub и проверка SHA-256…</span></div>
         <span class="meta" id="upd-sec">0 сек</span>
       </div>
       <div class="prog-track" style="margin-bottom:0;"><div class="prog-fill" id="upd-bar" style="width:14%"></div></div>
