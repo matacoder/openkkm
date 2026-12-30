@@ -91,6 +91,7 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "DepositingCash",
     "PaymentCash",
     "RegisterCheck",
+    "CancelCheck",
     "PrintDocument",
     "GetDataCheck",
     "KkmRegOfd",
@@ -1492,6 +1493,29 @@ impl DeviceManager {
             DeviceKind::AtolOnline => {
                 let installation = self.atol_online_installation_id()?;
                 Ok(Box::new(AtolOnlineDriver::new(cfg, &installation)?))
+            }
+            DeviceKind::DreamkasPirit => {
+                let mut cfg = cfg;
+                match &mut cfg.transport {
+                    TransportConfig::Serial { baud_rate, .. } => {
+                        if let Some(settings) = &cfg.dreamkas {
+                            *baud_rate = settings.baud_rate;
+                        } else if *baud_rate == 115_200 {
+                            // Общее значение по умолчанию для COM отличается от Пирит.
+                            *baud_rate = openkkm_core::config::DreamkasConfig::default().baud_rate;
+                        }
+                    }
+                    TransportConfig::Tcp { .. } => {}
+                    _ => {
+                        return Err(OpenKkmError::InvalidRequest(
+                            "Пирит требует COM или TCP".into(),
+                        ))
+                    }
+                }
+                let transport = build_transport(&cfg.transport)?;
+                Ok(Box::new(openkkm_driver_dreamkas::DreamkasDriver::new(
+                    cfg, transport,
+                )))
             }
             DeviceKind::ShtrihM => {
                 let transport = build_transport(&cfg.transport)?;
@@ -6166,6 +6190,7 @@ impl WizardDeviceCandidate {
     pub fn from_device_config(cfg: &DeviceConfig, selected: bool) -> Self {
         let (kind_label, is_emulator) = match cfg.kind {
             DeviceKind::Atol5 => ("ККТ АТОЛ (Платформа 5.0 / ФФД 1.2)", false),
+            DeviceKind::DreamkasPirit => ("Дримкас Вики Принт / Пирит (ФФД 1.2)", false),
             DeviceKind::ShtrihM => ("ККТ Штрих-М / Ритейл-01Ф (ФФД 1.2)", false),
             DeviceKind::InpasSmartSale => ("Терминал INPAS SmartSale (PAX / Verifone)", false),
             DeviceKind::SberbankPilot => ("Терминал Сбербанк (UPOS / pilot_nt)", false),
@@ -6520,6 +6545,7 @@ mod late_result_tests {
             auto_managed: false,
             transport: TransportConfig::Virtual,
             atol: None,
+            dreamkas: None,
             shtrih: None,
             inpas: None,
             sberbank: None,

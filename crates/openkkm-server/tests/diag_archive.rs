@@ -79,6 +79,7 @@ fn device(num: u32, kind: DeviceKind) -> DeviceConfig {
             timeout_ms: 1000,
         },
         atol: None,
+        dreamkas: None,
         shtrih: None,
         inpas: None,
         sberbank: None,

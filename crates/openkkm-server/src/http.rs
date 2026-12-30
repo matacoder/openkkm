@@ -1187,16 +1187,43 @@ async fn health_handler() -> impl IntoResponse {
     Json(json!({"status":"ok","server":"OpenKKM","version":env!("CARGO_PKG_VERSION")}))
 }
 
-/// Маска сохранённого пароля облачной кассы в ответах веб-интерфейсу.
+/// Маска сохранённого пароля устройства в ответах веб-интерфейсу.
 pub const DEVICE_SECRET_MASK: &str = "••••••••";
 
-/// Пароль облачной кассы не возвращается веб-интерфейсу: вместо него — маска.
+/// Пароль устройства не возвращается веб-интерфейсу: вместо него — маска.
 pub fn mask_device_secrets(devices: &mut [DeviceConfig]) {
     for d in devices {
+        if let Some(s) = d.dreamkas.as_mut().filter(|s| !s.comm_password.is_empty()) {
+            s.comm_password = DEVICE_SECRET_MASK.to_string();
+        }
         if let Some(s) = d.atol_online.as_mut().filter(|s| !s.password.is_empty()) {
             s.password = DEVICE_SECRET_MASK.to_string();
         }
     }
+}
+
+#[test]
+fn dreamkas_password_is_bound_to_endpoint() -> Result<(), Box<dyn std::error::Error>> {
+    let cfg: DeviceConfig = serde_json::from_value(
+        json!({"num_device":1,"id_device":"П","name":"ККТ","kind":"DreamkasPirit","transport":{"type":"tcp","host":"localhost","port":7778},"dreamkas":{"comm_password":"1234"}}),
+    )?;
+    let mut masked = cfg.clone();
+    mask_device_secrets(std::slice::from_mut(&mut masked));
+    assert_eq!(
+        masked.dreamkas.as_ref().map(|s| s.comm_password.as_str()),
+        Some(DEVICE_SECRET_MASK)
+    );
+    let mut restored = masked.clone();
+    restore_device_secrets(&mut restored, std::slice::from_ref(&cfg))?;
+    assert_eq!(
+        restored.dreamkas.as_ref().map(|s| s.comm_password.as_str()),
+        Some("1234")
+    );
+    if let openkkm_core::TransportConfig::Tcp { port, .. } = &mut masked.transport {
+        *port = 7779
+    }
+    assert!(restore_device_secrets(&mut masked, &[cfg]).is_err());
+    Ok(())
 }
 
 /// Маска вместо пароля облачной кассы при сохранении означает «пароль не менялся».
@@ -1210,6 +1237,34 @@ pub fn restore_device_secrets(
     current: &[DeviceConfig],
 ) -> Result<(), String> {
     let num = cfg.num_device;
+    if let Some(s) = cfg
+        .dreamkas
+        .as_mut()
+        .filter(|s| s.comm_password == DEVICE_SECRET_MASK)
+    {
+        use openkkm_core::TransportConfig::{Serial, Tcp};
+        let stored = current
+            .iter()
+            .find(|d| {
+                d.num_device == num
+                    && d.kind == cfg.kind
+                    && match (&d.transport, &cfg.transport) {
+                        (Serial { port: a, .. }, Serial { port: b, .. }) => a == b,
+                        (
+                            Tcp {
+                                host: a, port: p, ..
+                            },
+                            Tcp {
+                                host: b, port: q, ..
+                            },
+                        ) => a == b && p == q,
+                        _ => false,
+                    }
+            })
+            .and_then(|d| d.dreamkas.as_ref())
+            .ok_or("Введите пароль связи Пирит для этого адреса заново")?;
+        s.comm_password.clone_from(&stored.comm_password);
+    }
     let Some(s) = cfg.atol_online.as_mut() else {
         return Ok(());
     };

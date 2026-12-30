@@ -81,6 +81,7 @@ impl DiscoveredDevice {
             auto_managed: true,
             transport: self.transport.clone(),
             atol,
+            dreamkas: None,
             shtrih: None,
             inpas,
             sberbank: None,

@@ -571,6 +571,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             <div class="field">
               <label>Тип оборудования</label>
               <select id="new-dev-kind" onchange="onNewDevKindChange()">
+                <option value="DreamkasPirit">Дримкас Вики Принт / Пирит (ФФД 1.2)</option>
                 <option value="ShtrihM">ККТ Штрих-М / Ритейл-01Ф (COM / TCP)</option>
                 <option value="SberbankPilot">Эквайринг Сбербанк (UPOS / pilot_nt.dll)</option>
                 <option value="Atol5">ККТ АТОЛ (USB Auto / COM / TCP)</option>
@@ -1661,7 +1662,7 @@ async function loadWizardTestDevices() {
 }
 
 function isWizardFiscal(kind) {
-  return ["Atol5", "ShtrihM", "KktEmulator"].includes(kind);
+  return ["Atol5", "DreamkasPirit", "ShtrihM", "KktEmulator"].includes(kind);
 }
 function isWizardTerminal(kind) {
   return ["InpasSmartSale", "SberbankPilot", "GateEmulator"].includes(kind);
@@ -1938,7 +1939,7 @@ async function refreshAll(quiet = false) {
     const hCls = health === "Online" ? "ok" : (health === "Degraded" ? "warn" : "err");
     const trFull = cfg.transport ? JSON.stringify(cfg.transport) : "";
     const trShort = formatTransportLabel(cfg.transport);
-    const isFiscal = cfg.kind === "Atol5" || cfg.kind === "ShtrihM" || cfg.kind === "KktEmulator";
+    const isFiscal = cfg.kind === "Atol5" || cfg.kind === "DreamkasPirit" || cfg.kind === "ShtrihM" || cfg.kind === "KktEmulator";
     const isScale = cfg.kind === "Scale";
     const isScanner = cfg.kind === "BarcodeScanner";
     const cardRes = deviceCardResults[cfg.num_device] || "";
@@ -2190,6 +2191,9 @@ function onNewDevKindChange() {
   if (kind === "SberbankPilot") {
     conn.placeholder = "Не требуется (используется pilot_nt.dll)";
     extra.placeholder = "C:\\sc552\\pilot_nt.dll (опционально)";
+  } else if (kind === "DreamkasPirit") {
+    conn.placeholder = "COM4 (57600) или адрес:порт";
+    extra.placeholder = "Не требуется";
   } else if (kind === "Scale") {
     conn.placeholder = "COM5 или 192.168.1.60:5001";
     extra.placeholder = "massa_k или shtrih_print";
@@ -2222,7 +2226,7 @@ async function addManualDevice() {
       const [host, portStr] = conn.split(":");
       transport = { type: "tcp", host: host.trim(), port: Number(portStr) || 5555, timeout_ms: 5000 };
     } else if (conn) {
-      transport = { type: "serial", port: conn, baud_rate: kind === "Scale" || kind === "BarcodeScanner" ? 9600 : 115200, timeout_ms: 5000 };
+      transport = { type: "serial", port: conn, baud_rate: kind === "DreamkasPirit" ? 57600 : kind === "Scale" || kind === "BarcodeScanner" ? 9600 : 115200, timeout_ms: 5000 };
     }
 
     const maxNum = currentDevices.reduce((m, d) => Math.max(m, d.num_device || 0), 0);

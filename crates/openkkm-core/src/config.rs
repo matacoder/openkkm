@@ -37,6 +37,7 @@ impl Default for AppConfig {
                     auto_managed: true,
                     transport: TransportConfig::Virtual,
                     atol: None,
+                    dreamkas: None,
                     shtrih: None,
                     inpas: None,
                     sberbank: None,
@@ -53,6 +54,7 @@ impl Default for AppConfig {
                     auto_managed: true,
                     transport: TransportConfig::Virtual,
                     atol: None,
+                    dreamkas: None,
                     shtrih: None,
                     inpas: None,
                     sberbank: None,
@@ -361,6 +363,7 @@ impl Default for PermitRegimConfig {
 pub enum DeviceKind {
     Atol5,
     ShtrihM,
+    DreamkasPirit,
     InpasSmartSale,
     SberbankPilot,
     Scale,
@@ -375,9 +378,10 @@ pub enum DeviceKind {
 impl DeviceKind {
     pub fn kkm_type_device(&self) -> &'static str {
         match self {
-            DeviceKind::Atol5 | DeviceKind::ShtrihM | DeviceKind::KktEmulator => {
-                "Фискальный регистратор"
-            }
+            DeviceKind::Atol5
+            | DeviceKind::DreamkasPirit
+            | DeviceKind::ShtrihM
+            | DeviceKind::KktEmulator => "Фискальный регистратор",
             DeviceKind::AtolOnline => "Облачная касса",
             DeviceKind::InpasSmartSale | DeviceKind::SberbankPilot | DeviceKind::GateEmulator => {
                 "Эквайринговый терминал"
@@ -390,6 +394,7 @@ impl DeviceKind {
     pub fn kkm_id_type_device(&self) -> &'static str {
         match self {
             DeviceKind::Atol5 => "Atol5",
+            DeviceKind::DreamkasPirit => "DreamkasPirit",
             DeviceKind::ShtrihM => "ShtrihM",
             DeviceKind::InpasSmartSale => "GateINPAS",
             DeviceKind::SberbankPilot => "GateSberbank",
@@ -405,6 +410,7 @@ impl DeviceKind {
         matches!(
             self,
             DeviceKind::Atol5
+                | DeviceKind::DreamkasPirit
                 | DeviceKind::ShtrihM
                 | DeviceKind::KktEmulator
                 | DeviceKind::AtolOnline
@@ -446,6 +452,8 @@ pub struct DeviceConfig {
     pub atol: Option<AtolDeviceSettings>,
     #[serde(default)]
     pub shtrih: Option<ShtrihDeviceSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dreamkas: Option<DreamkasConfig>,
     #[serde(default)]
     pub inpas: Option<InpasDeviceSettings>,
     #[serde(default)]
@@ -2412,6 +2420,25 @@ impl Default for SbpConfig {
             poll_interval_ms: 1500,
             auto_print_qr: false,
             allow_insecure_http: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DreamkasConfig {
+    pub comm_password: String,
+    pub baud_rate: u32,
+    pub cashier_name: Option<String>,
+    pub cashier_inn: Option<String>,
+}
+impl Default for DreamkasConfig {
+    fn default() -> Self {
+        Self {
+            comm_password: "PIRI".into(),
+            baud_rate: 57600,
+            cashier_name: None,
+            cashier_inn: None,
         }
     }
 }

@@ -1529,6 +1529,7 @@ mod tests {
                 timeout_ms: 3000,
             },
             atol: None,
+            dreamkas: None,
             shtrih: None,
             inpas: None,
             sberbank: None,

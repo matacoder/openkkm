@@ -101,6 +101,7 @@ fn hung_atol(num: u32, port: u16, timeout_ms: u64) -> DeviceConfig {
             timeout_ms,
         },
         atol: None,
+        dreamkas: None,
         shtrih: None,
         inpas: None,
         sberbank: None,

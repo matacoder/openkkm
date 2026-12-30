@@ -144,6 +144,7 @@ pub fn sanitize_command_name(cmd: &str) -> String {
         | "PrintOpenCashDrawer"
         | "DepositingCash"
         | "PaymentCash"
+        | "CancelCheck"
         | "CancelOpenedCheck"
         | "ClearCheck"
         | "GetLineLength"
@@ -186,8 +187,10 @@ pub fn sanitize_event_type(event_type: &str) -> String {
 /// Тип устройства — только известные значения `DeviceKind` и обобщённый `Acquiring`.
 pub fn sanitize_device_kind(kind: &str) -> String {
     match kind {
-        "Atol5" | "ShtrihM" | "InpasSmartSale" | "SberbankPilot" | "Scale" | "BarcodeScanner"
-        | "KktEmulator" | "GateEmulator" | "AtolOnline" | "Acquiring" => kind.to_owned(),
+        "Atol5" | "DreamkasPirit" | "ShtrihM" | "InpasSmartSale" | "SberbankPilot" | "Scale"
+        | "BarcodeScanner" | "KktEmulator" | "GateEmulator" | "AtolOnline" | "Acquiring" => {
+            kind.to_owned()
+        }
         _ => "Other".to_owned(),
     }
 }

@@ -1379,6 +1379,7 @@ mod tests {
             auto_managed: false,
             transport: TransportConfig::Virtual,
             atol: None,
+            dreamkas: None,
             shtrih: Some(ShtrihDeviceSettings::default()),
             inpas: None,
             sberbank: None,

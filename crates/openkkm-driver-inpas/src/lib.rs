@@ -1245,6 +1245,7 @@ mod tests {
             auto_managed: true,
             transport: TransportConfig::Virtual,
             atol: None,
+            dreamkas: None,
             shtrih: None,
             inpas: Some(InpasDeviceSettings {
                 terminal_id: tid.to_string(),

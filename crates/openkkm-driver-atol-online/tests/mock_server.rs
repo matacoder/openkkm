@@ -229,6 +229,7 @@ fn device(api_url: &str, request_timeout_ms: u64) -> DeviceConfig {
         auto_managed: false,
         transport: TransportConfig::Virtual,
         atol: None,
+        dreamkas: None,
         shtrih: None,
         inpas: None,
         sberbank: None,

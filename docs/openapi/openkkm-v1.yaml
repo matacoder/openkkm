@@ -1238,6 +1238,7 @@ components:
           PrintLineLength: '#/components/schemas/KktInfoRequest'
           GetCounters: '#/components/schemas/KktInfoRequest'
           RestartKKT: '#/components/schemas/KktInfoRequest'
+          CancelCheck: '#/components/schemas/KktReportRequest'
           XReport: '#/components/schemas/KktReportRequest'
           ReportX: '#/components/schemas/KktReportRequest'
           OfdReport: '#/components/schemas/KktReportRequest'
@@ -1392,14 +1393,14 @@ components:
               enum: [GetDataKKT, DeviceTest, GetLineLength, PrintLineLength, GetCounters, RestartKKT]
     KktReportRequest:
       description: |-
-        `XReport`/`ReportX` — X-отчёт без гашения; `OfdReport` — отчёт о состоянии обмена с ОФД;
+        Для Дримкас Вики Принт / Пирит (DreamkasPirit) команда CancelCheck аннулирует открытый документ. `XReport`/`ReportX` — X-отчёт без гашения; `OfdReport` — отчёт о состоянии обмена с ОФД;
         `OpenCashDrawer`/`PrintOpenCashDrawer` — открыть денежный ящик.
       allOf:
         - $ref: '#/components/schemas/ExecuteRequestBase'
         - type: object
           properties:
             Command:
-              enum: [XReport, ReportX, OfdReport, OpenCashDrawer, PrintOpenCashDrawer]
+              enum: [CancelCheck, XReport, ReportX, OfdReport, OpenCashDrawer, PrintOpenCashDrawer]
             CashierName:
               type: string
             CashierVATIN:

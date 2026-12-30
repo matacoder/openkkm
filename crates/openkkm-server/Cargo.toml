@@ -9,6 +9,7 @@ openkkm-core = { path = "../openkkm-core" }
 openkkm-transport = { path = "../openkkm-transport" }
 openkkm-driver-atol = { path = "../openkkm-driver-atol" }
 openkkm-driver-shtrih = { path = "../openkkm-driver-shtrih" }
+openkkm-driver-dreamkas = { path = "../openkkm-driver-dreamkas" }
 openkkm-driver-inpas = { path = "../openkkm-driver-inpas" }
 openkkm-driver-sberbank = { path = "../openkkm-driver-sberbank" }
 openkkm-driver-emulator = { path = "../openkkm-driver-emulator" }

@@ -1993,6 +1993,7 @@ mod tests {
             auto_managed: false,
             transport,
             atol: None,
+            dreamkas: None,
             shtrih: None,
             inpas: None,
             sberbank: None,

@@ -76,6 +76,7 @@ const CHECK_IDS: &[&str] = &[
 ];
 const DEVICE_KINDS: &[&str] = &[
     "Atol5",
+    "DreamkasPirit",
     "ShtrihM",
     "InpasSmartSale",
     "SberbankPilot",
