@@ -32,7 +32,18 @@ pub const SWAGGER_HTML: &str = r##"<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>OpenKKM — Swagger &amp; Справочник API</title>
+<title>OpenKKM: справочник API</title>
+<script data-theme-init>
+// Тема та же, что в панели настроек: адрес страницы, сохранённый выбор, затем система.
+(() => {
+  const ok = t => t === "light" || t === "dark";
+  const asked = new URLSearchParams(location.search).get("theme");
+  let saved = null;
+  try { saved = localStorage.getItem("openkkm_theme"); } catch {}
+  const system = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", ok(asked) ? asked : ok(saved) ? saved : system);
+})();
+</script>
 <style>
   :root {
     --bg: #fafaf8;
@@ -52,25 +63,24 @@ pub const SWAGGER_HTML: &str = r##"<!DOCTYPE html>
     --code-bg: #111318;
     --code-fg: #e6e8ee;
   }
-  @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) {
-      --bg: #0d0e11;
-      --surface: #14161b;
-      --subtle: #1a1d24;
-      --ink: #f2f3f5;
-      --muted: #9aa0ad;
-      --line: #252832;
-      --line-strong: #353947;
-      --accent: #2563eb;
-      --accent-hover: #3b82f6;
-      --link: #60a5fa;
-      --accent-tint: rgba(37,99,235,.16);
-      --ok: #4ade80;
-      --ok-tint: rgba(74,222,128,.12);
-      --warn: #fbbf24;
-      --code-bg: #090a0d;
-      --code-fg: #e6e8ee;
-    }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0d0e11;
+    --surface: #14161b;
+    --subtle: #1a1d24;
+    --ink: #f2f3f5;
+    --muted: #9aa0ad;
+    --line: #252832;
+    --line-strong: #353947;
+    --accent: #2563eb;
+    --accent-hover: #3b82f6;
+    --link: #60a5fa;
+    --accent-tint: rgba(37,99,235,.16);
+    --ok: #4ade80;
+    --ok-tint: rgba(74,222,128,.12);
+    --warn: #fbbf24;
+    --code-bg: #090a0d;
+    --code-fg: #e6e8ee;
   }
   * { box-sizing: border-box; }
   body {
@@ -131,6 +141,12 @@ pub const SWAGGER_HTML: &str = r##"<!DOCTYPE html>
   }
   .pill.active { background: var(--accent-tint); color: var(--link); border-color: var(--accent); }
 
+  .callout {
+    background: var(--subtle); border: 1px solid var(--line); border-left: 3px solid var(--line-strong);
+    border-radius: 8px; padding: 12px 16px; margin: 12px 0; font-size: 13px; color: var(--muted);
+  }
+  .callout b { color: var(--ink); }
+  .callout .btn { margin-top: 12px; }
   .op-card {
     background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
     margin-bottom: 10px; overflow: hidden;
@@ -176,6 +192,16 @@ pub const SWAGGER_HTML: &str = r##"<!DOCTYPE html>
     text-align: center; color: var(--muted); font-size: 12.5px;
     margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--line);
   }
+  .op-path, .op-title { min-width: 0; overflow-wrap: anywhere; }
+  @media (max-width: 640px) {
+    header { position: static; height: auto; flex-wrap: wrap; padding: 12px; }
+    main { margin-top: 12px; padding: 0 12px; }
+    .search { flex-basis: 100%; min-width: 0; }
+    .btn, .pill { min-height: 44px; }
+    .op-head { flex-wrap: wrap; gap: 6px 10px; }
+    .op-title { flex-basis: 100%; }
+    .op-cat { margin-left: 0; }
+  }
 </style>
 </head>
 <body>
@@ -183,13 +209,13 @@ pub const SWAGGER_HTML: &str = r##"<!DOCTYPE html>
   <div class="brand">
     <div class="mark">API</div>
     <div>
-      <h1>OpenKKM Swagger — Справочник команд</h1>
-      <small>OpenAPI 3.1 · Работает автономно без интернета · Живая проверка в 1 клик</small>
+      <h1>Справочник API</h1>
+      <small>Для разработчиков. Работает без интернета, команды можно выполнить прямо здесь</small>
     </div>
   </div>
   <div class="nav-actions">
     <a class="btn" href="/">← Настройки</a>
-    <a class="btn" href="/setup">Мастер</a>
+    <a class="btn" href="/setup">Мастер настройки</a>
     <a class="btn" href="/openapi.json" target="_blank">openapi.json</a>
   </div>
 </header>
@@ -206,7 +232,7 @@ pub const SWAGGER_HTML: &str = r##"<!DOCTYPE html>
   </div>
 
   <div class="toolbar">
-    <input id="search" class="search" placeholder="Поиск по командам (чек, НДС 22, маркировка, ОФД, X-отчёт, карта, HTTPS)..." oninput="renderList()" />
+    <input id="search" class="search" placeholder="Поиск по командам (чек, НДС 22, маркировка, ОФД, X-отчёт, карта, HTTPS)…" aria-label="Поиск по командам" oninput="renderList()" />
     <button class="pill active" data-cat="all" onclick="setCat('all', this)">Все</button>
     <button class="pill" data-cat="kkt" onclick="setCat('kkt', this)">Касса (ФФД 1.2)</button>
     <button class="pill" data-cat="marking" onclick="setCat('marking', this)">Честный ЗНАК</button>
@@ -225,8 +251,6 @@ pub const SWAGGER_HTML: &str = r##"<!DOCTYPE html>
 </main>
 
 <script>
-const _tp = new URLSearchParams(location.search).get("theme");
-if (_tp === "light" || _tp === "dark") document.documentElement.setAttribute("data-theme", _tp);
 const OPS = [
   {
     id: "sbp_0", cat: "sbp", method: "POST", path: "/Execute", cmd: "CreateSbpQr", title: "CreateSbpQr — Создать динамический QR",
@@ -263,7 +287,7 @@ const OPS = [
     id: "get_weight", cat: "sys", method: "POST", path: "/Execute", cmd: "GetWeight",
     title: "GetWeight — Считать вес с электронных весов (Масса-К / Штрих-Принт)",
     why: "Возвращает точный вес в килограммах (Weight) с подключённых по COM/TCP торговых весов.",
-    tip: "Добавьте весы во вкладке «Устройства → + Добавить вручную» (протокол massa_k или shtrih_print).",
+    tip: "Добавьте весы во вкладке «Устройства» кнопкой «Добавить вручную» и выберите модель: Масса-К или Штрих-Принт.",
     body: { Command: "GetWeight", NumDevice: 3 }
   },
   {
@@ -501,6 +525,10 @@ function setCat(cat, el) {
   el.classList.add("active");
   renderList();
 }
+function resetFilters() {
+  document.getElementById("search").value = "";
+  setCat("all", document.querySelector('.pill[data-cat="all"]'));
+}
 function escapeHtml(s) {
   return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
 }
@@ -512,6 +540,10 @@ function renderList() {
     if (!q) return true;
     return (op.title + " " + op.why + " " + op.tip + " " + op.path + " " + op.cmd).toLowerCase().includes(q);
   });
+  if (!filtered.length) {
+    container.innerHTML = '<div class="callout"><b>Команд не найдено</b><div>Измените запрос или сбросьте фильтры.</div><button class="btn" onclick="resetFilters()">Показать все команды</button></div>';
+    return;
+  }
   container.innerHTML = filtered.map((op, idx) => {
     const bodyText = op.body ? JSON.stringify(op.body, null, 2) : "";
     const catName = { kkt: "Касса (ФФД 1.2)", marking: "Честный ЗНАК", sbp: "Прямой СБП", inpas: "Эквайринг INPAS", sys: "Система" }[op.cat] || "";
@@ -569,7 +601,7 @@ async function runOp(id) {
   const respEl = document.getElementById("resp-" + id);
   const metaEl = document.getElementById("meta-" + id);
   respEl.classList.add("show");
-  respEl.textContent = "Выполнение...";
+  respEl.textContent = "Выполняется…";
   const t0 = performance.now();
   try {
     const opts = { method: op.method, headers: {} };

@@ -92,8 +92,8 @@ test("Проверка связи обновляет статус и сохра�
   const ctx=vm.createContext({
     document:{getElementById:id=>({"devices-list":list,"dev-res-2":result}[id] || {})},
     apiJson:async path=>path==="/api/devices" ? responses.shift() : {alerts:[]},
-    performance,esc:ui.esc,formatTransportLabel:()=>"",renderLinkRestart:()=>{},
-    executeWithPoll:async()=>({Status:0}),commandState:ui.commandState,
+    performance,esc:ui.esc,alertHtml:ui.alertHtml,formatTransportLabel:()=>"",renderLinkRestart:()=>{},
+    executeWithPoll:async()=>({Status:0}),commandState:ui.commandState,commandTitle:ui.commandTitle,
     renderParsedCommandResult:ui.renderParsedCommandResult,toast:()=>{},showFailure:assert.fail
   });
   vm.runInContext([
@@ -102,15 +102,15 @@ test("Проверка связи обновляет статус и сохра�
     section("async function quickCmd(","async function discoverNow(")
   ].join("\n"),ctx);
   await ctx.refreshAll();
-  assert.match(list.innerHTML,/badge warn[^>]*>Degraded/);
+  assert.match(list.innerHTML,/badge warn[^>]*>С замечаниями/);
   const poll=ctx.refreshAll(true);
   await ctx.quickCmd("DeviceTest",2);
-  assert.match(list.innerHTML,/badge ok[^>]*>Online/);
+  assert.match(list.innerHTML,/badge ok[^>]*>На связи/);
   assert.match(result.innerHTML,/Выполнено/);
   assert.ok(list.innerHTML.includes(result.innerHTML));
   release(devices("Degraded"));
   await poll;
-  assert.match(list.innerHTML,/badge ok[^>]*>Online/);
+  assert.match(list.innerHTML,/badge ok[^>]*>На связи/);
 });
 
 test("Карточка различает выполнение, отсутствие устройства и повтор",()=>{
@@ -162,7 +162,7 @@ test("Отсутствие результата опроса отображае�
   const row = level => ui.logEvent("2026-12-25 12:00:00 "+level+" dev=#1 (Сервер) cmd=GetRezult ms=0");
   const missing = row("[SYSTEM ] NOT_FOUND");
   assert.match(missing,/Не найдена/);
-  assert.doesNotMatch(missing,/badge err|>ERR</);
+  assert.doesNotMatch(missing,/badge err|>Ошибка</);
   assert.match(row("[ERROR  ] ERR"),/badge err/);
   assert.match(row("[ERROR  ] NOT_FOUND"),/badge err/);
 });
@@ -212,7 +212,7 @@ test("Опрос GetRezult переносит признак неизвестн�
 test("Лента журнала выделяет записи INDETERMINATE",()=>{
   const row=ui.logEvent("2026-12-25 12:00:00 [CARD   ] INDETERMINATE dev=#2 (Терминал) cmd=PayByPaymentCard ms=60000");
   assert.match(row,/badge warn">Сверка</);
-  assert.doesNotMatch(row,/>INFO</);
+  assert.doesNotMatch(row,/>Событие</);
 });
 
 test("Причина запрета установки обновления видна рядом с кнопкой",()=>{
