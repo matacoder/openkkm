@@ -235,11 +235,12 @@ nav .wrap{display:flex;align-items:center;gap:24px;height:60px}
 .hero{padding:36px 0 46px;border-bottom:1px solid var(--line)}
 .hero-grid{display:grid;grid-template-columns:minmax(0,1.02fr) minmax(0,1.15fr);gap:44px;align-items:center}
 .ver-chip{
-  display:inline-flex;align-items:center;gap:8px;
+  display:flex;width:fit-content;align-items:center;gap:8px;
   font-size:12.5px;font-weight:500;color:var(--muted);
   padding:4px 12px;border-radius:999px;border:1px solid var(--line);background:var(--surface);
-  margin-bottom:16px;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis;
+  margin-bottom:16px;max-width:100%;
 }
+.ver-chip span:last-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ver-dot{width:7px;height:7px;border-radius:50%;background:var(--ok);flex:none}
 h1{
   margin:0 0 18px;
@@ -418,7 +419,7 @@ footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between;
 .lightbox img{max-width:96vw;max-height:90vh;border-radius:12px;border:1px solid rgba(255,255,255,.15);box-shadow:0 24px 64px rgba(0,0,0,.6)}
 
 @media (max-width:960px){
-  .hero-grid{grid-template-columns:1fr;gap:32px}
+  .hero-grid{grid-template-columns:minmax(0,1fr);gap:32px}
   .facts-grid{grid-template-columns:repeat(2,1fr)}
   .fact:nth-child(2){border-right:none}
   .fact:nth-child(1),.fact:nth-child(2){border-bottom:1px solid var(--line)}
@@ -428,8 +429,7 @@ footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between;
   .dl-right{align-items:flex-start}
 }
 @media (max-width:740px){
-  .nav-links{display:none}
-  .theme-toggle{margin-left:auto}
+  .hero{padding-top:24px}
   .t-row{grid-template-columns:46px minmax(0,1fr);gap:8px 14px}
   .t-desc{grid-column:2}
   .about{grid-template-columns:1fr;gap:20px}
@@ -443,6 +443,15 @@ footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between;
 .fleet-banner{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:16px;margin-top:32px;padding:24px;background:var(--accent-tint);border-radius:var(--r)}
 .fleet-banner div{flex:1 1 420px}
 @media(max-width:1100px){nav .wrap{height:auto;min-height:60px;gap:12px;padding-block:8px}.nav-links{gap:4px 12px}}
+/* Меню — отдельная прокручиваемая строка под логотипом, как на /fleet */
+@media(max-width:980px){
+  html{scroll-padding-top:93px} /* высота шапки: 8 + 40 + 44 + рамка 1 */
+  nav .wrap{flex-wrap:wrap;gap:0 8px;padding-bottom:0}
+  .theme-toggle{margin-left:auto}
+  .nav-links{order:1;width:100%;margin-left:0;flex-wrap:nowrap;gap:16px;overflow-x:auto;white-space:nowrap;scrollbar-width:none}
+  .nav-links a{flex:none;line-height:44px}
+  .nav-links a:focus-visible{outline-offset:-2px}
+}
 </style>
 </head>
 <body>
@@ -452,10 +461,10 @@ footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between;
   <div class="nav-links">
     <a href="#install">Установка</a>
     <a href="#drivers">Драйверы</a>
+    <a href="/roadmap">План развития</a>
     <a href="/swagger">Swagger API</a>
     <a href="/help">Справка</a>
     <a href="/fleet">Мониторинг парка</a>
-    <a href="/roadmap">План развития</a>
     <a href="#faq">Вопросы</a>
     <a href="#mtkv">О проекте</a>
   </div>

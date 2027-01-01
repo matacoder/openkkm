@@ -3,21 +3,21 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>План развития OpenKKM — релизы и стандарты РФ</title>
-<meta name="description" content="План развития OpenKKM по версиям и реестр источников требований. Узнайте, какие кассы, способы оплаты и функции маркировки запланированы в следующих выпусках.">
+<title>План развития OpenKKM — что готово и что впереди</title>
+<meta name="description" content="Состояние всех задач OpenKKM: что уже работает и в какой версии, что ждёт проверки на реальных кассах, терминалах и с банками, что ещё не сделано. Реестр официальных источников требований.">
 <meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1">
 <link rel="canonical" href="https://openkkm.ru/roadmap">
 <link rel="alternate" type="text/markdown" href="https://openkkm.ru/llms.txt" title="OpenKKM LLMs.txt">
 <meta property="og:type" content="website">
 <meta property="og:locale" content="ru_RU">
 <meta property="og:site_name" content="OpenKKM">
-<meta property="og:title" content="План развития OpenKKM — релизы и стандарты РФ">
-<meta property="og:description" content="План развития OpenKKM по версиям и реестр источников требований. Узнайте, какие кассы, способы оплаты и функции маркировки запланированы в следующих выпусках.">
+<meta property="og:title" content="План развития OpenKKM — что готово и что впереди">
+<meta property="og:description" content="Состояние всех задач OpenKKM: что уже работает и в какой версии, что ждёт проверки на реальных кассах, терминалах и с банками, что ещё не сделано. Реестр официальных источников требований.">
 <meta property="og:url" content="https://openkkm.ru/roadmap">
 <meta property="og:image" content="https://openkkm.ru/shots/settings.png">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="План развития OpenKKM — релизы и стандарты РФ">
-<meta name="twitter:description" content="План развития OpenKKM по версиям и реестр источников требований. Узнайте, какие кассы, способы оплаты и функции маркировки запланированы в следующих выпусках.">
+<meta name="twitter:title" content="План развития OpenKKM — что готово и что впереди">
+<meta name="twitter:description" content="Состояние всех задач OpenKKM: что уже работает и в какой версии, что ждёт проверки на реальных кассах, терминалах и с банками, что ещё не сделано. Реестр официальных источников требований.">
 <meta name="twitter:image" content="https://openkkm.ru/shots/settings.png">
 <script type="application/ld+json">
 {
@@ -25,10 +25,10 @@
   "@graph": [
     {
       "@type": "WebPage",
-      "name": "План развития OpenKKM — релизы и стандарты РФ",
-      "headline": "План развития OpenKKM — релизы и стандарты РФ",
+      "name": "План развития OpenKKM — что готово и что впереди",
+      "headline": "План развития OpenKKM",
       "url": "https://openkkm.ru/roadmap",
-      "description": "План развития OpenKKM по версиям и реестр источников требований. Узнайте, какие кассы, способы оплаты и функции маркировки запланированы в следующих выпусках.",
+      "description": "Состояние всех задач OpenKKM: что уже работает и в какой версии, что ждёт проверки на реальных кассах, терминалах и с банками, что ещё не сделано. Реестр официальных источников требований.",
       "inLanguage": "ru-RU",
       "author": {
         "@type": "Person",
@@ -74,6 +74,7 @@
 </script>
 <style>
   :root {
+    color-scheme: light;
     --bg: #fafaf8;
     --surface: #ffffff;
     --subtle: #f3f2ee;
@@ -92,6 +93,7 @@
     --r: 12px;
   }
   :root[data-theme="dark"] {
+    color-scheme: dark;
     --bg: #0d0e11;
     --surface: #14161b;
     --subtle: #1a1d24;
@@ -118,237 +120,281 @@
   }
   a { color: var(--link); text-decoration: none; }
   a:hover { text-decoration: underline; }
+  :focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+
   header {
     position: sticky; top: 0; z-index: 20;
     background: color-mix(in srgb, var(--surface) 92%, transparent);
     backdrop-filter: blur(12px);
     border-bottom: 1px solid var(--line);
     padding: 0 24px; height: 60px;
-    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+    display: flex; align-items: center; gap: 8px;
   }
-  .brand { display: flex; align-items: center; gap: 10px; color: var(--ink); font-weight: 700; font-size: 16px; }
+  .brand { display: flex; align-items: center; gap: 10px; margin-right: auto; color: var(--ink); font-weight: 700; font-size: 16px; white-space: nowrap; }
   .brand:hover { text-decoration: none; }
   .brand img { width: 28px; height: 28px; border-radius: 7px; }
-  .nav-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .nav-actions { display: flex; gap: 8px; align-items: center; }
   .btn {
     display: inline-flex; align-items: center; gap: 6px;
     padding: 7px 13px; border-radius: 8px; border: 1px solid var(--line-strong);
     background: var(--surface); color: var(--ink);
-    font: 600 13px/1.2 inherit; cursor: pointer; text-decoration: none;
+    font-size: 13px; font-weight: 600; line-height: 1.2;
+    white-space: nowrap; text-decoration: none;
   }
   .btn:hover { border-color: var(--ink); text-decoration: none; }
   .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: #fff; }
+  .btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
 
   main { max-width: 1080px; margin: 32px auto 64px; padding: 0 22px; }
   .kicker {
     font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em;
     color: var(--link); margin-bottom: 8px;
   }
-  h1 { margin: 0 0 10px; font-size: clamp(26px, 3.6vw, 36px); line-height: 1.15; letter-spacing: -.025em; }
-  .lead { margin: 0 0 22px; color: var(--muted); font-size: 16px; max-width: 760px; }
+  h1 { margin: 0 0 12px; font-size: clamp(26px, 3.6vw, 36px); line-height: 1.15; letter-spacing: -.025em; }
+  .lead { margin: 0 0 24px; color: var(--muted); font-size: 16px; max-width: 760px; }
+  .lead b { color: var(--ink); }
 
-  .audit-banner {
-    background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--accent);
-    border-radius: var(--r); padding: 16px 20px; margin-bottom: 28px;
-    display: flex; gap: 16px; flex-wrap: wrap; justify-content: space-between; align-items: center;
+  /* Итог: три числа, каждое ведёт к своей группе */
+  .totals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 32px; }
+  .total {
+    display: flex; align-items: center; gap: 16px;
+    padding: 16px 20px; min-height: 88px;
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); color: var(--ink);
   }
-  .audit-banner b { display: block; font-size: 14.5px; margin-bottom: 3px; }
-  .audit-banner span { color: var(--muted); font-size: 13.5px; }
+  .total:hover { border-color: var(--line-strong); text-decoration: none; }
+  .total strong { min-width: 40px; font-size: 32px; line-height: 1; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+  .total span { font-size: 14.5px; font-weight: 600; line-height: 1.35; }
+  .total.ok strong { color: var(--ok); }
+  .total.warn strong { color: var(--warn); }
+  .total.todo strong { color: var(--muted); }
 
-  h2 { margin: 34px 0 12px; font-size: 22px; letter-spacing: -.02em; }
+  h2 { margin: 40px 0 12px; font-size: 22px; line-height: 1.3; letter-spacing: -.02em; }
   .sub { margin: 0 0 16px; color: var(--muted); font-size: 14.5px; }
 
   .milestone {
     background: var(--surface); border: 1px solid var(--line); border-radius: var(--r);
-    margin-bottom: 18px; overflow: hidden;
+    margin-bottom: 24px; overflow: hidden; scroll-margin-top: 76px;
   }
-  .ms-head {
-    padding: 16px 20px; border-bottom: 1px solid var(--line); background: var(--subtle);
-    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-  }
-  .ms-head h3 { margin: 0; font-size: 17px; letter-spacing: -.01em; }
+  .ms-head { padding: 16px 20px; border-bottom: 1px solid var(--line); background: var(--subtle); }
+  .ms-head h2 { margin: 0; font-size: 17px; line-height: 1.4; letter-spacing: -.01em; }
+  .ms-head h2 small { font-size: inherit; font-weight: 400; color: var(--muted); }
+  .ms-head p { margin: 4px 0 0; color: var(--muted); font-size: 13.5px; }
+
   .badge {
     display: inline-flex; align-items: center; gap: 5px;
     padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap;
   }
+  .badge svg { width: 12px; height: 12px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .badge.p0 { background: var(--accent-tint); color: var(--link); }
   .badge.ok { background: var(--ok-tint); color: var(--ok); }
   .badge.warn { background: var(--warn-tint); color: var(--warn); }
-  .badge.muted { background: var(--surface); color: var(--muted); border: 1px solid var(--line); }
+  .badge.muted { background: var(--surface); color: var(--muted); border: 1px solid var(--line-strong); }
 
-  table { width: 100%; border-collapse: collapse; font-size: 14px; }
-  th, td { text-align: left; padding: 12px 16px; border-bottom: 1px solid var(--line); vertical-align: top; }
-  tr:last-child td { border-bottom: none; }
-  th { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); background: var(--surface); }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 14px; }
+  th, td { text-align: left; padding: 12px 16px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: break-word; }
+  th:first-child, td:first-child { padding-left: 20px; }
+  tbody tr:last-child td { border-bottom: none; }
+  th { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+  .c-id { width: 100px; }
+  .c-src { width: 176px; }
+  .c-st { width: 184px; }
+  .src { color: var(--muted); font-size: 13.5px; }
+  .ver { display: block; margin-top: 4px; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
+  .check { margin: 8px 0 0; padding-left: 12px; border-left: 2px solid var(--warn); }
+  .check b { color: var(--warn); }
   code {
     font: 12.5px/1.4 ui-monospace, Consolas, monospace;
     background: var(--subtle); border: 1px solid var(--line); padding: 1px 6px; border-radius: 5px;
   }
-  .src-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-  @media (max-width: 780px) { .src-grid { grid-template-columns: 1fr; } }
-  .src-card {
-    background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); padding: 18px 20px;
+  td:first-child code { white-space: nowrap; }
+
+  .audit-banner {
+    background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--accent);
+    border-radius: var(--r); padding: 16px 20px; margin-bottom: 16px;
+    display: flex; gap: 16px 32px; justify-content: space-between; align-items: center;
   }
-  .src-card h3 { margin: 6px 0 6px; font-size: 16px; }
-  .src-card p { margin: 0 0 10px; color: var(--muted); font-size: 13.5px; }
-  .src-links { display: flex; gap: 12px; flex-wrap: wrap; font-size: 13px; font-weight: 600; }
+  .dates { display: flex; gap: 12px 40px; flex-wrap: wrap; margin: 0; }
+  .dates dt { color: var(--muted); font-size: 13.5px; }
+  .dates dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+  .src-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .src-card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); padding: 16px 20px; }
+  .src-card h3 { margin: 8px 0; font-size: 16px; line-height: 1.4; }
+  .src-card p { margin: 0 0 12px; color: var(--muted); font-size: 13.5px; }
+  .src-links { display: flex; gap: 8px 12px; flex-wrap: wrap; font-size: 13px; font-weight: 600; }
 
   footer {
-    margin-top: 40px; padding-top: 18px; border-top: 1px solid var(--line);
+    margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line);
     display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px;
     color: var(--muted); font-size: 13.5px;
+  }
+
+  @media (max-width: 980px) {
+    header { position: static; height: auto; flex-wrap: wrap; padding-block: 8px; }
+    .nav-actions { order: 1; width: 100%; flex-wrap: wrap; }
+    .milestone { scroll-margin-top: 16px; }
+  }
+
+  @media (max-width: 780px) {
+    header { padding-inline: 16px; }
+    .brand span { display: none; }
+    .btn { padding: 7px 10px; line-height: 24px; } /* высота 40 — удобно нажимать пальцем */
+    main { margin-top: 24px; padding: 0 16px; }
+    .lead { font-size: 15px; margin-bottom: 16px; }
+    .totals { grid-template-columns: 1fr; gap: 8px; margin-bottom: 24px; }
+    .total { min-height: 56px; padding: 8px 16px; }
+    .total strong { font-size: 26px; }
+    .ms-head { padding: 12px 16px; }
+
+    /* Строка таблицы становится карточкой: номер и статус сверху, задача, источник */
+    table, tbody { display: block; }
+    thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    tbody tr {
+      display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 12px;
+      grid-template-areas: "id status" "task task" "src src";
+      padding: 16px; border-bottom: 1px solid var(--line);
+    }
+    tbody tr:last-child { border-bottom: none; }
+    td, td:first-child { padding: 0; border: none; }
+    td:nth-child(1) { grid-area: id; align-self: center; }
+    td:nth-child(2) { grid-area: task; }
+    td:nth-child(3) { grid-area: src; }
+    td:nth-child(4) { grid-area: status; display: flex; flex-flow: row-reverse wrap; align-items: center; gap: 4px 8px; }
+    .ver { margin: 0; }
+    .src { font-size: 13px; }
+    .src::before { content: "Источник: "; }
+
+    .audit-banner { flex-direction: column; align-items: flex-start; padding: 16px; }
+    .src-grid { grid-template-columns: 1fr; }
+    .src-card { padding: 16px; }
   }
 </style>
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-ok" viewBox="0 0 12 12"><path d="M2 6.5 4.8 9 10 3"/></symbol>
+  <symbol id="i-wait" viewBox="0 0 12 12"><circle cx="6" cy="6" r="4.8"/><path d="M6 3.4V6l1.7 1.2"/></symbol>
+  <symbol id="i-todo" viewBox="0 0 12 12"><circle cx="6" cy="6" r="4.6"/></symbol>
+</svg>
+
 <header>
-  <a class="brand" href="/"><img src="/icon-192.png" alt="OpenKKM" />OpenKKM · План разработки</a>
+  <a class="brand" href="/"><img src="/icon-192.png" alt="" /><div>OpenKKM<span> · План развития</span></div></a>
   <div class="nav-actions">
     <a class="btn" href="/">← На главную</a>
     <a class="btn" href="/fleet">Мониторинг парка</a>
     <a class="btn" href="/swagger">Swagger API</a>
     <a class="btn" href="https://github.com/matacoder/openkkm/blob/main/docs/STANDARDS.md" target="_blank">STANDARDS.md</a>
-    <a class="btn primary" href="https://github.com/matacoder/openkkm/releases/latest">Скачать</a>
   </div>
+  <a class="btn primary" href="https://github.com/matacoder/openkkm/releases/latest">Скачать</a>
 </header>
 
 <main>
   <div class="kicker">Открытая дорожная карта</div>
-  <h1>План разработки OpenKKM и стандарты РФ</h1>
-  <p class="lead">
-    Требования к OpenKKM формируются напрямую из официальных нормативных актов ФНС России и ЦРПТ, спецификаций производителей оборудования и реальной телеметрии торговых точек.
-  </p>
+  <h1>План развития OpenKKM</h1>
+  <p class="lead">Текущий релиз — <b>v0.9.7</b>. До версии 1.0.0 остаются две задачи и проверки на реальных кассах, терминалах и с банками.</p>
 
-  <div class="audit-banner">
-    <div>
-      <b>Правило ежемесячного аудита стандартов и поиска новых источников</b>
-      <span>Каждое 1-е число месяца (09:00 МСК) сервер <code>openkkm.ru</code> автоматически проверяет официальные источники и отправляет чек-лист аудита (новые приказы ФНС/ФФД, обновления ЦРПТ / ЛМ ЧЗ / ТС ПИоТ, драйверы вендоров и поиск новых источников). Последний аудит: <code>2026-12-23</code>.</span>
-    </div>
-    <a class="btn" href="https://github.com/matacoder/openkkm/blob/main/docs/STANDARDS.md" target="_blank">Регламент аудита ↗</a>
-  </div>
+  <nav class="totals" aria-label="Итог по задачам">
+    <a class="total ok" href="#done"><strong>17</strong><span>Готово</span></a>
+    <a class="total warn" href="#check"><strong>9</strong><span>Код готов, ждёт проверки</span></a>
+    <a class="total todo" href="#todo"><strong>2</strong><span>Ещё не сделано</span></a>
+  </nav>
 
-  <h2>Ближайшие релизы и бэклог</h2>
-  <p class="sub">Текущий релиз <strong>v0.9.7</strong>. На терминалах INPAS оплата картой и через СБП больше не прерывается на 60-й секунде. Для сохранённых настроек с тайм-аутом 60 с ожидание увеличено до 120 с для карты и 180 с для СБП. Для новых подключений по умолчанию — 180 с.</p>
-
-  <div class="milestone">
-    <div class="ms-head">
-      <h3>Этап 1 · v0.6.0 — Полное соответствие приказам ФНС 2025–2026 и контур ЛМ ЧЗ / ТС ПИоТ</h3>
-      <span class="badge ok">✓ Выполнено · v0.6.0</span>
-    </div>
+  <section class="milestone" id="done">
+    <div class="ms-head"><h2>Готово <small>· 17</small></h2></div>
     <table>
-      <thead><tr><th style="width:90px">ID</th><th>Задача</th><th style="width:170px">Источник</th></tr></thead>
+      <thead><tr><th class="c-id" scope="col">ID</th><th scope="col">Задача</th><th class="c-src" scope="col">Источник</th><th class="c-st" scope="col">Статус</th></tr></thead>
       <tbody>
-        <tr><td><code>STD-01</code></td><td>Передача <b>тега 1011</b> (часовая зона) и <b>тега 2040</b> (номер ФД чека) в уведомлениях по маркировке + проверка обязательности тегов <code>1125</code> / <code>1187</code> / <code>1008</code> для интернет-расчётов.</td><td>Приказ ФНС ЕД-7-20/236@</td></tr>
-        <tr><td><code>STD-02</code></td><td>Автозаполнение группы тегов безналичных оплат <code>1234</code> / <code>1235</code> / <code>1082</code> / <code>1236</code> / <code>1237</code> / <code>1238</code> (карта, СБП, RRN) из ответов INPAS и Сбербанка.</td><td>Приказ ФНС ЕД-7-20/236@</td></tr>
-        <tr><td><code>STD-03</code></td><td>Отказоустойчивый каскад ЦРПТ: <b>Онлайн CDN (≤ 1,5 с) → ТС ПИоТ → Локальный модуль ЧЗ (<code>localhost:5995</code>, Basic Auth, <code>/api/v1/init</code>, <code>/api/v1/cis/outCheck</code>)</b> + автодетект ЛМ ЧЗ в Мастере.</td><td>ПП РФ № 1944 / № 303 / № 515</td></tr>
-        <tr><td><code>STD-04</code></td><td>Полная поддержка <b>чеков коррекции ФФД 1.2</b> (теги <code>1173</code>, <code>1174</code>, <code>1177</code>, <code>1178</code>, <code>1179</code>) в драйверах АТОЛ и Штрих-М.</td><td>54-ФЗ · АТОЛ ДТО 10</td></tr>
-        <tr><td><code>STD-05</code></td><td>Контроль размера QR ≥ 20×20 мм при печати (<code>PrintSbpQr</code>) и алерты в <code>/api/alerts</code> при устаревшем ФФД (&lt; 1.2) или прошивке без НДС 22%.</td><td>Приказы ФНС 236@ и 1050@</td></tr>
+        <tr><td><code>STD-01</code></td><td>Передача <b>тега 1011</b> (часовая зона) и <b>тега 2040</b> (номер ФД чека) в уведомлениях по маркировке, проверка обязательных тегов <code>1125</code>, <code>1187</code>, <code>1008</code> для интернет-расчётов.</td><td class="src">Приказ ФНС ЕД-7-20/236@</td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Готово</span><span class="ver">v0.6.0</span></td></tr>
+        <tr><td><code>STD-02</code></td><td>Автозаполнение тегов безналичной оплаты <code>1234</code>, <code>1235</code>, <code>1082</code>, <code>1236</code>, <code>1237</code>, <code>1238</code> (карта, СБП, RRN) из ответов INPAS и Сбербанка.</td><td class="src">Приказ ФНС ЕД-7-20/236@</td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Готово</span><span class="ver">v0.6.0</span></td></tr>
+        <tr><td><code>STD-03</code></td><td><b>Проверка маркировки с резервными каналами</b>: онлайн CDN (≤ 1,5 с) → ТС ПИоТ → Локальный модуль ЧЗ. Мастер находит локальный модуль сам.</td><td class="src">ПП РФ № 1944 / № 303 / № 515</td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Готово</span><span class="ver">v0.6.0</span></td></tr>
+        <tr><td><code>STD-04</code></td><td><b>Чеки коррекции ФФД 1.2</b> (теги <code>1173</code>, <code>1174</code>, <code>1177</code>, <code>1178</code>, <code>1179</code>) в драйверах АТОЛ и Штрих-М.</td><td class="src">54-ФЗ · АТОЛ ДТО 10</td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Готово</span><span class="ver">v0.6.0</span></td></tr>
+        <tr><td><code>STD-05</code></td><td>Печать QR не меньше 20×20 мм и предупреждения, если на кассе старый ФФД (&lt; 1.2) или прошивка без НДС 22%.</td><td class="src">Приказы ФНС 236@ и 1050@</td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Готово</span><span class="ver">v0.6.0</span></td></tr>
+        <tr><td><code>OPS-01</code></td><td><b>Автоматические проверки и сборка релизов</b> для Windows и Linux с контрольными суммами и подписью.</td><td class="src">Инфраструктура</td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Готово</span><span class="ver">v0.7.0</span></td></tr>
+        <tr><td><code>OPS-03</code></td><td>Проверка конфликта порта 5893 при установке и освобождение порта с согласия пользователя.</td><td class="src">Эксплуатация</td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Готово</span><span class="ver">v0.8.0</span></td></tr>
+        <tr><td><code>SEC-01</code></td><td><b>Защита локального API</b>: по умолчанию доступ только с этого компьютера, расширение браузера принимает команды только от разрешённых страниц.</td><td class="src">Ревью безопасности</td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Готово</span><span class="ver">v0.7.0</span></td></tr>
+        <tr><td><code>SEC-02</code></td><td>Библиотеки касс и пинпада загружаются только из системных каталогов. Локальный HTTPS-сертификат ограничен localhost, срок 2 года.</td><td class="src">Ревью безопасности</td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Готово</span><span class="ver">v0.7.0</span></td></tr>
+        <tr><td><code>SEC-03</code></td><td>Обновление ставится только после сверки SHA-256 и криптоподписи Ed25519.</td><td class="src">Ревью безопасности</td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Готово</span><span class="ver">v0.9.4</span></td></tr>
+        <tr><td><code>FIS-01</code></td><td><b>Защита от двойного чека и двойного списания</b>: при неясном исходе программа просит сверку, одобренная банком оплата переживает перезапуск.</td><td class="src">Ревью фискального ядра</td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Готово</span><span class="ver">v0.7.0</span></td></tr>
+        <tr><td><code>FIS-02</code></td><td>Деньги в целых копейках, отрицательные суммы отклоняются до терминала, все проверки чека — до оплаты.</td><td class="src">Ревью фискального ядра</td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Готово</span><span class="ver">v0.7.0</span></td></tr>
+        <tr><td><code>UX-01</code></td><td>Кнопка <b>«Собрать диагностический ZIP»</b>: обезличенные логи, настройки и версии драйверов в один клик.</td><td class="src">Поддержка</td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Готово</span><span class="ver">v0.7.1</span></td></tr>
+        <tr><td><code>UX-03</code></td><td>Обезличенный диагностический снимок при повторных сбоях устройства.</td><td class="src">Поддержка</td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Готово</span><span class="ver">v0.8.2</span></td></tr>
+        <tr><td><code>API-01</code></td><td>Стабильный контракт OpenAPI 3.1 <code>v1</code> и тесты обратной совместимости <code>/Execute</code>.</td><td class="src">Архитектура</td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Готово</span><span class="ver">v0.7.1</span></td></tr>
+        <tr><td><code>LNX-01</code></td><td>Готовые пакеты для <b>Linux POS</b> (<code>.deb</code>, <code>.rpm</code>) с доступом к USB-кассам без <code>root</code>.</td><td class="src">Linux POS</td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Готово</span><span class="ver">v0.7.1</span></td></tr>
+        <tr><td><code>FLT-01</code></td><td><a href="/fleet">OpenKKM Fleet</a> — мониторинг парка касс: уведомления по e-mail, точки, группы и окна обновлений без перезапуска, групповые операции.</td><td class="src">Сетевой ритейл</td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Готово</span><span class="ver">v0.9.3</span></td></tr>
       </tbody>
     </table>
-  </div>
+  </section>
 
-  <div class="milestone">
+  <section class="milestone" id="check">
     <div class="ms-head">
-      <h3>Этап 2 · v0.7.0 — CI/CD, подпись кода Windows и полевая обкатка новых драйверов</h3>
-      <span class="badge p0">Приоритет P1</span>
+      <h2>Код готов, ждёт проверки <small>· 9</small></h2>
+      <p>Функции уже есть в программе, но ещё не подтверждены на реальном оборудовании или с банком.</p>
     </div>
     <table>
-      <thead><tr><th style="width:90px">ID</th><th>Задача</th><th style="width:170px">Источник</th></tr></thead>
+      <thead><tr><th class="c-id" scope="col">ID</th><th scope="col">Задача</th><th class="c-src" scope="col">Источник</th><th class="c-st" scope="col">Статус</th></tr></thead>
       <tbody>
-        <tr><td><code>OPS-01</code></td><td><b>GitHub Actions CI/CD</b>: проверки <code>clippy</code>/<code>test</code> на Windows и Ubuntu, сборка Linux под glibc 2.28, релиз по тегу <code>v*</code> с <code>SHA256SUMS.txt</code> и подписью. <b>Выполнено в v0.7.0</b>, работает на каждом PR и релизе.</td><td>Инфраструктура</td></tr>
-        <tr><td><code>SEC-01</code></td><td><b>Защита локального API</b>: Origin/CORS (пустой список — только этот компьютер), проверка Host, CSRF-токен веб-панели, расширение браузера принимает команды только от разрешённых страниц. <b>Выполнено в v0.7.0.</b></td><td>Ревью безопасности</td></tr>
-        <tr><td><code>SEC-02</code></td><td>Нативные библиотеки ККТ и пинпада — только из системных каталогов; локальный HTTPS-сертификат ограничен localhost, срок 2 года. <b>Выполнено в v0.7.0.</b></td><td>Ревью безопасности</td></tr>
-        <tr><td><code>SEC-03</code></td><td>Обязательная сверка SHA-256 и криптоподписи Ed25519 (<code>SHA256SUMS.txt.sig</code>): ключ в CI с <code>v0.9.3</code>, публичный ключ встроен в бинарник fail-closed в <code>v0.9.4</code>. <span class="badge ok">Выполнено в v0.9.4</span></td><td>Ревью безопасности</td></tr>
-        <tr><td><code>FIS-01</code></td><td><b>Защита от двойного чека и двойного списания</b>: неизвестный исход отдаётся как «выполняется — требуется сверка», оплата, одобренная банком, переживает перезапуск, сверка АТОЛ по номеру ФД, Штрих-М без повторной отправки команды. <b>Выполнено в v0.7.0.</b></td><td>Ревью фискального ядра</td></tr>
-        <tr><td><code>FIS-02</code></td><td>Деньги в целых копейках, отрицательные суммы отклоняются до терминала, все проверки чека — до оплаты. <b>Выполнено в v0.7.0.</b></td><td>Ревью фискального ядра</td></tr>
-        <tr><td><code>LNX-02</code></td><td><b>Linux / Astra Linux</b>: systemd-юнит, udev-правила, установщик, корректная остановка, режим ЗПС. <b>Выполнено в v0.7.0</b>, ждёт проверки на Astra.</td><td>Эксплуатация</td></tr>
-        <tr><td><code>HW-05</code></td><td>Проверка исправлений v0.7.0 на реальном оборудовании: ставки НДС и маркировка Штрих-М, сверка АТОЛ, Сбербанк <code>pilot_nt</code>, сверка INPAS.</td><td>Ревью v0.7.0</td></tr>
-        <tr><td><code>OPS-02</code></td><td><b>Подпись кода Windows (Authenticode / Trusted Signing)</b> — запуск на новых ПК без предупреждения SmartScreen.</td><td>UX установки</td></tr>
-        <tr><td><code>HW-01</code></td><td><b>Штрих-М / POScenter ФФД 1.2</b>: полная проверка кодов маркировки через ФН-М (<code>0xFF 0x67</code>–<code>0x69</code>, теги <code>1260</code>/<code>1265</code>/<code>2107</code>) и проверка на реальной кассе.</td><td>Протокол Штрих-М</td></tr>
-        <tr><td><code>HW-02</code></td><td>Полевая проверка драйвера <b>Сбербанк <code>pilot_nt</code></b> на реальном пинпаде (оплата, возврат, сверка, СБП).</td><td>UPOS / pilot_nt</td></tr>
-        <tr><td><code>OPS-03</code></td><td>Проверка конфликта порта 5893 при установке и освобождение порта с согласия пользователя. <span class="badge ok">Выполнено в v0.8.0</span></td><td>Эксплуатация</td></tr>
-        <tr><td><code>UX-03</code></td><td>Обезличенный диагностический снимок при повторных сбоях устройства. <span class="badge ok">Выполнено в v0.8.2</span></td><td>Поддержка</td></tr>
-        <tr><td><code>UX-02</code></td><td>Порядок действий в ошибках терминалов INPAS и Сбербанка, кнопка «Перезапустить связь с терминалом», перезагрузка ККТ АТОЛ и Штрих-М командой <code>RestartKKT</code>. <span class="badge ok">Выполнено в v0.8.3</span></td><td>Обращения точек</td></tr>
-        <tr><td><code>HW-03</code></td><td><b>АТОЛ ДТО 10</b>: прямая интеграция с ТС ПИоТ, объёмно-сортовой учёт и расширенная диагностика ошибок ИС МП. <span class="badge ok">Частично в v0.9.0</span>: расшифровка ошибок маркировки и тега 2106, тесты ОСУ и возврата КМ.</td><td>integration.atol.ru</td></tr>
+        <tr><td><code>HW-01</code></td><td><b>Штрих-М / POScenter, ФФД 1.2</b>: проверка кодов маркировки через ФН-М.<p class="check"><b>Осталось проверить:</b> маркировку и перезагрузку на реальной кассе.</p></td><td class="src">Протокол Штрих-М</td><td><span class="badge warn"><svg><use href="#i-wait"/></svg>Ждёт проверки</span><span class="ver">Код в v0.7.0</span></td></tr>
+        <tr><td><code>HW-02</code></td><td>Драйвер <b>Сбербанк <code>pilot_nt</code></b>.<p class="check"><b>Осталось проверить:</b> оплату, возврат, сверку, СБП и восстановление связи на реальном пинпаде.</p></td><td class="src">UPOS / pilot_nt</td><td><span class="badge warn"><svg><use href="#i-wait"/></svg>Ждёт проверки</span><span class="ver">Код в v0.5.0</span></td></tr>
+        <tr><td><code>HW-03</code></td><td><b>АТОЛ ДТО 10</b>: расшифровка ошибок маркировки, объёмно-сортовой учёт и возврат маркированного товара. Прямая работа драйвера с ТС ПИоТ в открытых документах АТОЛ не описана, коды проверяет сервер OpenKKM.<p class="check"><b>Осталось проверить:</b> продажу и возврат маркированного товара на кассе.</p></td><td class="src">integration.atol.ru</td><td><span class="badge warn"><svg><use href="#i-wait"/></svg>Ждёт проверки</span><span class="ver">Код в v0.9.0</span></td></tr>
+        <tr><td><code>HW-04</code></td><td><b>АТОЛ Онлайн v5</b> и <b>Дримкас Вики Принт / Пирит</b>. От производителя Дримкас нужны данные о новых ставках НДС и тегах <code>1125</code>, <code>1234</code>–<code>1238</code>.<p class="check"><b>Осталось проверить:</b> АТОЛ Онлайн на тестовом контуре, Дримкас на реальной кассе.</p></td><td class="src">Запросы точек</td><td><span class="badge warn"><svg><use href="#i-wait"/></svg>Ждёт проверки</span><span class="ver">Код в v0.8.0 и v0.9.5</span></td></tr>
+        <tr><td><code>HW-05</code></td><td>Исправления драйверов касс и терминалов из v0.7.0.<p class="check"><b>Осталось проверить:</b> ставки НДС и маркировку Штрих-М, сверку АТОЛ, отмену в Сбербанке и сверку INPAS.</p></td><td class="src">Ревью v0.7.0</td><td><span class="badge warn"><svg><use href="#i-wait"/></svg>Ждёт проверки</span><span class="ver">Код в v0.7.0</span></td></tr>
+        <tr><td><code>LNX-02</code></td><td><b>Linux / Astra Linux</b>: служба, установщик, корректная остановка и режим замкнутой программной среды.<p class="check"><b>Осталось проверить:</b> установку и работу на живой Astra Linux.</p></td><td class="src">Эксплуатация</td><td><span class="badge warn"><svg><use href="#i-wait"/></svg>Ждёт проверки</span><span class="ver">Код в v0.7.0</span></td></tr>
+        <tr><td><code>UX-02</code></td><td>Порядок действий в ошибках терминалов, кнопка <b>«Перезапустить связь с терминалом»</b>, перезагрузка касс АТОЛ и Штрих-М.<p class="check"><b>Осталось проверить:</b> перезапуск на терминалах и кассах обеих марок.</p></td><td class="src">Обращения точек</td><td><span class="badge warn"><svg><use href="#i-wait"/></svg>Ждёт проверки</span><span class="ver">Код в v0.8.3</span></td></tr>
+        <tr><td><code>PAY-01</code></td><td><b>Оплата по СБП</b>: QR через Райффайзенбанк или Точка Банк, экран покупателя, печать QR и автоматический чек после оплаты.<p class="check"><b>Осталось проверить:</b> оплату с настоящими банками и чек на реальной кассе.</p></td><td class="src">sbp.nspk.ru</td><td><span class="badge warn"><svg><use href="#i-wait"/></svg>Ждёт проверки</span><span class="ver">Код в v0.9.3</span></td></tr>
+        <tr><td><code>PAY-02</code></td><td><b>Цифровой рубль</b>: сумма в теге <code>1081</code>, сведения об оплате в тегах <code>1234</code> и <code>1235</code>.<p class="check"><b>Осталось проверить:</b> чек на реальной кассе и код способа оплаты, когда ФНС опубликует перечень.</p></td><td class="src">Приказ ФНС 236@</td><td><span class="badge warn"><svg><use href="#i-wait"/></svg>Ждёт проверки</span><span class="ver">Код в v0.8.0</span></td></tr>
       </tbody>
     </table>
-  </div>
+  </section>
 
-  <div class="milestone">
+  <section class="milestone" id="todo">
     <div class="ms-head">
-      <h3>Этап 3 · v0.8.0 — СБП B2C, цифровой рубль и расширение парка ККТ</h3>
-      <span class="badge muted">Приоритет P2</span>
+      <h2>Ещё не сделано <small>· 2</small></h2>
+      <p>До версии 1.0.0 остаются эти две задачи и проверки из предыдущей группы.</p>
     </div>
     <table>
-      <thead><tr><th style="width:90px">ID</th><th>Задача</th><th style="width:170px">Источник</th></tr></thead>
+      <thead><tr><th class="c-id" scope="col">ID</th><th scope="col">Задача</th><th class="c-src" scope="col">Источник</th><th class="c-st" scope="col">Статус</th></tr></thead>
       <tbody>
-        <tr><td><code>PAY-01</code></td><td>НСПК СБП B2C. Динамический QR через Райффайзенбанк, Точка Банк или эмулятор, экран покупателя /sbp-display, печать QR ≥ 20×20 мм, опрос статуса и автофискализация по ФФД 1.2 с тегами 1234, 1235, 1082, 1236=2 и 1237 (trxId или qrcId). <span class="badge ok">Выполнено в v0.9.3</span></td><td>sbp.nspk.ru</td></tr>
-        <tr><td><code>PAY-02</code></td><td><b>Цифровой рубль</b>: сумма в теге <code>1081</code>, сведения об оплате <code>1234</code>/<code>1235</code>. <span class="badge ok">Выполнено в v0.8.0</span></td><td>Приказ ФНС 236@</td></tr>
-        <tr><td><code>HW-04</code></td><td>АТОЛ Онлайн v5 (v0.8.0) и Дримкас Вики Принт / Пирит (v0.9.5). Встроенный Rust-драйвер Дримкас реализован по официальной спецификации и ждёт полевой обкатки на ККТ. Меркурий в бэклоге.</td><td>Запросы точек</td></tr>
-        <tr><td><code>UX-01</code></td><td>Кнопка <b>«Собрать диагностический ZIP»</b> (обезличенные логи, конфиг, версии драйверов) в 1 клик. <span class="badge ok">Выполнено в v0.7.1</span></td><td>Поддержка</td></tr>
+        <tr><td><code>OPS-02</code></td><td><b>Цифровая подпись программы для Windows</b> — запуск на новых ПК без предупреждения SmartScreen.</td><td class="src">UX установки</td><td><span class="badge muted"><svg><use href="#i-todo"/></svg>Не сделано</span></td></tr>
+        <tr><td><code>HW-06</code></td><td><b>Кассы Меркурий</b>: драйвер и подключение.</td><td class="src">Запросы точек</td><td><span class="badge muted"><svg><use href="#i-todo"/></svg>Не сделано</span></td></tr>
       </tbody>
     </table>
-  </div>
-
-  <div class="milestone">
-    <div class="ms-head">
-      <h3>Этап 4 · v1.0.0 — Стабильный LTS, Linux POS и управление сетью точек</h3>
-      <span class="badge ok">LTS-веха · P3</span>
-    </div>
-    <table>
-      <thead><tr><th style="width:90px">ID</th><th>Задача</th><th style="width:170px">Источник</th></tr></thead>
-      <tbody>
-        <tr><td><code>API-01</code></td><td>Заморозка OpenAPI 3.1 контракта <code>v1</code> + контрактные тесты обратной совместимости <code>/Execute</code>. <span class="badge ok">Выполнено в v0.7.1</span></td><td>Архитектура</td></tr>
-        <tr><td><code>LNX-01</code></td><td>Готовые пакеты для <b>Linux POS</b> (<code>.deb</code>, <code>.rpm</code>, <code>systemd</code>, <code>udev</code>-правила без <code>root</code>). <span class="badge ok">Выполнено в v0.7.1</span></td><td>Linux POS</td></tr>
-        <tr><td><code>FLT-01</code></td><td><a href="/fleet">OpenKKM Fleet</a>. Уведомления по e-mail через SMTP, изменение точек, групп и окон без перезапуска, групповые операции и пакеты .deb и .rpm для openkkm-fleet. <span class="badge ok">Выполнено в v0.9.3</span></td><td>Сетевой ритейл</td></tr>
-      </tbody>
-    </table>
-  </div>
+  </section>
 
   <h2>Реестр официальных источников</h2>
-  <p class="sub">Полная таблица соответствия и журнал ежемесячных аудитов ведутся в <a href="https://github.com/matacoder/openkkm/blob/main/docs/STANDARDS.md" target="_blank">docs/STANDARDS.md</a>.</p>
+  <p class="sub">Требования берутся из приказов ФНС, правил маркировки и документации производителей. Источники проверяются каждое 1-е число месяца.</p>
+
+  <div class="audit-banner">
+    <dl class="dates">
+      <div><dt>Последний полный аудит</dt><dd>2026-12-23</dd></div>
+      <div><dt>Последняя внеплановая проверка</dt><dd>2026-12-30</dd></div>
+    </dl>
+    <a class="btn" href="https://github.com/matacoder/openkkm/blob/main/docs/STANDARDS.md#4-журнал-аудитов-стандартов" target="_blank">Журнал аудитов ↗</a>
+  </div>
 
   <div class="src-grid">
     <div class="src-card">
       <span class="badge p0">Законодательство РФ</span>
       <h3>ФНС России · 54-ФЗ и ФФД 1.2</h3>
       <p>Приказы ЕД-7-20/662@, ЕД-7-20/236@ (теги 1011, 2040, 1234–1238, шрифт ≥ 2 мм и QR ≥ 20×20 мм) и ЕД-7-20/1050@ (НДС 22%, УСН 5/7%, единый ФФД 1.2).</p>
-      <div class="src-links">
-        <a href="https://www.nalog.gov.ru/rn77/taxation/reference_work/newkkt/" target="_blank">nalog.gov.ru (ККТ) ↗</a>
-        <a href="https://kkt-online.nalog.gov.ru/" target="_blank">Реестр ККТ и ФН ↗</a>
-      </div>
+      <div class="src-links"><a href="https://www.nalog.gov.ru/rn77/taxation/reference_work/newkkt/" target="_blank">nalog.gov.ru (ККТ) ↗</a><a href="https://kkt-online.nalog.gov.ru/" target="_blank">Реестр ККТ и ФН ↗</a></div>
     </div>
-
     <div class="src-card">
       <span class="badge p0">Маркировка</span>
       <h3>ЦРПТ «Честный ЗНАК» · ЛМ ЧЗ и ТС ПИоТ</h3>
       <p>Постановления № 1944, № 303, № 515: Разрешительный режим (онлайн CDN ≤ 1,5 с + офлайн Локальный модуль ЧЗ на <code>localhost:5995</code>), ТС ПИоТ, теги 1260/1265.</p>
-      <div class="src-links">
-        <a href="https://xn--80ajghhoc2aj1c8b.xn--p1ai/" target="_blank">честныйзнак.рф ↗</a>
-        <a href="https://markirovka.ru/" target="_blank">markirovka.ru ↗</a>
-      </div>
+      <div class="src-links"><a href="https://xn--80ajghhoc2aj1c8b.xn--p1ai/" target="_blank">честныйзнак.рф ↗</a><a href="https://markirovka.ru/" target="_blank">markirovka.ru ↗</a></div>
     </div>
-
     <div class="src-card">
-      <span class="badge ok">Производители ККТ</span>
-      <h3>АТОЛ ДТО 10 и Штрих-М / POScenter</h3>
-      <p>Официальный портал интеграции АТОЛ (<code>fptr10</code> JSON API, ФФД 1.2) и открытый репозиторий/протокол ККТ с ФН от Штрих-М.</p>
-      <div class="src-links">
-        <a href="https://integration.atol.ru/" target="_blank">integration.atol.ru ↗</a>
-        <a href="https://github.com/shtrih-m/fr_drv_ng" target="_blank">github.com/shtrih-m ↗</a>
-      </div>
+      <span class="badge p0">Производители ККТ</span>
+      <h3>АТОЛ, АТОЛ Онлайн, Штрих-М и Дримкас</h3>
+      <p>Портал интеграции АТОЛ (ДТО 10, ФФД 1.2), протокол АТОЛ Онлайн API v5, открытый протокол Штрих-М / POScenter и спецификация Дримкас Вики Принт / Пирит.</p>
+      <div class="src-links"><a href="https://integration.atol.ru/" target="_blank">integration.atol.ru ↗</a><a href="https://atol.online/api_v5" target="_blank">atol.online ↗</a><a href="https://github.com/shtrih-m/fr_drv_ng" target="_blank">github.com/shtrih-m ↗</a><a href="https://github.com/dreamkas/pirit_documentation" target="_blank">github.com/dreamkas ↗</a></div>
     </div>
-
     <div class="src-card">
-      <span class="badge ok">Эквайринг, СБП и периферия</span>
+      <span class="badge p0">Эквайринг, СБП и периферия</span>
       <h3>INPAS, Сбербанк, НСПК СБП и GS1</h3>
       <p>Протоколы INPAS SmartSale, Сбербанк UPOS/<code>pilot_nt</code>, стандарты платёжных QR-кодов НСПК СБП и спецификация GS1 DataMatrix.</p>
-      <div class="src-links">
-        <a href="https://www.inpas.ru/" target="_blank">inpas.ru ↗</a>
-        <a href="https://sbp.nspk.ru/" target="_blank">sbp.nspk.ru ↗</a>
-        <a href="https://www.gs1.org/standards/barcodes/datamatrix" target="_blank">GS1 DataMatrix ↗</a>
-      </div>
+      <div class="src-links"><a href="https://www.inpas.ru/" target="_blank">inpas.ru ↗</a><a href="https://sbp.nspk.ru/" target="_blank">sbp.nspk.ru ↗</a><a href="https://www.gs1.org/standards/barcodes/datamatrix" target="_blank">GS1 DataMatrix ↗</a></div>
     </div>
   </div>
 

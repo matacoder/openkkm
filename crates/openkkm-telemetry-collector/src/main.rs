@@ -1175,6 +1175,197 @@ mod tests {
         Ok(())
     }
 
+    const ROADMAP_MD: &str = include_str!("../../../docs/ROADMAP.md");
+    const STANDARDS_MD: &str = include_str!("../../../docs/STANDARDS.md");
+
+    /// Группы плана: якорь на сайте, заголовок в `docs/ROADMAP.md`, подпись статуса.
+    const ROADMAP_GROUPS: [(&str, &str, &str); 3] = [
+        ("done", "Готово", "Готово"),
+        ("check", "Код готов, ждёт проверки", "Ждёт проверки"),
+        ("todo", "Ещё не сделано", "Не сделано"),
+    ];
+
+    /// Задача плана в виде, общем для сайта и репозитория.
+    #[derive(Debug, PartialEq)]
+    struct RoadmapTask {
+        group: &'static str,
+        /// Версии, в которых вышла задача или её код.
+        versions: Vec<String>,
+        /// Что осталось проверить; пусто, если проверка не нужна.
+        check: String,
+    }
+
+    type RoadmapTasks = std::collections::BTreeMap<String, RoadmapTask>;
+
+    fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
+        Some(text.split_once(start)?.1.split_once(end)?.0)
+    }
+
+    fn versions(text: &str) -> Vec<String> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
+            .filter(|word| word.starts_with('v') && word.contains('.'))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn add_task(tasks: &mut RoadmapTasks, id: &str, task: RoadmapTask) -> Result<(), String> {
+        match tasks.insert(id.to_owned(), task) {
+            Some(_) => Err(format!("Задача {id} встречается дважды")),
+            None => Ok(()),
+        }
+    }
+
+    fn site_roadmap(html: &str) -> Result<RoadmapTasks, String> {
+        let mut tasks = RoadmapTasks::new();
+        for (group, _, label) in ROADMAP_GROUPS {
+            let section = between(html, &format!(r#"id="{group}">"#), "</section>")
+                .ok_or_else(|| format!("На сайте нет группы {group}"))?;
+            for row in section.split("<tr><td>").skip(1) {
+                let id = between(row, "<code>", "</code>").ok_or("Строка без номера задачи")?;
+                if !row.contains(&format!("</svg>{label}</span>")) {
+                    return Err(format!("У задачи {id} на сайте нет статуса «{label}»"));
+                }
+                let task = RoadmapTask {
+                    group,
+                    versions: between(row, r#"<span class="ver">"#, "</span>")
+                        .map(versions)
+                        .unwrap_or_default(),
+                    check: between(row, "<b>Осталось проверить:</b>", "</p>")
+                        .unwrap_or_default()
+                        .trim()
+                        .trim_end_matches('.')
+                        .to_owned(),
+                };
+                add_task(&mut tasks, id, task)?;
+            }
+        }
+        // Строка вне трёх групп не должна остаться незамеченной.
+        if html.matches("<tr><td>").count() != tasks.len() {
+            return Err("На сайте есть задачи вне групп".into());
+        }
+        Ok(tasks)
+    }
+
+    fn repo_roadmap(markdown: &str) -> Result<RoadmapTasks, String> {
+        // В Windows git может выдать файл с переносами CRLF.
+        let markdown = markdown.replace("\r\n", "\n");
+        let mut tasks = RoadmapTasks::new();
+        for (group, title, label) in ROADMAP_GROUPS {
+            let section = between(&markdown, &format!("\n## {title}\n"), "\n## ")
+                .ok_or_else(|| format!("В ROADMAP.md нет раздела «{title}»"))?;
+            for row in section.lines().filter(|line| line.starts_with("| **")) {
+                let cells: Vec<&str> = row.trim_matches('|').split('|').map(str::trim).collect();
+                let id = cells[0].trim_matches('*');
+                let status = cells[cells.len() - 1];
+                if !status.contains(label) {
+                    return Err(format!("У задачи {id} в ROADMAP.md нет статуса «{label}»"));
+                }
+                let check = if group == "check" { cells[2] } else { "" };
+                let task = RoadmapTask {
+                    group,
+                    versions: versions(status),
+                    check: check.to_owned(),
+                };
+                add_task(&mut tasks, id, task)?;
+            }
+        }
+        if markdown.matches("\n| **").count() != tasks.len() {
+            return Err("В ROADMAP.md есть задачи вне групп".into());
+        }
+        Ok(tasks)
+    }
+
+    #[test]
+    fn roadmap_page_matches_repository() -> Result<(), String> {
+        let site = site_roadmap(ROADMAP_HTML)?;
+        let repo = repo_roadmap(ROADMAP_MD)?;
+        assert_eq!(site, repo);
+        for (group, title, _) in ROADMAP_GROUPS {
+            let count = site.values().filter(|task| task.group == group).count();
+            assert!(count > 0, "{group}");
+            // Числа в итогах и заголовках считаются вручную, поэтому тоже сверяются.
+            assert!(
+                ROADMAP_HTML.contains(&format!(
+                    r##"href="#{group}"><strong>{count}</strong><span>{title}</span>"##
+                )),
+                "Итог на сайте: {title}"
+            );
+            assert!(
+                ROADMAP_HTML.contains(&format!("<h2>{title} <small>· {count}</small></h2>")),
+                "Заголовок на сайте: {title}"
+            );
+            let link = format!("[{title}](");
+            let total = ROADMAP_MD.lines().find(|line| line.contains(&link));
+            assert!(
+                total.is_some_and(|line| line.ends_with(&format!("| {count} |"))),
+                "Итог в ROADMAP.md: {title}"
+            );
+        }
+        for (id, task) in &site {
+            assert_eq!(task.versions.is_empty(), task.group == "todo", "{id}");
+            assert_eq!(task.check.is_empty(), task.group != "check", "{id}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn roadmap_check_catches_differences() -> Result<(), String> {
+        let repo = repo_roadmap(ROADMAP_MD)?;
+        let row = ROADMAP_HTML
+            .lines()
+            .find(|line| line.contains("<code>OPS-02</code>"))
+            .ok_or("Нет строки OPS-02")?;
+        // Задача пропала.
+        assert_ne!(site_roadmap(&ROADMAP_HTML.replace(row, ""))?, repo);
+        // Задача повторилась.
+        assert!(site_roadmap(&ROADMAP_HTML.replace(row, &format!("{row}\n{row}"))).is_err());
+        // Задача оказалась в другой группе.
+        let moved = ROADMAP_HTML
+            .replace(r#"id="done""#, r#"id="tmp""#)
+            .replace(r#"id="todo""#, r#"id="done""#)
+            .replace(r#"id="tmp""#, r#"id="todo""#);
+        assert!(site_roadmap(&moved).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn roadmap_check_accepts_windows_line_endings() -> Result<(), String> {
+        let lf = ROADMAP_MD.replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(repo_roadmap(&crlf)?, repo_roadmap(&lf)?);
+        Ok(())
+    }
+
+    #[test]
+    fn roadmap_audit_dates_match_standards() -> Result<(), String> {
+        for (site_label, repo_label) in [
+            (
+                "Последний полный аудит",
+                "**Последний полный аудит стандартов:** `",
+            ),
+            (
+                "Последняя внеплановая проверка",
+                "**Последняя внеплановая проверка источников:** `",
+            ),
+        ] {
+            let start = format!("<dt>{site_label}</dt><dd>");
+            let site = between(ROADMAP_HTML, &start, "</dd>");
+            assert!(site.is_some(), "{site_label}");
+            assert_eq!(site, between(STANDARDS_MD, repo_label, "`"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn landing_menu_shows_roadmap_third() -> Result<(), String> {
+        let menu = between(LANDING_HTML, r#"<div class="nav-links">"#, "</div>")
+            .ok_or("Нет меню на главной")?;
+        let third = menu.split("<a ").nth(3).ok_or("Мало ссылок")?;
+        assert!(third.contains(r#"href="/roadmap""#));
+        assert!(!LANDING_HTML.contains(".nav-links{display:none}"));
+        Ok(())
+    }
+
     const TEST_TOKEN: &str = "test-dashboard-token-0123456789";
 
     fn test_state(data_file: PathBuf) -> CollectorState {
