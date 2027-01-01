@@ -53,6 +53,9 @@ jobs:
       - name: check-packaging.sh
         run: sh packaging/linux/check-packaging.sh
 
+      - name: check-packaging.sh сервера парка
+        run: sh packaging/fleet/check-packaging.sh
+
   # Сервер парка (docs/FLEET.md) публикуется в релизе: выпускная сборка для Windows так же,
   # как в release.yml (Linux — в задаче linux-glibc228).
   fleet-windows:
@@ -159,12 +162,19 @@ jobs:
       - name: Переименование
         run: |
           cp "target/$TARGET/release/openkkm-server" openkkm-server-linux-x86_64
-          "target/$TARGET/release/openkkm-fleet-server" --version
+          cp "target/$TARGET/release/openkkm-fleet-server" openkkm-fleet-server-linux-x86_64
+          ./openkkm-fleet-server-linux-x86_64 --version
 
       - uses: actions/upload-artifact@v4
         with:
           name: openkkm-server-linux-x86_64
           path: openkkm-server-linux-x86_64
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openkkm-fleet-server-linux-x86_64
+          path: openkkm-fleet-server-linux-x86_64
           retention-days: 14
 
   # Пакеты .deb и .rpm из бинарника glibc 2.28: сборка, разбор и lintian. Пакет «прежней
@@ -179,6 +189,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: openkkm-server-linux-x86_64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: openkkm-fleet-server-linux-x86_64
 
       - name: Инструменты (rpm, lintian)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm lintian binutils
@@ -202,6 +216,21 @@ jobs:
       - name: Разбор .rpm
         run: |
           RPM="pkg/new/openkkm-${VERSION}-1.x86_64.rpm"
+          rpm -qip "$RPM"
+          rpm -qlp "$RPM"
+          rpm -qp --requires "$RPM"
+          rpm -qp --scripts "$RPM"
+
+      # Отдельный каталог pkg/fleet: проверка установки берёт пакеты кассы из pkg/old и pkg/new.
+      - name: Пакеты сервера парка
+        run: |
+          chmod 0755 openkkm-fleet-server-linux-x86_64
+          sh scripts/build-fleet-packages.sh openkkm-fleet-server-linux-x86_64 "$VERSION" pkg/fleet
+          DEB="pkg/fleet/openkkm-fleet_${VERSION}_amd64.deb"
+          dpkg-deb --info "$DEB"
+          dpkg-deb --contents "$DEB"
+          lintian --fail-on error --tag-display-limit 0 "$DEB"
+          RPM="pkg/fleet/openkkm-fleet-${VERSION}-1.x86_64.rpm"
           rpm -qip "$RPM"
           rpm -qlp "$RPM"
           rpm -qp --requires "$RPM"

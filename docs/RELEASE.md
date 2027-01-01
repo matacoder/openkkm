@@ -23,25 +23,44 @@
    cargo test --workspace
    ```
    Те же проверки выполняет задание `verify` в `release.yml` — без них сборка релиза не начнётся.
-3. Заметки к релизу написаны на русском языке.
-4. Обязательные законодательные изменения (P0) выходят не позднее чем за 30 дней до
+3. Описание релиза на русском языке лежит в `docs/releases/vX.Y.Z.md` (см. ниже).
+4. Номер версии и текст о выпуске обновлены в `docs/ROADMAP.md`, на странице `/roadmap`,
+   в `llms.txt`, `llms-full.txt` и в шапке программы (`crates/openkkm-server/src/ui.rs`).
+   Расхождение с `Cargo.toml` находит `cargo test --workspace`.
+5. Секрет `UPDATE_SIGNING_KEY` задан в настройках репозитория: без него релиз не публикуется.
+6. Номер версии новый. Уже отправленные теги не переставляются: установленные программы не
+   увидят обновление.
+7. Обязательные законодательные изменения (P0) выходят не позднее чем за 30 дней до
    вступления нормы в силу (см. [`docs/ROADMAP.md`](ROADMAP.md)).
+
+## Описание релиза
+
+Файл `docs/releases/vX.Y.Z.md` целиком становится описанием релиза на GitHub. Каждый пункт
+«Что нового» начинается с `- ` в начале строки и занимает одну строку. Сайт показывает
+первые пять пунктов, поэтому главное пишите первым. Те же пункты стоят в карточке
+«Текущий релиз» на странице `/roadmap`, их совпадение проверяет тест сервера сайта.
+
+Проверка перед тегом: `sh scripts/check-release-notes.sh v0.9.8`. Её же выполняет задание
+`version`: нет файла или в нём нет ни одного пункта — сборка не начнётся.
 
 ## Как выпускается релиз
 
+Дождитесь зелёных проверок ветки `main` на GitHub, затем поставьте тег:
+
 ```sh
-git tag v0.9.7
-git push origin v0.9.7
+git tag v0.9.8
+git push origin v0.9.8
 ```
 
 Тег вида `vX.Y.Z` запускает `release.yml`:
 
 | Задание | Что делает |
 |---|---|
+| `version` | сверка тега с версией в `Cargo.toml` и проверка описания релиза |
 | `verify` | `cargo clippy … -D warnings` и `cargo test --workspace` на Windows и Ubuntu 22.04 |
 | `windows` | `cargo build --release` сервера и сервера парка, файлы `openkkm-server-windows-x86_64.exe` и `openkkm-fleet-server-windows-x86_64.exe` |
 | `linux` | проверка упаковки, `cargo zigbuild --release` сервера и сервера парка (`--target x86_64-unknown-linux-gnu.2.28`), проверка версии glibc обоих бинарников (не выше 2.28), бинарники и архив упаковки, пакеты `.deb` и `.rpm` (`scripts/build-linux-packages.sh` и `scripts/build-fleet-packages.sh`: nfpm фиксированной версии с проверкой SHA-256, `dpkg-deb`, `lintian`, `rpm -qip`) |
-| `publish` | `SHA256SUMS.txt`, подпись `SHA256SUMS.txt.sig` (если задан ключ), публикация в GitHub Releases |
+| `publish` | `SHA256SUMS.txt`, обязательная подпись `SHA256SUMS.txt.sig` (нет ключа — ошибка, релиз не выходит), публикация в GitHub Releases с описанием из `docs/releases/` |
 
 ### Имена файлов релиза
 
@@ -64,10 +83,10 @@ git push origin v0.9.7
 | `SHA256SUMS.txt` | контрольные суммы SHA-256 всех файлов выше |
 | `SHA256SUMS.txt.sig` | подпись Ed25519 файла `SHA256SUMS.txt` |
 
-С v0.9.3 задача `linux` запускает `sh packaging/fleet/check-packaging.sh` и собирает
-оба пакета сервера парка тем же nfpm с проверкой SHA-256. До публикации проверьте
-состав через `dpkg-deb --contents` и `rpm -qlp`, результат `lintian --fail-on error`
-и наличие обеих сумм в `SHA256SUMS.txt`. На тестовом парке проверьте установку,
+С v0.9.8 задача `linux` запускает `sh packaging/fleet/check-packaging.sh` и собирает
+оба пакета сервера парка тем же nfpm с проверкой SHA-256. Состав (`dpkg-deb --contents`,
+`rpm -qlp`) и `lintian --fail-on error` проверяются там же, а до тега — в CI на каждой
+ветке (`ci.yml`, задание `linux-packages`). На тестовом парке проверьте установку,
 `[notify.email]` через `test-notify`, ротацию токена и групповую паузу в панели
 или через `/api/v1/manage`. После перезапуска проверьте, что изменения сохранились.
 Команды установки и запросы приведены в [руководстве парка](FLEET.md).
@@ -83,11 +102,24 @@ git push origin v0.9.7
 2c91…7d3e  openkkm-fleet-server-windows-x86_64.exe
 6e05…a418  openkkm-fleet-server-linux-x86_64
 51c0…e7f2  openkkm-linux-x86_64-packaging.tar.gz
-9d4e…1b70  openkkm_0.9.7_amd64.deb
-a6f3…5c28  openkkm-0.9.7-1.x86_64.rpm
+9d4e…1b70  openkkm_0.9.8_amd64.deb
+a6f3…5c28  openkkm-0.9.8-1.x86_64.rpm
+e81b…3f46  openkkm-fleet_0.9.8_amd64.deb
+07c5…b92d  openkkm-fleet-0.9.8-1.x86_64.rpm
 ```
 
 Проверка вручную: `sha256sum -c SHA256SUMS.txt --ignore-missing`.
+
+### Проверки после публикации
+
+Отправленный тег ещё не означает готовый релиз. Когда `release.yml` завершится успешно:
+
+1. На странице релиза есть все файлы из таблицы выше, включая оба пакета `openkkm-fleet`.
+2. `sha256sum -c SHA256SUMS.txt` проходит, подпись `SHA256SUMS.txt.sig` верна (команда — в
+   разделе «Ручная подпись и проверка»).
+3. Описание на русском языке, на главной `openkkm.ru` виден блок «Что нового в vX.Y.Z».
+4. Кнопка «Скачать» на сайте отдаёт новую версию.
+5. Установленная программа по кнопке «Проверить обновления» находит новую версию.
 
 ### Подпись SHA256SUMS.txt.sig
 

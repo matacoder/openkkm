@@ -23,6 +23,9 @@ jobs:
       - name: Тег == v<версия из Cargo.toml>
         run: sh scripts/check-release-version.sh "$GITHUB_REF_NAME"
 
+      - name: Описание релиза docs/releases/<тег>.md
+        run: sh scripts/check-release-notes.sh "$GITHUB_REF_NAME"
+
   # Обязательные проверки перед релизом (AGENTS.md, п. 3): clippy и тесты.
   verify:
     name: Clippy и тесты (${{ matrix.os }})
@@ -94,7 +97,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev pkg-config binutils shellcheck
 
       - name: Проверка упаковки
-        run: sh packaging/linux/check-packaging.sh
+        run: |
+          sh packaging/linux/check-packaging.sh
+          sh packaging/fleet/check-packaging.sh
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -157,6 +162,17 @@ jobs:
           rpm -qip "openkkm-${VERSION}-1.x86_64.rpm"
           rpm -qlp "openkkm-${VERSION}-1.x86_64.rpm"
 
+      # Пакеты сервера парка — отдельные файлы openkkm-fleet*, тот же nfpm.
+      - name: Пакеты .deb и .rpm сервера парка
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          sh scripts/build-fleet-packages.sh openkkm-fleet-server-linux-x86_64 "$VERSION" .
+          dpkg-deb --info "openkkm-fleet_${VERSION}_amd64.deb"
+          dpkg-deb --contents "openkkm-fleet_${VERSION}_amd64.deb"
+          lintian --fail-on error --tag-display-limit 0 "openkkm-fleet_${VERSION}_amd64.deb"
+          rpm -qip "openkkm-fleet-${VERSION}-1.x86_64.rpm"
+          rpm -qlp "openkkm-fleet-${VERSION}-1.x86_64.rpm"
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux
@@ -166,6 +182,8 @@ jobs:
             openkkm-linux-x86_64-packaging.tar.gz
             openkkm_*_amd64.deb
             openkkm-*-1.x86_64.rpm
+            openkkm-fleet_*_amd64.deb
+            openkkm-fleet-*-1.x86_64.rpm
           if-no-files-found: error
 
   publish:
@@ -173,6 +191,9 @@ jobs:
     needs: [windows, linux]
     runs-on: ubuntu-22.04
     steps:
+      # Код нужен ради описания релиза; checkout очищает каталог, поэтому он идёт первым.
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -184,7 +205,7 @@ jobs:
           VERSION=${GITHUB_REF_NAME#v}
           # Имена openkkm-server-linux-x86_64 и SHA256SUMS.txt ищет самообновление v0.6.12+:
           # не переименовывать. Сервер парка — openkkm-fleet-server-* (v0.8.1+).
-          FILES="openkkm-server-windows-x86_64.exe openkkm-server-linux-x86_64 openkkm-fleet-server-windows-x86_64.exe openkkm-fleet-server-linux-x86_64 openkkm-linux-x86_64-packaging.tar.gz openkkm_${VERSION}_amd64.deb openkkm-${VERSION}-1.x86_64.rpm"
+          FILES="openkkm-server-windows-x86_64.exe openkkm-server-linux-x86_64 openkkm-fleet-server-windows-x86_64.exe openkkm-fleet-server-linux-x86_64 openkkm-linux-x86_64-packaging.tar.gz openkkm_${VERSION}_amd64.deb openkkm-${VERSION}-1.x86_64.rpm openkkm-fleet_${VERSION}_amd64.deb openkkm-fleet-${VERSION}-1.x86_64.rpm"
           for f in $FILES; do
             [ -f "$f" ] || { echo "Нет файла релиза: $f" >&2; exit 1; }
           done
@@ -196,30 +217,32 @@ jobs:
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
-          if [ -n "$UPDATE_SIGNING_KEY" ]; then
-            KEYDIR=$(mktemp -d)
-            trap 'rm -rf "$KEYDIR"' EXIT
-            (
-              umask 077
-              printf '%s\n' "$UPDATE_SIGNING_KEY" > "$KEYDIR/key.pem"
-            )
-            openssl pkey -in "$KEYDIR/key.pem" -pubout -out "$KEYDIR/pub.pem"
-            cd dist
-            openssl pkeyutl -sign -inkey "$KEYDIR/key.pem" -rawin -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
-            openssl pkeyutl -verify -pubin -inkey "$KEYDIR/pub.pem" -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
-            SIZE=$(wc -c < SHA256SUMS.txt.sig)
-            if [ "$SIZE" -ne 64 ]; then
-              echo "Подпись должна быть 64 байта, получено $SIZE" >&2
-              exit 1
-            fi
-            rm -f "$KEYDIR/key.pem"
-            echo "SHA256SUMS.txt подписан."
-          else
-            echo "::warning::Секрет UPDATE_SIGNING_KEY не задан — SHA256SUMS.txt.sig не создан."
+          # Кассы с v0.9.4 отклоняют обновление без подписи, поэтому такой релиз не публикуется.
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then
+            echo "::error::Секрет UPDATE_SIGNING_KEY не задан — релиз без подписи не публикуется."
+            exit 1
           fi
+          KEYDIR=$(mktemp -d)
+          trap 'rm -rf "$KEYDIR"' EXIT
+          (
+            umask 077
+            printf '%s\n' "$UPDATE_SIGNING_KEY" > "$KEYDIR/key.pem"
+          )
+          openssl pkey -in "$KEYDIR/key.pem" -pubout -out "$KEYDIR/pub.pem"
+          cd dist
+          openssl pkeyutl -sign -inkey "$KEYDIR/key.pem" -rawin -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
+          openssl pkeyutl -verify -pubin -inkey "$KEYDIR/pub.pem" -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+          SIZE=$(wc -c < SHA256SUMS.txt.sig)
+          if [ "$SIZE" -ne 64 ]; then
+            echo "Подпись должна быть 64 байта, получено $SIZE" >&2
+            exit 1
+          fi
+          rm -f "$KEYDIR/key.pem"
+          echo "SHA256SUMS.txt подписан."
 
       - name: Публикация в GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
+          body_path: docs/releases/${{ github.ref_name }}.md
           files: dist/*
           fail_on_unmatched_files: true

@@ -152,7 +152,21 @@
   }
   h1 { margin: 0 0 12px; font-size: clamp(26px, 3.6vw, 36px); line-height: 1.15; letter-spacing: -.025em; }
   .lead { margin: 0 0 24px; color: var(--muted); font-size: 16px; max-width: 760px; }
-  .lead b { color: var(--ink); }
+
+  /* Карточка текущего релиза: пункты те же, что в docs/releases/<версия>.md */
+  .release {
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--r);
+    padding: 24px; margin: 24px 0 32px;
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px 24px; align-items: start;
+  }
+  .release h2 { margin: 8px 0 0; font-size: 26px; line-height: 1.2; }
+  .release-actions { display: flex; gap: 8px; }
+  .release-notes { grid-column: 1 / -1; border-top: 1px solid var(--line); padding-top: 16px; }
+  .release-notes h3 { margin: 0 0 8px; font-size: 16px; line-height: 1.4; }
+  .release-notes ul { margin: 0; padding-left: 20px; max-width: 760px; }
+  .release-notes li { margin: 0 0 8px; }
+  .release-notes li:last-child { margin-bottom: 0; }
+  .release-notes li::marker { color: var(--muted); }
 
   /* Итог: три числа, каждое ведёт к своей группе */
   .totals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 32px; }
@@ -236,11 +250,17 @@
   }
 
   @media (max-width: 780px) {
-    header { padding-inline: 16px; }
-    .brand span { display: none; }
-    .btn { padding: 7px 10px; line-height: 24px; } /* высота 40 — удобно нажимать пальцем */
+    /* Шапка в две строки: логотип и «Скачать», ниже три ссылки; на главную ведёт логотип */
+    header { gap: 0 16px; padding: 8px 16px 0; }
+    .brand { min-height: 44px; }
+    .brand span, .nav-home { display: none; }
+    .btn { min-height: 44px; } /* удобно нажимать пальцем */
+    .nav-actions { gap: 0 16px; }
+    .nav-actions .btn { padding: 0; border: 0; background: none; color: var(--muted); }
     main { margin-top: 24px; padding: 0 16px; }
     .lead { font-size: 15px; margin-bottom: 16px; }
+    .release { grid-template-columns: minmax(0, 1fr); padding: 16px; margin: 16px 0 32px; }
+    .release-actions .btn { flex: 1 1 0; justify-content: center; }
     .totals { grid-template-columns: 1fr; gap: 8px; margin-bottom: 24px; }
     .total { min-height: 56px; padding: 8px 16px; }
     .total strong { font-size: 26px; }
@@ -267,6 +287,7 @@
     .audit-banner { flex-direction: column; align-items: flex-start; padding: 16px; }
     .src-grid { grid-template-columns: 1fr; }
     .src-card { padding: 16px; }
+    .src-links a { display: inline-flex; align-items: center; min-height: 44px; }
   }
 </style>
 </head>
@@ -280,7 +301,7 @@
 <header>
   <a class="brand" href="/"><img src="/icon-192.png" alt="" /><div>OpenKKM<span> · План развития</span></div></a>
   <div class="nav-actions">
-    <a class="btn" href="/">← На главную</a>
+    <a class="btn nav-home" href="/">← На главную</a>
     <a class="btn" href="/fleet">Мониторинг парка</a>
     <a class="btn" href="/swagger">Swagger API</a>
     <a class="btn" href="https://github.com/matacoder/openkkm/blob/main/docs/STANDARDS.md" target="_blank">STANDARDS.md</a>
@@ -291,7 +312,28 @@
 <main>
   <div class="kicker">Открытая дорожная карта</div>
   <h1>План развития OpenKKM</h1>
-  <p class="lead">Текущий релиз — <b>v0.9.7</b>. До версии 1.0.0 остаются две задачи и проверки на реальных кассах, терминалах и с банками.</p>
+  <p class="lead">До версии 1.0.0 остаются две задачи и проверки на реальных кассах, терминалах и с банками.</p>
+
+  <section class="release">
+    <div>
+      <span class="badge ok">Текущий релиз</span>
+      <h2>OpenKKM v0.9.8</h2>
+    </div>
+    <div class="release-actions">
+      <a class="btn primary" href="https://github.com/matacoder/openkkm/releases/latest">Скачать</a>
+      <a class="btn" href="https://github.com/matacoder/openkkm/releases" target="_blank">Все релизы ↗</a>
+    </div>
+    <div class="release-notes">
+      <h3>Что нового</h3>
+      <ul>
+        <li>На терминалах INPAS оплата картой и через СБП больше не прерывается на 60-й секунде.</li>
+        <li>Для сохранённых настроек с тайм-аутом 60 с ожидание увеличено до 120 с для карты и 180 с для СБП. Для новых подключений по умолчанию — 180 с.</li>
+        <li>Сервер мониторинга парка OpenKKM Fleet теперь можно установить на Linux готовым пакетом <code>.deb</code> или <code>.rpm</code>.</li>
+        <li>Релиз публикуется только с подписью, по которой касса проверяет обновление перед установкой.</li>
+        <li>На странице «План развития» видно, что уже готово, что ждёт проверки на оборудовании или с банком и что ещё не сделано.</li>
+      </ul>
+    </div>
+  </section>
 
   <nav class="totals" aria-label="Итог по задачам">
     <a class="total ok" href="#done"><strong>17</strong><span>Готово</span></a>

@@ -1,7 +1,7 @@
 # Пакеты .deb и .rpm OpenKKM (nfpm, https://nfpm.goreleaser.com).
 # Собирает scripts/build-linux-packages.sh: он запускает nfpm из временного каталога, где
 # лежат packaging/linux (копия) и build/ — бинарник openkkm-server и сжатый журнал
-# изменений changelog.gz, — и задаёт переменные окружения OPENKKM_VERSION (0.9.7) и
+# изменений changelog.gz, — и задаёт переменные окружения OPENKKM_VERSION (0.9.8) и
 # OPENKKM_RELEASE (номер сборки: для rpm «1», для deb пусто — версия без ревизии).
 #
 # Пакет не владеет ни одним файлом в /etc, /usr/local и /var: бинарник, юнит и правила udev

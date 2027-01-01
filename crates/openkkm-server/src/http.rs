@@ -2108,6 +2108,16 @@ async fn install_tls_cert(
 mod tests {
     use super::parse_execute_request;
 
+    /// Номер в шапке виден до ответа сервера, поэтому он должен совпадать с версией сборки.
+    #[test]
+    fn ui_header_shows_current_version() {
+        assert!(super::INDEX_HTML.contains(concat!(
+            r#"id="ver-pill" class="badge">v"#,
+            env!("CARGO_PKG_VERSION"),
+            "</span>"
+        )));
+    }
+
     #[test]
     fn audit_origin_omits_secrets_and_limits_length() {
         use super::audit_origin;

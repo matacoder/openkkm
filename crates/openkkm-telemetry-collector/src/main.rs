@@ -1356,6 +1356,63 @@ mod tests {
         Ok(())
     }
 
+    /// Номер выпуска одинаков в сборке, плане развития и текстах для поисковых и ИИ-сервисов.
+    #[test]
+    fn release_version_is_the_same_everywhere() {
+        let version = env!("CARGO_PKG_VERSION");
+        for (name, text, expected) in [
+            (
+                "roadmap.html",
+                ROADMAP_HTML,
+                format!("<h2>OpenKKM v{version}</h2>"),
+            ),
+            (
+                "ROADMAP.md",
+                ROADMAP_MD,
+                format!("Текущий релиз — **v{version}**"),
+            ),
+            (
+                "llms.txt",
+                include_str!("../assets/llms.txt"),
+                format!("Выпуск v{version}."),
+            ),
+            (
+                "llms-full.txt",
+                include_str!("../assets/llms-full.txt"),
+                format!("Выпуск v{version}."),
+            ),
+        ] {
+            assert!(text.contains(&expected), "{name}: нет «{expected}»");
+        }
+    }
+
+    /// Карточка релиза на сайте повторяет первые пять пунктов описания релиза.
+    #[test]
+    fn roadmap_release_card_matches_release_notes() -> Result<(), Box<dyn std::error::Error>> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(concat!(
+            "../../docs/releases/v",
+            env!("CARGO_PKG_VERSION"),
+            ".md"
+        ));
+        let notes: Vec<String> = std::fs::read_to_string(path)?
+            .lines()
+            .filter_map(|line| line.strip_prefix("- "))
+            .take(5)
+            .map(|line| line.replace('`', ""))
+            .collect();
+        let card = between(ROADMAP_HTML, r#"<section class="release">"#, "</section>")
+            .ok_or("На сайте нет карточки релиза")?;
+        let items: Vec<String> = card
+            .split("<li>")
+            .skip(1)
+            .filter_map(|item| item.split_once("</li>"))
+            .map(|(item, _)| item.replace("<code>", "").replace("</code>", ""))
+            .collect();
+        assert!(!notes.is_empty());
+        assert_eq!(items, notes);
+        Ok(())
+    }
+
     #[test]
     fn landing_menu_shows_roadmap_third() -> Result<(), String> {
         let menu = between(LANDING_HTML, r#"<div class="nav-links">"#, "</div>")

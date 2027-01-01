@@ -1969,6 +1969,62 @@ else
     err "release.yml: задача verify не зависит от сверки версии (needs: version)"
 fi
 
+# Описание релиза: скрипт проверки, передача в публикацию и обязательная подпись — в
+# действующем release.yml и в шаблоне публичного релиза.
+NOTES_CHECK=$DIR/../../scripts/check-release-notes.sh
+RT=$(mktemp -d)
+printf '## Что нового\n\n- Первый пункт.\n' >"$RT/v1.2.3.md"
+printf '## Что нового\n\nПунктов нет.\n- \n' >"$RT/v1.2.4.md"
+if sh "$NOTES_CHECK" v1.2.3 "$RT" >/dev/null 2>&1; then
+    ok "check-release-notes.sh: принято описание с пунктом"
+else
+    err "check-release-notes.sh: отклонено описание с пунктом"
+fi
+for bad in v1.2.4 v1.2.5 ""; do
+    if sh "$NOTES_CHECK" "$bad" "$RT" >/dev/null 2>&1; then
+        err "check-release-notes.sh: принято пустое или отсутствующее описание «$bad»"
+    else
+        ok "check-release-notes.sh: отклонено пустое или отсутствующее описание «$bad»"
+    fi
+done
+rm -rf "$RT"
+WORKSPACE_VERSION=$(awk '/^\[/ { s = ($0 ~ /^\[workspace\.package\]/) }
+    s && /^version[[:space:]]*=/ { split($0, v, "\""); print v[2]; exit }' "$DIR/../../Cargo.toml")
+if sh "$NOTES_CHECK" "v$WORKSPACE_VERSION" >/dev/null 2>&1; then
+    ok "есть описание релиза v$WORKSPACE_VERSION"
+else
+    err "нет описания релиза docs/releases/v$WORKSPACE_VERSION.md с пунктами «- »"
+fi
+for f in "$RELEASE_YML" "$DIR/../../docs/workflows/release.yml"; do
+    [ -f "$f" ] || continue
+    name=${f#"$DIR/../../"}
+    if awk '/^  version:/ { s = 1; next } /^  [a-z]/ { s = 0 }
+        s && /run: sh scripts\/check-release-notes\.sh "\$GITHUB_REF_NAME"/ { f = 1 } END { exit !f }' "$f"; then
+        ok "$name: описание релиза проверяется до сборки"
+    else
+        err "$name: в задаче version нет вызова scripts/check-release-notes.sh"
+    fi
+    # Код получают до скачивания файлов: checkout очищает рабочий каталог.
+    if awk '/^  publish:/ { s = 1; next } /^  [a-z]/ { s = 0 }
+        s && /uses: actions\/checkout@/ { c = 1 }
+        s && /uses: actions\/download-artifact@/ { d = c }
+        s && d && /^ *body_path: docs\/releases\/\$\{\{ github\.ref_name \}\}\.md/ { f = 1 }
+        END { exit !f }' "$f"; then
+        ok "$name: описание передаётся в публикацию"
+    else
+        err "$name: описание docs/releases/<тег>.md не передаётся в публикацию (checkout, body_path)"
+    fi
+    if awk '/^      - name: / { s = /Подпись Ed25519/ }
+        s && /if \[ -z "\$UPDATE_SIGNING_KEY" \]; then/ { k = 1; next }
+        s && k && /^ *exit 1$/ { f = 1 }
+        k && /^ *fi$/ { k = 0 }
+        END { exit !f }' "$f"; then
+        ok "$name: без ключа подписи выпуск останавливается"
+    else
+        err "$name: без UPDATE_SIGNING_KEY релиз публикуется без подписи"
+    fi
+done
+
 # --- Пакеты .deb и .rpm: описание nfpm и скрипты сопровождения ---------------------
 PKG_DIR=$DIR/package
 NFPM_YAML=$DIR/nfpm.yaml
@@ -2167,6 +2223,33 @@ else
             err "release.yml: нет «$d»"
         fi
     done
+    # Пакеты сервера парка: собираются и проверяются в CI и в релизе, в релизе — ещё и
+    # публикуются. Имена в артефактах заданы шаблоном, в SHA256SUMS.txt — с версией.
+    # shellcheck disable=SC2016 # ищется буквальный текст
+    for d in 'sh packaging/fleet/check-packaging.sh' \
+        'sh scripts/build-fleet-packages.sh openkkm-fleet-server-linux-x86_64 "$VERSION"' \
+        'openkkm-fleet_${VERSION}_amd64.deb' 'openkkm-fleet-${VERSION}-1.x86_64.rpm'; do
+        require_line "$RELEASE_YML" "$d"
+        require_line "$CI_YML" "$d"
+    done
+    # shellcheck disable=SC2016 # ищется буквальный текст
+    require_line "$RELEASE_YML" 'lintian --fail-on error --tag-display-limit 0 "openkkm-fleet_${VERSION}_amd64.deb"'
+    for a in 'openkkm-fleet_*_amd64.deb' 'openkkm-fleet-*-1.x86_64.rpm'; do
+        if awk -v a="$a" '{ sub(/\r$/, "") } /^      - uses: actions\/upload-artifact@v4/ { s = 1 } s && $1 == a { f = 1 }
+            /^  publish:/ { s = 0 } END { exit !f }' "$RELEASE_YML"; then
+            ok "release.yml: $a в артефактах сборки"
+        else
+            err "release.yml: $a нет в артефактах сборки (upload-artifact)"
+        fi
+    done
+    # shellcheck disable=SC2016 # ищется буквальный текст
+    for a in 'openkkm-fleet_${VERSION}_amd64.deb' 'openkkm-fleet-${VERSION}-1.x86_64.rpm'; do
+        if grep -v '^[[:space:]]*#' "$RELEASE_YML" | grep '^[[:space:]]*FILES="' | grep -qF -- "$a"; then
+            ok "release.yml: $a в SHA256SUMS.txt"
+        else
+            err "release.yml: $a нет в списке FILES для SHA256SUMS.txt"
+        fi
+    done
 fi
 SUMS_FILES=$(grep -v '^[[:space:]]*#' "$RELEASE_YML" | sed -n 's/^[[:space:]]*FILES="\(.*\)"[[:space:]]*$/\1/p')
 for a in openkkm-server-windows-x86_64.exe openkkm-server-linux-x86_64 \
@@ -2259,7 +2342,7 @@ if command -v udevadm >/dev/null 2>&1 && udevadm verify --help >/dev/null 2>&1; 
 fi
 
 if command -v shellcheck >/dev/null 2>&1; then
-    if shellcheck -s sh "$INSTALL" "$SELF" "$RELEASE_CHECK" "$PKG_DIR/postinst" "$PKG_DIR/prerm" \
+    if shellcheck -s sh "$INSTALL" "$SELF" "$RELEASE_CHECK" "$NOTES_CHECK" "$PKG_DIR/postinst" "$PKG_DIR/prerm" \
         "$PKG_DIR/postrm" "$BUILD_PKG" "$TEST_PKG"; then
         ok "shellcheck"
     else
