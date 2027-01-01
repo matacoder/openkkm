@@ -182,6 +182,7 @@ fn correction(r: &CommandRequest, op: String, t: i32, tax: u8) -> Result<Command
 }
 
 fn fiscal(r: &CommandRequest, op: String, ffd12: bool) -> Result<Document> {
+    openkkm_core::requirements_2027::reject_unsupported(r, "Касса Дримкас")?;
     if r.internet_mode == Some(true)
         || r.non_cash_payments.as_ref().is_some_and(|p| !p.is_empty())
         || r.time_zone.is_some()

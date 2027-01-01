@@ -311,6 +311,65 @@ async fn invalid_check_is_rejected_before_acquiring() -> TestResult {
     Ok(())
 }
 
+// STD-06: реквизиты 2027 года, которые касса не поддерживает, отклоняются ДО списания с
+// карты — с причиной и порядком действий.
+#[tokio::test]
+async fn unsupported_2027_requisites_are_rejected_before_acquiring() -> TestResult {
+    let mut cfg = base_config("");
+    atol_without_port(&mut cfg);
+    let mgr = DeviceManager::new(cfg, None)?;
+    let app = router(mgr.clone());
+    let mut ausn = sale();
+    ausn["TaxVariant"] = json!("ausn_income");
+    let mut currency = sale();
+    currency["CheckStrings"][0]["Register"]["DigitalCurrency"] = json!(true);
+    for (body, text) in [(ausn, "АУСН"), (currency, "цифровая валюта")] {
+        let resp = post(&app, body).await?;
+        assert_eq!(resp.status, ExecuteStatus::Error);
+        assert_eq!(resp.error_kind.as_deref(), Some("InvalidRequest"));
+        for part in [
+            "Чек не пробит, деньги с карты не списаны",
+            text,
+            "Что сделать: 1) ",
+        ] {
+            assert!(resp.error.contains(part), "{}", resp.error);
+        }
+        assert!(resp.rezult_processing.is_none());
+    }
+    assert_eq!(total_commands(&mgr, 2), 0, "эквайринг выполнен до отказа");
+    mgr.shutdown_all().await;
+    Ok(())
+}
+
+// STD-06: эмулятор принимает реквизиты 2027 года, DistanceSale без кода маркировки — ошибка.
+#[tokio::test]
+async fn emulator_accepts_2027_requisites() -> TestResult {
+    let mgr = DeviceManager::new(base_config(""), None)?;
+    let app = router(mgr.clone());
+    let mut body = sale();
+    body["PayByProcessing"] = json!(false);
+    body["TaxVariant"] = json!("ausn_income_outcome");
+    // Логические поля принимаются и строкой, как остальные поля /Execute.
+    body["CheckStrings"][0]["Register"]["DigitalCurrency"] = json!("true");
+    let resp = post(&app, body.clone()).await?;
+    assert_eq!(resp.status, ExecuteStatus::Ok, "{}", resp.error);
+    let stored = post(
+        &app,
+        json!({"Command":"GetDataCheck","NumDevice":1,"FiscalNumber":resp.check_number}),
+    )
+    .await?;
+    let check = stored.check.ok_or("нет чека в архиве")?;
+    assert_eq!(check.tax_variant.as_deref(), Some("ausn_income_outcome"));
+    assert!(check.items.iter().all(|i| i.digital_currency));
+
+    body["CheckStrings"][0]["Register"]["DistanceSale"] = json!(true);
+    let resp = post(&app, body).await?;
+    assert_eq!(resp.status, ExecuteStatus::Error);
+    assert!(resp.error.contains("DistanceSale"), "{}", resp.error);
+    mgr.shutdown_all().await;
+    Ok(())
+}
+
 // Ревью: АТОЛ без связи (ККТ не определена) — чек отклоняется ДО списания с карты, а не
 // после одобрения оплаты. Сценарий «оплата одобрена, ККТ не пробила чек» проверяется
 // модульным тестом менеджера `fiscal_failure_after_approval_requires_reconciliation`.

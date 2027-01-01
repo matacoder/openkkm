@@ -10,6 +10,7 @@ pub mod marking;
 pub mod marking_check;
 pub mod money;
 pub mod reboot;
+pub mod requirements_2027;
 pub mod tlv;
 
 pub use api::{CommandRequest, CommandResponse, ExecuteStatus};

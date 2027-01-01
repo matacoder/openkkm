@@ -126,6 +126,12 @@ default_tax_variant = "0"
 auto_cancel_opened_check = true
 close_port_after_command = false
 
+# Штрих-М (kind = "ShtrihM"): сведения о безналичных оплатах (тег 1234) для всех безналичных
+# чеков, а не только с цифровым рублём. Включайте после пробного чека: прошивка без тега 1234
+# отклонит чек уже после оплаты картой.
+# [devices.shtrih]
+# send_non_cash_details = true
+
 # Example 2: INPAS SmartSale (PAX S300 / PAX Q25) over Ethernet TCP
 [[devices]]
 num_device = 2

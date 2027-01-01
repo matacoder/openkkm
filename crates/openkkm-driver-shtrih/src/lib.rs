@@ -577,8 +577,11 @@ impl ShtrihDriver {
             fields.push(TlvField::u32(2040, fd));
         }
         // PAY-02: сведения обо всех оплатах безналичными (тег 1234) передаются, когда среди
-        // них есть оплата цифровыми рублями и состав полон; иначе — только тег 1081.
-        if openkkm_core::digital_ruble::has_digital_ruble_detail(request) {
+        // них есть оплата цифровыми рублями (или передача включена в настройках для всех
+        // безналичных чеков) и состав полон; иначе — только тег 1081.
+        if self.settings.send_non_cash_details
+            || openkkm_core::digital_ruble::has_digital_ruble_detail(request)
+        {
             if let Some(field) = non_cash_payments_stlv(request)? {
                 fields.push(field);
             }
@@ -983,6 +986,7 @@ impl ShtrihDriver {
 
     /// Validate the request and build every command of the receipt before touching the KKT.
     fn build_receipt_plan(&self, request: &CommandRequest) -> Result<ReceiptPlan> {
+        openkkm_core::requirements_2027::reject_unsupported(request, "Касса Штрих-М")?;
         let type_check = request.type_check.unwrap_or(0);
         let (doc_type, fn_op) = operation_types(type_check)?;
         let is_correction = is_correction_type(type_check);
@@ -1859,6 +1863,51 @@ mod tests {
         assert!(tlvs(&sent(&log), CMD_SEND_TLV)
             .iter()
             .all(|f| f.tag != 1234));
+    }
+
+    // STD-06: с send_non_cash_details тег 1234 передаётся и для чека только с картой.
+    #[tokio::test]
+    async fn card_only_details_are_sent_when_enabled_in_settings() {
+        let (mut drv, log) = driver();
+        drv.settings.send_non_cash_details = true;
+        let mut req = digital_ruble_receipt(None);
+        req.digital_ruble = None;
+        req.cash = Some(250.0);
+        req.electronic_payment = Some(50.0);
+        if let Some(v) = req.non_cash_payments.as_mut() {
+            v.truncate(1);
+        }
+        drv.execute(&req)
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(tlvs(&sent(&log), CMD_SEND_TLV)
+            .iter()
+            .any(|f| f.tag == 1234));
+    }
+
+    // STD-06: реквизиты 2027 года отклоняются до оплаты и до обмена с ККТ.
+    #[test]
+    fn requirements_2027_are_rejected_without_io() {
+        let (drv, log) = driver();
+        let base = || item("Товар", 1.0, 10.0, 10.0, 20);
+        let mut ausn = receipt(0, vec![base()]);
+        ausn.tax_variant = Some("ausn_income".into());
+        let mut distance = base();
+        distance.distance_sale = Some(true);
+        let mut currency = base();
+        currency.digital_currency = Some(true);
+        for (req, text) in [
+            (ausn, "АУСН"),
+            (receipt(0, vec![distance]), "дистанционной"),
+            (receipt(0, vec![currency]), "цифровая валюта"),
+        ] {
+            let res = drv.validate_check(&req);
+            assert!(
+                matches!(&res, Err(OpenKkmError::InvalidRequest(m)) if m.contains(text)),
+                "{text}: {res:?}"
+            );
+        }
+        assert!(sent(&log).is_empty());
     }
 
     #[tokio::test]

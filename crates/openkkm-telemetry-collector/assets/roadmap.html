@@ -169,7 +169,7 @@
   .release-notes li::marker { color: var(--muted); }
 
   /* Итог: три числа, каждое ведёт к своей группе */
-  .totals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 32px; }
+  .totals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 24px; }
   .total {
     display: flex; align-items: center; gap: 16px;
     padding: 16px 20px; min-height: 88px;
@@ -193,6 +193,7 @@
   .ms-head h2 { margin: 0; font-size: 17px; line-height: 1.4; letter-spacing: -.01em; }
   .ms-head h2 small { font-size: inherit; font-weight: 400; color: var(--muted); }
   .ms-head p { margin: 4px 0 0; color: var(--muted); font-size: 13.5px; }
+  .ms-foot { padding: 12px 20px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13.5px; }
 
   .badge {
     display: inline-flex; align-items: center; gap: 5px;
@@ -216,6 +217,10 @@
   .ver { display: block; margin-top: 4px; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
   .check { margin: 8px 0 0; padding-left: 12px; border-left: 2px solid var(--warn); }
   .check b { color: var(--warn); }
+  td .note { display: block; margin-top: 4px; color: var(--muted); font-size: 13.5px; }
+  .c-date { width: 170px; }
+  .c-kkt { width: 240px; }
+  .c-state { width: 236px; }
   code {
     font: 12.5px/1.4 ui-monospace, Consolas, monospace;
     background: var(--subtle); border: 1px solid var(--line); padding: 1px 6px; border-radius: 5px;
@@ -227,6 +232,10 @@
     border-radius: var(--r); padding: 16px 20px; margin-bottom: 16px;
     display: flex; gap: 16px 32px; justify-content: space-between; align-items: center;
   }
+  .audit-banner > div { flex: 1 1 260px; min-width: 0; }
+  .audit-banner div > span { color: var(--muted); font-size: 13.5px; }
+  .audit-banner.warn { border-left-color: var(--warn); margin-bottom: 24px; }
+  .audit-banner.warn b { display: block; margin-bottom: 3px; font-size: 17px; line-height: 1.35; letter-spacing: -.01em; }
   .dates { display: flex; gap: 12px 40px; flex-wrap: wrap; margin: 0; }
   .dates dt { color: var(--muted); font-size: 13.5px; }
   .dates dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -261,7 +270,7 @@
     .lead { font-size: 15px; margin-bottom: 16px; }
     .release { grid-template-columns: minmax(0, 1fr); padding: 16px; margin: 16px 0 32px; }
     .release-actions .btn { flex: 1 1 0; justify-content: center; }
-    .totals { grid-template-columns: 1fr; gap: 8px; margin-bottom: 24px; }
+    .totals { grid-template-columns: 1fr; gap: 8px; }
     .total { min-height: 56px; padding: 8px 16px; }
     .total strong { font-size: 26px; }
     .ms-head { padding: 12px 16px; }
@@ -284,10 +293,25 @@
     .src { font-size: 13px; }
     .src::before { content: "Источник: "; }
 
+    /* Требования 2027 года: срок или касса, суть и статус идут друг под другом */
+    .req tbody tr, .req td { display: block; }
+    .req td + td { margin-top: 6px; }
+    .ms-foot { padding: 12px 16px; }
+
     .audit-banner { flex-direction: column; align-items: flex-start; padding: 16px; }
+    .audit-banner.warn { margin-bottom: 16px; }
+    .audit-banner > div { flex: none; }
     .src-grid { grid-template-columns: 1fr; }
     .src-card { padding: 16px; }
     .src-links a { display: inline-flex; align-items: center; min-height: 44px; }
+  }
+
+  /* На телефоне шапка в одну строку: «На главную» и «Скачать», остальные ссылки остаются в подвале */
+  @media (max-width: 640px) {
+    header { padding-bottom: 8px; }
+    .nav-actions { order: 0; width: auto; }
+    .nav-home { display: inline-flex; }
+    .nav-actions .opt { display: none; }
   }
 </style>
 </head>
@@ -302,9 +326,9 @@
   <a class="brand" href="/"><img src="/icon-192.png" alt="" /><div>OpenKKM<span> · План развития</span></div></a>
   <div class="nav-actions">
     <a class="btn nav-home" href="/">← На главную</a>
-    <a class="btn" href="/fleet">Мониторинг парка</a>
-    <a class="btn" href="/swagger">Swagger API</a>
-    <a class="btn" href="https://github.com/matacoder/openkkm/blob/main/docs/STANDARDS.md" target="_blank">STANDARDS.md</a>
+    <a class="btn opt" href="/fleet">Мониторинг парка</a>
+    <a class="btn opt" href="/swagger">Swagger API</a>
+    <a class="btn opt" href="https://github.com/matacoder/openkkm/blob/main/docs/STANDARDS.md" target="_blank">STANDARDS.md</a>
   </div>
   <a class="btn primary" href="https://github.com/matacoder/openkkm/releases/latest">Скачать</a>
 </header>
@@ -312,7 +336,7 @@
 <main>
   <div class="kicker">Открытая дорожная карта</div>
   <h1>План развития OpenKKM</h1>
-  <p class="lead">До версии 1.0.0 остаются две задачи и проверки на реальных кассах, терминалах и с банками.</p>
+  <p class="lead">До версии 1.0.0 остаются четыре задачи и проверки: на реальных кассах, терминалах, с банками и по текстам приказов.</p>
 
   <section class="release">
     <div>
@@ -335,10 +359,47 @@
     </div>
   </section>
 
+  <div class="audit-banner warn">
+    <div>
+      <b>По предварительным данным, с 1 января 2027 года новых обязательных реквизитов нет</b>
+      <span>Касса на ФФД 1.2 с НДС 22% может работать дальше. Ближайшее изменение в чеках — 1 марта 2027 года.</span>
+    </div>
+    <span class="badge warn"><svg><use href="#i-wait"/></svg>Ждёт сверки с приказами</span>
+  </div>
+
+  <div class="milestone">
+    <div class="ms-head"><h2>Требования к кассам в 2027 году</h2></div>
+    <table class="req">
+      <thead><tr><th class="c-date" scope="col">Срок</th><th scope="col">Что меняется</th><th class="c-state" scope="col">В OpenKKM</th></tr></thead>
+      <tbody>
+        <tr><td><b>1 января 2027</b></td><td><b>Ставки НДС и проверка маркировки — без изменений.</b> Действуют НДС 22%, 5%, 7% и расчётные ставки, проверка кодов через ТС ПИоТ обязательна.<span class="note">Дримкас Вики Принт / Пирит: чеки с НДС 5%, 7% и 22% пока не пробиваются.</span></td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Поддержано</span></td></tr>
+        <tr><td><b>1 февраля 2027</b></td><td><b>Реестр нарушителей правил применения касс.</b> На состав чека не влияет.<span class="note">Закон № 357-ФЗ</span></td><td><span class="badge muted">Доработка не нужна</span></td></tr>
+        <tr><td><b>1 марта 2027</b></td><td><b>Новые реквизиты чека:</b> АУСН, признак дистанционной продажи маркированного товара, предмет расчёта «цифровая валюта», сведения о безналичной оплате.<span class="note">Приказ ФНС № ЕД-1-20/658@. Продажа цифровой валюты и оплата цифровым рублём — разные реквизиты.</span></td><td><span class="badge warn"><svg><use href="#i-wait"/></svg>Ждём спецификации касс</span></td></tr>
+        <tr><td><b>Март — апрель 2027</b></td><td><b>Разрешительный режим — для новых групп товаров,</b> с проверкой кодов без интернета.<span class="note">«Честный ЗНАК»</span></td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Поддержано</span></td></tr>
+        <tr><td><b>1 сентября 2027</b></td><td><b>Отмена ФФД 1.05 и 1.1.</b> Кассу нужно перерегистрировать на ФФД 1.2.<span class="note">У касс Штрих-М версия ФФД автоматически не определяется — уточните её в сервисном центре.</span></td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Предупредит в панели</span></td></tr>
+      </tbody>
+    </table>
+    <div class="ms-foot">Сроки ещё не сверены с текстами приказов. Ждёт разъяснений ФНС: коды способов безналичной оплаты. Следующая проверка — 1 февраля 2027 года.</div>
+  </div>
+
+  <div class="milestone">
+    <div class="ms-head"><h2>Готовность касс к 1 марта 2027 года</h2></div>
+    <table class="req">
+      <thead><tr><th class="c-kkt" scope="col">Касса</th><th scope="col">Чеки с АУСН, дистанционной продажей маркировки и цифровой валютой</th><th class="c-state" scope="col">Статус</th></tr></thead>
+      <tbody>
+        <tr><td><b>Штрих-М / POScenter</b></td><td>Отклоняются до списания денег, с объяснением причины. Обычные чеки работают.</td><td><span class="badge warn"><svg><use href="#i-wait"/></svg>Ждём спецификацию</span></td></tr>
+        <tr><td><b>АТОЛ (ДТО 10)</b></td><td>Отклоняются до списания денег, с объяснением причины. Обычные чеки работают.</td><td><span class="badge warn"><svg><use href="#i-wait"/></svg>Ждём спецификацию</span></td></tr>
+        <tr><td><b>АТОЛ Онлайн</b></td><td>Отклоняются до списания денег, с объяснением причины. Обычные чеки работают.</td><td><span class="badge warn"><svg><use href="#i-wait"/></svg>Ждём спецификацию</span></td></tr>
+        <tr><td><b>Дримкас Вики Принт / Пирит</b></td><td>Отклоняются до списания денег, с объяснением причины. Чеки с НДС 5%, 7% и 22% тоже пока не пробиваются.</td><td><span class="badge warn"><svg><use href="#i-wait"/></svg>Ждём спецификацию</span></td></tr>
+        <tr><td><b>Эмулятор ККТ</b></td><td>Принимаются и сохраняются — для проверки учётной системы.</td><td><span class="badge ok"><svg><use href="#i-ok"/></svg>Поддержано</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+
   <nav class="totals" aria-label="Итог по задачам">
     <a class="total ok" href="#done"><strong>17</strong><span>Готово</span></a>
-    <a class="total warn" href="#check"><strong>9</strong><span>Код готов, ждёт проверки</span></a>
-    <a class="total todo" href="#todo"><strong>2</strong><span>Ещё не сделано</span></a>
+    <a class="total warn" href="#check"><strong>10</strong><span>Код готов, ждёт проверки</span></a>
+    <a class="total todo" href="#todo"><strong>4</strong><span>Ещё не сделано</span></a>
   </nav>
 
   <section class="milestone" id="done">
@@ -369,12 +430,13 @@
 
   <section class="milestone" id="check">
     <div class="ms-head">
-      <h2>Код готов, ждёт проверки <small>· 9</small></h2>
-      <p>Функции уже есть в программе, но ещё не подтверждены на реальном оборудовании или с банком.</p>
+      <h2>Код готов, ждёт проверки <small>· 10</small></h2>
+      <p>Функции уже есть в программе, но ещё не подтверждены на реальном оборудовании, с банком или по текстам приказов.</p>
     </div>
     <table>
       <thead><tr><th class="c-id" scope="col">ID</th><th scope="col">Задача</th><th class="c-src" scope="col">Источник</th><th class="c-st" scope="col">Статус</th></tr></thead>
       <tbody>
+        <tr><td><code>STD-06</code></td><td><b>Требования 2027 года</b>: поля АУСН, дистанционной продажи маркированного товара и цифровой валюты. Эмулятор их принимает, остальные кассы отказывают до оплаты с объяснением. В «Устройствах» — предупреждения со сроком и шагами.<p class="check"><b>Осталось проверить:</b> сроки и состав требований по текстам приказов.</p></td><td class="src">Приказ ФНС ЕД-1-20/658@</td><td><span class="badge warn"><svg><use href="#i-wait"/></svg>Ждёт проверки</span><span class="ver">Войдёт в v0.9.9</span></td></tr>
         <tr><td><code>HW-01</code></td><td><b>Штрих-М / POScenter, ФФД 1.2</b>: проверка кодов маркировки через ФН-М.<p class="check"><b>Осталось проверить:</b> маркировку и перезагрузку на реальной кассе.</p></td><td class="src">Протокол Штрих-М</td><td><span class="badge warn"><svg><use href="#i-wait"/></svg>Ждёт проверки</span><span class="ver">Код в v0.7.0</span></td></tr>
         <tr><td><code>HW-02</code></td><td>Драйвер <b>Сбербанк <code>pilot_nt</code></b>.<p class="check"><b>Осталось проверить:</b> оплату, возврат, сверку, СБП и восстановление связи на реальном пинпаде.</p></td><td class="src">UPOS / pilot_nt</td><td><span class="badge warn"><svg><use href="#i-wait"/></svg>Ждёт проверки</span><span class="ver">Код в v0.5.0</span></td></tr>
         <tr><td><code>HW-03</code></td><td><b>АТОЛ ДТО 10</b>: расшифровка ошибок маркировки, объёмно-сортовой учёт и возврат маркированного товара. Прямая работа драйвера с ТС ПИоТ в открытых документах АТОЛ не описана, коды проверяет сервер OpenKKM.<p class="check"><b>Осталось проверить:</b> продажу и возврат маркированного товара на кассе.</p></td><td class="src">integration.atol.ru</td><td><span class="badge warn"><svg><use href="#i-wait"/></svg>Ждёт проверки</span><span class="ver">Код в v0.9.0</span></td></tr>
@@ -390,12 +452,14 @@
 
   <section class="milestone" id="todo">
     <div class="ms-head">
-      <h2>Ещё не сделано <small>· 2</small></h2>
-      <p>До версии 1.0.0 остаются эти две задачи и проверки из предыдущей группы.</p>
+      <h2>Ещё не сделано <small>· 4</small></h2>
+      <p>До версии 1.0.0 остаются эти четыре задачи и проверки из предыдущей группы.</p>
     </div>
     <table>
       <thead><tr><th class="c-id" scope="col">ID</th><th scope="col">Задача</th><th class="c-src" scope="col">Источник</th><th class="c-st" scope="col">Статус</th></tr></thead>
       <tbody>
+        <tr><td><code>STD-07</code></td><td><b>Новые реквизиты 2027 года</b> в драйверах АТОЛ, АТОЛ Онлайн, Штрих-М и Дримкас. Нужны тексты приказов и спецификации производителей. Срок вступления — 1 марта 2027 года.</td><td class="src">Приказ ФНС ЕД-1-20/658@</td><td><span class="badge muted"><svg><use href="#i-todo"/></svg>Не сделано</span></td></tr>
+        <tr><td><code>STD-08</code></td><td><b>Чтение версии ФФД из касс Штрих-М</b>, чтобы предупреждать об отмене ФФД 1.05 и 1.1 до 1 сентября 2027 года.</td><td class="src">Протокол Штрих-М</td><td><span class="badge muted"><svg><use href="#i-todo"/></svg>Не сделано</span></td></tr>
         <tr><td><code>OPS-02</code></td><td><b>Цифровая подпись программы для Windows</b> — запуск на новых ПК без предупреждения SmartScreen.</td><td class="src">UX установки</td><td><span class="badge muted"><svg><use href="#i-todo"/></svg>Не сделано</span></td></tr>
         <tr><td><code>HW-06</code></td><td><b>Кассы Меркурий</b>: драйвер и подключение.</td><td class="src">Запросы точек</td><td><span class="badge muted"><svg><use href="#i-todo"/></svg>Не сделано</span></td></tr>
       </tbody>
@@ -417,7 +481,7 @@
     <div class="src-card">
       <span class="badge p0">Законодательство РФ</span>
       <h3>ФНС России · 54-ФЗ и ФФД 1.2</h3>
-      <p>Приказы ЕД-7-20/662@, ЕД-7-20/236@ (теги 1011, 2040, 1234–1238, шрифт ≥ 2 мм и QR ≥ 20×20 мм) и ЕД-7-20/1050@ (НДС 22%, УСН 5/7%, единый ФФД 1.2).</p>
+      <p>Приказы ЕД-7-20/662@, ЕД-7-20/236@ (теги 1011, 2040, 1234–1238, шрифт ≥ 2 мм и QR ≥ 20×20 мм), ЕД-7-20/1050@ (НДС 22%, УСН 5/7%, единый ФФД 1.2) и ЕД-1-20/658@ (реквизиты с 1 марта 2027 года, ждёт сверки), закон № 357-ФЗ.</p>
       <div class="src-links"><a href="https://www.nalog.gov.ru/rn77/taxation/reference_work/newkkt/" target="_blank">nalog.gov.ru (ККТ) ↗</a><a href="https://kkt-online.nalog.gov.ru/" target="_blank">Реестр ККТ и ФН ↗</a></div>
     </div>
     <div class="src-card">
@@ -441,7 +505,7 @@
   </div>
 
   <footer>
-    <span>OpenKKM · <a href="/fleet">Мониторинг парка</a> · <a href="/help">Справка</a> · <a href="https://github.com/matacoder/openkkm/blob/main/docs/ROADMAP.md" target="_blank">ROADMAP.md</a> · <a href="https://github.com/matacoder/openkkm/blob/main/docs/STANDARDS.md" target="_blank">STANDARDS.md</a></span>
+    <span>OpenKKM · <a href="/fleet">Мониторинг парка</a> · <a href="/swagger">Swagger API</a> · <a href="/help">Справка</a> · <a href="https://github.com/matacoder/openkkm/blob/main/docs/ROADMAP.md" target="_blank">ROADMAP.md</a> · <a href="https://github.com/matacoder/openkkm/blob/main/docs/STANDARDS.md" target="_blank">STANDARDS.md</a></span>
     <span>Поддержка и развитие: <a href="https://mtkv.ru/?utm_source=openkkm&amp;utm_medium=roadmap">МТКВ</a> · Денис Матаков (<a href="mailto:d@mtkv.ru">d@mtkv.ru</a>)</span>
   </footer>
 </main>

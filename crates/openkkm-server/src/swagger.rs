@@ -356,6 +356,50 @@ const OPS = [
     }
   },
   {
+    id: "check2027ausn", cat: "kkt", method: "POST", path: "/Execute", cmd: "RegisterCheck",
+    title: "RegisterCheck — АУСН и дистанционная продажа маркированного товара (2027)",
+    why: "Для проверки учётной системы: TaxVariant «ausn_income» или «ausn_income_outcome», в позиции — DistanceSale: true вместе с кодом маркировки.",
+    tip: "Пока принимает только эмулятор ККТ. Остальные кассы отклонят чек до оплаты и объяснят причину.",
+    body: {
+      Command: "RegisterCheck",
+      NumDevice: 1,
+      IdCommand: "check-2027-001",
+      TypeCheck: 0,
+      TaxVariant: "ausn_income",
+      Cash: 189.90,
+      CheckStrings: [{
+        Register: {
+          Name: "Молоко 3.2% 1л",
+          Quantity: 1,
+          Price: 189.90,
+          Amount: 189.90,
+          Tax: -1,
+          SignMethodCalculation: 4,
+          SignCalculationObject: 33,
+          MeasureOfQuantity: 0,
+          DistanceSale: true,
+          GoodCodeData: {
+            BarCode: "010463010678999621VI3)2oZSN_nXf\u001d91EE06\u001d92qb+DR9KnvMyxLaK+lTQweY+e2rWD85W+QrauD1pVzTk="
+          }
+        }
+      }]
+    }
+  },
+  {
+    id: "check2027currency", cat: "kkt", method: "POST", path: "/Execute", cmd: "RegisterCheck",
+    title: "RegisterCheck — Продажа цифровой валюты (2027)",
+    why: "Предмет расчёта «цифровая валюта»: DigitalCurrency: true в позиции вместо SignCalculationObject.",
+    tip: "Это не оплата цифровыми рублями — её передают в поле DigitalRuble. Пока принимает только эмулятор ККТ.",
+    body: {
+      Command: "RegisterCheck",
+      NumDevice: 1,
+      IdCommand: "check-2027-002",
+      TypeCheck: 0,
+      Cash: 1000,
+      CheckStrings: [{ Register: { Name: "Цифровая валюта", Quantity: 1, Price: 1000, Amount: 1000, Tax: -1, SignMethodCalculation: 4, DigitalCurrency: true } }]
+    }
+  },
+  {
     id: "closeshift", cat: "kkt", method: "POST", path: "/Execute", cmd: "CloseShift",
     title: "CloseShift — Закрытие смены (Z-отчёт)",
     why: "Закрывает смену, формирует Z-отчёт и отправляет итоги в ОФД.",

@@ -288,6 +288,8 @@ impl DeviceDriver for KktEmulatorDriver {
                                 amount: reg.amount,
                                 tax: reg.tax.unwrap_or(-1),
                                 good_code_data: gc_str,
+                                distance_sale: reg.distance_sale.unwrap_or(false),
+                                digital_currency: reg.digital_currency.unwrap_or(false),
                             });
                         }
                     }
@@ -371,6 +373,10 @@ impl DeviceDriver for KktEmulatorDriver {
                     items: stored_items,
                     digital_ruble: request.digital_ruble.unwrap_or(0.0),
                     non_cash_payments: request.non_cash_payments.clone().unwrap_or_default(),
+                    tax_variant: openkkm_core::requirements_2027::ausn(
+                        request.tax_variant.as_deref(),
+                    )
+                    .map(str::to_string),
                 };
                 self.checks.insert(fd, stored);
 
@@ -589,6 +595,38 @@ mod tests {
         assert_eq!(chk.non_cash_payments.len(), 1);
         assert_eq!(chk.non_cash_payments[0].method, 3);
         assert_eq!(chk.non_cash_payments[0].id.as_deref(), Some("DR-77"));
+        Ok(())
+    }
+
+    // STD-06: эмулятор принимает реквизиты 2027 года и возвращает их в GetDataCheck.
+    #[tokio::test]
+    async fn requirements_2027_are_recorded_in_check_archive() -> Result<()> {
+        let mut drv = driver();
+        let mut req = check(200.0, 200.0);
+        req.tax_variant = Some("AUSN_INCOME".into());
+        for item in req
+            .check_strings
+            .iter_mut()
+            .flatten()
+            .filter_map(|l| l.register.as_mut())
+        {
+            item.distance_sale = Some(true);
+            item.digital_currency = Some(true);
+        }
+        let resp = drv.execute(&req).await?;
+        assert_eq!(resp.status, ExecuteStatus::Ok, "{:?}", resp.error);
+        let stored = drv
+            .execute(&CommandRequest {
+                command: "GetDataCheck".into(),
+                fiscal_number: resp.check_number,
+                ..Default::default()
+            })
+            .await?;
+        let chk = stored
+            .check
+            .ok_or_else(|| OpenKkmError::Internal("нет чека".into()))?;
+        assert_eq!(chk.tax_variant.as_deref(), Some("ausn_income"));
+        assert!(chk.items[0].distance_sale && chk.items[0].digital_currency);
         Ok(())
     }
 

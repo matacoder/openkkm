@@ -788,6 +788,7 @@ pub fn build_registration(
             "облачная касса АТОЛ Онлайн не печатает нефискальные документы".into(),
         ));
     }
+    openkkm_core::requirements_2027::reject_unsupported(req, "Касса АТОЛ Онлайн")?;
     let type_check = req.type_check.unwrap_or(0);
     let operation = operation(type_check)?;
     let correction = is_correction(type_check);
@@ -1267,6 +1268,35 @@ mod tests {
         assert_eq!(item["planned_status"], json!(1));
         assert_eq!(item["payment_object"], json!(33));
         Ok(())
+    }
+
+    // STD-06: реквизиты 2027 года облачная касса пока не принимает.
+    #[test]
+    fn requirements_2027_are_rejected() {
+        let mut ausn = sale(vec![line("Кофе", 1.0, 10.0, 22)], 10.0, 0.0);
+        ausn.tax_variant = Some("ausn_income".into());
+        let mut distance = line("Кофе", 1.0, 10.0, 22);
+        if let Some(r) = distance.register.as_mut() {
+            r.distance_sale = Some(true);
+        }
+        let mut currency = line("Кофе", 1.0, 10.0, 22);
+        if let Some(r) = currency.register.as_mut() {
+            r.digital_currency = Some(true);
+        }
+        for (req, text) in [
+            (ausn, "АУСН"),
+            (sale(vec![distance], 10.0, 0.0), "дистанционной"),
+            (sale(vec![currency], 10.0, 0.0), "цифровая валюта"),
+        ] {
+            let error = build_registration(&req, &settings(), INST, "id", "t")
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(
+                error.contains("АТОЛ Онлайн") && error.contains(text),
+                "{error}"
+            );
+        }
     }
 
     #[test]

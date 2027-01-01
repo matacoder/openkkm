@@ -12,6 +12,7 @@ pub mod manager;
 pub mod pe_info;
 pub mod peripherals;
 pub mod port_conflict;
+pub mod requirements_alerts;
 pub mod service;
 pub mod swagger;
 pub mod telemetry;

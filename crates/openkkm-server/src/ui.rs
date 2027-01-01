@@ -106,7 +106,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     transition: border-color .14s ease, background .14s ease;
   }
   .btn:hover { background: var(--accent-tint); border-color: var(--line-strong); text-decoration: none; }
-  .btn:focus-visible, .step-pill:focus-visible, .switch input:focus-visible + .slider {
+  .btn:focus-visible, .nav-item:focus-visible, .step-pill:focus-visible, .switch input:focus-visible + .slider {
     outline: 2px solid var(--accent); outline-offset: 2px;
   }
   .btn:disabled { opacity: 0.55; cursor: not-allowed; }
@@ -147,6 +147,12 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   .nav-item:hover { background: var(--subtle); color: var(--ink); text-decoration: none; }
   .nav-item.active { background: var(--subtle); color: var(--ink); border-color: var(--line); }
   .nav-sep { height: 1px; background: var(--line); margin: 8px 6px; }
+  @media (max-width: 860px) {
+    .shell { margin-top: 14px; gap: 14px; }
+    .sidebar { display: flex; gap: 2px; overflow-x: auto; min-width: 0; }
+    .nav-item { width: auto; flex: none; margin: 0; white-space: nowrap; }
+    .nav-sep { display: none; }
+  }
 
   .card, .item-card, .wiz-card, .wizard-card, .cand-card, .scan-box, .wiz-ok-row {
     background: var(--surface); border: 1px solid var(--line); border-radius: var(--r);
@@ -180,10 +186,17 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   .alert-bar {
     border: 1px solid var(--line); border-left: 3px solid var(--warn);
     background: var(--warn-tint); border-radius: 10px; padding: 11px 14px;
-    margin-bottom: 14px; font-size: 13px;
+    margin-bottom: 14px; font-size: 13px; overflow-wrap: anywhere;
   }
   .alert-bar.error { border-left-color: var(--err); background: var(--err-tint); }
   .alert-bar b { display: block; margin-bottom: 2px; }
+  .alert-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px 12px; flex-wrap: wrap; margin-bottom: 4px; }
+  .alert-head b { margin: 0; font-size: 14px; min-width: 0; }
+  .alert-head .badge { flex: none; background: var(--surface); }
+  .alert-steps { margin: 6px 0 0; padding-left: 20px; }
+  .alert-steps li + li { margin-top: 2px; }
+  .alert-more { margin: 0 0 14px; font-size: 13px; }
+  .badges { display: flex; gap: 6px; flex-wrap: wrap; }
 
   .callout {
     background: var(--subtle); border: 1px solid var(--line); border-left: 3px solid var(--line-strong);
@@ -379,6 +392,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     .topbar { position: static; height: auto; flex-wrap: wrap; padding: 10px 14px; gap: 8px; }
     .top-actions { flex-wrap: wrap; }
     .wizard-wrap, .shell { padding: 0 10px; }
+    .card, .item-card { padding: 14px; }
     .wiz-footer { gap: 8px; }
     .stepper { grid-auto-rows: 1fr; }
   }
@@ -665,7 +679,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             <button class="btn sm" onclick="preset('Marking')">Код ЧЗ</button>
           </div>
         </div>
-        <textarea id="cmd-json" class="code">{
+        <textarea id="cmd-json" class="code" aria-label="Команда в формате JSON" spellcheck="false">{
   "Command": "List"
 }</textarea>
         <div style="margin-top:10px;display:flex;gap:10px;align-items:center;">
@@ -1115,6 +1129,13 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           <p><strong>Возврат маркированного товара.</strong> Найдите исходную продажу, выберите «Возврат прихода» в кассовой программе и считайте код с возвращаемой упаковки. При возврате сам по себе статус «уже продан» не мешает проверке. Заблокированный код по-прежнему не пройдёт. Сверьте позицию и сумму до подтверждения. Если код повреждён, обратитесь к администратору. Не подставляйте код другой упаковки.</p>
         </details>
         <details class="card">
+          <summary>Требования к кассам в 2027 году</summary>
+          <p>Сроки указаны по предварительным данным и ждут сверки с текстами приказов. Актуальный список — на странице <a href="https://openkkm.ru/roadmap" target="_blank" rel="noopener">openkkm.ru/roadmap</a>.</p>
+          <p><strong>Почему в «Устройствах» появилось предупреждение со сроком?</strong> OpenKKM читает у кассы на связи прошивку и версию ФФД и заранее показывает, что нужно сделать и к какой дате. Выполните шаги из предупреждения и нажмите «Состояние» в карточке кассы. У касс Штрих-М версия ФФД автоматически не определяется — уточните её в сервисном центре.</p>
+          <p><strong>«Чек не пробит… пока не поддерживает…»</strong> Чеки с АУСН, дистанционной продажей маркированного товара и продажей цифровой валюты реальные кассы пока не принимают. OpenKKM отклоняет такой чек до оплаты на терминале и ничего не меняет в нём сам. Пробейте чек на кассе, которая поддерживает этот реквизит, или исправьте его в учётной системе, если он указан по ошибке.</p>
+          <p><strong>Цифровой рубль и цифровая валюта — не одно и то же.</strong> Оплату цифровыми рублями выбирайте как способ оплаты. Продажа цифровой валюты — это предмет расчёта в строке чека.</p>
+        </details>
+        <details class="card">
           <summary>HTTPS, браузеры и безопасность</summary>
           <p><strong>Браузер предупреждает о сертификате.</strong> На кассовом компьютере откройте «Безопасность и HTTPS» и нажмите «Установить HTTPS-сертификат». OpenKKM добавит сертификат в доверенные для текущего пользователя Windows. Перезапустите браузер и откройте <code>https://localhost:5894</code>. Если порт меняли, подставьте свой. Проверьте, что страница открывается без предупреждения.</p>
           <p><strong>Basic Auth.</strong> Задайте логин и пароль для API и укажите те же данные в учётной системе. Пустой логин отключает проверку пароля. Для передачи учётных данных используйте HTTPS. При ответе <code>401</code> сверьте логин и пароль на обеих сторонах.</p>
@@ -1226,6 +1247,25 @@ function escSteps(s) {
   const t = esc(s), mark = "Что сделать:", i = t.indexOf(mark);
   if (i < 0) return t;
   return t.slice(0, i) + "<br><b>" + mark + "</b>" + t.slice(i + mark.length).replace(/;?\s+(?=\d\) )/g, "<br>");
+}
+function stepsList(steps) {
+  return steps && steps.length ? `<ol class="alert-steps">${steps.map(s => `<li>${esc(s)}</li>`).join("")}</ol>` : "";
+}
+// Предупреждение об устройстве: требование закона (с заголовком, сроком и шагами) или сбой.
+function alertHtml(a) {
+  const cls = a.severity === "error" ? "alert-bar error" : "alert-bar";
+  const who = `№${a.num_device} ${esc(a.device_name)}`;
+  if (!a.title) return `<div class="${cls}"><b>Внимание — ${who}</b>${esc(a.message)}</div>`;
+  const due = a.due ? `<span class="badge warn">${esc(a.due)}</span>` : "";
+  return `<div class="${cls}"><div class="alert-head"><b>${who} — ${esc(a.title)}</b>${due}</div>${esc(a.message)}${stepsList(a.steps)}</div>`;
+}
+// Чек, отклонённый до пробития: «Чек не пробит…. Причина. Что сделать: 1) …; 2) …».
+function refusedCheckHtml(data) {
+  const m = data.ErrorKind === "InvalidRequest" && /(Чек не пробит[^.]*)\.\s+(.+?)\s*Что сделать:\s*(.+)$/s.exec(data.Error || "");
+  if (!m) return "";
+  const steps = m[3].split(/;?\s*\d\)\s+/).filter(Boolean)
+    .map(s => s.charAt(0).toUpperCase() + s.slice(1) + (/[.!?]$/.test(s) ? "" : "."));
+  return `<div class="alert-bar error" role="alert" style="margin:0;"><div class="alert-head"><b>${esc(m[1])}</b></div>${esc(m[2])}${stepsList(steps)}</div>`;
 }
 (() => {
   const search = document.getElementById("help-search");
@@ -1953,9 +1993,8 @@ async function refreshAll(quiet = false) {
   if (quiet && sig === lastDevicesSig) return;
   lastDevicesSig = sig;
   const alerts = alData.alerts || [];
-  document.getElementById("alerts-box").innerHTML = alerts.map(a =>
-    `<div class="alert-bar ${a.severity === "error" ? "error" : ""}"><b>Внимание — №${a.num_device} ${esc(a.device_name)}</b>${esc(a.message)}</div>`
-  ).join("");
+  document.getElementById("alerts-box").innerHTML = alerts.map(alertHtml).join("")
+    + (alerts.some(a => a.title) ? `<p class="alert-more"><a href="https://openkkm.ru/roadmap" target="_blank" rel="noopener">Все требования к кассам в 2027 году ↗</a></p>` : "");
 
   currentDevices = data.configs || [];
   const snaps = data.snapshots || [];
@@ -1994,17 +2033,22 @@ async function refreshAll(quiet = false) {
     const isScale = cfg.kind === "Scale";
     const isScanner = cfg.kind === "BarcodeScanner";
     const cardRes = deviceCardResults[cfg.num_device] || "";
+    const cardAlerts = alerts.filter(a => a.num_device === cfg.num_device && a.badge);
+    const unitInfo = (snap && snap.unit_info) || {};
+    // Штрих-М версию ФФД из кассы не читает — не показываем неподтверждённое значение.
+    const ffdMeta = isFiscal && health === "Online" && cfg.kind !== "ShtrihM" && unitInfo.FFDVersion ? ` · ФФД ${esc(unitInfo.FFDVersion)}` : "";
+    const fwMeta = unitInfo.FirmwareVersion && cardAlerts.some(a => a.kind === "firmware_outdated") ? ` · Прошивка ${esc(unitInfo.FirmwareVersion)}` : "";
     return `
       <div class="item-card">
         <div class="item-row">
           <div class="item-title">
             <span class="badge info">№${cfg.num_device}</span>
-            <input type="text" value="${esc(cfg.name)}" id="dev-name-${cfg.num_device}" class="device-name" />
+            <input type="text" value="${esc(cfg.name)}" id="dev-name-${cfg.num_device}" class="device-name" aria-label="Название устройства №${cfg.num_device}" />
             <button class="btn sm" onclick="renameDevice(${cfg.num_device})">Сохранить лейбл</button>
           </div>
-          <span class="badge ${hCls}" style="flex:none;">${esc(health)}</span>
+          <div class="badges">${cardAlerts.map(a => `<span class="badge warn">${esc(a.badge)}</span>`).join("")}<span class="badge ${hCls}">${esc(health)}</span></div>
         </div>
-        <div class="meta">Тип: <code>${esc(cfg.kind)}</code> · Транспорт: <code title="${esc(trFull)}">${esc(trShort)}</code>${snap && snap.last_error ? ` · <span style="color:var(--err)">${escSteps(snap.last_error)}</span>` : ""}</div>
+        <div class="meta">Тип: <code>${esc(cfg.kind)}</code> · Транспорт: <code title="${esc(trFull)}">${esc(trShort)}</code>${ffdMeta}${fwMeta}${snap && snap.last_error ? ` · <span style="color:var(--err)">${escSteps(snap.last_error)}</span>` : ""}</div>
         <div class="actions">
           ${isFiscal ? `<button class="btn sm ok" onclick="quickCmd('XReport', ${cfg.num_device})">X-отчёт</button>` : ""}
           ${isFiscal ? `<button class="btn sm" onclick="quickCmd('OfdReport', ${cfg.num_device})">Статус ОФД</button>` : ""}
@@ -2159,7 +2203,7 @@ function renderParsedCommandResult(cmd, data, ms, closeOnClick) {
 
   let bodyHtml = commandNotice(data);
   if (!ok && !pending && !unknown && data && (data.Error || data.Message)) {
-    bodyHtml += `<div class="alert-bar error" style="margin:0;">${escSteps(data.Error || data.Message)}</div>`;
+    bodyHtml += refusedCheckHtml(data) || `<div class="alert-bar error" style="margin:0;">${escSteps(data.Error || data.Message)}</div>`;
   }
 
   const info = data && data.Info;
@@ -3275,3 +3319,19 @@ bootstrap();
 </body>
 </html>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::INDEX_HTML;
+
+    #[test]
+    fn menu_shows_focus_and_fields_have_labels() {
+        for part in [
+            ".nav-item:focus-visible",
+            r#"class="device-name" aria-label="Название устройства №${cfg.num_device}""#,
+            r#"id="cmd-json" class="code" aria-label="Команда в формате JSON""#,
+        ] {
+            assert!(INDEX_HTML.contains(part), "{part}");
+        }
+    }
+}

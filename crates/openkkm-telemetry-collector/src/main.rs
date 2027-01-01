@@ -1240,7 +1240,8 @@ mod tests {
             }
         }
         // Строка вне трёх групп не должна остаться незамеченной.
-        if html.matches("<tr><td>").count() != tasks.len() {
+        // В таблицах о требованиях 2027 года задач нет, поэтому нет и номеров.
+        if html.matches("<tr><td><code>").count() != tasks.len() {
             return Err("На сайте есть задачи вне групп".into());
         }
         Ok(tasks)
@@ -1420,6 +1421,55 @@ mod tests {
         let third = menu.split("<a ").nth(3).ok_or("Мало ссылок")?;
         assert!(third.contains(r#"href="/roadmap""#));
         assert!(!LANDING_HTML.contains(".nav-links{display:none}"));
+        Ok(())
+    }
+
+    /// Ссылки, скрытые в шапке /roadmap на телефоне, должны оставаться в подвале.
+    #[test]
+    fn roadmap_footer_keeps_links_hidden_on_phone() -> Result<(), Box<dyn std::error::Error>> {
+        let (_, footer) = ROADMAP_HTML.split_once("<footer>").ok_or("Нет подвала")?;
+        let hidden: Vec<&str> = ROADMAP_HTML
+            .split(r#"<a class="btn opt" href=""#)
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert!(hidden.contains(&"/swagger"));
+        for href in hidden {
+            assert!(footer.contains(&format!(r#"href="{href}""#)), "{href}");
+        }
+        Ok(())
+    }
+
+    /// Цвет полосы статуса совпадает с цветом значка в том же блоке.
+    #[test]
+    fn roadmap_status_stripe_matches_badge() -> Result<(), Box<dyn std::error::Error>> {
+        let (_, rest) = ROADMAP_HTML
+            .split_once(r#"<div class="audit-banner "#)
+            .ok_or("Нет блока статуса")?;
+        let (tone, body) = rest.split_once('"').ok_or("Нет класса блока")?;
+        let (_, badge) = body
+            .split_once(r#"<span class="badge "#)
+            .ok_or("Нет значка статуса")?;
+        assert!(badge.starts_with(&format!("{tone}\"")));
+        assert!(ROADMAP_HTML.contains(&format!(
+            ".audit-banner.{tone} {{ border-left-color: var(--{tone});"
+        )));
+        Ok(())
+    }
+
+    /// Итоговые счётчики стоят после требований 2027 года, прямо перед списком «Готово».
+    #[test]
+    fn roadmap_totals_stand_right_before_done() -> Result<(), Box<dyn std::error::Error>> {
+        let (before, rest) = ROADMAP_HTML
+            .split_once(r#"<nav class="totals""#)
+            .ok_or("Нет счётчиков")?;
+        assert_eq!(before.matches(r#"<table class="req">"#).count(), 2);
+        let (_, after) = rest.split_once("</nav>").ok_or("Счётчики не закрыты")?;
+        assert!(
+            after
+                .trim_start()
+                .starts_with(r#"<section class="milestone" id="done">"#)
+        );
         Ok(())
     }
 
@@ -1894,6 +1944,10 @@ mod tests {
                         && group.contains("Allow: /\nDisallow: /dashboard\nDisallow: /api/")));
                 }
                 assert!(body.contains("Host: https://openkkm.ru"));
+            }
+            if path == "/roadmap" {
+                assert!(body.contains("Требования к кассам в 2027 году"));
+                assert!(body.contains("Готовность касс к 1 марта 2027 года"));
             }
             if path == "/sitemap.xml" {
                 assert!(!body.contains("/dashboard"));

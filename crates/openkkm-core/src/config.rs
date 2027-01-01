@@ -601,6 +601,10 @@ pub struct ShtrihDeviceSettings {
     pub auto_cancel_opened_check: bool,
     /// Optional explicit FFD 1.2 Tag 1011 RF timezone (1..=11, 2 = MSK UTC+3).
     pub timezone_zone: Option<u8>,
+    /// Передавать сведения о безналичных оплатах (тег 1234) для всех безналичных чеков, а не
+    /// только с цифровым рублём. Выключено: прошивка без тега 1234 отклонит чек уже после
+    /// оплаты картой — включайте, проверив чек на своей ККТ.
+    pub send_non_cash_details: bool,
 }
 
 impl Default for ShtrihDeviceSettings {
@@ -612,6 +616,7 @@ impl Default for ShtrihDeviceSettings {
             auto_open_shift: true,
             auto_cancel_opened_check: true,
             timezone_zone: None,
+            send_non_cash_details: false,
         }
     }
 }

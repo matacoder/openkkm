@@ -1792,16 +1792,21 @@ impl Atol5Driver {
         })
     }
 
-    fn build_taxation_type(tax_variant: Option<&str>) -> Option<&'static str> {
-        match tax_variant.unwrap_or("").trim() {
+    fn build_taxation_type(tax_variant: Option<&str>) -> Result<Option<&'static str>> {
+        Ok(match tax_variant.unwrap_or("").trim() {
+            "" => None,
             "0" => Some("osn"),
             "1" => Some("usnIncome"),
             "2" => Some("usnIncomeOutcome"),
             "3" => Some("envd"),
             "4" => Some("esn"),
             "5" => Some("patent"),
-            _ => None,
-        }
+            other => {
+                return Err(OpenKkmError::InvalidRequest(format!(
+                    "TaxVariant: неизвестная система налогообложения «{other}» (ожидается 0..5)"
+                )))
+            }
+        })
     }
 
     fn build_receipt_type(type_check: i32) -> Result<&'static str> {
@@ -2057,6 +2062,11 @@ impl Atol5Driver {
             return Err(OpenKkmError::InvalidRequest(
                 "Количество товара должно быть положительным".into(),
             ));
+        }
+        if let Some(code) = reg.sign_calculation_object.filter(|c| *c > 33) {
+            return Err(OpenKkmError::InvalidRequest(format!(
+                "SignCalculationObject: неизвестный предмет расчёта {code} (ожидается 1..33)"
+            )));
         }
         let (unit_code, unit) =
             Self::build_measurement_unit(reg.measure_of_quantity, reg.measurement_unit.as_deref());
@@ -2354,6 +2364,7 @@ impl Atol5Driver {
             }));
         }
 
+        openkkm_core::requirements_2027::reject_unsupported(req, "Касса АТОЛ")?;
         let type_check = req.type_check.unwrap_or(0);
         let mut items = Vec::new();
         let mut any_marking = false;
@@ -2435,7 +2446,7 @@ impl Atol5Driver {
             "payments": payments,
         });
 
-        if let Some(taxation) = Self::build_taxation_type(req.tax_variant.as_deref()) {
+        if let Some(taxation) = Self::build_taxation_type(req.tax_variant.as_deref())? {
             task["taxationType"] = json!(taxation);
         }
         if any_marking {
@@ -4285,6 +4296,57 @@ mod tests {
             timeout: Some(1),
             ..Default::default()
         }
+    }
+
+    /// STD-06: реквизиты 2027 года и неизвестные коды отклоняются до оплаты, а не
+    /// пропадают из чека молча; обычный чек не меняется.
+    #[test]
+    fn requirements_2027_and_unknown_codes_are_rejected_before_payment() -> Result<()> {
+        let drv = test_driver();
+        let with_item = |change: fn(&mut RegisterItem)| {
+            let mut req = sale_request();
+            if let Some(item) = req
+                .check_strings
+                .as_mut()
+                .and_then(|l| l.first_mut())
+                .and_then(|l| l.register.as_mut())
+            {
+                change(item);
+            }
+            req
+        };
+        let with_tax = |tax: &str| CommandRequest {
+            tax_variant: Some(tax.into()),
+            ..sale_request()
+        };
+        for (req, text) in [
+            (with_tax("ausn_income"), "АУСН"),
+            (with_tax("ausn_income_outcome"), "АУСН"),
+            (with_tax("6"), "TaxVariant"),
+            (
+                with_item(|i| i.distance_sale = Some(true)),
+                "дистанционной",
+            ),
+            (
+                with_item(|i| i.digital_currency = Some(true)),
+                "цифровая валюта",
+            ),
+            (
+                with_item(|i| i.sign_calculation_object = Some(34)),
+                "SignCalculationObject",
+            ),
+        ] {
+            let res = drv.validate_check(&req);
+            assert!(
+                matches!(&res, Err(OpenKkmError::InvalidRequest(m)) if m.contains(text)),
+                "{text}: {res:?}"
+            );
+        }
+        let task = drv.build_register_check_task(&with_tax("1"))?;
+        assert_eq!(task["taxationType"], "usnIncome");
+        let task = drv.build_register_check_task(&sale_request())?;
+        assert!(task.get("taxationType").is_none());
+        Ok(())
     }
 
     /// п.9: после потери ответа на чек блокировка снимается только сверкой номера ФД.

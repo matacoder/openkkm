@@ -1031,6 +1031,8 @@ fn coerce_field_value(key: &str, v: &mut serde_json::Value) {
         "OnOff",
         "EndPage",
         "AcceptOnBad",
+        "DistanceSale",
+        "DigitalCurrency",
         "ContainsSerialNumber",
         "WaitForResult",
         "Print",

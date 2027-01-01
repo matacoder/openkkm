@@ -302,6 +302,16 @@ pub struct RegisterItem {
     pub ean13: Option<String>,
     pub sign_method_calculation: Option<u8>,
     pub sign_calculation_object: Option<u8>,
+    /// Предмет расчёта — продажа цифровой валюты (не оплата цифровыми рублями, см.
+    /// [`crate::requirements_2027`]). Вместо `SignCalculationObject`.
+    ///
+    /// Пустое поле не сериализуется: вложенные `null` входят в отпечаток запроса, и повтор
+    /// чека, пробитого до обновления сервера, стал бы конфликтом `IdCommand`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digital_currency: Option<bool>,
+    /// Дистанционная продажа маркированного товара (см. [`crate::requirements_2027`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance_sale: Option<bool>,
     pub measurement_unit: Option<String>,
     pub measure_of_quantity: Option<u8>,
     pub package_quantity: Option<u32>,
@@ -809,6 +819,9 @@ pub struct StoredCheck {
     /// Сведения о безналичных оплатах чека (теги 1234/1235).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub non_cash_payments: Vec<NonCashPaymentDetail>,
+    /// АУСН чека (`ausn_income` / `ausn_income_outcome`); для прочих систем не заполняется.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_variant: Option<String>,
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -823,6 +836,12 @@ pub struct StoredCheckItem {
     pub amount: f64,
     pub tax: i32,
     pub good_code_data: Option<String>,
+    /// Признак дистанционной продажи маркированного товара.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub distance_sale: bool,
+    /// Предмет расчёта «цифровая валюта».
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub digital_currency: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

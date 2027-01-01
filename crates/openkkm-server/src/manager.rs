@@ -945,6 +945,7 @@ fn validate_receipt(req: &mut CommandRequest) -> Result<f64> {
     // PAY-02: цифровой рубль входит в тег 1081; сведения 1234/1235 и тег 1212 проверяются
     // до эквайринга и до обращения к ККТ.
     openkkm_core::digital_ruble::validate(req, electronic)?;
+    openkkm_core::requirements_2027::validate(req)?;
     Ok(electronic as f64 / 100.0)
 }
 
@@ -2896,8 +2897,10 @@ impl DeviceManager {
     /// Inspect live device snapshots for operational warnings (OFD queue stuck, FN expiring/full, paper out).
     pub fn ofd_fn_alerts(&self) -> Vec<DeviceAlert> {
         let mut alerts = Vec::new();
+        let mut kkts = Vec::new();
         let now = Utc::now().date_naive();
-        for snap in self.snapshots() {
+        let snapshots = self.snapshots();
+        for snap in &snapshots {
             let u = &snap.unit_info;
             if u.ofd_num_error_doc > 0 || !u.ofd_error.trim().is_empty() {
                 let is_severe = !u.ofd_error.trim().is_empty() || u.ofd_num_error_doc >= 5;
@@ -2919,6 +2922,7 @@ impl DeviceManager {
                             u.ofd_error.as_str()
                         }
                     ),
+                    ..Default::default()
                 });
             }
             if u.fn_mem_overflowl {
@@ -2928,6 +2932,7 @@ impl DeviceManager {
                     severity: "error".to_string(),
                     kind: "fn_memory".to_string(),
                     message: "Память фискального накопителя (ФН) почти заполнена (>95%). Требуется замена ФН.".to_string(),
+                    ..Default::default()
                 });
             }
             if u.paper_over {
@@ -2937,6 +2942,7 @@ impl DeviceManager {
                     severity: "warn".to_string(),
                     kind: "paper".to_string(),
                     message: "Закончилась чековая лента.".to_string(),
+                    ..Default::default()
                 });
             }
             if let Some(date_str) = u.fn_date_end.get(..10) {
@@ -2951,47 +2957,29 @@ impl DeviceManager {
                             message: format!(
                                 "Срок действия ФН истекает через {days} дн. ({date_str}). Запланируйте замену ФН."
                             ),
+                            ..Default::default()
                         });
                     }
                 }
             }
-            // STD-05 (FNS Order ЕД-7-20/1050@ & 236@): warn if KKT uses outdated FFD < 1.2 or old ATOL firmware
-            let is_fiscal = self
+            // STD-05/STD-06: устаревшие ФФД и прошивка, требования 2027 года.
+            let fiscal_kind = self
                 .actors
                 .get(&snap.num_device)
-                .is_some_and(|h| h.config.enabled && h.config.kind.is_fiscal());
-            if is_fiscal && snap.health == DeviceHealth::Online {
-                let ffd = u.ffd_version.trim();
-                if matches!(ffd, "1.05" | "1.1" | "1.0") {
-                    alerts.push(DeviceAlert {
-                        num_device: snap.num_device,
-                        device_name: snap.name.clone(),
-                        severity: "warn".to_string(),
-                        kind: "ffd_outdated".to_string(),
-                        message: format!(
-                            "Устаревший формат фискальных документов ФФД {ffd}. По приказам ФНС рекомендуется переход на единый ФФД 1.2."
-                        ),
-                    });
-                }
-                let fw = u.firmware_version.trim();
-                if let Some(rest) = fw.strip_prefix("5.") {
-                    if let Some(minor) = rest.split('.').next().and_then(|s| s.parse::<u32>().ok())
-                    {
-                        if minor < 16 {
-                            alerts.push(DeviceAlert {
-                                num_device: snap.num_device,
-                                device_name: snap.name.clone(),
-                                severity: "warn".to_string(),
-                                kind: "firmware_outdated".to_string(),
-                                message: format!(
-                                    "Прошивка ККТ {fw} может не поддерживать НДС 22% и теги приказа ФНС ЕД-7-20/236@. Рекомендуется обновить прошивку (5.16+)."
-                                ),
-                            });
-                        }
-                    }
-                }
+                .filter(|h| h.config.enabled && h.config.kind.is_fiscal())
+                .map(|h| h.config.kind);
+            if let Some(kind) = fiscal_kind.filter(|_| snap.health == DeviceHealth::Online) {
+                kkts.push(crate::requirements_alerts::KktState {
+                    num_device: snap.num_device,
+                    name: &snap.name,
+                    kind,
+                    ffd_version: &u.ffd_version,
+                    firmware_version: &u.firmware_version,
+                });
             }
         }
+        // Требования закона — после сбоев, которые мешают пробивать чеки сейчас.
+        alerts.extend(crate::requirements_alerts::alerts(&kkts, now));
         alerts
     }
 
@@ -6173,14 +6161,29 @@ impl DeviceManager {
     }
 }
 
-/// Live operational warning for OFD queue, FN expiry/memory, or paper out.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// Предупреждение об устройстве: сбой в работе (очередь ОФД, ФН, бумага) или требование
+/// закона со сроком (см. [`crate::requirements_alerts`]).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct DeviceAlert {
     pub num_device: u32,
     pub device_name: String,
     pub severity: String, // "warn" | "error"
-    pub kind: String,     // "ofd" | "fn_expiry" | "fn_memory" | "paper"
+    /// "ofd" | "fn_expiry" | "fn_memory" | "paper" | "firmware_outdated" | "ffd_outdated" |
+    /// "requirements_2027"
+    pub kind: String,
     pub message: String,
+    /// Заголовок требования; у сбоев не заполняется.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Срок требования: «С 1 марта 2027» или «Уже действует».
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
+    /// Короткая метка для карточки устройства.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    /// Что сделать, по порядку.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<String>,
 }
 
 /// Device candidate shown in Step 2 of the interactive onboarding wizard.

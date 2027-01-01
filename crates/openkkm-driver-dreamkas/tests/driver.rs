@@ -160,6 +160,34 @@ async fn unsupported_before_open() -> Test {
     let mut r = check(0, 20)?;
     r.internet_mode = Some(true);
     assert!(d.execute(&r).await.is_err());
+    // STD-06: реквизиты 2027 года отклоняются с понятной причиной и без обмена с ККТ.
+    for (kind, text) in [
+        ("ausn", "АУСН"),
+        ("distance", "дистанционной"),
+        ("currency", "цифровая валюта"),
+    ] {
+        let mut r = check(0, 20)?;
+        r.tax_variant = (kind == "ausn").then(|| "ausn_income".to_string());
+        for item in r
+            .check_strings
+            .iter_mut()
+            .flatten()
+            .filter_map(|l| l.register.as_mut())
+        {
+            item.distance_sale = Some(kind == "distance");
+            item.digital_currency = Some(kind == "currency");
+        }
+        let error = d
+            .validate_check(&r)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            error.contains("Касса Дримкас") && error.contains(text),
+            "{error}"
+        );
+        assert!(d.execute(&r).await.is_err());
+    }
     assert_eq!(sent(&log)?, before);
     Ok(())
 }

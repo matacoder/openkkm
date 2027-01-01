@@ -182,6 +182,7 @@ const SAFE_VERBATIM_KEYS: &[&str] = &[
     "close_port_after_command",
     "idle_close_secs",
     "timezone_zone",
+    "send_non_cash_details",
     "currency_code",
     "command_timeout_ms",
     "print_slip_on_terminal",

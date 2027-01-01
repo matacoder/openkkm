@@ -101,6 +101,30 @@
                   "TypeCheck": 2
                 }
               },
+              "RegisterCheckRequirements2027": {
+                "summary": "Реквизиты 2027 года — АУСН и продажа цифровой валюты (пока только эмулятор ККТ)",
+                "value": {
+                  "Cash": 1000,
+                  "CheckStrings": [
+                    {
+                      "Register": {
+                        "Amount": 1000,
+                        "DigitalCurrency": true,
+                        "Name": "Цифровая валюта",
+                        "Price": 1000,
+                        "Quantity": 1,
+                        "SignMethodCalculation": 4,
+                        "Tax": -1
+                      }
+                    }
+                  ],
+                  "Command": "RegisterCheck",
+                  "IdCommand": "check-2027-0001",
+                  "NumDevice": 1,
+                  "TaxVariant": "ausn_income",
+                  "TypeCheck": 0
+                }
+              },
               "RegisterCheckReturn": {
                 "summary": "Чек возврата прихода наличными",
                 "value": {
@@ -804,11 +828,19 @@
       },
       "DeviceAlert": {
         "properties": {
+          "badge": {
+            "description": "Короткая метка для карточки устройства",
+            "type": "string"
+          },
           "device_name": {
             "type": "string"
           },
+          "due": {
+            "description": "Срок требования, например «С 1 марта 2027» или «Уже действует»",
+            "type": "string"
+          },
           "kind": {
-            "description": "ofd — очередь ОФД, fn_expiry — срок ФН, fn_memory — память ФН, paper — бумага (список может расширяться)",
+            "description": "ofd — очередь ОФД, fn_expiry — срок ФН, fn_memory — память ФН, paper — бумага, firmware_outdated — устарела прошивка, ffd_outdated — ФФД ниже 1.2, requirements_2027 — касса принимает не все чеки по требованиям 2027 года (список может расширяться)",
             "type": "string"
           },
           "message": {
@@ -823,6 +855,17 @@
               "warn",
               "error"
             ],
+            "type": "string"
+          },
+          "steps": {
+            "description": "Что сделать, по порядку",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "description": "Заголовок требования; у сбоев в работе не передаётся",
             "type": "string"
           }
         },
@@ -2438,7 +2481,7 @@
                 "type": "number"
               },
               "TaxVariant": {
-                "description": "Система налогообложения (тег 1055)",
+                "description": "Система налогообложения (тег 1055): 0 — ОСН, 1 — УСН доходы, 2 — УСН доходы минус расходы, 3 — ЕНВД, 4 — ЕСХН, 5 — патент; ausn_income — АУСН доходы, ausn_income_outcome — АУСН доходы минус расходы (пока принимает только эмулятор ККТ, остальные кассы отклоняют чек до оплаты)",
                 "type": [
                   "string",
                   "integer"
@@ -2606,6 +2649,14 @@
           },
           "Department": {
             "type": "integer"
+          },
+          "DigitalCurrency": {
+            "description": "Предмет расчёта — продажа цифровой валюты (вместо SignCalculationObject; не путать с оплатой DigitalRuble). Пока принимает только эмулятор ККТ",
+            "type": "boolean"
+          },
+          "DistanceSale": {
+            "description": "Дистанционная продажа маркированного товара (нужен код в GoodCodeData). Пока принимает только эмулятор ККТ",
+            "type": "boolean"
           },
           "EAN13": {
             "type": "string"
@@ -2797,6 +2848,14 @@
                 "Amount": {
                   "type": "number"
                 },
+                "DigitalCurrency": {
+                  "description": "Предмет расчёта — цифровая валюта (нет — false)",
+                  "type": "boolean"
+                },
+                "DistanceSale": {
+                  "description": "Дистанционная продажа маркированного товара (нет — false)",
+                  "type": "boolean"
+                },
                 "GoodCodeData": {
                   "type": [
                     "string",
@@ -2830,6 +2889,14 @@
               "$ref": "#/components/schemas/NonCashPaymentDetail"
             },
             "type": "array"
+          },
+          "TaxVariant": {
+            "description": "АУСН чека; для других систем налогообложения поле не передаётся",
+            "enum": [
+              "ausn_income",
+              "ausn_income_outcome"
+            ],
+            "type": "string"
           },
           "TypeCheck": {
             "type": "integer"

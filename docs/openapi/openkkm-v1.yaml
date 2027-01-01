@@ -1044,6 +1044,17 @@ components:
                 Cash: 100
                 CheckStrings:
                   - Register: {Name: Хлеб, Quantity: 1, Price: 100, Amount: 100, Tax: 10, SignMethodCalculation: 4, SignCalculationObject: 1}
+            RegisterCheckRequirements2027:
+              summary: Реквизиты 2027 года — АУСН и продажа цифровой валюты (пока только эмулятор ККТ)
+              value:
+                Command: RegisterCheck
+                NumDevice: 1
+                IdCommand: check-2027-0001
+                TypeCheck: 0
+                TaxVariant: ausn_income
+                Cash: 1000
+                CheckStrings:
+                  - Register: {Name: Цифровая валюта, Quantity: 1, Price: 1000, Amount: 1000, Tax: -1, SignMethodCalculation: 4, DigitalCurrency: true}
             CloseShift:
               summary: Закрытие смены (Z-отчёт)
               value: {Command: CloseShift, NumDevice: 1, IdCommand: shift-close-001, CashierName: Иванова А.С.}
@@ -1530,7 +1541,7 @@ components:
               description: Номер исходного фискального документа (тег 2040)
             TaxVariant:
               type: [string, integer]
-              description: Система налогообложения (тег 1055)
+              description: 'Система налогообложения (тег 1055): 0 — ОСН, 1 — УСН доходы, 2 — УСН доходы минус расходы, 3 — ЕНВД, 4 — ЕСХН, 5 — патент; ausn_income — АУСН доходы, ausn_income_outcome — АУСН доходы минус расходы (пока принимает только эмулятор ККТ, остальные кассы отклоняют чек до оплаты)'
             AgentSign:
               type: integer
             AgentData:
@@ -1916,6 +1927,12 @@ components:
         SignCalculationObject:
           type: integer
           description: Признак предмета расчёта (тег 1212)
+        DigitalCurrency:
+          type: boolean
+          description: Предмет расчёта — продажа цифровой валюты (вместо SignCalculationObject; не путать с оплатой DigitalRuble). Пока принимает только эмулятор ККТ
+        DistanceSale:
+          type: boolean
+          description: Дистанционная продажа маркированного товара (нужен код в GoodCodeData). Пока принимает только эмулятор ККТ
         MeasurementUnit:
           type: string
         MeasureOfQuantity:
@@ -2483,6 +2500,16 @@ components:
                 type: integer
               GoodCodeData:
                 type: [string, 'null']
+              DistanceSale:
+                type: boolean
+                description: Дистанционная продажа маркированного товара (нет — false)
+              DigitalCurrency:
+                type: boolean
+                description: Предмет расчёта — цифровая валюта (нет — false)
+        TaxVariant:
+          type: string
+          enum: [ausn_income, ausn_income_outcome]
+          description: АУСН чека; для других систем налогообложения поле не передаётся
         DigitalRuble:
           type: number
           description: Часть ElectronicPayment, оплаченная цифровыми рублями (с v0.8.0; нет — 0)
@@ -2739,9 +2766,23 @@ components:
           enum: [warn, error]
         kind:
           type: string
-          description: 'ofd — очередь ОФД, fn_expiry — срок ФН, fn_memory — память ФН, paper — бумага (список может расширяться)'
+          description: 'ofd — очередь ОФД, fn_expiry — срок ФН, fn_memory — память ФН, paper — бумага, firmware_outdated — устарела прошивка, ffd_outdated — ФФД ниже 1.2, requirements_2027 — касса принимает не все чеки по требованиям 2027 года (список может расширяться)'
         message:
           type: string
+        title:
+          type: string
+          description: Заголовок требования; у сбоев в работе не передаётся
+        due:
+          type: string
+          description: Срок требования, например «С 1 марта 2027» или «Уже действует»
+        badge:
+          type: string
+          description: Короткая метка для карточки устройства
+        steps:
+          type: array
+          description: Что сделать, по порядку
+          items:
+            type: string
     LiveEvent:
       description: Событие потока /api/events/stream.
       oneOf:
