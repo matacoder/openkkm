@@ -9,7 +9,10 @@ grep -Fxq 'ExecStart=/usr/bin/openkkm-fleet-server serve' openkkm-fleet.service
 grep -Fxq 'User=openkkm-fleet' openkkm-fleet.service
 grep -Fxq '      mode: 0755' nfpm.yaml
 for f in check-packaging.sh package/postinst package/prerm package/postrm ../../scripts/build-fleet-packages.sh; do
-    test -s "$f" && test -r "$f" || { echo "Скрипт недоступен: $f" >&2; exit 1; }
+    if ! test -s "$f" || ! test -r "$f"; then
+        echo "Скрипт недоступен: $f" >&2
+        exit 1
+    fi
     if [ -n "$(find "$f" -perm /022 -print)" ]; then
         echo "Скрипт доступен для записи другим пользователям: $f" >&2
         exit 1
