@@ -60,14 +60,13 @@ impl DesktopIntegration for SystemDesktopIntegration {
             tracing::info!("Запуск из временного каталога: автозапуск и ярлыки не изменяются");
             return;
         }
-        if config.server.auto_start {
-            if let Err(e) = autostart::enable_autostart(config_path) {
-                tracing::warn!(error = %e, "Не удалось зарегистрировать автозапуск");
-            }
-        }
-        if let Err(e) = autostart::ensure_desktop_shortcuts() {
-            tracing::warn!(error = %e, "Не удалось создать или обновить ярлыки OpenKKM");
-        }
+        register_copy(
+            &autostart::SystemAutostart,
+            autostart::current_exe_is_trial_build(),
+            config.server.auto_start,
+            config_path,
+            || autostart::ensure_desktop_shortcuts().map(|_| ()),
+        );
     }
 
     fn may_ask_about_port_conflict(&self) -> bool {
@@ -79,6 +78,27 @@ impl DesktopIntegration for SystemDesktopIntegration {
         {
             false
         }
+    }
+}
+
+/// Настроить автозапуск и ярлыки на работающую копию. Пробная сборка (`trial_build`) ничего
+/// не меняет: её папку очистят, и автозапуск установленной программы указывал бы в пустоту.
+fn register_copy(
+    ops: &dyn autostart::AutostartOps,
+    trial_build: bool,
+    auto_start: bool,
+    config_path: Option<&std::path::Path>,
+    ensure_shortcuts: impl FnOnce() -> Result<()>,
+) {
+    if trial_build {
+        tracing::info!("Запуск пробной сборки: автозапуск и ярлыки не изменяются");
+        return;
+    }
+    if let Err(e) = autostart::refresh_autostart_on_start(ops, auto_start, config_path) {
+        tracing::warn!(error = %e, "Не удалось обновить автозапуск");
+    }
+    if let Err(e) = ensure_shortcuts() {
+        tracing::warn!(error = %e, "Не удалось создать или обновить ярлыки OpenKKM");
     }
 }
 
@@ -1089,6 +1109,69 @@ pub mod win_service {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// Автозапуск, который только запоминает вызовы; исходная запись неисправна.
+    #[derive(Default)]
+    struct BrokenAutostart {
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl BrokenAutostart {
+        fn log(&self, call: String) -> Result<autostart::AutostartStatus> {
+            if let Ok(mut calls) = self.calls.lock() {
+                calls.push(call);
+            }
+            Ok(autostart::AutostartStatus {
+                enabled: true,
+                method: "тест".into(),
+                target: String::new(),
+                problem: None,
+            })
+        }
+    }
+
+    impl autostart::AutostartOps for BrokenAutostart {
+        fn enable(&self, config: Option<&std::path::Path>) -> Result<autostart::AutostartStatus> {
+            let config = config.map(|p| p.display().to_string()).unwrap_or_default();
+            self.log(format!("enable {config}"))
+        }
+        fn disable(&self) -> Result<autostart::AutostartStatus> {
+            self.log("disable".into())
+        }
+        fn snapshot(&self) -> Result<autostart::AutostartSnapshot> {
+            Ok(autostart::AutostartSnapshot {
+                entry: Some("удалённая сборка".into()),
+                ..autostart::AutostartSnapshot::default()
+            })
+        }
+        fn restore(&self, _: &autostart::AutostartSnapshot) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    // Пробная сборка из E:\openkkm-build\integ\debug забирала автозапуск и ярлыки себе;
+    // после очистки папки Windows при каждом входе показывала ошибку.
+    #[test]
+    fn trial_build_leaves_autostart_and_shortcuts_to_installed_copy() {
+        let config = std::path::Path::new("openkkm.toml");
+        for (trial, auto_start, expected) in [
+            (true, true, None),
+            (true, false, None),
+            (false, true, Some("enable openkkm.toml")),
+            (false, false, Some("disable")),
+        ] {
+            let ops = BrokenAutostart::default();
+            let mut shortcuts = false;
+            register_copy(&ops, trial, auto_start, Some(config), || {
+                shortcuts = true;
+                Ok(())
+            });
+            let calls = ops.calls.lock().map(|c| c.clone()).unwrap_or_default();
+            assert_eq!(calls.first().map(String::as_str), expected);
+            assert!(calls.len() <= 1, "{calls:?}");
+            assert_eq!(shortcuts, !trial);
+        }
+    }
 
     // Новый экземпляр ждёт WAL, который держит работающий менеджер (то же имя файла,
     // что использует DeviceManager), и продолжает запуск после его освобождения.

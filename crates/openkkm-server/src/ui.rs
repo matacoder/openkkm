@@ -339,6 +339,14 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   }
   .switch input:checked + .slider { background: var(--fill-ok); }
   .switch input:checked + .slider::before { transform: translateX(18px); }
+  .switch input:disabled { cursor: not-allowed; }
+  .switch input:disabled + .slider { opacity: .55; }
+  label.row:has(input:disabled) { cursor: default; }
+
+  /* Сообщение внутри рамки настроек, под строкой, к которой оно относится. */
+  .row-note { margin: 0 var(--s4) var(--s4); }
+  .row-note + .row { border-top: 1px solid var(--line); }
+  .row-note code { display: block; margin: var(--s1) 0 var(--s2); }
 
   .wizard-wrap { max-width: 820px; margin: var(--s6) auto 48px; padding: 0 var(--s5); }
   .stepper {
@@ -969,6 +977,40 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 
     <!-- TAB: SYSTEM -->
     <div id="tab-system" class="tab-pane">
+      <section class="card stack">
+        <h2>Основные параметры</h2>
+        <div class="rows">
+          <label class="row">
+            <span class="grow"><b>Автозапуск</b><span class="meta" id="sys-autostart-desc">OpenKKM включается сразу после входа в систему</span></span>
+            <span class="switch"><input type="checkbox" id="sys-autostart" onchange="toggleAutostart(this.checked)" /><span class="slider"></span></span>
+          </label>
+          <div class="alert-bar error row-note hidden" id="sys-autostart-broken" role="alert">
+            <b>Автозапуск сломан: не найден файл</b>
+            <code id="sys-autostart-path"></code>
+            OpenKKM не включится сам, и касса не сможет пробить чек, пока программу не откроют.
+            <div class="actions pair"><button class="btn primary full" id="btn-autostart-fix" onclick="fixAutostart()">Исправить</button></div>
+          </div>
+          <div class="alert-bar row-note hidden" id="sys-autostart-windows" role="note">
+            <b>Автозапуск отключён в Windows</b>
+            Включить его можно только там:
+            <ol class="alert-steps">
+              <li>Откройте Диспетчер задач: Ctrl + Shift + Esc.</li>
+              <li>Перейдите в раздел «Автозагрузка».</li>
+              <li>Выберите OpenKKM и нажмите «Включить».</li>
+            </ol>
+            <div class="actions pair"><button class="btn full" id="btn-autostart-recheck" onclick="recheckAutostart()">Проверить снова</button></div>
+          </div>
+          <div class="row wrap">
+            <span class="grow"><b>Ярлык на рабочем столе</b><span class="meta" id="sys-shortcuts-desc">Открывает эту панель настроек</span></span>
+            <button class="btn" id="btn-create-shortcut" onclick="createShortcutsNow()">Создать ярлык</button>
+          </div>
+          <label class="row">
+            <span class="grow"><b>Отправлять отчёты об ошибках</b><span class="meta" id="sys-telemetry-desc">Без ИНН, номеров карт, ФИО и чеков</span></span>
+            <span class="switch"><input type="checkbox" id="sys-telemetry" onchange="toggleTelemetry(this.checked)" /><span class="slider"></span></span>
+          </label>
+        </div>
+      </section>
+
       <section class="card stack" id="update-card" aria-label="Обновление программы">
         <div class="title">
           <svg class="up-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M4 20h16"/></svg>
@@ -992,24 +1034,6 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           <label class="row">
             <span class="grow"><b>Только при закрытой смене</b><span class="meta">Чтобы не прерывать работу кассира</span></span>
             <span class="switch"><input type="checkbox" id="sys-upd-shift" checked onchange="saveUpdaterPolicy()" /><span class="slider"></span></span>
-          </label>
-        </div>
-      </section>
-
-      <section class="card stack">
-        <h2>Основные параметры</h2>
-        <div class="rows">
-          <label class="row">
-            <span class="grow"><b>Автозапуск</b><span class="meta" id="sys-autostart-desc">OpenKKM включается сразу после входа в систему</span></span>
-            <span class="switch"><input type="checkbox" id="sys-autostart" onchange="toggleAutostart(this.checked)" /><span class="slider"></span></span>
-          </label>
-          <div class="row wrap">
-            <span class="grow"><b>Ярлык на рабочем столе</b><span class="meta" id="sys-shortcuts-desc">Открывает эту панель настроек</span></span>
-            <button class="btn" id="btn-create-shortcut" onclick="createShortcutsNow()">Создать ярлык</button>
-          </div>
-          <label class="row">
-            <span class="grow"><b>Отправлять отчёты об ошибках</b><span class="meta" id="sys-telemetry-desc">Без ИНН, номеров карт, ФИО и чеков</span></span>
-            <span class="switch"><input type="checkbox" id="sys-telemetry" onchange="toggleTelemetry(this.checked)" /><span class="slider"></span></span>
           </label>
         </div>
       </section>
@@ -1274,8 +1298,10 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         </details>
         <details class="card">
           <summary>Решение частых проблем</summary>
+          <p><strong>При входе в Windows появляется окно «Не удается найти файл сценария … openkkm-autostart.vbs».</strong> Автозапуск указывает на удалённую копию OpenKKM, поэтому программа сама не включается. Нажмите «OK». Запустите установленный OpenKKM последней версии или <a href="https://github.com/matacoder/openkkm/releases/latest" target="_blank" rel="noopener">скачайте его заново</a>. На вкладке «Система» проверьте «Автозапуск»: если там написано «Автозапуск сломан», нажмите «Исправить». Перезагрузите компьютер: окно больше не появится, а OpenKKM включится сам.</p>
+          <p><strong>«Автозапуск отключён в Windows».</strong> OpenKKM отключили в Диспетчере задач. Нажмите Ctrl + Shift + Esc, откройте «Автозагрузку», выберите OpenKKM и нажмите «Включить». Затем на вкладке «Система» нажмите «Проверить снова».</p>
           <p><strong>Порт занят.</strong> Завершите текущую операцию. Откройте «Диагностика и починка» и проверьте, какая программа удерживает COM- или USB-порт. Закройте лишнюю тестовую утилиту или вторую копию программы. Если порт нужен банковской службе DualConnector, проверьте выбранный режим подключения перед остановкой службы. Повторите проверку связи.</p>
-          <p><strong>Как обновить OpenKKM?</strong> Кнопка обновления стоит вверху страницы рядом с номером версии. Когда выходит новая версия, на ней написано «Обновить», а над разделами появляется синяя полоса с кнопкой «Установить». Все настройки обновления собраны в начале вкладки «Система».</p>
+          <p><strong>Как обновить OpenKKM?</strong> Кнопка обновления стоит вверху страницы рядом с номером версии. Когда выходит новая версия, на ней написано «Обновить», а над разделами появляется синяя полоса с кнопкой «Установить». Все настройки обновления собраны на вкладке «Система», под «Основными параметрами».</p>
           <p><strong>«Обновление отложено» или «Смена открыта».</strong> При открытой смене OpenKKM откладывает установку обновления. Продолжайте работу. После последнего чека закройте смену, проверьте отчёт и повторите обновление до открытия следующей смены.</p>
           <p><strong>Как отправить журнал в поддержку?</strong> Самый простой способ: на вкладке «Логи» или «Диагностика и починка» нажмите «Собрать диагностический архив» и отправьте файл на <a href="mailto:d@mtkv.ru">d@mtkv.ru</a>. Пароли и персональные данные в нём скрыты. Если нужен сам журнал, на вкладке «Логи» выберите файл за день сбоя и нажмите «Скачать .log». Кнопка «Папка логов» открывает каталог журналов. Обычный путь — <code>%LOCALAPPDATA%\OpenKKM\data\logs</code>.</p>
           <p>Скопируйте строки за несколько минут до и после ошибки. Удалите пароли, ключи, данные покупателей, реквизиты карт и полные коды маркировки. Отправьте фрагмент на <a href="mailto:d@mtkv.ru" target="_blank" rel="noopener">d@mtkv.ru</a>. Укажите время сбоя, версию OpenKKM, модель оборудования, действие и текст ошибки.</p>
@@ -3206,13 +3232,7 @@ async function loadSystemPanel(formsToo = true) {
       apiFetch("/api/telemetry").then(r => r.json()),
       apiFetch("/api/update/status").then(r => r.json())
     ]);
-    document.getElementById("sys-autostart").checked = !!asD.enabled;
-    const asDesc = document.getElementById("sys-autostart-desc");
-    asDesc.textContent = asD.error
-      ? "Не удалось узнать состояние: " + asD.error
-      : asD.enabled ? "OpenKKM включается сразу после входа в систему"
-      : "После перезагрузки OpenKKM придётся запускать вручную";
-    asDesc.title = asD.method || "";
+    renderAutostart(asD);
     if (scD) {
       const scEl = document.getElementById("sys-shortcuts-desc");
       const scBtn = document.getElementById("btn-create-shortcut");
@@ -3387,13 +3407,48 @@ async function toggleSystemOption(key, enabled, label) {
     await apiJson(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }) });
     const status = await apiJson(url, {cache:"no-store"});
     cb.checked = !!status.enabled;
-    toast(cb.checked === enabled ? label + (enabled ? ": включено" : ": выключено") : "Сервер не применил выбранное значение");
+    toast(cb.checked === enabled ? label + (enabled ? ": включено" : ": выключено")
+      : status.problem === "disabled_by_windows" ? "Автозапуск отключён в Windows"
+      : "Сервер не применил выбранное значение");
   } catch (e) {
     cb.checked = !enabled;
     showFailure(e);
     return;
   } finally { cb.disabled = false; }
   await loadSystemPanel(false);
+}
+function renderAutostart(st) {
+  const el = id => document.getElementById(id);
+  const offInWindows = st.problem === "disabled_by_windows";
+  el("sys-autostart").checked = !!st.enabled;
+  // Запрет, заданный в Windows, программа не снимает: переключатель ничего бы не изменил.
+  el("sys-autostart").disabled = offInWindows;
+  const desc = el("sys-autostart-desc");
+  desc.textContent = st.error
+    ? "Не удалось узнать состояние: " + st.error
+    : st.enabled ? "OpenKKM включается сразу после входа в систему"
+    : "После перезагрузки OpenKKM придётся запускать вручную";
+  desc.title = st.method || "";
+  el("sys-autostart-path").textContent = st.target || "";
+  el("sys-autostart-broken").classList.toggle("hidden", st.problem !== "broken");
+  el("sys-autostart-windows").classList.toggle("hidden", !offInWindows);
+}
+async function fixAutostart() {
+  const btn = document.getElementById("btn-autostart-fix");
+  btn.disabled = true;
+  try { await toggleAutostart(true); } finally { btn.disabled = false; }
+}
+async function recheckAutostart() {
+  const btn = document.getElementById("btn-autostart-recheck");
+  btn.disabled = true;
+  try {
+    const st = await apiJson("/api/autostart", {cache: "no-store"});
+    renderAutostart(st);
+    toast(st.enabled ? "Автозапуск: включено"
+      : st.problem === "disabled_by_windows" ? "Автозапуск всё ещё отключён в Windows"
+      : "Автозапуск: выключено");
+  } catch (e) { showFailure(e); }
+  finally { btn.disabled = false; }
 }
 function toggleAutostart(enabled) { return toggleSystemOption("autostart", enabled, "Автозапуск"); }
 function toggleTelemetry(enabled) { return toggleSystemOption("telemetry", enabled, "Отчёты об ошибках"); }

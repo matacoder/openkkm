@@ -7,8 +7,10 @@
 //!     is already installed, the downloaded copy never stops it and never serves commands
 //!     itself: it opens the running instance's web panel or launches the installed binary.
 //!   - Creates `OpenKKM.lnk` on the Desktop and in the Start Menu with our custom `.ico` icon.
-//!   - Writes a hidden UTF-16LE VBS launcher (`openkkm-autostart.vbs`) next to the executable
-//!     and registers it in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OpenKKM`.
+//!   - Registers the executable itself (`"<exe>" --config "<config>" run --silent`) in
+//!     `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OpenKKM`. Earlier versions went
+//!     through a hidden `openkkm-autostart.vbs`; when that file disappeared, Windows showed a
+//!     "script file not found" window at every logon. Such entries are replaced on a normal start.
 //! - **Linux**: creates `~/.config/autostart/openkkm.desktop` and `~/.local/share/applications/openkkm.desktop`.
 
 #[cfg(any(windows, test))]
@@ -17,11 +19,23 @@ use openkkm_core::{OpenKkmError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Почему запись автозапуска есть, но OpenKKM при входе в систему не запустится.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutostartProblem {
+    /// Файл, на который указывает запись, не найден (путь — в [`AutostartStatus::target`]).
+    Broken,
+    /// Запись исправна, но автозапуск отключён средствами Windows (Диспетчер задач).
+    DisabledByWindows,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutostartStatus {
     pub enabled: bool,
     pub method: String,
     pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<AutostartProblem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,16 +64,28 @@ fn write_utf16le_with_bom(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::write(path, encode_utf16le_with_bom(text))
 }
 
-/// Build the hidden VBS launcher script content for Windows (runs OpenKKM with no console window).
-pub fn build_windows_vbs(exe_dir: &Path, exe_path: &Path, config_path: &Path) -> String {
-    let dir = exe_dir.to_string_lossy().replace('"', "\"\"");
-    let exe = exe_path.to_string_lossy().replace('"', "\"\"");
-    let cfg = config_path.to_string_lossy().replace('"', "\"\"");
-    format!(
-        "Set ws = CreateObject(\"WScript.Shell\")\r\n\
-         ws.CurrentDirectory = \"{dir}\"\r\n\
-         ws.Run \"\"\"{exe}\"\" --config \"\"{cfg}\"\" run --silent\", 0, False\r\n"
-    )
+/// Предел длины команды в разделе реестра `Run` (символы UTF-16): более длинную Windows
+/// при входе в систему не запускает.
+#[cfg_attr(not(windows), allow(dead_code))]
+const RUN_COMMAND_LIMIT: usize = 260;
+
+/// Команда автозапуска для `HKCU\…\Run`: сама программа, без промежуточного сценария.
+/// Окна консоли нет — выпускаемая сборка не консольная.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn build_run_command(exe_path: &Path, config_path: &Path) -> Result<String> {
+    let command = format!(
+        "\"{}\" --config \"{}\" run --silent",
+        exe_path.display(),
+        config_path.display()
+    );
+    let len = command.encode_utf16().count();
+    if len > RUN_COMMAND_LIMIT {
+        return Err(OpenKkmError::Storage(format!(
+            "Команда автозапуска слишком длинная: {len} символов, Windows допускает не больше \
+             {RUN_COMMAND_LIMIT}. Перенесите OpenKKM и файл настроек в папку с более коротким путём"
+        )));
+    }
+    Ok(command)
 }
 
 /// Build a VBScript that creates `OpenKKM.lnk` on the current user's Desktop and Start Menu.
@@ -130,29 +156,57 @@ pub fn installed_exe_exists() -> bool {
     }
 }
 
+/// Путь в нижнем регистре и с обратной косой чертой — для сравнения путей Windows.
+fn normalized_windows_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+/// Стандартная папка сборки Cargo (`target\debug`, `target\release`, `target\x86_64-…`).
+fn in_cargo_target_dir(normalized: &str) -> bool {
+    normalized.contains("\\target\\debug\\")
+        || normalized.contains("\\target\\release\\")
+        || normalized.contains("\\target\\x86_64")
+}
+
+/// Пробная сборка: отладочная, из папки `target` или лежащая рядом со служебными файлами
+/// Cargo — так узнаётся и сборка в нестандартной папке вроде `E:\openkkm-build\integ\debug`.
+fn is_trial_build(exe_path: &Path, debug_build: bool) -> bool {
+    debug_build
+        || in_cargo_target_dir(&normalized_windows_path(exe_path))
+        || exe_path.parent().is_some_and(|dir| {
+            dir.join(".cargo-lock").exists() || dir.join(".fingerprint").exists()
+        })
+}
+
+/// Работающая копия — пробная сборка. При запуске она не забирает автозапуск и ярлыки у
+/// установленной программы: папку сборки очистят, и запись укажет на пустое место. На Linux
+/// собранная из исходников выпускаемая сборка — обычный способ установки, поэтому там
+/// пробной считается только отладочная.
+pub fn current_exe_is_trial_build() -> bool {
+    let debug_build = cfg!(debug_assertions);
+    if cfg!(windows) {
+        std::env::current_exe().map_or(debug_build, |exe| is_trial_build(&exe, debug_build))
+    } else {
+        debug_build
+    }
+}
+
 /// Decide whether `exe_path` looks like a freshly downloaded release executable
 /// (e.g. `Downloads\openkkm-server-windows-x86_64 (3).exe`) that should be automatically
 /// installed into `install_dir\openkkm-server.exe`.
 pub fn should_relocate_exe(exe_path: &Path, install_dir: &Path) -> bool {
-    let normalize = |p: &Path| {
-        p.to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_lowercase()
-    };
-
-    let exe_norm = normalize(exe_path);
-    let target_norm = normalize(&install_dir.join("openkkm-server.exe"));
+    let exe_norm = normalized_windows_path(exe_path);
+    let target_norm = normalized_windows_path(&install_dir.join("openkkm-server.exe"));
 
     if exe_norm == target_norm {
         return false;
     }
 
     // Never relocate developer Cargo builds
-    if exe_norm.contains("\\target\\debug\\")
-        || exe_norm.contains("\\target\\release\\")
-        || exe_norm.contains("\\target\\x86_64")
-    {
+    if in_cargo_target_dir(&exe_norm) {
         return false;
     }
 
@@ -768,20 +822,47 @@ async fn launch_installed_copy(
 }
 
 /// Исходная запись автозапуска целиком — для точного отката: не только «включён ли»,
-/// но и куда указывает (значение HKCU Run и VBS-скрипт на Windows, `.desktop` и юнит
-/// systemd на Linux).
+/// но и куда указывает (значение HKCU Run и прежний VBS-скрипт на Windows, `.desktop` и
+/// юнит systemd на Linux).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct AutostartSnapshot {
     /// Значение `HKCU\…\Run\OpenKKM` (`None` — значения нет). На Linux не используется.
     pub(crate) entry: Option<String>,
-    /// Содержимое файла запуска (VBS на Windows, `openkkm.desktop` на Linux); `None` — нет.
+    /// Содержимое файла запуска (VBS прежних версий на Windows, `openkkm.desktop` на Linux);
+    /// `None` — нет.
     pub(crate) file: Option<Vec<u8>>,
     /// Автозапуск юнита systemd, если юнит установлен (Linux).
     pub(crate) systemd_enabled: Option<bool>,
-    /// Windows: запись `entry` действительно запустит OpenKKM — указывает на существующий
-    /// VBS-скрипт, а он на существующий исполняемый файл ([`run_entry_launches`]). Запись
-    /// без скрипта — «отключён (повреждён)». На Linux не используется.
+    /// Windows: файлы, на которые указывает запись `entry`, на месте
+    /// ([`run_entry_launches`]). На Linux не используется.
     pub(crate) launches: bool,
+    /// Windows: автозапуск OpenKKM отключён в Диспетчере задач. Это выбор человека:
+    /// программа его только показывает. На Linux всегда `false`.
+    pub(crate) disabled_by_windows: bool,
+}
+
+impl AutostartSnapshot {
+    /// Запись есть, но файла, на который она указывает, нет.
+    pub(crate) fn is_broken(&self) -> bool {
+        self.entry.is_some() && !self.launches
+    }
+}
+
+/// Автозапуск при старте рабочей копии. Включён в настройках — запись переписывается на эту
+/// копию. Выключен — удаляется только неисправная запись, из-за которой Windows показывает
+/// ошибку при входе; исправная остаётся, новая не создаётся.
+pub(crate) fn refresh_autostart_on_start(
+    ops: &dyn AutostartOps,
+    auto_start: bool,
+    config_path: Option<&Path>,
+) -> Result<()> {
+    if auto_start {
+        ops.enable(config_path)?;
+    } else if ops.snapshot()?.is_broken() {
+        ops.disable()?;
+        tracing::info!("Удалена неисправная запись автозапуска OpenKKM");
+    }
+    Ok(())
 }
 
 /// Операции с автозапуском текущего пользователя (в тестах подменяются, чтобы не менять
@@ -1545,71 +1626,120 @@ pub fn ensure_desktop_shortcuts_for(exe_path: &Path) -> Result<ShortcutStatus> {
     }
 }
 
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 const WINDOWS_AUTOSTART_METHOD: &str = "Windows HKCU Run (без прав администратора)";
 
 #[cfg(windows)]
 pub fn enable_autostart(config_path: Option<&Path>) -> Result<AutostartStatus> {
-    let (exe_dir, exe, cfg) = resolve_paths(config_path)?;
-    let vbs_path = exe_dir.join("openkkm-autostart.vbs");
-    let vbs_content = build_windows_vbs(&exe_dir, &exe, &cfg);
-    write_utf16le_with_bom(&vbs_path, &vbs_content).map_err(|e| {
-        OpenKkmError::Storage(format!(
-            "Не удалось создать скрипт автозапуска {}: {e}",
-            vbs_path.display()
-        ))
-    })?;
-
-    let cmd_value = format!("wscript.exe \"{}\"", vbs_path.display());
-    write_run_entry(&HkcuValue::run(), &cmd_value)?;
-
+    let (_, exe, cfg) = resolve_paths(config_path)?;
+    let command = register_run_entry(&HkcuValue::run(), &exe, &cfg, &autostart_vbs_path()?)?;
     tracing::info!(
-        target = %vbs_path.display(),
+        target = %command,
         "OpenKKM registered in Windows HKCU autostart (no admin required)"
     );
-    Ok(AutostartStatus {
-        enabled: true,
-        method: WINDOWS_AUTOSTART_METHOD.to_string(),
-        target: cmd_value,
-    })
+    Ok(windows_autostart_status(
+        Some(command),
+        autostart_disabled_by_windows(),
+    ))
 }
 
 #[cfg(windows)]
 pub fn disable_autostart() -> Result<AutostartStatus> {
     remove_run_entry(&HkcuValue::run())?;
-
-    if let Ok((exe_dir, _, _)) = resolve_paths(None) {
-        let _ = std::fs::remove_file(exe_dir.join("openkkm-autostart.vbs"));
+    if let Ok(vbs) = autostart_vbs_path() {
+        remove_legacy_vbs(&vbs);
     }
-
     tracing::info!("OpenKKM removed from Windows HKCU autostart");
-    Ok(AutostartStatus {
-        enabled: false,
-        method: WINDOWS_AUTOSTART_METHOD.to_string(),
-        target: String::new(),
-    })
+    Ok(windows_autostart_status(None, false))
 }
 
-/// Состояние автозапуска на Windows: включён, только если запись Run указывает на
-/// существующий VBS, а VBS — на существующий исполняемый файл ([`run_entry_launches`]).
-/// Запись без скрипта или скрипт без исполняемого файла — «отключён (повреждён)»:
-/// включение восстанавливает её.
+/// Состояние автозапуска на Windows: см. [`windows_autostart_status`].
 #[cfg(windows)]
 pub fn check_autostart() -> Result<AutostartStatus> {
-    let entry = read_run_entry(&HkcuValue::run())?;
-    let launches = entry.as_deref().is_some_and(run_entry_launches);
-    let method = if entry.is_some() && !launches {
-        format!(
-            "{WINDOWS_AUTOSTART_METHOD}; запись повреждена — скрипт или исполняемый файл не найден"
-        )
+    Ok(windows_autostart_status(
+        read_run_entry(&HkcuValue::run())?,
+        autostart_disabled_by_windows(),
+    ))
+}
+
+/// Записать прямой запуск программы в `Run`. Сценарий прежних версий (`legacy_vbs`)
+/// удаляется только после подтверждённой записи; при любой ошибке прежний способ запуска
+/// остаётся рабочим.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn register_run_entry(
+    store: &dyn RunValueStore,
+    exe: &Path,
+    config: &Path,
+    legacy_vbs: &Path,
+) -> Result<String> {
+    let command = build_run_command(exe, config)?;
+    write_run_entry(store, &command)?;
+    remove_legacy_vbs(legacy_vbs);
+    Ok(command)
+}
+
+/// Удалить сценарий прежних версий: его уже ничто не запускает, поэтому сбой не критичен.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn remove_legacy_vbs(path: &Path) {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => tracing::warn!(
+            error = %e,
+            path = %path.display(),
+            "Не удалось удалить прежний сценарий автозапуска"
+        ),
+        _ => {}
+    }
+}
+
+/// Состояние по записи `Run` и отметке Диспетчера задач. Включён — файлы из записи на месте
+/// и Windows её не отключила. Для неисправной записи `target` — путь к файлу, которого нет.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_autostart_status(entry: Option<String>, disabled_by_windows: bool) -> AutostartStatus {
+    let missing = entry.as_deref().and_then(run_entry_missing);
+    let problem = if missing.is_some() {
+        Some(AutostartProblem::Broken)
+    } else if entry.is_some() && disabled_by_windows {
+        Some(AutostartProblem::DisabledByWindows)
     } else {
-        WINDOWS_AUTOSTART_METHOD.to_string()
+        None
     };
-    Ok(AutostartStatus {
-        enabled: launches,
-        method,
-        target: entry.unwrap_or_default(),
-    })
+    let note = match problem {
+        Some(AutostartProblem::Broken) => "; запись повреждена — файл не найден",
+        Some(AutostartProblem::DisabledByWindows) => "; отключён в Диспетчере задач",
+        None => "",
+    };
+    AutostartStatus {
+        enabled: entry.is_some() && problem.is_none(),
+        method: format!("{WINDOWS_AUTOSTART_METHOD}{note}"),
+        target: missing.or(entry).unwrap_or_default(),
+        problem,
+    }
+}
+
+/// Раздел с отметками Диспетчера задач о записях `Run` текущего пользователя.
+#[cfg(windows)]
+const STARTUP_APPROVED_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+/// Отметка Диспетчера задач: нечётный первый байт — автозапуск отключён. Формат официально
+/// не описан, поэтому отсутствующее или пустое значение — «не отключён».
+#[cfg_attr(not(windows), allow(dead_code))]
+fn startup_approved_disables(value: Option<&[u8]>) -> bool {
+    value
+        .and_then(|bytes| bytes.first())
+        .is_some_and(|flag| flag % 2 == 1)
+}
+
+/// Отключён ли OpenKKM в Диспетчере задач. Отметка только читается.
+#[cfg(windows)]
+fn autostart_disabled_by_windows() -> bool {
+    match win_registry::get_binary(STARTUP_APPROVED_SUBKEY, RUN_VALUE_NAME) {
+        Ok(value) => startup_approved_disables(value.as_deref()),
+        Err(e) => {
+            tracing::debug!(error = %e, "Отметка Диспетчера задач об автозапуске не прочитана");
+            false
+        }
+    }
 }
 
 /// Раздел автозапуска текущего пользователя (относительно `HKEY_CURRENT_USER`).
@@ -1674,23 +1804,49 @@ fn remove_run_entry(store: &dyn RunValueStore) -> Result<()> {
     Ok(())
 }
 
-/// Путь к VBS-скрипту из значения автозапуска `wscript.exe "<путь>"`.
+/// Что запускает значение `Run`.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn vbs_path_from_run_entry(entry: &str) -> Option<PathBuf> {
-    const HOST: &str = "wscript.exe";
-    let entry = entry.trim();
-    let pos = entry.to_ascii_lowercase().find(HOST)?;
-    let rest = entry.get(pos + HOST.len()..)?;
-    // Путь к wscript.exe может быть в кавычках: «"C:\…\wscript.exe" "скрипт.vbs"».
-    let rest = rest.strip_prefix('"').unwrap_or(rest).trim_start();
-    let path = match rest.strip_prefix('"') {
-        Some(quoted) => &quoted[..quoted.find('"')?],
-        None => rest.split_whitespace().next()?,
-    };
-    (!path.is_empty()).then(|| PathBuf::from(path))
+#[derive(Debug, PartialEq, Eq)]
+enum RunTarget {
+    /// Сама программа: `"<exe>" --config "<config>" run --silent`.
+    Exe(PathBuf),
+    /// Запись прежних версий: `wscript.exe "<сценарий>"`.
+    Vbs(PathBuf),
 }
 
-/// Путь к исполняемому файлу из VBS-скрипта автозапуска ([`build_windows_vbs`]):
+/// Разобрать значение `Run`. `None` — программа или сценарий в нём не указаны.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn run_entry_target(entry: &str) -> Option<RunTarget> {
+    let entry = entry.trim();
+    let (program, rest) = match entry.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"')?,
+        None => {
+            // Путь без кавычек может содержать пробелы: программа заканчивается на «.exe».
+            let end = entry
+                .to_ascii_lowercase()
+                .find(".exe")
+                .map(|pos| pos + ".exe".len())
+                .or_else(|| entry.find(char::is_whitespace))
+                .unwrap_or(entry.len());
+            entry.split_at(end)
+        }
+    };
+    if program.is_empty() {
+        return None;
+    }
+    let name = program.rsplit(['\\', '/']).next().unwrap_or(program);
+    if !name.eq_ignore_ascii_case("wscript.exe") {
+        return Some(RunTarget::Exe(PathBuf::from(program)));
+    }
+    let rest = rest.trim_start();
+    let script = match rest.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"')?.0,
+        None => rest.split_whitespace().next()?,
+    };
+    (!script.is_empty()).then(|| RunTarget::Vbs(PathBuf::from(script)))
+}
+
+/// Путь к исполняемому файлу из VBS-скрипта автозапуска прежних версий:
 /// строка `ws.Run """<exe>"" …`. Скрипт — UTF-16LE с BOM (или UTF-8).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn exe_path_from_vbs(bytes: &[u8]) -> Option<PathBuf> {
@@ -1715,17 +1871,30 @@ fn exe_path_from_vbs(bytes: &[u8]) -> Option<PathBuf> {
     (!exe.is_empty()).then(|| PathBuf::from(exe))
 }
 
-/// Запись автозапуска действительно запустит OpenKKM: значение Run указывает на
-/// существующий VBS-скрипт, а он — на существующий исполняемый файл.
+/// Путь к файлу, без которого запись `Run` не запустит OpenKKM; `None` — запись исправна.
+/// Для прежних записей проверяются и сценарий, и программа, которую он запускает.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn run_entry_missing(entry: &str) -> Option<String> {
+    let exe = match run_entry_target(entry) {
+        Some(RunTarget::Exe(exe)) => exe,
+        Some(RunTarget::Vbs(vbs)) => {
+            let launched = std::fs::read(&vbs)
+                .ok()
+                .and_then(|bytes| exe_path_from_vbs(&bytes));
+            match launched {
+                Some(exe) => exe,
+                None => return Some(vbs.display().to_string()),
+            }
+        }
+        None => return Some(entry.trim().to_string()),
+    };
+    (!exe.is_file()).then(|| exe.display().to_string())
+}
+
+/// Запись автозапуска действительно запустит OpenKKM: все её файлы на месте.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn run_entry_launches(entry: &str) -> bool {
-    let Some(vbs) = vbs_path_from_run_entry(entry) else {
-        return false;
-    };
-    let Ok(bytes) = std::fs::read(&vbs) else {
-        return false;
-    };
-    exe_path_from_vbs(&bytes).is_some_and(|exe| exe.is_file())
+    run_entry_missing(entry).is_none()
 }
 
 /// Строковое значение в разделе `HKEY_CURRENT_USER` через WinAPI (UTF-16), без reg.exe:
@@ -1766,7 +1935,8 @@ mod win_registry {
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegGetValueW, RegSetValueExW, HKEY,
-        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_BINARY,
+        RRF_RT_REG_SZ,
     };
 
     pub(super) fn wide(s: &str) -> Vec<u16> {
@@ -1819,6 +1989,36 @@ mod win_registry {
                 }
                 other => return Err(os_error(other)),
             }
+        }
+    }
+
+    /// Значение `REG_BINARY` не длиннее 64 байт; `Ok(None)` — нет значения или раздела.
+    pub(super) fn get_binary(subkey: &str, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        const CAPACITY: u32 = 64;
+        let subkey_w = wide(subkey);
+        let name_w = wide(name);
+        let mut buf = vec![0u8; CAPACITY as usize];
+        let mut bytes = CAPACITY;
+        // SAFETY: строки завершены нулём и живут до конца вызова; буфер `buf` длиной
+        // `bytes` байт принадлежит нам, `bytes` — его размер.
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                name_w.as_ptr(),
+                RRF_RT_REG_BINARY,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        match rc {
+            ERROR_SUCCESS => {
+                buf.truncate(bytes as usize);
+                Ok(Some(buf))
+            }
+            ERROR_FILE_NOT_FOUND => Ok(None),
+            other => Err(os_error(other)),
         }
     }
 
@@ -1882,6 +2082,7 @@ mod win_registry {
     }
 }
 
+/// Сценарий автозапуска прежних версий рядом с программой.
 #[cfg(windows)]
 fn autostart_vbs_path() -> Result<PathBuf> {
     let (exe_dir, _, _) = resolve_paths(None)?;
@@ -1896,6 +2097,7 @@ fn snapshot_autostart() -> Result<AutostartSnapshot> {
         entry,
         file: read_optional(&autostart_vbs_path()?)?,
         systemd_enabled: None,
+        disabled_by_windows: autostart_disabled_by_windows(),
     })
 }
 
@@ -2016,6 +2218,7 @@ pub fn systemd_autostart_status(
             enabled: systemd_unit_enabled(runner)?,
             method: SYSTEMD_METHOD.to_string(),
             target: "systemctl enable --now openkkm".to_string(),
+            problem: None,
         })
     })
 }
@@ -2057,6 +2260,7 @@ pub fn enable_systemd_autostart(
         enabled: true,
         method: SYSTEMD_METHOD.to_string(),
         target: "systemctl enable --now openkkm".to_string(),
+        problem: None,
     };
     if !unit_installed {
         return Err(OpenKkmError::Storage(
@@ -2148,6 +2352,7 @@ pub fn enable_autostart(config_path: Option<&Path>) -> Result<AutostartStatus> {
         enabled: true,
         method: "Linux XDG Autostart (~/.config/autostart)".to_string(),
         target: desktop_path.display().to_string(),
+        problem: None,
     })
 }
 
@@ -2185,12 +2390,14 @@ pub fn disable_autostart() -> Result<AutostartStatus> {
             enabled: false,
             method: SYSTEMD_METHOD.to_string(),
             target: String::new(),
+            problem: None,
         });
     }
     Ok(AutostartStatus {
         enabled: false,
         method: "Linux XDG Autostart (~/.config/autostart)".to_string(),
         target: String::new(),
+        problem: None,
     })
 }
 
@@ -2208,11 +2415,13 @@ pub fn check_autostart() -> Result<AutostartStatus> {
             enabled: true,
             method: "Linux XDG Autostart (~/.config/autostart)".to_string(),
             target: p.display().to_string(),
+            problem: None,
         },
         None => AutostartStatus {
             enabled: false,
             method: "Linux XDG Autostart (~/.config/autostart)".to_string(),
             target: String::new(),
+            problem: None,
         },
     })
 }
@@ -2229,6 +2438,7 @@ fn snapshot_autostart() -> Result<AutostartSnapshot> {
         file: read_optional(&linux_desktop_path()?)?,
         systemd_enabled,
         launches: false,
+        disabled_by_windows: false,
     })
 }
 
@@ -2779,6 +2989,7 @@ mod tests {
                 enabled: self.state().entry.is_some(),
                 method: "тест".into(),
                 target: String::new(),
+                problem: None,
             })
         }
     }
@@ -3357,6 +3568,11 @@ mod tests {
         remove_run_entry(&store)?;
         assert_eq!(read_run_entry(&store)?, None);
         remove_run_entry(&store)?;
+        // Двоичного значения (отметки Диспетчера задач) нет — это не ошибка.
+        assert!(matches!(
+            win_registry::get_binary(&key.0, RUN_VALUE_NAME),
+            Ok(None)
+        ));
         // Значение другого типа — ошибка, а не «нет значения».
         {
             let sub = win_registry::wide(&key.0);
@@ -3383,46 +3599,53 @@ mod tests {
         Ok(())
     }
 
-    // Ревью 22 п.6: запись Run считается включённым автозапуском, только если указывает на
-    // существующий VBS, а VBS — на существующий исполняемый файл.
+    /// Сценарий, который записывали прежние версии: нужен для проверки перехода с него.
+    fn legacy_vbs(exe_dir: &Path, exe: &Path, config: &Path) -> String {
+        format!(
+            "Set ws = CreateObject(\"WScript.Shell\")\r\n\
+             ws.CurrentDirectory = \"{}\"\r\n\
+             ws.Run \"\"\"{}\"\" --config \"\"{}\"\" run --silent\", 0, False\r\n",
+            exe_dir.display(),
+            exe.display(),
+            config.display()
+        )
+    }
+
+    // Запись исправна, только если на месте все её файлы; иначе называется недостающий.
     #[test]
-    fn run_entry_launches_only_when_vbs_and_exe_exist(
+    fn run_entry_of_both_kinds_launches_only_when_files_exist(
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("openkkm-runvbs-{}", uuid::Uuid::new_v4()));
         let dir = root.join("Иван Петров").join("OpenKKM");
         std::fs::create_dir_all(&dir)?;
         let exe = dir.join("openkkm-server.exe");
         let vbs = dir.join("openkkm-autostart.vbs");
+        let config = dir.join("openkkm.toml");
         std::fs::write(&exe, b"MZ")?;
-        write_utf16le_with_bom(
-            &vbs,
-            &build_windows_vbs(&dir, &exe, &dir.join("openkkm.toml")),
-        )?;
-        let entry = format!("wscript.exe \"{}\"", vbs.display());
-        assert_eq!(
-            vbs_path_from_run_entry(&entry).as_deref(),
-            Some(vbs.as_path())
+        write_utf16le_with_bom(&vbs, &legacy_vbs(&dir, &exe, &config))?;
+        let legacy = format!("wscript.exe \"{}\"", vbs.display());
+        let direct = format!(
+            "\"{}\" --config \"{}\" run --silent",
+            exe.display(),
+            config.display()
         );
+        assert_eq!(run_entry_target(&legacy), Some(RunTarget::Vbs(vbs.clone())));
+        assert_eq!(run_entry_target(&direct), Some(RunTarget::Exe(exe.clone())));
         assert_eq!(
             exe_path_from_vbs(&std::fs::read(&vbs)?).as_deref(),
             Some(exe.as_path())
         );
-        assert!(
-            run_entry_launches(&entry),
-            "исправная запись не признана включённой"
-        );
+        assert!(run_entry_launches(&legacy), "исправная прежняя запись");
+        assert!(run_entry_launches(&direct), "исправная новая запись");
 
         std::fs::remove_file(&exe)?;
-        assert!(
-            !run_entry_launches(&entry),
-            "VBS указывает на удалённый exe"
-        );
+        let exe_text = exe.display().to_string();
+        assert_eq!(run_entry_missing(&legacy), Some(exe_text.clone()));
+        assert_eq!(run_entry_missing(&direct), Some(exe_text));
         std::fs::write(&exe, b"MZ")?;
         std::fs::remove_file(&vbs)?;
-        assert!(
-            !run_entry_launches(&entry),
-            "запись указывает на удалённый VBS"
-        );
+        assert_eq!(run_entry_missing(&legacy), Some(vbs.display().to_string()));
+        assert!(run_entry_launches(&direct), "новой записи сценарий не нужен");
         assert!(!run_entry_launches("wscript.exe"));
         assert!(!run_entry_launches(""));
         std::fs::remove_dir_all(root)?;
@@ -3430,16 +3653,211 @@ mod tests {
     }
 
     #[test]
-    fn generates_valid_windows_hidden_vbs() {
-        let vbs = build_windows_vbs(
-            Path::new(r"C:\Users\cashier\AppData\Local\OpenKKM"),
-            Path::new(r"C:\Users\cashier\AppData\Local\OpenKKM\openkkm-server.exe"),
-            Path::new(r"C:\Users\cashier\AppData\Local\OpenKKM\openkkm.toml"),
+    fn run_entry_target_reads_windows_command_lines() {
+        let vbs = |p: &str| Some(RunTarget::Vbs(PathBuf::from(p)));
+        let exe = |p: &str| Some(RunTarget::Exe(PathBuf::from(p)));
+        assert_eq!(
+            run_entry_target(r#""C:\Windows\System32\wscript.exe" "C:\Касса 1\a.vbs""#),
+            vbs(r"C:\Касса 1\a.vbs")
         );
-        assert!(vbs.contains("WScript.Shell"));
-        assert!(vbs.contains("openkkm-server.exe"));
-        assert!(vbs.contains("--config"));
-        assert!(vbs.contains("run --silent\", 0, False"));
+        assert_eq!(
+            run_entry_target(r"WScript.exe C:\kkm\a.vbs"),
+            vbs(r"C:\kkm\a.vbs")
+        );
+        assert_eq!(
+            run_entry_target(r"C:\Program Files\OpenKKM\openkkm-server.exe run --silent"),
+            exe(r"C:\Program Files\OpenKKM\openkkm-server.exe")
+        );
+        // Имя обработчика сценариев в аргументах не делает запись прежней.
+        assert_eq!(
+            run_entry_target(r#""C:\kkm\a.exe" --config "C:\wscript.exe\b.toml" run"#),
+            exe(r"C:\kkm\a.exe")
+        );
+    }
+
+    #[test]
+    fn run_command_starts_program_directly() -> Result<()> {
+        let command = build_run_command(
+            Path::new(r"C:\Иван Петров\openkkm-server.exe"),
+            Path::new(r"C:\Иван Петров\openkkm.toml"),
+        )?;
+        assert_eq!(
+            command,
+            r#""C:\Иван Петров\openkkm-server.exe" --config "C:\Иван Петров\openkkm.toml" run --silent"#
+        );
+        Ok(())
+    }
+
+    // Предел Windows — 260 символов, а не байтов: кириллица в UTF-8 занимает по два байта.
+    #[test]
+    fn run_command_length_limit_keeps_previous_entry(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let config = Path::new("c");
+        let overhead = build_run_command(Path::new(""), config)?
+            .encode_utf16()
+            .count();
+        let longest = "я".repeat(RUN_COMMAND_LIMIT - overhead);
+        assert!(build_run_command(Path::new(&longest), config).is_ok());
+        let too_long = format!("{longest}я");
+
+        let dir = std::env::temp_dir().join(format!("openkkm-runlen-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let vbs = dir.join("openkkm-autostart.vbs");
+        std::fs::write(&vbs, b"x")?;
+        let previous = format!("wscript.exe \"{}\"", vbs.display());
+        let store = FakeRunValue {
+            value: RefCell::new(Some(previous.clone())),
+            ..FakeRunValue::default()
+        };
+        let err = register_run_entry(&store, Path::new(&too_long), config, &vbs)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("слишком длинная"), "{err}");
+        assert_eq!(read_run_entry(&store)?, Some(previous));
+        assert!(vbs.exists(), "сценарий удалён, хотя запись не изменена");
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_script_is_removed_only_after_confirmed_write(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("openkkm-runmig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let exe = dir.join("openkkm-server.exe");
+        let config = dir.join("openkkm.toml");
+        let vbs = dir.join("openkkm-autostart.vbs");
+        std::fs::write(&exe, b"MZ")?;
+        std::fs::write(&vbs, b"x")?;
+
+        // Windows не записала значение: сценарий остаётся.
+        let silent = FakeRunValue {
+            ignore_set: true,
+            ..FakeRunValue::default()
+        };
+        assert!(register_run_entry(&silent, &exe, &config, &vbs).is_err());
+        assert!(vbs.exists());
+
+        let lost = r#"wscript.exe "E:\openkkm-build\integ\debug\openkkm-autostart.vbs""#;
+        let store = FakeRunValue {
+            value: RefCell::new(Some(lost.into())),
+            ..FakeRunValue::default()
+        };
+        let command = register_run_entry(&store, &exe, &config, &vbs)?;
+        assert_eq!(read_run_entry(&store)?.as_deref(), Some(command.as_str()));
+        assert!(!command.contains("wscript") && !command.contains(".vbs"));
+        assert!(command.contains(&config.display().to_string()));
+        assert!(run_entry_launches(&command));
+        assert!(!vbs.exists());
+        // Сценария уже нет — повторная запись проходит так же.
+        register_run_entry(&store, &exe, &config, &vbs)?;
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn windows_status_names_missing_file_and_task_manager_switch(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        const LOST: &str = r"E:\openkkm-build\integ\debug\openkkm-autostart.vbs";
+        // Сломанная запись важнее отметки Диспетчера задач: сначала её нужно исправить.
+        for disabled in [false, true] {
+            let st = windows_autostart_status(Some(format!("wscript.exe \"{LOST}\"")), disabled);
+            assert!(!st.enabled);
+            assert_eq!(st.problem, Some(AutostartProblem::Broken));
+            assert_eq!(st.target, LOST);
+        }
+        let exe = std::env::current_exe()?;
+        let entry = format!("\"{}\" run --silent", exe.display());
+        let st = windows_autostart_status(Some(entry.clone()), false);
+        assert!(st.enabled && st.problem.is_none());
+        assert_eq!(st.target, entry);
+        assert!(serde_json::to_value(&st)?.get("problem").is_none());
+
+        let st = windows_autostart_status(Some(entry), true);
+        assert!(!st.enabled);
+        let json = serde_json::to_value(&st)?;
+        assert_eq!(json["problem"], "disabled_by_windows");
+
+        // Записи нет: отметка от прежней записи ничего не значит.
+        let st = windows_autostart_status(None, true);
+        assert!(!st.enabled && st.problem.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn task_manager_mark_is_read_by_first_byte() {
+        assert!(!startup_approved_disables(None));
+        assert!(!startup_approved_disables(Some(&[])));
+        assert!(!startup_approved_disables(Some(&[2, 0, 0, 0])));
+        assert!(!startup_approved_disables(Some(&[6, 0, 0, 0])));
+        assert!(startup_approved_disables(Some(&[3, 0, 0, 0, 9, 9])));
+        assert!(startup_approved_disables(Some(&[7])));
+    }
+
+    #[test]
+    fn trial_builds_are_recognised() -> std::io::Result<()> {
+        assert!(is_trial_build(
+            Path::new(r"E:\openkkm-build\integ\debug\openkkm-server.exe"),
+            true
+        ));
+        for path in [
+            r"C:\dev\openkkm\target\release\openkkm-server.exe",
+            r"C:\dev\openkkm\target\debug\openkkm-server.exe",
+            r"C:\dev\openkkm\target\x86_64-pc-windows-msvc\release\openkkm-server.exe",
+        ] {
+            assert!(is_trial_build(Path::new(path), false), "{path}");
+        }
+        for path in [
+            r"C:\POS\OpenKKM\openkkm-server.exe",
+            r"C:\Users\cashier\AppData\Local\OpenKKM\openkkm-server.exe",
+        ] {
+            assert!(!is_trial_build(Path::new(path), false), "{path}");
+        }
+        // Своя папка сборки узнаётся по служебным файлам Cargo рядом с программой.
+        let root = std::env::temp_dir().join(format!("openkkm-trial-{}", uuid::Uuid::new_v4()));
+        for trace in [".cargo-lock", ".fingerprint"] {
+            let dir = root.join(trace.trim_start_matches('.'));
+            std::fs::create_dir_all(&dir)?;
+            let exe = dir.join("openkkm-server.exe");
+            assert!(!is_trial_build(&exe, false));
+            std::fs::write(dir.join(trace), b"")?;
+            assert!(is_trial_build(&exe, false), "{trace}");
+        }
+        std::fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn start_refreshes_entry_and_drops_only_broken_one_when_autostart_is_off() -> Result<()> {
+        fn mem(entry: Option<&str>, launches: bool) -> MemAutostart {
+            MemAutostart {
+                state: std::sync::Mutex::new(AutostartSnapshot {
+                    entry: entry.map(str::to_string),
+                    launches,
+                    ..AutostartSnapshot::default()
+                }),
+                calls: std::sync::Mutex::new(Vec::new()),
+                during_change: None,
+            }
+        }
+        // Включён в настройках: запись переписывается на работающую копию.
+        for ops in [
+            mem(None, false),
+            mem(Some("чужая"), true),
+            mem(Some("старая"), false),
+        ] {
+            refresh_autostart_on_start(&ops, true, None)?;
+            assert_eq!(ops.calls(), vec!["enable"]);
+        }
+        // Выключен: неисправная запись удаляется, исправная остаётся, новой не появляется.
+        let broken = mem(Some("старая"), false);
+        refresh_autostart_on_start(&broken, false, None)?;
+        assert_eq!(broken.calls(), vec!["disable"]);
+        for ops in [mem(None, false), mem(Some("рабочая"), true)] {
+            refresh_autostart_on_start(&ops, false, None)?;
+            assert!(ops.calls().is_empty(), "{:?}", ops.calls());
+        }
+        Ok(())
     }
 
     #[test]

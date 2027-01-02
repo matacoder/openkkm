@@ -2,6 +2,7 @@
 
 use clap::{Parser, Subcommand};
 use openkkm_core::AppConfig;
+use openkkm_server::autostart::AutostartProblem;
 use openkkm_server::service::run_server_with_desktop;
 use std::path::PathBuf;
 use tokio::sync::watch;
@@ -17,6 +18,19 @@ fn attach_parent_console_if_present() {
     unsafe {
         use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+/// Автозапуск Windows не задаёт рабочую папку. Относительные пути из настроек (например, к
+/// сертификатам) отсчитываются от папки программы — так их задавал и прежний сценарий.
+#[cfg(windows)]
+fn use_exe_dir_as_current() {
+    let moved = std::env::current_exe().and_then(|exe| match exe.parent() {
+        Some(dir) => std::env::set_current_dir(dir),
+        None => Ok(()),
+    });
+    if let Err(e) = moved {
+        tracing::warn!(error = %e, "Не удалось перейти в папку программы");
     }
 }
 
@@ -118,6 +132,10 @@ async fn async_main() {
         .config
         .unwrap_or_else(|| openkkm_core::config::choose_default_config_path(&path_env));
     let config_path = std::path::absolute(&config_path).unwrap_or(config_path);
+    #[cfg(windows)]
+    if matches!(&cli.command, Some(Commands::Run { silent: true, .. })) {
+        use_exe_dir_as_current();
+    }
 
     match cli.command.unwrap_or(Commands::Run {
         bind: None,
@@ -189,6 +207,10 @@ async fn async_main() {
             // ненулевой код завершения.
             "on" | "enable" | "install" => {
                 match openkkm_server::autostart::set_autostart_and_save(&config_path, true) {
+                    Ok(st) if st.problem == Some(AutostartProblem::DisabledByWindows) => println!(
+                        "Запись автозапуска создана, но OpenKKM отключён в Windows. Включите его: \
+                         Диспетчер задач → «Автозагрузка»"
+                    ),
                     Ok(st) => println!("Автозапуск включён ({}): {}", st.method, st.target),
                     Err(e) => {
                         eprintln!("Ошибка включения автозапуска: {e}");
@@ -294,7 +316,9 @@ async fn async_main() {
                 && can_fast_focus
                 && openkkm_server::autostart::try_focus_running_same_version(effective_port).await
             {
-                let _ = openkkm_server::autostart::ensure_desktop_shortcuts();
+                if !openkkm_server::autostart::current_exe_is_trial_build() {
+                    let _ = openkkm_server::autostart::ensure_desktop_shortcuts();
+                }
                 std::process::exit(0);
             }
 

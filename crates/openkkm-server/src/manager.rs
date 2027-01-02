@@ -1294,9 +1294,9 @@ async fn stash_late_results(
 }
 
 /// Включён ли автозапуск по записи, прочитанной из ОС (как в `autostart::check_autostart`):
-/// включённый юнит systemd; на Windows — значение HKCU Run, которое указывает на
-/// существующий VBS-скрипт, а тот на существующий исполняемый файл (запись без скрипта —
-/// «отключён», включение её восстанавливает); на Linux — файл XDG Autostart.
+/// включённый юнит systemd; на Windows — значение HKCU Run, все файлы которого на месте
+/// (неисправная запись — «отключён», включение её восстанавливает) и которое не отключено в
+/// Диспетчере задач; на Linux — файл XDG Autostart.
 fn autostart_active(s: &crate::autostart::AutostartSnapshot) -> bool {
     autostart_active_on(s, cfg!(windows))
 }
@@ -1304,7 +1304,7 @@ fn autostart_active(s: &crate::autostart::AutostartSnapshot) -> bool {
 fn autostart_active_on(s: &crate::autostart::AutostartSnapshot, windows: bool) -> bool {
     s.systemd_enabled == Some(true)
         || if windows {
-            s.entry.is_some() && s.launches
+            s.entry.is_some() && s.launches && !s.disabled_by_windows
         } else {
             s.file.is_some()
         }
@@ -2630,16 +2630,23 @@ impl DeviceManager {
                 "Не удалось прочитать текущую запись автозапуска, настройки не изменены: {e}"
             ))
         })?;
-        if autostart_active(&original) == enabled {
+        // Неисправная запись не работает, но Windows показывает из-за неё ошибку при входе:
+        // выключение должно её удалить.
+        let drop_broken = !enabled && original.is_broken();
+        if autostart_active(&original) == enabled && !drop_broken {
             self.save_config_with(|cfg| {
                 cfg.server.auto_start = enabled;
                 patch(cfg);
             })
             .await?;
+            // Исправная запись, отключённая в Диспетчере задач, остаётся: ответ называет причину.
+            let problem = (original.entry.is_some() && original.disabled_by_windows)
+                .then_some(crate::autostart::AutostartProblem::DisabledByWindows);
             return Ok(crate::autostart::AutostartStatus {
                 enabled,
                 method: "Автозапуск уже в запрошенном состоянии — система не изменялась".into(),
                 target: original.entry.unwrap_or_default(),
+                problem,
             });
         }
         let restore = |reason: &str| {
@@ -9568,6 +9575,7 @@ mod late_result_tests {
                     file: enabled.then(|| b"--config C:\\old\\openkkm.toml".to_vec()),
                     systemd_enabled: None,
                     launches: enabled,
+                    disabled_by_windows: false,
                 }),
                 calls: std::sync::Mutex::new(Vec::new()),
                 refuse: std::sync::atomic::AtomicBool::new(false),
@@ -9606,6 +9614,7 @@ mod late_result_tests {
                 enabled: state.entry.is_some(),
                 method: "тест".into(),
                 target: state.entry.unwrap_or_default(),
+                problem: None,
             })
         }
         fn is_enabled(&self) -> bool {
@@ -9858,6 +9867,7 @@ mod late_result_tests {
             file: None,
             systemd_enabled: None,
             launches: false,
+            disabled_by_windows: false,
         };
         assert!(!autostart_active_on(&broken, true));
         let intact = crate::autostart::AutostartSnapshot {
@@ -9865,8 +9875,50 @@ mod late_result_tests {
             ..broken.clone()
         };
         assert!(autostart_active_on(&intact, true));
+        let switched_off = crate::autostart::AutostartSnapshot {
+            disabled_by_windows: true,
+            ..intact
+        };
+        assert!(!autostart_active_on(&switched_off, true));
         // Linux: по-прежнему по файлу XDG Autostart или юниту systemd.
         assert!(!autostart_active_on(&broken, false));
+    }
+
+    // Выключение при неисправной записи удаляет её, а не завершается как «уже выключено»:
+    // иначе окно с ошибкой при входе в Windows осталось бы. Исправную запись, отключённую в
+    // Диспетчере задач, сохранение мастера без изменений не трогает.
+    #[tokio::test]
+    async fn turning_off_drops_broken_entry_and_keeps_one_disabled_by_windows() -> Result<()> {
+        for (launches, disabled_by_windows, expected) in
+            [(false, false, vec!["disable"]), (true, true, Vec::new())]
+        {
+            let (dir, cfg) = autostart_test_config("autostart-drop")?;
+            let cfg_path = dir.join("openkkm.toml");
+            cfg.save(&cfg_path)?;
+            let fake = FakeAutostart::new(true);
+            if let Ok(mut s) = fake.state.lock() {
+                s.file = None;
+                s.launches = launches;
+                s.disabled_by_windows = disabled_by_windows;
+            }
+            let mgr = DeviceManager::new(cfg, Some(cfg_path.clone()))?;
+            mgr.set_autostart_ops(fake.clone());
+            assert!(!mgr.autostart_actual()?);
+            mgr.apply_wizard_system(false, true, false).await?;
+            let calls = fake.calls.lock().map(|c| c.clone()).unwrap_or_default();
+            assert_eq!(calls, expected);
+            assert_eq!(fake.is_enabled(), launches, "запись: {:?}", fake.state());
+            // Повторное выключение ничего не меняет, но ответ называет запрет Windows.
+            let status = mgr.set_autostart_enabled(false).await?;
+            assert!(!status.enabled);
+            let blocked = crate::autostart::AutostartProblem::DisabledByWindows;
+            assert_eq!(status.problem, disabled_by_windows.then_some(blocked));
+            let repeated = fake.calls.lock().map(|c| c.clone()).unwrap_or_default();
+            assert_eq!(repeated, expected);
+            assert!(!AppConfig::load_or_default(&cfg_path)?.server.auto_start);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        Ok(())
     }
 
     #[cfg(windows)]

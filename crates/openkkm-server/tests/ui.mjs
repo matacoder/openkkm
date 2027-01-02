@@ -429,6 +429,60 @@ test("Мониторинг парка: состояние, форма без т�
   assert.equal(toasts.at(-1),"Нет связи с сервером парка");
 });
 
+test("Автозапуск показывает поломку и запрет Windows, «Исправить» включает его заново", async () => {
+  const lost = "E:\\openkkm-build\\integ\\debug\\openkkm-autostart.vbs";
+  const calls = [], messages = [], elements = {};
+  const el = id => elements[id] ??= {
+    hidden:true, classList:{toggle(name, on) { elements[id].hidden = on; }}
+  };
+  let state = {enabled:false, method:"", target:lost, problem:"broken"};
+  const ctx = vm.createContext({
+    document:{getElementById:el}, toast:msg=>messages.push(msg), showFailure:assert.fail,
+    loadSystemPanel:async()=>ctx.renderAutostart(state),
+    apiJson:async (path, options)=>{
+      if (options.method === "POST") {
+        calls.push({path, body:JSON.parse(options.body)});
+        state = {enabled:true, method:"", target:"\"C:\\OpenKKM\\openkkm-server.exe\""};
+      }
+      return state;
+    }
+  });
+  vm.runInContext(section("async function toggleSystemOption(", "async function saveDiagnostics("),ctx);
+
+  ctx.renderAutostart(state);
+  assert.equal(el("sys-autostart-broken").hidden, false);
+  assert.equal(el("sys-autostart-windows").hidden, true);
+  assert.equal(el("sys-autostart-path").textContent, lost);
+  assert.equal(el("sys-autostart").checked, false);
+  assert.equal(el("sys-autostart").disabled, false);
+
+  await ctx.fixAutostart();
+  assert.deepEqual(calls, [{path:"/api/autostart", body:{enabled:true}}]);
+  assert.equal(el("sys-autostart-broken").hidden, true);
+  assert.equal(el("sys-autostart").checked, true);
+  assert.equal(el("btn-autostart-fix").disabled, false);
+  assert.equal(messages.at(-1), "Автозапуск: включено");
+
+  state = {enabled:false, method:"", target:"", problem:"disabled_by_windows"};
+  await ctx.recheckAutostart();
+  assert.equal(el("sys-autostart-windows").hidden, false);
+  assert.equal(el("sys-autostart").disabled, true);
+  assert.equal(messages.at(-1), "Автозапуск всё ещё отключён в Windows");
+  state = {enabled:true, method:"", target:""};
+  await ctx.recheckAutostart();
+  assert.equal(el("sys-autostart-windows").hidden, true);
+  assert.equal(el("sys-autostart").disabled, false);
+  assert.equal(calls.length, 1);
+});
+
+test("Справка панели объясняет ошибку файла сценария и запрет автозапуска в Windows", () => {
+  const help = src.slice(src.indexOf('<div id="help-topics">'));
+  const problems = help.slice(help.indexOf("Решение частых проблем"), help.indexOf("Для разработчиков и связь"));
+  assert.match(problems, /openkkm-autostart\.vbs[^\n]*«Исправить»[^\n]*Перезагрузите компьютер/);
+  assert.match(problems, /«Автозапуск отключён в Windows»[^\n]*«Проверить снова»/);
+  assert.match(problems, /настройки обновления собраны на вкладке «Система», под «Основными параметрами»/);
+});
+
 test("Расширенная диагностика сохраняет метку и отправляет снимок только после подтверждения", async () => {
   const calls = [], messages = [];
   const controls = {

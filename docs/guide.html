@@ -359,7 +359,7 @@ cargo build --release</code></pre>
       <section id="service">
         <h2>10. Автозапуск, служба Windows и нативный хост браузера</h2>
         <h3>Автозапуск без прав администратора (включается автоматически)</h3>
-        <p>При каждом обычном запуске (<code>auto_start = true</code> по умолчанию) OpenKKM сам регистрируется в автозапуске текущего пользователя Windows (<code>HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OpenKKM</code> → скрытый <code>openkkm-autostart.vbs</code> без окна консоли) или Linux (<code>~/.config/autostart/openkkm.desktop</code>).</p>
+        <p>При каждом обычном запуске (<code>auto_start = true</code> по умолчанию) OpenKKM сам регистрируется в автозапуске текущего пользователя Windows (<code>HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OpenKKM</code> → сама программа с параметрами <code>--config … run --silent</code>, без окна консоли) или Linux (<code>~/.config/autostart/openkkm.desktop</code>). Записи прежних версий через <code>openkkm-autostart.vbs</code> заменяются при первом запуске новой версии.</p>
         <pre><code># Проверить статус / отключить / включить вручную:
 .\openkkm-server-windows-x86_64.exe autostart status
 .\openkkm-server-windows-x86_64.exe autostart off
